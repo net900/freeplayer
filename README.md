@@ -13,7 +13,7 @@
 | 首页 · 信息流 | 播放（弹幕 / 选集 / 清晰度） |
 | :---: | :---: |
 | ![首页](screenshots/home.png) | ![播放页](screenshots/player.png) |
-| **详情页** | **选集面板** |
+| **详情页** | **选集（详情页）** |
 | ![详情页](screenshots/detail.png) | ![选集](screenshots/episodes.png) |
 | **搜索** | **排行榜** |
 | ![搜索](screenshots/search.png) | ![排行榜](screenshots/rank.png) |
