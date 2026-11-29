@@ -24,13 +24,16 @@ Future<RecommendedSourceResult> addRecommendedSource({
     final source = await localSources.install(item, controller);
     return RecommendedSourceResult(name: source.name, local: true);
   }
-  // Hongguo ships as the embedded core: install that first instead of
-  // requiring the remote gateway. Fall back to the address if it fails.
+  // Hongguo ships as the embedded core. Its recommendation URL points at the
+  // core publisher, which deliberately has no source API — falling back to it
+  // produced a source that never loads any data. Report the real failure
+  // instead of adding a dead gateway.
   if (item.sourceId == coreSourceId) {
     final source = await controller.installCoreSource();
-    if (source != null) {
-      return RecommendedSourceResult(name: source.name, local: false);
+    if (source == null) {
+      throw StateError('内置核心没有启动成功，请检查网络后重试。');
     }
+    return RecommendedSourceResult(name: source.name, local: false);
   }
   final added = await controller.addRecommendedGateway(
     url: item.url,
