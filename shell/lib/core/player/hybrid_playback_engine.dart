@@ -23,12 +23,16 @@ class HybridPlaybackEngine implements PlaybackEngine {
   final ValueNotifier<PlaybackSnapshot> _snapshot =
       ValueNotifier(const PlaybackSnapshot());
   final ValueNotifier<Duration> _position = ValueNotifier(Duration.zero);
+  final ValueNotifier<Size> _videoSize = ValueNotifier(Size.zero);
 
   @override
   ValueListenable<PlaybackSnapshot> get snapshot => _snapshot;
 
   @override
   ValueListenable<Duration> get position => _position;
+
+  @override
+  ValueListenable<Size> get videoSize => _videoSize;
 
   static bool _isVvc(String? codec) {
     switch ((codec ?? '').toLowerCase()) {
@@ -50,8 +54,10 @@ class HybridPlaybackEngine implements PlaybackEngine {
     _activeIsBvc2 = bvc2;
     engine.snapshot.addListener(_mirrorSnapshot);
     engine.position.addListener(_mirrorPosition);
+    engine.videoSize.addListener(_mirrorVideoSize);
     _mirrorSnapshot();
     _mirrorPosition();
+    _mirrorVideoSize();
   }
 
   void _detach() {
@@ -59,6 +65,7 @@ class HybridPlaybackEngine implements PlaybackEngine {
     if (active == null) return;
     active.snapshot.removeListener(_mirrorSnapshot);
     active.position.removeListener(_mirrorPosition);
+    active.videoSize.removeListener(_mirrorVideoSize);
     _active = null;
   }
 
@@ -70,6 +77,11 @@ class HybridPlaybackEngine implements PlaybackEngine {
   void _mirrorPosition() {
     final value = _active?.position.value;
     if (value != null) _position.value = value;
+  }
+
+  void _mirrorVideoSize() {
+    final value = _active?.videoSize.value;
+    if (value != null) _videoSize.value = value;
   }
 
   @override
@@ -108,6 +120,11 @@ class HybridPlaybackEngine implements PlaybackEngine {
       await _active?.hardwareDecoder() ?? '';
 
   @override
+  Future<void> warmPreview() async {
+    await _active?.warmPreview();
+  }
+
+  @override
   Future<void> play() async {
     await _active?.play();
   }
@@ -115,6 +132,12 @@ class HybridPlaybackEngine implements PlaybackEngine {
   @override
   Future<void> pause() async {
     await _active?.pause();
+  }
+
+  @override
+  Future<void> deepenCache() async {
+    // ByteVC2 uses the Media3/native path and has no mpv cache knobs.
+    await _mediaKit?.deepenCache();
   }
 
   @override
@@ -144,6 +167,7 @@ class HybridPlaybackEngine implements PlaybackEngine {
     await _bvc2?.dispose();
     _snapshot.dispose();
     _position.dispose();
+    _videoSize.dispose();
   }
 
   @override

@@ -26,9 +26,10 @@ class LocalCore {
   bool get running => _port > 0;
   String get lastError => _error;
 
-  /// Starts the core if the DLL ships next to the app. Returns the base URL
-  /// once the HTTP API is accepting requests, or null when there is no core
-  /// or it failed (the app then falls back to a configured gateway).
+  /// Starts the core if it ships with the app: a DLL beside the executable.
+  /// Returns the base URL once the HTTP API is accepting requests, or null
+  /// when there is no core or it failed (the app then falls back to a
+  /// configured gateway). Android runs a downloaded binary instead.
   Future<String?> start() async {
     if (!Platform.isWindows) return null;
     if (_port > 0) return 'http://127.0.0.1:$_port';
@@ -101,6 +102,7 @@ class LocalCore {
   );
 
   static String? findLibrary() {
+    if (!Platform.isWindows) return null;
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     for (final dir in [
       joinPath(exeDir, 'decryptors'),

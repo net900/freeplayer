@@ -11,12 +11,16 @@ class StubPlaybackEngine implements PlaybackEngine {
   final ValueNotifier<PlaybackSnapshot> _snapshot =
       ValueNotifier(const PlaybackSnapshot());
   final ValueNotifier<Duration> _position = ValueNotifier(Duration.zero);
+  final ValueNotifier<Size> _videoSize = ValueNotifier(Size.zero);
 
   @override
   ValueListenable<PlaybackSnapshot> get snapshot => _snapshot;
 
   @override
   ValueListenable<Duration> get position => _position;
+
+  @override
+  ValueListenable<Size> get videoSize => _videoSize;
 
   @override
   Future<void> open(MediaPlan plan, {bool autoPlay = true}) async {
@@ -45,7 +49,14 @@ class StubPlaybackEngine implements PlaybackEngine {
   Future<void> play() async {}
 
   @override
+  Future<void> warmPreview() async {}
+
+  @override
   Future<String> hardwareDecoder() async => '';
+
+  @override
+  @override
+  Future<void> deepenCache() async {}
 
   @override
   Future<void> pause() async {}
@@ -71,6 +82,7 @@ class StubPlaybackEngine implements PlaybackEngine {
   @override
   Future<void> dispose() async {
     _position.dispose();
+    _videoSize.dispose();
     _snapshot.dispose();
   }
 

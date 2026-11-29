@@ -30,6 +30,11 @@ class CencDataSource(context: Context) : BaseDataSource(/* isNetwork= */ true) {
     private var active = false
 
     override fun open(dataSpec: DataSpec): Long {
+        // Media3 closes a source before reopening it; resetting here also
+        // keeps a seek from inheriting the previous window if it does not.
+        if (active) close()
+        window = null
+        fetched = false
         transferInitializing(dataSpec)
         uri = dataSpec.uri
         val entry = CencKeyStore.get(dataSpec.uri.toString())

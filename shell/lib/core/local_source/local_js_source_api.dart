@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
+import '../decryptor/decrypt_proxy.dart';
 import '../gateway/source_api.dart';
 import '../sp/models.dart';
 import 'local_hls_proxy.dart';
@@ -57,6 +59,7 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
     ..connectionTimeout = const Duration(seconds: 15)
     ..idleTimeout = const Duration(seconds: 20);
   final Map<String, Map<String, dynamic>> _detailCache = {};
+  final Map<String, Future<Map<String, dynamic>>> _detailPending = {};
   final Map<String, List<FilterGroup>> _filterCache = {};
 
   @override
@@ -122,6 +125,11 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
   Future<dynamic> _json(String expression) async {
     final raw = await _eval('JSON.stringify($expression)');
     if (raw == 'undefined') return null;
+    // Catalogue payloads can be hundreds of KB; parsing them on the UI
+    // isolate was a visible hitch right after a page opened.
+    if (raw.length >= 32 * 1024) {
+      return Isolate.run<dynamic>(() => jsonDecode(raw));
+    }
     return jsonDecode(raw);
   }
 
@@ -375,9 +383,22 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
   @override
   Future<void> prefetchFeed({String channel = ''}) async {}
 
-  Future<Map<String, dynamic>> _detail(String itemId) async {
+  Future<Map<String, dynamic>> _detail(String itemId) {
     final cached = _detailCache[itemId];
-    if (cached != null) return cached;
+    if (cached != null) return Future.value(cached);
+    // The player asks for the episode list and the metadata at the same time;
+    // both need this page. Share the in-flight request instead of fetching the
+    // detail HTML twice.
+    final pending = _detailPending[itemId];
+    if (pending != null) return pending;
+    final future = _loadDetail(itemId).whenComplete(() {
+      _detailPending.remove(itemId);
+    });
+    _detailPending[itemId] = future;
+    return future;
+  }
+
+  Future<Map<String, dynamic>> _loadDetail(String itemId) async {
     final context = <String, Object?>{'id': itemId};
     final html = await _fetchText(await _url('detail', context), name: 'detail');
     final parsed = await _call('parseDetail', [html, context]);
@@ -524,13 +545,23 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
             final upstreamUrl = str(variant['url']);
             if (upstreamUrl.isEmpty) continue;
             final String playUrl;
-            if (directMedia) {
+            // HLS goes through the loopback proxy even for direct-media
+            // sources: mpv's own HLS demuxer only pulls a segment when the
+            // playhead reaches it, while the proxy downloads the following
+            // segments into memory ahead of the playhead.
+            final isHls = upstreamUrl.toLowerCase().contains('.m3u8');
+            if (directMedia && !isHls) {
               playUrl = upstreamUrl;
             } else {
-              if (!await _validPlaylist(upstreamUrl)) continue;
+              final headers = _mediaHeaders.isNotEmpty
+                  ? _mediaHeaders
+                  : DecryptProxy.mediaHeaders(Uri.parse(upstreamUrl));
+              if (!await _validPlaylist(upstreamUrl, headers: headers)) {
+                continue;
+              }
               playUrl = await LocalHlsProxy.instance.register(
                 upstreamUrl,
-                _mediaHeaders,
+                headers,
               );
             }
             final name = str(variant['name']);
@@ -578,9 +609,15 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
     throw const SpException(SpErrorCode.upstreamFailed, '没有可用的播放线路');
   }
 
-  Future<bool> _validPlaylist(String url) async {
+  Future<bool> _validPlaylist(
+    String url, {
+    Map<String, String>? headers,
+  }) async {
     try {
-      final text = await _fetchText(url, headersOverride: _mediaHeaders);
+      final text = await _fetchText(
+        url,
+        headersOverride: headers ?? _mediaHeaders,
+      );
       return text.trimLeft().startsWith('#EXTM3U');
     } on Object {
       return false;

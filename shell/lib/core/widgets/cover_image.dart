@@ -57,10 +57,9 @@ class CoverImage extends StatelessWidget {
                 url,
                 fit: fit,
                 cacheWidth: width,
-                // Medium is the cheap bilinear path; high resamples with a
-                // much more expensive filter on every scroll frame.
-                filterQuality:
-                    blurSigma > 0 ? FilterQuality.low : FilterQuality.medium,
+                // Bilinear on every cover: medium/high resampling on a grid
+                // of posters costs more than it shows at these sizes.
+                filterQuality: FilterQuality.low,
                 frameBuilder: (context, child, frame, syncLoaded) {
                   if (syncLoaded) return child;
                   return AnimatedOpacity(

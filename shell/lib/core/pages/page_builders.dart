@@ -2,7 +2,7 @@ import '../renderer/page_registry.dart';
 import '../sp/page_types.dart';
 import 'category_page.dart';
 import 'detail_page.dart';
-import 'home_feed_page.dart';
+import 'home_entry_page.dart';
 import 'library_page.dart';
 import 'new_page.dart';
 import 'player_page.dart';
@@ -15,7 +15,7 @@ PageRegistry buildPageRegistry() {
 
   registry.register(
     PageTypes.homeFeed,
-    (context, ctx) => HomeFeedPage(ctx: ctx),
+    (context, ctx) => HomeEntryPage(ctx: ctx),
   );
   registry.register(
     PageTypes.search,

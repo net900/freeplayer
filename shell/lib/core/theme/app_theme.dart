@@ -36,6 +36,8 @@ ThemeData buildAppTheme({
     accent: accent,
     accentWeak: accent.withValues(alpha: brightness == Brightness.dark ? 0.14 : 0.10),
   );
+  final cinema =
+      brightness == Brightness.dark ? CinemaColors.dark : CinemaColors.light;
 
   final scheme = ColorScheme(
     brightness: brightness,
@@ -45,8 +47,8 @@ ThemeData buildAppTheme({
     onSecondary: Colors.white,
     error: colors.danger,
     onError: Colors.white,
-    surface: colors.surface,
-    onSurface: colors.text,
+    surface: cinema.ink2,
+    onSurface: cinema.text,
   );
 
   final textTheme = TextTheme(
@@ -89,98 +91,113 @@ ThemeData buildAppTheme({
     useMaterial3: true,
     brightness: brightness,
     colorScheme: scheme,
-    scaffoldBackgroundColor: colors.bg,
-    canvasColor: colors.surface,
-    dividerColor: colors.border,
+    scaffoldBackgroundColor: cinema.ink,
+    canvasColor: cinema.ink2,
+    dividerColor: cinema.line,
     disabledColor: colors.text3.withValues(alpha: 0.4),
     fontFamilyFallback: const ['Microsoft YaHei UI', 'Microsoft YaHei'],
     textTheme: textTheme,
     visualDensity: VisualDensity.compact,
-    iconTheme: IconThemeData(color: colors.text2, size: 20),
+    iconTheme: IconThemeData(color: cinema.text2, size: 20),
     tooltipTheme: TooltipThemeData(
       decoration: BoxDecoration(
-        color: colors.surface2,
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        border: Border.all(color: colors.border),
+        color: cinema.ink2,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(color: cinema.line),
       ),
-      textStyle: TextStyle(color: colors.text, fontSize: AppFontSize.xs),
+      textStyle: TextStyle(color: cinema.text, fontSize: AppFontSize.xs),
       waitDuration: const Duration(milliseconds: 400),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: colors.surface2,
-      hintStyle: TextStyle(color: colors.text3, fontSize: AppFontSize.body),
+      fillColor: brightness == Brightness.dark
+          ? Colors.white.withValues(alpha: 0.055)
+          : colors.surface2,
+      hintStyle: TextStyle(color: cinema.text3, fontSize: AppFontSize.body),
       contentPadding: const EdgeInsets.symmetric(
-        horizontal: AppSpacing.x3,
+        horizontal: AppSpacing.x4,
         vertical: AppSpacing.x3,
       ),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        borderSide: BorderSide(color: colors.border),
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        borderSide: BorderSide(color: cinema.line),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        borderSide: BorderSide(color: colors.border),
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        borderSide: BorderSide(color: cinema.line),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        borderSide: BorderSide(color: colors.accent, width: 2),
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        borderSide: BorderSide(color: colors.accent, width: 1.5),
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         backgroundColor: colors.accent,
         foregroundColor: Colors.white,
-        minimumSize: const Size(0, AppSizes.minTouchDesktop),
+        minimumSize: const Size(0, 40),
         padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.x4,
+          horizontal: AppSpacing.x6,
           vertical: AppSpacing.x3,
         ),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.md),
+          borderRadius: BorderRadius.circular(AppRadius.pill),
         ),
-        textStyle: const TextStyle(fontSize: AppFontSize.body, fontWeight: FontWeight.w600),
+        textStyle: const TextStyle(
+          fontSize: AppFontSize.body,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.2,
+        ),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        foregroundColor: colors.text,
-        minimumSize: const Size(0, AppSizes.minTouchDesktop),
-        side: BorderSide(color: colors.border),
+        foregroundColor: cinema.text,
+        minimumSize: const Size(0, 40),
+        side: BorderSide(color: cinema.line),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.md),
+          borderRadius: BorderRadius.circular(AppRadius.pill),
+        ),
+        textStyle: const TextStyle(
+          fontSize: AppFontSize.body,
+          fontWeight: FontWeight.w600,
         ),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
         foregroundColor: colors.accent,
-        minimumSize: const Size(0, AppSizes.minTouchDesktop),
+        minimumSize: const Size(0, 36),
+        textStyle: const TextStyle(
+          fontSize: AppFontSize.body,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     ),
     popupMenuTheme: PopupMenuThemeData(
-      color: colors.surface2,
-      surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        side: BorderSide(color: colors.border),
-      ),
-      textStyle: TextStyle(color: colors.text, fontSize: AppFontSize.body),
-    ),
-    dialogTheme: DialogThemeData(
-      backgroundColor: colors.surface,
+      color: cinema.ink2,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppRadius.lg),
-        side: BorderSide(color: colors.border),
+        side: BorderSide(color: cinema.line),
+      ),
+      textStyle: TextStyle(color: cinema.text, fontSize: AppFontSize.body),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: cinema.ink2,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(CinemaLayout.stageRadius),
+        side: BorderSide(color: cinema.line),
       ),
     ),
     snackBarTheme: SnackBarThemeData(
-      backgroundColor: colors.surface2,
-      contentTextStyle: TextStyle(color: colors.text),
+      backgroundColor: cinema.ink2,
+      contentTextStyle: TextStyle(color: cinema.text),
       behavior: SnackBarBehavior.floating,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        side: BorderSide(color: cinema.line),
       ),
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(color: colors.accent),

@@ -17,8 +17,7 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
   Bvc2PlaybackEngine({this.fit = BoxFit.contain});
 
   static const MethodChannel _channel = MethodChannel('free_player/bvc2');
-  static const EventChannel _events =
-      EventChannel('free_player/bvc2/events');
+  static const EventChannel _events = EventChannel('free_player/bvc2/events');
 
   static bool? _available;
 
@@ -55,6 +54,9 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
 
   @override
   ValueListenable<Duration> get position => _position;
+
+  @override
+  ValueListenable<Size> get videoSize => _videoSize;
 
   void _listen() {
     _eventsSub ??= _events.receiveBroadcastStream().listen(
@@ -213,6 +215,15 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
     await _channel.invokeMethod<void>('play');
     _snapshot.value = _snapshot.value.copyWith(playing: true);
   }
+
+  /// Mobile preloads no spare engine; the feed warms ByteVC2 through its own
+  /// native hook instead.
+  @override
+  Future<void> warmPreview() async {}
+
+  @override
+  @override
+  Future<void> deepenCache() async {}
 
   @override
   Future<void> pause() async {

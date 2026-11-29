@@ -82,9 +82,6 @@ class _SourceSwitcherButtonState extends State<SourceSwitcherButton> {
                             fontSize: AppFontSize.xs,
                             fontWeight: FontWeight.w600,
                             color: textColor,
-                            shadows: const [
-                              Shadow(color: Color(0x99000000), blurRadius: 6),
-                            ],
                           ),
                         ),
                       ),

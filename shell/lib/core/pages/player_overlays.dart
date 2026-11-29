@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 
 import '../gateway/gateway_errors.dart';
 import '../gateway/source_api.dart';
+import '../platform/platform.dart';
 import '../player/playback_engine.dart';
 import '../sp/emoji.dart';
 import '../sp/models.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
+import '../widgets/film.dart';
 
 class DanmakuLayer extends StatefulWidget {
   const DanmakuLayer({
@@ -20,6 +22,10 @@ class DanmakuLayer extends StatefulWidget {
     this.fontSize = 16,
     this.opacity = 1.0,
     this.speed = 1.0,
+    this.rows = 0,
+    this.density = 1.0,
+    this.hideDuplicate = false,
+    this.antiOcclusion = false,
   });
 
   final PlaybackEngine engine;
@@ -33,6 +39,12 @@ class DanmakuLayer extends StatefulWidget {
   final double fontSize;
   final double opacity;
   final double speed;
+
+  /// 0 = fit the safe band; otherwise the requested scrolling lane count.
+  final int rows;
+  final double density;
+  final bool hideDuplicate;
+  final bool antiOcclusion;
 
   @override
   State<DanmakuLayer> createState() => _DanmakuLayerState();
@@ -59,7 +71,12 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
   Map<DanmakuLine, String> _textOf = const {};
   int _laneCount = 0;
   double _laneStep = 0;
+  double _laneTop = 40;
   double _travel = _travelSeconds;
+  int _layoutRows = -1;
+  double _layoutDensity = -1;
+  bool _layoutHideDuplicate = false;
+  bool _layoutAntiOcclusion = false;
 
   void _select(DanmakuLine line, double age) {
     setState(() {
@@ -130,7 +147,11 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
         width == _layoutWidth &&
         height == _layoutHeight &&
         fontSize == _layoutFontSize &&
-        speed == _layoutSpeed) {
+        speed == _layoutSpeed &&
+        widget.rows == _layoutRows &&
+        widget.density == _layoutDensity &&
+        widget.hideDuplicate == _layoutHideDuplicate &&
+        widget.antiOcclusion == _layoutAntiOcclusion) {
       return;
     }
     _layoutLines = widget.lines;
@@ -138,9 +159,21 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
     _layoutHeight = height;
     _layoutFontSize = fontSize;
     _layoutSpeed = speed;
+    _layoutRows = widget.rows;
+    _layoutDensity = widget.density;
+    _layoutHideDuplicate = widget.hideDuplicate;
+    _layoutAntiOcclusion = widget.antiOcclusion;
     _travel = _travelSeconds / speed.clamp(0.5, 2.5);
     _laneStep = fontSize + 14;
-    _laneCount = (height * 0.35 / _laneStep).clamp(2, 10).toInt();
+    // Anti-occlusion keeps lines in the upper band: the bottom is where the
+    // title, description, subtitles and controls live. It is a safe-area
+    // mask, not face detection.
+    _laneTop = widget.antiOcclusion ? 64 : 40;
+    final safeHeight = height * (widget.antiOcclusion ? 0.30 : 0.35);
+    final maxLanes = (safeHeight / _laneStep).floor().clamp(2, 12).toInt();
+    _laneCount = widget.rows > 0
+        ? widget.rows.clamp(2, maxLanes).toInt()
+        : maxLanes;
     final laneReady = List<double>.filled(_laneCount, -1e9);
     final laneWidth = List<double>.filled(_laneCount, 0);
     final laneOf = <DanmakuLine, int>{};
@@ -148,7 +181,18 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
     final textOf = <DanmakuLine, String>{};
     final topReady = List<double>.filled(2, -1e9);
     final sorted = [...widget.lines]..sort((a, b) => a.time.compareTo(b.time));
+    final lastText = <String, double>{};
+    final keepPercent = (widget.density.clamp(0.3, 1.0) * 100).round();
     for (final line in sorted) {
+      if (widget.hideDuplicate) {
+        final last = lastText[line.text];
+        if (last != null && line.time - last < 20) continue;
+        lastText[line.text] = line.time;
+      }
+      if (keepPercent < 100) {
+        final seed = (line.id.isEmpty ? line.text : line.id).hashCode;
+        if ((seed & 0x7fffffff) % 100 >= keepPercent) continue;
+      }
       final rendered = renderEmoji(line.text);
       textOf[line] = rendered;
       if (line.mode == 'top') {
@@ -213,7 +257,7 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
                 if (slot == null || age > _topHold) continue;
                 widgets.add(
                   Positioned(
-                    top: 56 + slot * (fontSize + 18),
+                    top: _laneTop + 16 + slot * (fontSize + 18),
                     left: 0,
                     right: 0,
                     child: Center(
@@ -249,7 +293,7 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
               );
               widgets.add(
                 Positioned(
-                  top: 40 + lane * _laneStep,
+                  top: _laneTop + lane * _laneStep,
                   left: width * (1 - progress) - 40,
                   child: selected
                       ? MouseRegion(
@@ -366,6 +410,55 @@ class LoadingOverlay extends StatelessWidget {
   }
 }
 
+/// Small, non-blocking notice shown when a playing picture stops receiving
+/// data but mpv still has cached frames. The user should never be left staring
+/// at a frozen frame with no explanation.
+class BufferingNotice extends StatelessWidget {
+  const BufferingNotice({super.key, this.ahead = Duration.zero});
+
+  /// How much playback is buffered ahead of the playhead, when known.
+  final Duration ahead;
+
+  @override
+  Widget build(BuildContext context) {
+    final seconds = ahead.inSeconds;
+    return Center(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+        decoration: BoxDecoration(
+          color: const Color(0xB3000000),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0x33FFFFFF)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.white70,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              seconds > 0
+                  ? '网络较慢，正在缓冲…（已缓存 $seconds 秒）'
+                  : '网络较慢，正在缓冲…',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class PlayerInfoCard extends StatefulWidget {
   const PlayerInfoCard({
     required this.item,
@@ -404,10 +497,12 @@ class _PlayerInfoCardState extends State<PlayerInfoCard> {
               item.title,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: AppFontSize.h3,
-                fontWeight: FontWeight.w700,
+              style: Film.display(
+                25,
                 color: Colors.white,
+                height: 1.05,
+                letterSpacing: -0.7,
+              ).copyWith(
                 decoration: _hover ? TextDecoration.underline : null,
                 decorationColor: Colors.white70,
                 shadows: const [
@@ -424,10 +519,14 @@ class _PlayerInfoCardState extends State<PlayerInfoCard> {
             children: [
               Text(
                 widget.episodeLabel,
-                style: const TextStyle(
+                style: Film.mono(
+                  9.5,
                   color: Colors.white70,
-                  fontSize: AppFontSize.xs,
-                  shadows: [Shadow(color: Color(0x99000000), blurRadius: 6)],
+                  letterSpacing: 0.8,
+                ).copyWith(
+                  shadows: const [
+                    Shadow(color: Color(0x99000000), blurRadius: 6)
+                  ],
                 ),
               ),
               if (widget.local) ...[
@@ -463,11 +562,12 @@ class _PlayerInfoCardState extends State<PlayerInfoCard> {
             item.description,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
+            style: Film.body(
+              12,
               color: Colors.white70,
-              fontSize: AppFontSize.xs,
-              height: 1.45,
-              shadows: [Shadow(color: Color(0x99000000), blurRadius: 6)],
+              height: 1.5,
+            ).copyWith(
+              shadows: const [Shadow(color: Color(0x99000000), blurRadius: 6)],
             ),
           ),
         ],
@@ -528,7 +628,6 @@ class _EpisodeDrawerState extends State<EpisodeDrawer> {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
     final episodes = widget.episodes;
     final groups = <List<Episode>>[];
     for (var i = 0; i < episodes.length; i += _groupSize) {
@@ -536,52 +635,85 @@ class _EpisodeDrawerState extends State<EpisodeDrawer> {
         episodes.sublist(i, (i + _groupSize).clamp(0, episodes.length)),
       );
     }
+    final watched = widget.watched.length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (isMobilePlatform)
+          Padding(
+            padding: const EdgeInsets.only(top: AppSpacing.x2),
+            child: Center(
+              child: Container(
+                width: 38,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.22),
+                  borderRadius: BorderRadius.circular(AppRadius.pill),
+                ),
+              ),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(
+            AppSpacing.x6,
+            AppSpacing.x4,
             AppSpacing.x4,
             AppSpacing.x3,
-            AppSpacing.x2,
-            AppSpacing.x2,
           ),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Text(
-                '选集',
-                style: TextStyle(
-                  color: tokens.colors.text,
-                  fontSize: AppFontSize.title,
-                  fontWeight: FontWeight.w600,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '选集',
+                      style: Film.display(24, height: 1.1, letterSpacing: -0.4),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      watched > 0
+                          ? '共 ${episodes.length} 集 · 已看 $watched 集'
+                          : '共 ${episodes.length} 集',
+                      style: Film.mono(9, color: Film.silverFaint),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: AppSpacing.x2),
-              Text(
-                '共 ${episodes.length} 集',
-                style: TextStyle(
-                  color: tokens.colors.text3,
-                  fontSize: AppFontSize.xs,
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.07),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: CinemaColors.dark.line),
                 ),
-              ),
-              const Spacer(),
-              IconButton(
-                tooltip: '关闭',
-                color: tokens.colors.text2,
-                onPressed: () => Navigator.of(context).maybePop(),
-                icon: const Icon(Icons.close, size: 18),
+                child: IconButton(
+                  tooltip: '关闭',
+                  padding: EdgeInsets.zero,
+                  color: CinemaColors.dark.text2,
+                  onPressed: () => Navigator.of(context).maybePop(),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                ),
               ),
             ],
           ),
+        ),
+        Container(
+          height: 1,
+          margin: const EdgeInsets.symmetric(horizontal: AppSpacing.x6),
+          color: CinemaColors.dark.line,
         ),
         Expanded(
           child: ListView.builder(
             controller: _controller,
             padding: const EdgeInsets.fromLTRB(
-              AppSpacing.x4,
-              0,
-              AppSpacing.x4,
               AppSpacing.x6,
+              AppSpacing.x3,
+              AppSpacing.x6,
+              AppSpacing.x8,
             ),
             itemCount: groups.length,
             itemBuilder: (context, groupIndex) {
@@ -592,15 +724,37 @@ class _EpisodeDrawerState extends State<EpisodeDrawer> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Padding(
-                    padding: const EdgeInsets.symmetric(
-                      vertical: AppSpacing.x2,
+                    padding: const EdgeInsets.only(
+                      top: AppSpacing.x2,
+                      bottom: AppSpacing.x3,
                     ),
-                    child: Text(
-                      '第$start-$end集',
-                      style: TextStyle(
-                        fontSize: AppFontSize.xxs,
-                        color: tokens.colors.text3,
-                      ),
+                    child: Row(
+                      children: [
+                        Text(
+                          '$start–$end',
+                          style: TextStyle(
+                            fontSize: AppFontSize.xxs,
+                            color: CinemaColors.dark.gold,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.8,
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.x2),
+                        Text(
+                          '集',
+                          style: TextStyle(
+                            fontSize: AppFontSize.xxs,
+                            color: CinemaColors.dark.text3,
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.x3),
+                        Expanded(
+                          child: Container(
+                            height: 1,
+                            color: CinemaColors.dark.line,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                   Wrap(
@@ -621,13 +775,27 @@ class _EpisodeDrawerState extends State<EpisodeDrawer> {
   }
 
   Widget _chip(BuildContext context, Episode episode) {
-    final tokens = AppTokens.of(context);
     final selected = episode.id == widget.currentId;
     final watched = widget.watched.contains(episode.id);
     final hovered = _hoveredId == episode.id;
     final fg = selected
-        ? tokens.colors.accent
-        : (watched ? tokens.colors.text : tokens.colors.text2);
+        ? Film.ink
+        : (watched ? CinemaColors.dark.text : CinemaColors.dark.text2);
+    final Color fill;
+    final Color border;
+    if (selected) {
+      fill = Film.amber;
+      border = Colors.transparent;
+    } else if (hovered) {
+      fill = Colors.white.withValues(alpha: 0.10);
+      border = Colors.white.withValues(alpha: 0.22);
+    } else if (watched) {
+      fill = CinemaColors.dark.ember.withValues(alpha: 0.12);
+      border = CinemaColors.dark.ember.withValues(alpha: 0.30);
+    } else {
+      fill = Colors.white.withValues(alpha: 0.04);
+      border = CinemaColors.dark.line;
+    }
     return MouseRegion(
       key: selected ? _currentKey : null,
       cursor: SystemMouseCursors.click,
@@ -641,41 +809,49 @@ class _EpisodeDrawerState extends State<EpisodeDrawer> {
         child: AnimatedContainer(
           duration: AppDuration.micro,
           curve: AppDuration.ease,
-          width: 74,
-          height: 34,
+          width: 72,
+          height: 36,
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: selected || watched
-                ? tokens.colors.accentWeak
-                : hovered
-                    ? tokens.colors.surface3
-                    : tokens.colors.surface2,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            border: Border.all(
-              color: selected || watched
-                  ? tokens.colors.accent
-                  : hovered
-                      ? tokens.colors.text3
-                      : tokens.colors.border,
-            ),
+            color: fill,
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            border: Border.all(color: border),
+            boxShadow: selected
+                ? [
+                    BoxShadow(
+                      color: Film.amber.withValues(alpha: 0.25),
+                      blurRadius: 14,
+                      offset: const Offset(0, 4),
+                    ),
+                  ]
+                : null,
           ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (watched && !selected) ...[
-              Icon(Icons.check, size: 12, color: tokens.colors.accent),
-              const SizedBox(width: 2),
-            ],
-            Flexible(
-              child: Text(
-                episode.title.isEmpty ? '${episode.index}' : episode.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: AppFontSize.xs, color: fg),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (watched && !selected) ...[
+                Icon(
+                  Icons.check_rounded,
+                  size: 12,
+                  color: CinemaColors.dark.ember,
+                ),
+                const SizedBox(width: 2),
+              ],
+              Flexible(
+                child: Text(
+                  episode.title.isEmpty ? '${episode.index}' : episode.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: AppFontSize.xs,
+                    color: fg,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
         ),
       ),
     );

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../../app/app_controller.dart';
 import '../../app/app_scope.dart';
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../decryptor/decrypt_proxy.dart';
 import '../gateway/gateway_errors.dart';
 import '../gateway/source_api.dart';
@@ -15,26 +16,45 @@ import '../platform/platform.dart';
 import '../player/bvc2_playback_engine.dart';
 import '../player/playback_engine.dart';
 import '../player/playback_pool.dart';
+import '../player/stream_probe.dart';
 import '../renderer/page_registry.dart';
 import '../sp/models.dart';
+import '../sp/page_types.dart';
 import '../sp/quality.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
 import 'common.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/short_video_gestures.dart';
 import 'home_feed_widgets.dart';
 import 'loading.dart';
 import 'navigation.dart';
 import 'login_sheet.dart';
 import 'page_title.dart';
 import 'player_page.dart';
+import 'route.dart';
+import 'search_page.dart';
 
 /// Home is a full-screen vertical feed. The glass bar on top switches the
 /// source-provided tab; one wheel notch moves one video.
 class HomeFeedPage extends StatefulWidget {
-  const HomeFeedPage({super.key, required this.ctx});
+  const HomeFeedPage({
+    super.key,
+    required this.ctx,
+    this.bottomInset = 0,
+    this.visible = true,
+  });
 
   final PageContext ctx;
+
+  /// False while another phone tab covers the feed. The page stays mounted
+  /// (list, card, position), only the decoder is paused.
+  final bool visible;
+
+  /// Lifts the overlay (caption, watch-all strip, action rail) above the
+  /// mobile text navigation that floats over the video. The video itself
+  /// still paints edge to edge behind the labels.
+  final double bottomInset;
 
   @override
   State<HomeFeedPage> createState() => _HomeFeedPageState();
@@ -78,10 +98,12 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
 
   PageController _pageController = PageController();
   final FocusNode _focusNode = FocusNode();
+  final ShortVideoGestureController _gestures = ShortVideoGestureController();
 
   // Tabs are source data, never shell defaults: the UI manifest carries them.
   List<HomeTab> _tabs = const [];
   HomeTab? _tab;
+  late final _FeedAgentProbe _agentProbe = _FeedAgentProbe(this);
 
   List<Item> _items = const [];
   String _itemsKey = '';
@@ -102,9 +124,21 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   // keep the old picture and switch underneath it instead of showing a cover
   // and spinner for every card.
   bool _hadFrame = false;
+  // A card adopted from a warmed spare already has a decoded picture; do not
+  // keep the previous card's frame on top until mpv's position starts moving
+  // (that lag showed as a frozen picture for 1–2 s after a swipe).
+  bool _revealedOnAdopt = false;
+  bool _startupFrameReported = false;
+
   /// Timestamp of the last card open, used to log the wait for its first
   /// decoded frame (the moment the loading curtain actually disappears).
   DateTime? _openWaitingSince;
+  Timer? _framePulse;
+  // Feed stall state for the buffering hint: position not moving even though a
+  // card should be playing.
+  bool _feedStalled = false;
+  Duration _pulsePos = Duration.zero;
+  DateTime _pulseAt = DateTime.now();
   bool _started = false;
   bool _deferredForCore = false;
   String? _error;
@@ -114,10 +148,19 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   String? _playingId;
   final Map<String, Duration> _resume = {};
   bool _needsLogin = false;
+  // Cards whose stream cannot be decoded. A dead CDN address or a non-video
+  // item must not pin the feed on an error panel; the viewer is moved to the
+  // next card instead.
+  final Set<String> _badCards = {};
+  int _brokenSkips = 0;
   // The feed starts with sound, but the top-right control must be able to
   // silence it without entering the full player. The choice follows card
   // changes because preloaded engines open at 100%.
   bool _muted = false;
+  // The launch mute exists so the welcome card never leaks audio. It must be
+  // lifted as soon as the first frame is on screen, otherwise the whole
+  // session plays silently.
+  bool _mutedAtStartup = false;
   SourceApi? _api;
   Timer? _openTimer;
   int _openToken = 0;
@@ -133,6 +176,12 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   AppController? _controller;
 
   @override
+  void initState() {
+    super.initState();
+    AgentProbes.push(_agentProbe);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final controller = AppScope.controllerOf(context);
@@ -144,7 +193,12 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     if (_started) return;
     _started = true;
     _preloadAhead = controller.settings.preloadAhead.clamp(1, 4);
-    _pool = PlaybackPool(size: _preloadAhead + 1, fit: BoxFit.contain);
+    _pool = PlaybackPool(size: _preloadAhead + 1, fit: BoxFit.cover);
+    // The welcome card covers the feed until the first frame paints. Opening
+    // the card for that frame must not leak audio out of the loading screen.
+    _muted = !controller.firstFrameReady;
+    _mutedAtStartup = _muted;
+    _startFramePulse();
     _api = controller.sourceApi;
     // The stored core gateway still carries the previous session's port until
     // attachLocalCore replaces it. Starting the feed now would spend the
@@ -194,7 +248,20 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   }
 
   @override
+  void didUpdateWidget(HomeFeedPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.visible == widget.visible) return;
+    if (!widget.visible) {
+      // 发现/我的 is on top: keep the card and its position, stop decoding.
+      unawaited(_engine.pause());
+    } else if (_engine.snapshot.value.ready) {
+      unawaited(_engine.play());
+    }
+  }
+
+  @override
   void dispose() {
+    AgentProbes.remove(_agentProbe);
     _controller?.removeListener(_onController);
     // Remember the list for the return trip. Switching to 搜索/排行榜 must not
     // reload or prefetch the feed; tapping the active 推荐 tab is the only
@@ -211,6 +278,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       );
     }
     _openTimer?.cancel();
+    _framePulse?.cancel();
     _openWatchdog?.cancel();
     _moreTimer?.cancel();
     _pageController.dispose();
@@ -302,6 +370,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     // warm-up chain still running for the old list.
     _openToken++;
     _planPrefetchToken++;
+    _preloadToken++;
     _warmCursor = 0;
     _moreTimer?.cancel();
     _moreAttempt = 0;
@@ -333,14 +402,13 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         _next = '';
       }
     });
+    _hydrateStats();
     if (restored != null) {
-      AppLog.write(
-          'feed ${tab.channel} restore n=${_items.length} at=$target');
+      AppLog.write('feed ${tab.channel} restore n=${_items.length} at=$target');
       unawaited(() async {
         await _pool.pauseAll();
         if (!mounted || epoch != _epoch) return;
         _openAt(target);
-        _loadStats(target);
         _scheduleWarm();
       }());
       return;
@@ -355,7 +423,6 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         await _pool.pauseAll();
         if (!mounted || epoch != _epoch) return;
         _openAt(0);
-        _loadStats(0);
       }());
     }
     try {
@@ -388,6 +455,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         _itemsKey = cacheKey;
         _loading = false;
       });
+      _hydrateStats();
       AppLog.write('feed ${tab.channel} page n=${items.length} '
           '${DateTime.now().difference(loadStarted).inMilliseconds}ms');
       if (items.isNotEmpty) {
@@ -413,7 +481,6 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
           unawaited(_engine.play());
         }
       }
-      _loadStats(0);
       // Pull pages right away so the session starts with ~20 cards and their
       // play plans decrypted, instead of waiting for a swipe.
       _fillStartup();
@@ -448,11 +515,14 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     while (mounted && !_hadFrame && DateTime.now().isBefore(startDeadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+    // A rapid browse can pass twenty cards before stopping. Keep enough of a
+    // buffer that reaching the next upstream page is never in the user's way:
+    // pages are 8-24 s, and the list used to end after a dozen swipes.
     for (var page = 0;
-        page < 3 &&
+        page < 5 &&
             mounted &&
             epoch == _epoch &&
-            _items.length < 18 &&
+            _items.length < 36 &&
             _next.isNotEmpty;
         page++) {
       // _loadMore may already be filling the tail (the page-change path).
@@ -461,10 +531,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         await Future<void>.delayed(const Duration(milliseconds: 100));
         waited += 100;
       }
-      if (!mounted ||
-          epoch != _epoch ||
-          _items.length >= 18 ||
-          _next.isEmpty) {
+      if (!mounted || epoch != _epoch || _items.length >= 36 || _next.isEmpty) {
         break;
       }
       final started = DateTime.now();
@@ -532,7 +599,8 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         return;
       }
       final seen = _items.map((item) => item.id).toSet();
-      final extra = page.items.where((item) => !seen.contains(item.id)).toList();
+      final extra =
+          page.items.where((item) => !seen.contains(item.id)).toList();
       final next = page.next;
       _moreTimer?.cancel();
       _moreAttempt = 0;
@@ -542,17 +610,18 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         _next = next;
         _loadingMore = false;
       });
+      _hydrateStats();
       // Warm the plans of the newly appended tail so the next swipes are
       // instant instead of waiting on multi_video_model.
       _scheduleWarm();
       // Still close to the tail after this page: pull the next one now so the
       // buffer never thins out mid-scroll.
-      if (_items.length - _index <= 10 && _next.isNotEmpty) {
+      if (_items.length - _index <= 15 && _next.isNotEmpty) {
         unawaited(_loadMore());
       }
     } on Object catch (error) {
       if (!mounted) return;
-      final retry = _next.isNotEmpty && _items.length - _index <= 12;
+      final retry = _next.isNotEmpty && _items.length - _index <= 16;
       setState(() {
         _loadingMore = false;
         _moreWaiting = retry;
@@ -643,6 +712,38 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     return plan;
   }
 
+  /// One clock for the whole feed: a stalled stream emits no position
+  /// updates, so the hint cannot be driven by the engine listeners. Repaints
+  /// only when the stall state changes, not on every tick.
+  void _startFramePulse() {
+    if (_framePulse != null) return;
+    _framePulse = Timer.periodic(const Duration(milliseconds: 400), (_) {
+      if (!mounted) return;
+      final now = DateTime.now();
+      final pos = _engine.position.value;
+      if (pos != _pulsePos) {
+        _pulsePos = pos;
+        _pulseAt = now;
+      }
+      final waiting = _openWaitingSince;
+      final snapshot = _engine.snapshot.value;
+      final bool stalled;
+      if (waiting != null) {
+        // Still waiting for the first frame of the card just opened.
+        stalled = pos <= Duration.zero &&
+            now.difference(waiting) > const Duration(milliseconds: 2000);
+      } else {
+        // Playing card stopped advancing while mpv says it is buffering.
+        stalled = pos > Duration.zero &&
+            now.difference(_pulseAt) > const Duration(milliseconds: 3000) &&
+            snapshot.buffering;
+      }
+      if (stalled != _feedStalled) {
+        setState(() => _feedStalled = stalled);
+      }
+    });
+  }
+
   /// The feed only owns the screen while its content route is on top. A
   /// detail page can be pushed while a plan is still loading; starting the
   /// stream then would play audio underneath the new page.
@@ -656,6 +757,11 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     final api = AppScope.controllerOf(context).sourceApi;
     if (api == null || index < 0 || index >= _items.length) return;
     final item = _items[index];
+    // _openAt can be reached from a wheel burst before the page animation
+    // lands. The preload window below must know which card is current, or it
+    // clears the spare it is about to adopt.
+    _index = index;
+    _revealedOnAdopt = false;
     final openStarted = DateTime.now();
     final token = ++_openToken;
     _openWatchdog?.cancel();
@@ -664,6 +770,12 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     if (leaving != null && leaving != item.id) {
       final pos = _engine.position.value;
       if (pos > const Duration(seconds: 3)) _resume[leaving] = pos;
+    }
+    if (_openWaitingSince != null) {
+      // The previous switch never painted. Its held frame is now two cards
+      // old; release it so the spare can serve this card instead of showing
+      // a stale picture.
+      _pool.releaseOutgoing();
     }
 
     setState(() {
@@ -675,37 +787,46 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       // the lossless VVC copy here and leave the H.264 rebuild to the full
       // player. Transcoding every card was the main CPU cost of browsing.
       final planStarted = DateTime.now();
-      final plan = await _planFor(api, item, transcode: false, preview: true);
+      // Kick the next card off before waiting for this one: the spare then
+      // has the whole plan+open window to get ready.
+      final planFuture = _planFor(api, item, transcode: false, preview: true);
+      unawaited(_preloadWindow());
+      final plan = await planFuture;
       final planMs = DateTime.now().difference(planStarted).inMilliseconds;
       if (planMs >= 300) {
         AppLog.write('feed plan ${item.id} ${planMs}ms');
       }
       if (!mounted || token != _openToken) return;
-      // This card has its plan: start the next one now, not when the viewer
-      // swipes. The playlist entry then has seconds to buffer its media.
-      _scheduleWarm();
+      // Ask the address for its first bytes while the engine opens. A dead
+      // address is rejected by status instead of by a stopwatch.
+      unawaited(_probeStream(index, item, plan, token));
       if (!_feedVisible) {
         // A page was opened over the feed while the plan was loading.
         setState(() => _opening = false);
         return;
       }
-      // The prefetcher puts the next card in libmpv's playlist. If this is
-      // that card, jump within the existing pipeline instead of reopening.
-      var advanced = plan.episodeId.isNotEmpty &&
-          await _engine.playQueuedNext(plan.episodeId);
+      // The next card was already kicked off above; now warm the remaining
+      // plans and try this card's spare.
+      _scheduleWarm();
+      final adopted = await _pool.adopt(item.id);
+      if (adopted) _revealedOnAdopt = true;
       if (!mounted || token != _openToken) return;
-      if (!advanced && _hadFrame && plan.episodeId.isNotEmpty) {
-        // A fast swipe can beat the prefetcher. Append the card and jump in
-        // the playlist instead of reopening the player and blanking the
-        // surface.
-        await _engine.queueNext(plan);
-        advanced = await _engine.playQueuedNext(plan.episodeId);
+      if (!adopted) {
+        // A prefetcher may have put the next card in libmpv's playlist. If
+        // this is that card, jump within the existing pipeline instead of
+        // reopening.
+        var advanced = plan.episodeId.isNotEmpty &&
+            await _engine.playQueuedNext(plan.episodeId);
         if (!mounted || token != _openToken) return;
-      }
-      if (!advanced) {
-        final adopted = await _pool.adopt(item.id);
-        if (!mounted || token != _openToken) return;
-        if (!adopted) {
+        if (!advanced && _hadFrame && plan.episodeId.isNotEmpty) {
+          // A fast swipe can beat the prefetcher. Append the card and jump in
+          // the playlist instead of reopening the player and blanking the
+          // surface.
+          await _engine.queueNext(plan);
+          advanced = await _engine.playQueuedNext(plan.episodeId);
+          if (!mounted || token != _openToken) return;
+        }
+        if (!advanced) {
           await _pool.openActive(item.id, plan);
           if (!mounted || token != _openToken) return;
           await _engine.play();
@@ -713,38 +834,41 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         }
       }
       _openWaitingSince = openStarted;
+      _startFramePulse();
       _playingEpisodeId = plan.episodeId;
       _playingId = item.id;
+      _pool.markActive(item.id);
       // A preloaded engine opens at 100%; reapply the feed's mute choice.
       unawaited(_applyFeedVolume());
       _retryIndex = -1;
       // A broken upstream file can sit at position 0 forever; the watchdog
       // retries once and then reports instead of buffering indefinitely.
       _openWatchdog?.cancel();
-      _openWatchdog = Timer(const Duration(seconds: 10), () {
+      // A stream that shows no picture at all is retried after 6 s, not 10:
+      // the cover sitting still is the worst state to stare at, and the retry
+      // gets a fresh asset URL.
+      _openWatchdog = Timer(const Duration(seconds: 6), () {
         if (!mounted || token != _openToken) return;
         final snapshot = _engine.snapshot.value;
-        if (_engine.position.value > Duration.zero ||
-            snapshot.error != null) {
+        if (snapshot.error != null) {
+          _handlePlaybackFailure(item.id, snapshot.error!);
+          return;
+        }
+        if (_engine.position.value > Duration.zero) {
           return;
         }
         if (_retryIndex != index) {
           _retryIndex = index;
           _openAt(index);
         } else {
-          setState(() {
-            _error = '视频加载超时，可能是源文件无法播放';
-            _opening = false;
-          });
+          _handlePlaybackFailure(item.id, '视频加载超时，可能是源文件无法播放');
         }
       });
       final resume = _resume[item.id];
       if (resume != null) unawaited(_seekResume(resume));
       setState(() => _opening = false);
-      // Plans for the following cards wait until this one has its first
-      // frame; an upstream request for a card nobody has reached yet must not
-      // delay the video being opened now.
-      _loadStats(index);
+      // Stats are fetched by the first-frame hook below, not here: until the
+      // picture is on screen the upstream belongs to the video.
     } on Object catch (error) {
       if (!mounted || token != _openToken) return;
       // One quiet retry: several streams opening at once can starve the
@@ -758,14 +882,14 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         }
         return;
       }
-      setState(() {
-        _error = describeGatewayError(error);
-        _opening = false;
-      });
+      _handlePlaybackFailure(item.id, describeGatewayError(error));
     }
   }
 
   int _planPrefetchToken = 0;
+  // Each swipe restarts the media look-ahead window; an older window's loop
+  // must stop after the card it is already opening.
+  int _preloadToken = 0;
   // One worker walks the list; the next index it still has to plan.
   int _warmCursor = 0;
   bool _warmRunning = false;
@@ -793,8 +917,9 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       return;
     }
     // A short-video swipe burst covers five cards before the viewer stops to
-    // watch one; the whole window has to be ready by then. Only the next two
-    // carry media warm-up, the rest are plan-only.
+    // watch one; the whole window has to be ready by then. Only the immediate
+    // next card carries media warm-up: warming two 2 MiB heads in parallel
+    // split the upstream bandwidth and slowed the video being opened now.
     final local = controller.activeSourceRunsLocally;
     final ahead = local ? 5 : _preloadAhead;
     try {
@@ -815,12 +940,26 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
             api,
             item,
             transcode: false,
-            skipWarm: i > _index + 2,
+            skipWarm: i > _index + 3,
             preview: true,
           );
           final planMs = DateTime.now().difference(planStarted).inMilliseconds;
           if (planMs >= 300) {
             AppLog.write('feed prefetch plan ${item.id} $planMs ms');
+          }
+          // Reject a dead address before the viewer ever swipes to it: the
+          // card is removed from the list instead of showing its cover.
+          final probeUrl = plan.bestStream?.url ??
+              (plan.streams.isEmpty ? '' : plan.streams.first.url);
+          if (probeUrl.isNotEmpty) {
+            final ok = await probeStreamUrl(probeUrl);
+            if (!mounted || token != _planPrefetchToken) return;
+            if (!ok) {
+              _dropCard(item.id, 'warm probe');
+              // The list shifted left; the next card now sits at this cursor.
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+              continue;
+            }
           }
           // Swiping to this card must not wait for the CDN round trips the
           // proxy does while locating moov.
@@ -834,11 +973,9 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
               decryption.keyHex.isNotEmpty) {
             DecryptProxy.warm(stream.url, decryption.keyHex);
           }
-          if (mounted && token == _planPrefetchToken && i == _index + 1) {
-            // Queue it in libmpv's playlist so the swipe is a playlist jump,
-            // not a teardown and reopen of the video output.
-            await _engine.queueNext(plan);
-          }
+          // Media warm-up for the immediate next card is owned by
+          // _preloadNext: this plan chain may already be past that index by
+          // the time the viewer swipes.
         } on Object {
           // Skip it here; opening the card retries on demand.
         } finally {
@@ -852,6 +989,100 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       if (_warmAgain) {
         _warmAgain = false;
         if (mounted) _scheduleWarm();
+      }
+    }
+  }
+
+  /// Opens the next few cards paused in spare engines, nearest first. Kept
+  /// separate from the plan chain: that chain walks forward from a cursor,
+  /// while this restarts at index+1 after every swipe and is idempotent in
+  /// the pool.
+  Future<void> _preloadWindow() async {
+    if (!mounted) return;
+    final api = AppScope.controllerOf(context).sourceApi;
+    if (api == null) return;
+    final token = ++_preloadToken;
+    var start = _index + 1;
+    if (start < 0) start = 0;
+    var end = start + _preloadAhead.clamp(1, 3).toInt();
+    if (end > _items.length) end = _items.length;
+    if (start >= end) {
+      _pool.retain(const <String>{});
+      return;
+    }
+    final keys = <String>{
+      for (var i = start; i < end; i++) _items[i].id,
+    };
+    // Decode the covers for the same window now: the switch curtain then shows
+    // real artwork instead of its placeholder while the first frame loads.
+    for (var i = start; i < end; i++) {
+      final cover = _items[i].cover;
+      if (cover.isEmpty) continue;
+      unawaited(
+        precacheImage(
+          ResizeImage(NetworkImage(cover), width: 480),
+          context,
+        ),
+      );
+    }
+    // Cards the viewer swiped past must stop downloading before the next ones
+    // start. Keep the current card too: the spare for the card being opened
+    // must survive until adopt() has claimed it.
+    _pool.retain({
+      ...keys,
+      if (_index >= 0 && _index < _items.length) _items[_index].id,
+    });
+    // Ask for the whole window's plans at once. Each /play is an upstream
+    // round trip; a sequential chain made the nearest card's plan wait for the
+    // two cards behind it. Only the nearest card gets an engine.
+    final planFutures = <Future<MediaPlan>>[
+      for (var i = start; i < end; i++)
+        _planFor(api, _items[i], transcode: false, preview: true),
+    ];
+    try {
+      final nearest = await planFutures.first;
+      if (!mounted || token != _preloadToken || start != _index + 1) return;
+      // Two ways to make the swipe instant: one decoded spare, and the same
+      // media queued in the active player's playlist (no second decoder).
+      // The queue is what phones fall back to when the spare is still opening.
+      // Phones keep the single-decoder playlist path: the active engine's
+      // playlist prefetch plus the proactive queueNext is faster and lighter
+      // than a second media_kit decoder. The desktop spare is still used.
+      unawaited(_engine.queueNext(nearest));
+      // Open the next two cards together. Waiting for the nearest to finish
+      // before starting the second one left the third card cold for exactly
+      // as long as the second took to warm.
+      final preloads = <Future<void>>[
+        _pool.preload(
+          _items[start].id,
+          nearest,
+          allowMobile: true,
+        ),
+      ];
+      if (start + 1 < end) {
+        preloads.add(planFutures[1].then<void>((second) async {
+          if (!mounted || token != _preloadToken || start != _index + 1) {
+            return;
+          }
+          await _pool.preload(
+            _items[start + 1].id,
+            second,
+            allowMobile: true,
+          );
+        }));
+      }
+      await Future.wait(preloads);
+    } on Object {
+      // Opening the card retries on demand.
+    } finally {
+      // Drain the rest so their errors are reported through _planFor rather
+      // than becoming unhandled futures.
+      for (final future in planFutures.skip(1)) {
+        try {
+          await future;
+        } on Object {
+          // The card is retried when it is opened.
+        }
       }
     }
   }
@@ -873,32 +1104,111 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     if (position > Duration.zero) await _engine.seek(position);
   }
 
-  void _loadStats(int index) {
-    final api = AppScope.controllerOf(context).sourceApi;
-    if (api == null || index < 0 || index >= _items.length) return;
-    final item = _items[index];
-    if (_stats.containsKey(item.id)) return;
-    final vid = item.extra['vid'] is String ? item.extra['vid'] as String : '';
-    api.stats([item.id], vid: vid).then((value) {
-      if (!mounted || value.isEmpty) return;
-      setState(() => _stats.addAll(value));
-    }).catchError((Object _) {});
+  /// Feed rows already carry play/like/comment counts in `extra`. Building
+  /// ItemStats from that is free; the old /stats call downloaded a ~1 MB
+  /// video_detail per card and was the second upstream request on every
+  /// swipe. Playback needs exactly one: /play for the stream.
+  void _hydrateStats() {
+    var changed = false;
+    for (final item in _items) {
+      if (_stats.containsKey(item.id)) continue;
+      final stats = ItemStats.fromJson(item.extra);
+      if (stats != null) {
+        _stats[item.id] = stats;
+        changed = true;
+      }
+    }
+    if (changed && mounted) setState(() {});
+  }
+
+  /// Removes a card whose address was already known to be dead. Only cards
+  /// ahead of the viewer are dropped: the current one is handled by the open
+  /// retry so the picture never jumps under the finger.
+  void _dropCard(String id, String reason) {
+    if (!mounted) return;
+    final index = _items.indexWhere((entry) => entry.id == id);
+    if (index < 0 || index <= _index) return;
+    AppLog.write('feed drop $id ($reason)');
+    setState(() {
+      _items.removeAt(index);
+      if (_warmCursor > index) _warmCursor--;
+      if (_index >= _items.length) _index = _items.length - 1;
+    });
+    _badCards.add(id);
+  }
+
+  /// Rejects an address that answers with a bad status. Runs beside the
+  /// engine open, so a healthy stream pays nothing and a dead one is replaced
+  /// at once.
+  Future<void> _probeStream(
+    int index,
+    Item item,
+    MediaPlan plan,
+    int token,
+  ) async {
+    final url = plan.bestStream?.url ??
+        (plan.streams.isEmpty ? '' : plan.streams.first.url);
+    if (url.isEmpty) return;
+    final ok = await probeStreamUrl(url);
+    if (!mounted || token != _openToken) return;
+    if (ok) return;
+    final snapshot = _engine.snapshot.value;
+    if (snapshot.error != null) return;
+    if (_hadFrame && _engine.position.value > Duration.zero) return;
+    AppLog.write('feed probe rejected ${item.id}');
+    if (_retryIndex != index) {
+      // A fresh /play hands out a new address; try that before skipping.
+      _retryIndex = index;
+      unawaited(_openAt(index));
+      return;
+    }
+    _handlePlaybackFailure(item.id, '视频地址无法连接');
+  }
+
+  /// An unplayable card (dead CDN address, disabled item, undecodable codec)
+  /// is skipped automatically while the session still has alternatives. Only
+  /// after several failures does the error panel own the screen.
+  void _handlePlaybackFailure(String id, String message) {
+    if (!mounted) return;
+    if (_brokenSkips < 8) {
+      _badCards.add(id);
+      _brokenSkips++;
+      AppLog.write('feed skip unplayable card $id: $message');
+      setState(() {
+        _opening = false;
+        _error = null;
+      });
+      if (_items.isNotEmpty && _items[_index].id == id) {
+        if (_index < _items.length - 1) {
+          _jump(1);
+        } else {
+          _loadMore();
+        }
+      }
+      return;
+    }
+    setState(() {
+      _error = message;
+      _opening = false;
+    });
   }
 
   void _onPageChanged(int index) {
+    // The next card loads with its own default speed; a locked 2x belongs to
+    // the picture it was started on.
+    _gestures.reset(restore: false);
     setState(() => _index = index);
     _jumpTarget = index;
-    _loadStats(index);
     // Fast swiping should not load every card it passes: wait until the user
     // settles on one, then open that stream only.
     _openTimer?.cancel();
     _openTimer = Timer(const Duration(milliseconds: 140), () {
       if (mounted) _openAt(index);
     });
-    // Keep at least ten cards ahead. The upstream pages hold ~10 items, so
-    // waiting for the halfway mark made the next page arrive just as the
-    // viewer reached the end.
-    if (_items.isNotEmpty && index >= _items.length - 10) {
+    // Keep at least fifteen cards ahead. The upstream pages hold ~10 items and
+    // can take 20 s, so waiting until the halfway mark made the next page
+    // arrive just as the viewer reached the end.
+    if (_items.isNotEmpty && index >= _items.length - 15) {
       _loadMore();
     }
   }
@@ -943,6 +1253,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   }
 
   void _toggleMute() {
+    _mutedAtStartup = false;
     setState(() => _muted = !_muted);
     unawaited(_applyFeedVolume());
   }
@@ -1013,6 +1324,10 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   Future<void> _openDetailFromFeed(Item item) async {
     final api = AppScope.controllerOf(context).sourceApi;
     if (api == null) return;
+    // The feed is about to be covered and paused. Drop the frame-wait mark so
+    // the card is measured (and resumed) from scratch on return instead of
+    // counting the whole time the detail page was open as a load.
+    _openWaitingSince = null;
     final episodeId = _playingEpisodeId;
     final position = _engine.position.value;
     await _engine.pause();
@@ -1022,9 +1337,10 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     await _resumeFeedAfterPlayer(api, item, episodeId, position);
   }
 
-  Future<void> _openFull(Item item) async {
+  Future<void> _openFull(Item item, {bool landscape = false}) async {
     final api = AppScope.controllerOf(context).sourceApi;
     if (api == null) return;
+    _openWaitingSince = null;
     // Stop warming feed cards: the full player prepares the next episode of
     // this work and must not queue behind four unrelated previews.
     _planPrefetchToken++;
@@ -1081,6 +1397,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         cover: item.cover,
         initialPosition:
             startEpisode == feedEpisodeId ? feedPosition : Duration.zero,
+        startLandscape: landscape,
       );
       if (!mounted) return;
       if (exit?.wantsDetail == true) {
@@ -1117,6 +1434,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     String fallbackEpisodeId,
     Duration fallbackPosition,
   ) async {
+    _openWaitingSince = null;
     var episodeId = fallbackEpisodeId;
     var position = fallbackPosition;
     try {
@@ -1131,7 +1449,12 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     } on Object {
       // Fall back to the state captured before the player opened.
     }
-    if (!mounted) return;
+    if (episodeId.isEmpty || !mounted) {
+      // The card had not started yet (the detail was opened straight from the
+      // feed) and history has no record: there is nothing to resume, and a
+      // play request without an episode id would only surface an error.
+      return;
+    }
     try {
       // The player and the feed share one engine now, and the player may have
       // opened another work entirely. Reopen this card instead of assuming
@@ -1178,9 +1501,10 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     final tokens = AppTokens.of(context);
     // On wide windows the shell floats its navigation over the video; keep
     // the caption out from under it. Narrow windows use a drawer instead.
-    final sidebarInset = MediaQuery.sizeOf(context).width >= AppSizes.drawerWidth
-        ? AppSizes.sidebar
-        : 0.0;
+    final sidebarInset =
+        MediaQuery.sizeOf(context).width >= AppSizes.drawerWidth
+            ? AppSizes.sidebar
+            : 0.0;
     // The window drag bar floats transparently over the feed; keep the tab
     // pill and the utility buttons below it. OS fullscreen has no bar, and
     // Android puts the shell's own top bar above the feed instead.
@@ -1238,28 +1562,23 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
             Padding(
               padding: EdgeInsets.only(left: sidebarInset),
               child: StatePanel(
-                icon: needsLogin
-                    ? Icons.person_outline
-                    : Icons.movie_outlined,
+                icon: needsLogin ? Icons.person_outline : Icons.movie_outlined,
                 title: needsLogin
                     ? (labels['home.login_required_title'] ?? '需要登录')
                     : AppStrings.emptyTitle,
                 body: needsLogin
-                    ? (labels['home.login_required_body'] ??
-                        '登录后查看这里的内容。')
+                    ? (labels['home.login_required_body'] ?? '登录后查看这里的内容。')
                     : AppStrings.emptyBody,
                 action: needsLogin
                     ? FilledButton(
                         onPressed: () async {
-                          final api =
-                              AppScope.controllerOf(context).sourceApi;
+                          final api = AppScope.controllerOf(context).sourceApi;
                           if (api == null) return;
-                          final ok =
-                              await showLoginSheet(context, api: api);
+                          final ok = await showLoginSheet(context, api: api);
                           if (ok && mounted) _load();
                         },
-                        child: Text(labels['home.login_action'] ??
-                            AppStrings.login),
+                        child: Text(
+                            labels['home.login_action'] ?? AppStrings.login),
                       )
                     : null,
               ),
@@ -1293,9 +1612,22 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                 ColoredBox(
                   color: Colors.black,
                   child: RepaintBoundary(
-                    child: _engine.buildSurface(context),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _engine.buildSurface(context),
+                        // The previous card's paused last frame stays on top
+                        // until the new engine paints. This is the handover
+                        // that replaces the old poster curtain.
+                        if (_pool.outgoing != null)
+                          IgnorePointer(
+                            child: _pool.outgoing!.buildSurface(context),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
+                if (_feedStalled) const Positioned.fill(child: _FeedWaitHint()),
                 // A refresh keeps the current cards; a hairline says work is
                 // running without taking the picture away.
                 if (_loading)
@@ -1317,73 +1649,139 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                         // A stalled stream shows a black surface; keep the
                         // artwork over it while mpv is buffering again.
                         final snapshot = _engine.snapshot.value;
-                        final ready = _engine.position.value >
-                                Duration.zero &&
-                            snapshot.error == null &&
-                            !snapshot.buffering;
+                        // Position means a picture exists; a stream that keeps
+                        // reporting buffering while decoding must still hand
+                        // over, or the old card stays on top for seconds.
+                        final ready = snapshot.error == null &&
+                            (_revealedOnAdopt ||
+                                _engine.position.value > Duration.zero);
                         if (ready) {
                           final waiting = _openWaitingSince;
                           if (waiting != null) {
                             _openWaitingSince = null;
+                            // Cache the rest of this card while the viewer
+                            // watches it instead of waiting for a stall.
+                            unawaited(_engine.deepenCache());
+                            final frameMs = DateTime.now()
+                                .difference(waiting)
+                                .inMilliseconds;
                             AppLog.write(
                               'feed frame ${_items[_index].id} '
-                              '${DateTime.now().difference(waiting).inMilliseconds}ms',
+                              '${frameMs}ms',
                             );
-                            WidgetsBinding.instance.addPostFrameCallback((_) {
-                              if (mounted) _scheduleWarm();
-                            });
                           }
                           _hadFrame = true;
+                          if (!_startupFrameReported) {
+                            _startupFrameReported = true;
+                            // Notifying the controller during build made the
+                            // shell's ListenableBuilder mark itself dirty in
+                            // the same frame (debug assertion). The splash
+                            // only needs the signal after this frame.
+                            final controller = AppScope.controllerOf(context);
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              controller.markFirstFrameReady();
+                              // The picture is up: lift the launch mute
+                              // unless the viewer muted it explicitly.
+                              if (mounted && _mutedAtStartup) {
+                                _mutedAtStartup = false;
+                                setState(() => _muted = false);
+                                unawaited(_applyFeedVolume());
+                              }
+                            });
+                          }
+                          if (_pool.outgoing != null) {
+                            // Remove the previous frame and release its engine
+                            // after this frame; the active surface underneath
+                            // already has the new picture.
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (!mounted) return;
+                              setState(() {
+                                _pool.releaseOutgoing();
+                              });
+                              _scheduleWarm();
+                              // The adopted spare was the only preload slot,
+                              // so the window kicked off in _openAt could not
+                              // start the next card. Retry now that the slot
+                              // is free, while the viewer watches this one.
+                              unawaited(_preloadWindow());
+                            });
+                          } else if (waiting != null) {
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (!mounted) return;
+                              _scheduleWarm();
+                              unawaited(_preloadWindow());
+                            });
+                          }
                           return const SizedBox.shrink();
                         }
-                        // A later swipe keeps the previous frame until the
-                        // new one paints; only the first card of this feed
-                        // needs the full cover.
-                        if (_hadFrame) return const SizedBox.shrink();
+                        // The previous card's last frame is still on top; do
+                        // not cover it with the new card's poster.
+                        if (_pool.outgoing != null) {
+                          return const SizedBox.shrink();
+                        }
+                        // First card / no previous frame: its cover is the
+                        // only transition state.
                         return _FeedSwitchCurtain(
                           cover: _items[_index].cover,
                           title: _items[_index].title,
-                          leftInset: sidebarInset,
                         );
                       },
                     ),
                   ),
-                GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onVerticalDragEnd: (details) {
-                    final velocity = details.primaryVelocity ?? 0;
-                    if (velocity < -120) {
-                      _jump(1);
-                    } else if (velocity > 120) {
-                      _jump(-1);
-                    }
-                  },
+                ShortVideoGestures(
+                  engine: _engine,
+                  controller: _gestures,
+                  onTap: _togglePlay,
+                  enableVerticalSwipe: true,
+                  // No horizontal scrubbing on the feed: there is no progress
+                  // bar there, so a sideways drag was an accidental seek that
+                  // jumped the preview with no visible reason. Scrubbing
+                  // belongs to the full player.
+                  enableScrub: false,
+                  onVerticalSwipe: _jump,
                   child: PageView.builder(
-                  key: ValueKey('feed-$_epoch'),
-                  controller: _pageController,
-                  physics: const NeverScrollableScrollPhysics(),
-                  scrollDirection: Axis.vertical,
-                  itemCount: _items.length,
-                  onPageChanged: _onPageChanged,
-                  itemBuilder: (context, index) {
-                    final item = _items[index];
-                    final rawVid = item.extra['vid'];
-                    return FeedOverlay(
-                      item: item,
-                      stats: _stats[item.id],
-                      api: api,
-                      // 剧评 and 弹幕 are keyed by the episode vid; fall back
-                      // to the row's featured vid before playback resolves.
-                      episodeId: index == _index && _playingEpisodeId.isNotEmpty
-                          ? _playingEpisodeId
-                          : (rawVid is String ? rawVid : ''),
-                      onTap: _togglePlay,
-                      onOpenFull: () => _openFull(item),
-                      onOpenDetail: () => _openDetailFromFeed(item),
-                      onScrollSignal: _onPointerSignal,
-                      leftInset: sidebarInset,
-                    );
-                  },
+                    key: ValueKey('feed-$_epoch'),
+                    controller: _pageController,
+                    physics: const NeverScrollableScrollPhysics(),
+                    scrollDirection: Axis.vertical,
+                    itemCount: _items.length,
+                    onPageChanged: _onPageChanged,
+                    itemBuilder: (context, index) {
+                      final item = _items[index];
+                      final rawVid = item.extra['vid'];
+                      return Padding(
+                        padding: EdgeInsets.only(bottom: widget.bottomInset),
+                        child: ValueListenableBuilder<Size>(
+                          valueListenable: _engine.videoSize,
+                          builder: (context, videoSize, _) {
+                            // A landscape episode is shown whole in the
+                            // portrait feed; the fullscreen action is what
+                            // rotates the phone.
+                            final wide = isMobilePlatform &&
+                                index == _index &&
+                                videoSize.width > videoSize.height * 1.2;
+                            return FeedOverlay(
+                              item: item,
+                              stats: _stats[item.id],
+                              api: api,
+                              // 剧评 and 弹幕 are keyed by the episode vid;
+                              // fall back to the row's featured vid.
+                              episodeId: index == _index &&
+                                      _playingEpisodeId.isNotEmpty
+                                  ? _playingEpisodeId
+                                  : (rawVid is String ? rawVid : ''),
+                              onOpenFull: () => _openFull(item),
+                              onFullscreen: wide
+                                  ? () => _openFull(item, landscape: true)
+                                  : null,
+                              onOpenDetail: () => _openDetailFromFeed(item),
+                              onScrollSignal: _onPointerSignal,
+                              leftInset: sidebarInset,
+                            );
+                          },
+                        ),
+                      );
+                    },
                   ),
                 ),
                 FeedGlassTabs(
@@ -1394,6 +1792,54 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                   leftInset: sidebarInset,
                   refreshing: _loading && _items.isNotEmpty,
                 ),
+                // Search lives on the picture itself on phones: the home tab
+                // has no top bar, and the tab row stays centred.
+                if (isMobilePlatform)
+                  Positioned(
+                    top: 0,
+                    right: 0,
+                    child: SafeArea(
+                      bottom: false,
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          top: titleBarInset + AppSpacing.x1,
+                          right: AppSpacing.x2,
+                        ),
+                        child: SizedBox(
+                          width: 40,
+                          height: 32,
+                          child: IconButton(
+                            padding: EdgeInsets.zero,
+                            visualDensity: VisualDensity.compact,
+                            tooltip: AppStrings.search,
+                            onPressed: () {
+                              Navigator.of(context).push(
+                                instantRoute(
+                                  (_) => AgentPageScope(
+                                    type: PageTypes.search,
+                                    sourceId: widget.ctx.sourceId,
+                                    child: const OpaquePage(
+                                      transparent: true,
+                                      child: SearchPage(),
+                                    ),
+                                  ),
+                                  name: PageTypes.search,
+                                ),
+                              );
+                            },
+                            icon: const Icon(
+                              Icons.search,
+                              size: 22,
+                              color: Colors.white,
+                              shadows: [
+                                Shadow(color: Color(0x99000000), blurRadius: 8),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 Positioned.fill(
                   child: IgnorePointer(
                     child: Padding(
@@ -1402,6 +1848,13 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                         child: ValueListenableBuilder<PlaybackSnapshot>(
                           valueListenable: _engine.snapshot,
                           builder: (context, snapshot, _) {
+                            // The handover (previous frame or cover) owns the
+                            // switch: a pause badge there would read as
+                            // "loading stopped".
+                            if (_openWaitingSince != null ||
+                                _pool.outgoing != null) {
+                              return const SizedBox.shrink();
+                            }
                             if (snapshot.ready &&
                                 !snapshot.playing &&
                                 snapshot.error == null) {
@@ -1414,38 +1867,9 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                     ),
                   ),
                 ),
-                ValueListenableBuilder<PlaybackSnapshot>(
-                  valueListenable: _engine.snapshot,
-                  builder: (context, snapshot, _) {
-                    final show = _opening ||
-                        (snapshot.buffering && snapshot.error == null);
-                    if (!show) return const SizedBox.shrink();
-                    return Positioned.fill(
-                      child: IgnorePointer(
-                        child: DelayedVisible(
-                          visible: show,
-                          // A fast swipe must not flash a spinner; a stalled
-                          // stream still shows one after this grace period.
-                          delay: _hadFrame
-                              ? const Duration(milliseconds: 2500)
-                              : Duration.zero,
-                          child: FeedLoading(leftInset: sidebarInset),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-                if (_items.isNotEmpty &&
-                    _index == _items.length - 1 &&
-                    (_loadingMore || _moreWaiting))
-                  Positioned(
-                    left: sidebarInset,
-                    right: 0,
-                    bottom: 120,
-                    child: const IgnorePointer(
-                      child: Center(child: FeedMoreBadge()),
-                    ),
-                  ),
+                // No spinner over the feed: the next card's cover is the only
+                // transition state the viewer ever sees. A genuinely broken
+                // stream reaches the error panel through the watchdog.
                 if (_error != null)
                   FeedError(
                     message: _error!,
@@ -1462,6 +1886,17 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                       final error = snapshot.error;
                       if (error == null || error.isEmpty) {
                         return const SizedBox.shrink();
+                      }
+                      if (_items.isNotEmpty) {
+                        final id = _items[_index].id;
+                        if (!_badCards.contains(id) && _brokenSkips < 8) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            _handlePlaybackFailure(id, error);
+                          });
+                          // The poster stays up for the few milliseconds
+                          // before the next card opens; no error flash.
+                          return const SizedBox.shrink();
+                        }
                       }
                       return FeedError(
                         message: error,
@@ -1488,6 +1923,50 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
 /// Frosted top navigation. Sits above the PageView so a tap on a tab never
 /// falls through to the video.
 
+/// Small "still working" hint while a swiped card's first frame is late.
+/// Invisible for normal swipes (they paint in ~100–300 ms); only a stream that
+/// genuinely stalls shows it over the frozen previous frame.
+class _FeedWaitHint extends StatelessWidget {
+  const _FeedWaitHint();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: IgnorePointer(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          decoration: BoxDecoration(
+            color: const Color(0x99000000),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: const Color(0x33FFFFFF)),
+          ),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white70,
+                ),
+              ),
+              SizedBox(width: 9),
+              Text(
+                '正在缓冲…',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: AppFontSize.xxs,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// Opaque cover used while a stream is opening, so the engine's previous
 /// frame never shows under the new card.
@@ -1495,33 +1974,128 @@ class _FeedSwitchCurtain extends StatelessWidget {
   const _FeedSwitchCurtain({
     required this.cover,
     required this.title,
-    this.leftInset = 0,
   });
 
   final String cover;
   final String title;
-  final double leftInset;
 
   @override
   Widget build(BuildContext context) {
+    // The poster itself is the transition state: no dark wash and no spinner.
+    // A viewer swiping fast sees the next drama's artwork, never a loading
+    // screen, even if the first frame is still a few hundred ms away.
     return Stack(
       fit: StackFit.expand,
       children: [
-        if (cover.isNotEmpty)
-          // No full-screen blur here: it ran while the next stream was
-          // opening and cost more than the cover adds.
-          CoverImage(
-            url: cover,
-            seed: title,
-            fit: BoxFit.cover,
-            decodeWidth: 240,
-          ),
-        const ColoredBox(color: Color(0xB3000000)),
-        Padding(
-          padding: EdgeInsets.only(left: leftInset),
-          child: const Center(child: LoadingMark()),
+        CoverImage(
+          url: cover,
+          seed: title,
+          fit: BoxFit.cover,
+          decodeWidth: 480,
         ),
       ],
     );
+  }
+}
+
+/// Feed commands. The feed has no routes between cards, so an agent needs
+/// "next/previous" as a business action; synthesised swipes also work but
+/// depend on the custom gesture layer's edge zones.
+class _FeedAgentProbe implements AgentProbe {
+  _FeedAgentProbe(this.state);
+
+  final _HomeFeedPageState state;
+
+  @override
+  String get pageType => 'home.feed';
+
+  @override
+  List<String> get actions => const [
+        'next',
+        'prev',
+        'play',
+        'pause',
+        'toggle',
+        'detail',
+        'full',
+        'tab',
+        'refresh',
+      ];
+
+  @override
+  Map<String, Object?> describe() {
+    final snapshot = state._engine.snapshot.value;
+    final item = state._items.isEmpty
+        ? null
+        : state._items[state._index.clamp(0, state._items.length - 1)];
+    return {
+      'index': state._index,
+      'count': state._items.length,
+      'itemId': item?.id ?? '',
+      'title': item?.title ?? '',
+      'tab': state._tab?.title ?? '',
+      'tabKey': state._tab?.key ?? '',
+      'tabs': [for (final tab in state._tabs) tab.title],
+      'ready': snapshot.ready,
+      'playing': snapshot.playing,
+      'positionMs': snapshot.position.inMilliseconds,
+      'error': snapshot.error,
+    };
+  }
+
+  @override
+  Future<Object?> invoke(String action, Map<String, Object?> args) async {
+    switch (action) {
+      case 'next':
+        state._jump(1);
+        return {'index': state._index + 1};
+      case 'prev':
+        state._jump(-1);
+        return {'index': state._index - 1};
+      case 'play':
+        if (!state._engine.snapshot.value.playing) {
+          await state._togglePlay();
+        }
+        return {'playing': true};
+      case 'pause':
+        if (state._engine.snapshot.value.playing) {
+          await state._togglePlay();
+        }
+        return {'playing': false};
+      case 'toggle':
+        await state._togglePlay();
+        return {'playing': state._engine.snapshot.value.playing};
+      case 'detail':
+        if (state._items.isEmpty) {
+          throw const AgentProbeError('推荐流还没有内容');
+        }
+        unawaited(state._openDetailFromFeed(
+          state._items[state._index.clamp(0, state._items.length - 1)],
+        ));
+        return {'dispatched': 'detail'};
+      case 'full':
+        if (state._items.isEmpty) {
+          throw const AgentProbeError('推荐流还没有内容');
+        }
+        unawaited(state._openFull(
+          state._items[state._index.clamp(0, state._items.length - 1)],
+        ));
+        return {'dispatched': 'full'};
+      case 'tab':
+        final raw = args['index'] ?? args['tab'] ?? 0;
+        final index = raw is num ? raw.toInt() : int.tryParse('$raw') ?? 0;
+        if (index < 0 || index >= state._tabs.length) {
+          throw AgentProbeError(
+            '没有第 $index 个 tab；可用 ${state._tabs.map((t) => t.title).join(', ')}',
+          );
+        }
+        state._switchTab(state._tabs[index]);
+        return {'tab': state._tabs[index].title};
+      case 'refresh':
+        unawaited(state._load(force: true));
+        return {'refreshing': true};
+      default:
+        throw AgentProbeError('推荐流不支持 $action');
+    }
   }
 }

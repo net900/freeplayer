@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_bridge.dart';
+import '../agent_bridge/agent_events.dart';
 import '../platform/platform.dart';
 import '../sp/models.dart';
 import '../theme/app_theme.dart';
@@ -36,6 +38,8 @@ class ContentFrame extends StatelessWidget {
     required this.child,
     this.scrollable = false,
     this.maxWidth = AppSizes.maxContentWidth,
+    this.cover = '',
+    this.seed = '',
   });
 
   final Widget child;
@@ -45,13 +49,18 @@ class ContentFrame extends StatelessWidget {
   /// layouts that must fill the window.
   final double? maxWidth;
 
+  /// Ambient artwork the shell blurs behind this page. Empty means the
+  /// default accent wash (settings, source manager, local library).
+  final String cover;
+  final String seed;
+
   @override
   Widget build(BuildContext context) {
     // Edge-to-edge Android draws under the gesture bar; keep the last row
     // reachable.
     final bottomInset =
         isMobilePlatform ? MediaQuery.paddingOf(context).bottom : 0.0;
-    return Padding(
+    final framed = Padding(
       padding: EdgeInsets.only(
         left: AppSizes.contentPadX,
         right: AppSizes.contentPadX,
@@ -68,6 +77,8 @@ class ContentFrame extends StatelessWidget {
         ),
       ),
     );
+    if (cover.isEmpty && seed.isEmpty) return framed;
+    return PageAmbienceBinding(cover: cover, seed: seed, child: framed);
   }
 }
 
@@ -123,6 +134,8 @@ class AppAsyncView<T> extends StatefulWidget {
 
 class _AppAsyncViewState<T> extends State<AppAsyncView<T>> {
   late Future<T> _future;
+  String _agentPhase = '';
+  int _agentLoadingAt = 0;
 
   @override
   void initState() {
@@ -136,21 +149,43 @@ class _AppAsyncViewState<T> extends State<AppAsyncView<T>> {
     });
   }
 
+  /// Publishes loading → ready/error transitions for the agent bridge. This is
+  /// the one place every async page goes through, so the report can separate
+  /// "route painted" from "content arrived".
+  void _trackAgent(String phase, {String? error}) {
+    if (!AgentBridge.enabled || phase == _agentPhase) return;
+    _agentPhase = phase;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (phase == 'loading') {
+      _agentLoadingAt = now;
+    }
+    AgentEvents.instance.content(
+      phase,
+      page: AgentBridge.instance.pageTypeOf(context),
+      loader: 'AppAsyncView',
+      ms: phase == 'loading' || _agentLoadingAt == 0 ? null : now - _agentLoadingAt,
+      error: error,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<T>(
       future: _future,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
+          _trackAgent('loading');
           return LoadingView(
             skeleton: widget.skeleton ?? const SkeletonGrid(),
           );
         }
         if (snapshot.hasError) {
+          _trackAgent('error', error: snapshot.error.toString());
           return _ErrorPanel(error: snapshot.error!, onRetry: _reload);
         }
         final value = snapshot.data;
         if (value == null) {
+          _trackAgent('ready');
           return widget.empty ??
               const StatePanel(
                 icon: Icons.inbox_outlined,
@@ -159,6 +194,7 @@ class _AppAsyncViewState<T> extends State<AppAsyncView<T>> {
               );
         }
         if (widget.isEmpty?.call(value) ?? false) {
+          _trackAgent('ready');
           return widget.empty ??
               const StatePanel(
                 icon: Icons.inbox_outlined,
@@ -166,6 +202,7 @@ class _AppAsyncViewState<T> extends State<AppAsyncView<T>> {
                 body: AppStrings.emptyBody,
               );
         }
+        _trackAgent('ready');
         return widget.builder(context, value);
       },
     );

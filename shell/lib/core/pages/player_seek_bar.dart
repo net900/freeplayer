@@ -16,6 +16,7 @@ class PlayerSeekBar extends StatefulWidget {
     required this.onChanged,
     this.thumbs,
     this.buffered = Duration.zero,
+    this.loading = false,
     this.accent = Colors.white,
     this.previewWidth = 168,
   });
@@ -28,6 +29,10 @@ class PlayerSeekBar extends StatefulWidget {
 
   /// Decoder read-ahead, drawn as the dimmer track behind the playhead.
   final Duration buffered;
+
+  /// True while the player waits for a media segment. The buffered part of the
+  /// track then carries a moving highlight instead of looking static.
+  final bool loading;
   final Color accent;
   final double previewWidth;
 
@@ -35,7 +40,8 @@ class PlayerSeekBar extends StatefulWidget {
   State<PlayerSeekBar> createState() => _PlayerSeekBarState();
 }
 
-class _PlayerSeekBarState extends State<PlayerSeekBar> {
+class _PlayerSeekBarState extends State<PlayerSeekBar>
+    with SingleTickerProviderStateMixin {
   double? _hoverX;
   bool _hovering = false;
   // While dragging, the thumb follows the pointer immediately; the seek is
@@ -43,6 +49,34 @@ class _PlayerSeekBarState extends State<PlayerSeekBar> {
   // encrypted stream cannot absorb dozens of seeks per second.
   double? _dragValue;
   int _lastEmitMs = 0;
+
+  late final AnimationController _loadingShimmer = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.loading) _loadingShimmer.repeat();
+  }
+
+  @override
+  void didUpdateWidget(PlayerSeekBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.loading == oldWidget.loading) return;
+    if (widget.loading) {
+      _loadingShimmer.repeat();
+    } else {
+      _loadingShimmer.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _loadingShimmer.dispose();
+    super.dispose();
+  }
 
   void _emit(double value, {bool force = false}) {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -63,8 +97,7 @@ class _PlayerSeekBarState extends State<PlayerSeekBar> {
     final shown = (_dragValue ?? widget.value).clamp(0.0, 1.0);
     final dragLabel = _format(
       Duration(
-        milliseconds:
-            (widget.duration.inMilliseconds * shown).round(),
+        milliseconds: (widget.duration.inMilliseconds * shown).round(),
       ),
     );
     return LayoutBuilder(
@@ -111,7 +144,7 @@ class _PlayerSeekBarState extends State<PlayerSeekBar> {
                         ),
                         activeTrackColor: widget.accent,
                         inactiveTrackColor: Colors.white24,
-                        secondaryActiveTrackColor: Colors.white38,
+                        secondaryActiveTrackColor: Color(0x99FFFFFF),
                         thumbColor: Colors.white,
                         valueIndicatorColor: const Color(0xF215181D),
                         valueIndicatorTextStyle: const TextStyle(
@@ -143,6 +176,42 @@ class _PlayerSeekBarState extends State<PlayerSeekBar> {
                   );
                 },
               ),
+              // While a segment is loading the whole track carries the moving
+              // highlight; showing it only under the buffered part made the
+              // animation look cut off at the playhead.
+              if (widget.loading)
+                Positioned(
+                  // Match the slider's track bounds: the thumb and its overlay
+                  // inset the track, so a full-width shimmer looked like it
+                  // spilled out of the bar.
+                  left: 24,
+                  top: 14.5,
+                  width: (width - 48).clamp(0.0, width),
+                  height: 3,
+                  child: IgnorePointer(
+                    child: AnimatedBuilder(
+                      animation: _loadingShimmer,
+                      builder: (context, _) {
+                        final t = _loadingShimmer.value;
+                        return Container(
+                          clipBehavior: Clip.antiAlias,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(2),
+                            gradient: LinearGradient(
+                              begin: Alignment(-1.6 + 3.2 * t, 0),
+                              end: Alignment(-0.6 + 3.2 * t, 0),
+                              colors: const [
+                                Color(0x00FFFFFF),
+                                Color(0xAAFFFFFF),
+                                Color(0x00FFFFFF),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
               if (strip != null && hover != null && width > 0)
                 _preview(
                   strip,

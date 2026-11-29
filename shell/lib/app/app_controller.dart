@@ -12,6 +12,7 @@ import '../core/gateway/gateway_store.dart';
 import '../core/gateway/models.dart';
 import '../core/gateway/preview_source_api.dart';
 import '../core/gateway/source_api.dart';
+import '../core/logging/app_log.dart';
 import '../core/settings/settings.dart';
 import '../core/settings/settings_store.dart';
 import '../core/sp/models.dart';
@@ -22,6 +23,24 @@ import 'app_config.dart';
 
 /// Owns cross-feature state: settings, gateways, the active source and its
 /// cached ui_manifest. Pages never talk to a gateway directly.
+/// Catalogue home data warmed while the welcome card is up, so the first
+/// catalogue screen opens with its banner and rows already in hand.
+class CatalogPrefetch {
+  const CatalogPrefetch({
+    required this.sourceId,
+    required this.hero,
+    required this.items,
+    required this.channel,
+    required this.at,
+  });
+
+  final String sourceId;
+  final List<Item> hero;
+  final List<Item> items;
+  final String channel;
+  final DateTime at;
+}
+
 class AppController extends ChangeNotifier {
   AppController({
     required SettingsStore settingsStore,
@@ -70,6 +89,55 @@ class AppController extends ChangeNotifier {
   bool _loggedIn = false;
   AccountUser? _account;
   String? _pendingLocalPath;
+  bool _startupWarmStarted = false;
+  bool _startupReady = false;
+  bool _firstFrameReady = false;
+  String _startupStatus = '';
+  CatalogPrefetch? _catalogPrefetch;
+
+  /// True once the launch warm-up has finished (or was skipped). The welcome
+  /// page waits for this so the first screen already has an account, a feed
+  /// page and a prepared first stream.
+  bool get startupReady => _startupReady;
+
+  String get startupStatus => _startupStatus;
+
+  /// Home data fetched during the welcome (catalogue sources only).
+  CatalogPrefetch? get catalogPrefetch => _catalogPrefetch;
+
+  /// True once the home feed has painted its first video frame. The welcome
+  /// card stays over the shell until this happens.
+  bool get firstFrameReady => _firstFrameReady;
+
+  /// 0..1 for the welcome title card. The red pass on the wordmark is the real
+  /// launch work, not a timer: core update/download, library data, account,
+  /// first feed, first playable stream, then the first video frame. It never
+  /// goes backwards, and 1.0 means the first screen is ready.
+  double get startupProgress {
+    if (_firstFrameReady) return 1;
+    final transfer = _coreDownload ?? _updateProgress;
+    if (transfer != null) {
+      return 0.04 + 0.26 * (transfer.fraction ?? 0);
+    }
+    if (_corePending || _coreStarting) return 0.30;
+    if (!_initialized) return _busy ? 0.44 : 0.34;
+    switch (_startupStatus) {
+      case '正在同步账号…':
+        return 0.56;
+      case '正在准备推荐…':
+        return 0.60;
+      case '正在准备首屏播放…':
+        return 0.70;
+    }
+    if (_startupReady) return 0.80;
+    return 0.48;
+  }
+
+  void markFirstFrameReady() {
+    if (_firstFrameReady) return;
+    _firstFrameReady = true;
+    notifyListeners();
+  }
 
   AppSettings get settings => _settings;
 
@@ -295,6 +363,116 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// Warms the first screen before the shell is shown: account state, the
+  /// first recommendation page and the first playable stream. Every step has
+  /// its own cap so a flaky upstream cannot hold the welcome page forever.
+  Future<void> warmShell() async {
+    if (_startupWarmStarted) return;
+    _startupWarmStarted = true;
+    // Catalogue sources have no vertical feed: there is no account to sync
+    // and no first stream to warm. Only the page data matters, so do not make
+    // the welcome wait for video work it will never use.
+    if (activeSourceId != coreSourceId) {
+      _startupStatus = '正在准备首页…';
+      notifyListeners();
+      final api = _sourceApi;
+      final tabs = _uiManifest?.homeTabs ?? const <HomeTab>[];
+      final channel = tabs.isEmpty ? '' : tabs.first.channel;
+      if (api != null) {
+        try {
+          // Banner artwork and the first page of rows, together: this is the
+          // whole first screen for a catalogue source. A slow upstream must
+          // not hold the welcome screen: after the cap the page loads itself.
+          final results = await Future.wait<Object>([
+            api
+                .hero()
+                .timeout(const Duration(seconds: 8),
+                    onTimeout: () => const <Item>[])
+                .catchError((_) => const <Item>[]),
+            api
+                .feed(channel: channel, limit: 20)
+                .timeout(const Duration(seconds: 12)),
+          ]);
+          _catalogPrefetch = CatalogPrefetch(
+            sourceId: activeSourceId,
+            hero: results[0] as List<Item>,
+            items: (results[1] as ItemPage).items,
+            channel: channel,
+            at: DateTime.now(),
+          );
+        } on Object {
+          // The home page falls back to its own load.
+        }
+      }
+      _startupStatus = '';
+      _startupReady = true;
+      notifyListeners();
+      return;
+    }
+    _startupStatus = '正在同步账号…';
+    notifyListeners();
+    final api = _sourceApi;
+    if (api != null) {
+      for (var attempt = 0; attempt < 4; attempt++) {
+        final ok = await refreshLogin().timeout(
+          const Duration(seconds: 4),
+          onTimeout: () => false,
+        );
+        if (ok) break;
+        await Future<void>.delayed(
+          Duration(milliseconds: 300 + attempt * 300),
+        );
+      }
+      _startupStatus = '正在准备推荐…';
+      notifyListeners();
+      ItemPage? page;
+      try {
+        page = await api
+            .feed(channel: '16', limit: 20)
+            .timeout(const Duration(seconds: 10));
+      } on Object {
+        page = null;
+      }
+      final first =
+          page != null && page.items.isNotEmpty ? page.items.first : null;
+      if (first != null) {
+        _startupStatus = '正在准备首屏播放…';
+        notifyListeners();
+        var vid =
+            first.extra['vid'] is String ? first.extra['vid'] as String : '';
+        if (vid.isEmpty) {
+          try {
+            final episodes = await api
+                .episodes(first.id)
+                .timeout(const Duration(seconds: 4));
+            if (episodes.episodes.isNotEmpty) {
+              vid = episodes.episodes.first.id;
+            }
+          } on Object {
+            vid = '';
+          }
+        }
+        if (vid.isNotEmpty) {
+          try {
+            await api
+                .play(PlayRequest(
+                  itemId: first.id,
+                  episodeId: vid,
+                  quality: 'auto',
+                  preview: true,
+                ))
+                .timeout(const Duration(seconds: 15));
+          } on Object {
+            // A single unplayable card must not block launch.
+          }
+        }
+      }
+    }
+    _startupStatus = '';
+    _startupReady = true;
+    notifyListeners();
+  }
+
   /// The gateway keeps the session on disk, but it may still be booting when
   /// the shell starts. Retry until it answers once, so a signed-in account
   /// appears without the user opening the login sheet.
@@ -410,8 +588,8 @@ class AppController extends ChangeNotifier {
     );
     final replaced = _gatewayState.sources
         .where(
-          (s) => s.gatewayId != localCoreGatewayId &&
-              coreIds.contains(s.sourceId),
+          (s) =>
+              s.gatewayId != localCoreGatewayId && coreIds.contains(s.sourceId),
         )
         .toList(growable: false);
     final nextSources = [
@@ -780,7 +958,8 @@ class AppController extends ChangeNotifier {
     final unused = <DecryptorSpec>[];
     final seen = <String>{};
     for (final source in removed) {
-      for (final spec in source.manifest?.decryptors ?? const <DecryptorSpec>[]) {
+      for (final spec
+          in source.manifest?.decryptors ?? const <DecryptorSpec>[]) {
         if (!spec.downloadable) continue;
         final id = key(spec);
         if (inUse.contains(id) || !seen.add(id)) continue;
@@ -884,7 +1063,8 @@ class AppController extends ChangeNotifier {
   /// a source failure, and it must not put a banner over the app — the page
   /// simply belongs to the gateway that was just replaced.
   static bool _isStaleClient(Object error) =>
-      error is StateError && '$error'.toLowerCase().contains('client is closed');
+      error is StateError &&
+      '$error'.toLowerCase().contains('client is closed');
 
   Future<void> refreshUi() async {
     final source = activeSource;
@@ -993,6 +1173,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> updateSettings(AppSettings next) async {
     _settings = next;
+    AppLog.setDiagnostic(next.diagnosticLogging);
     await _settingsStore.save(_settings);
     notifyListeners();
   }

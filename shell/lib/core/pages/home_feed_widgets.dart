@@ -2,6 +2,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../gateway/source_api.dart';
 import '../player/playback_engine.dart';
 import '../sp/models.dart';
@@ -57,15 +58,19 @@ class FeedGlassTabs extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   for (var index = 0; index < tabs.length; index++) ...[
-                    _FeedTab(
+                    AgentTarget(
+                      id: 'feed.tab.$index',
                       label: tabs[index].title,
-                      selected: tabs[index].channel == current.channel,
-                      accent: accent,
-                      // The first tab is 推荐; tapping it reloads the feed, so
-                      // it carries the refresh affordance.
-                      showRefresh: index == 0,
-                      refreshing: refreshing && index == 0,
-                      onTap: () => onSelect(tabs[index]),
+                      child: _FeedTab(
+                        label: tabs[index].title,
+                        selected: tabs[index].channel == current.channel,
+                        accent: accent,
+                        // The first tab is 推荐; tapping it reloads the feed,
+                        // so it carries the refresh affordance.
+                        showRefresh: index == 0,
+                        refreshing: refreshing && index == 0,
+                        onTap: () => onSelect(tabs[index]),
+                      ),
                     ),
                     if (index < tabs.length - 1)
                       const SizedBox(width: AppSpacing.x2),
@@ -133,9 +138,8 @@ class _FeedTabState extends State<_FeedTab> {
                 // here used to switch the tabs to the platform typeface.
                 style: DefaultTextStyle.of(context).style.copyWith(
                   fontSize: AppFontSize.bodyLg,
-                  fontWeight: widget.selected
-                      ? FontWeight.w700
-                      : FontWeight.w500,
+                  fontWeight:
+                      widget.selected ? FontWeight.w700 : FontWeight.w500,
                   color: color,
                   shadows: const [
                     Shadow(color: Color(0x99000000), blurRadius: 8),
@@ -189,10 +193,10 @@ class FeedOverlay extends StatelessWidget {
   const FeedOverlay({
     required this.item,
     required this.stats,
-    required this.onTap,
     required this.onOpenFull,
     required this.onOpenDetail,
     required this.onScrollSignal,
+    this.onFullscreen,
     this.api,
     this.episodeId = '',
     this.leftInset = 0,
@@ -200,8 +204,11 @@ class FeedOverlay extends StatelessWidget {
 
   final Item item;
   final ItemStats? stats;
-  final VoidCallback onTap;
   final VoidCallback onOpenFull;
+
+  /// Shown only for a landscape episode: switches the phone to fullscreen
+  /// landscape. Null hides the control.
+  final VoidCallback? onFullscreen;
   final VoidCallback onOpenDetail;
   final void Function(PointerSignalEvent) onScrollSignal;
   final SourceApi? api;
@@ -248,14 +255,14 @@ class FeedOverlay extends StatelessWidget {
     final meta = _meta;
     final categories = _categories.take(3).join(' · ');
 
+    // The tap that toggles playback lives on ShortVideoGestures, not here:
+    // one recognizer for tap + vertical swipe means a swipe can never fall
+    // through as a tap and pause the card.
     return Listener(
       // Registered here (below the PageView's Scrollable) so one wheel notch
       // wins the pointer-signal arena and moves exactly one video.
       onPointerSignal: onScrollSignal,
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onTap: onTap,
-        child: Stack(
+      child: Stack(
         children: [
           const Positioned.fill(
             child: DecoratedBox(
@@ -312,16 +319,16 @@ class FeedOverlay extends StatelessWidget {
             left: leftInset,
             right: 0,
             bottom: 0,
-            child: _FeedWatchAllBar(
-              meta: meta.join(' · '),
-              current: (stats?.episodeIndex ?? 0) > 0
-                  ? stats!.episodeIndex
-                  : 1,
-              total: (stats?.episodeCount ?? item.episodeCount) > 0
-                  ? (stats?.episodeCount ?? item.episodeCount)
-                  : 0,
-              accent: tokens.colors.accent,
-              onTap: onOpenFull,
+            child: AgentTarget(
+              id: 'feed.watchAll',
+              label: '点击观看',
+              child: _FeedWatchAllBar(
+                // The meta line on the left already carries 第n集/共n集.
+                meta: meta.join(' · '),
+                accent: tokens.colors.accent,
+                onTap: onOpenFull,
+                onFullscreen: onFullscreen,
+              ),
             ),
           ),
           if (api != null)
@@ -336,7 +343,6 @@ class FeedOverlay extends StatelessWidget {
               ),
             ),
         ],
-        ),
       ),
     );
   }
@@ -349,17 +355,15 @@ class FeedOverlay extends StatelessWidget {
 class _FeedWatchAllBar extends StatefulWidget {
   const _FeedWatchAllBar({
     required this.meta,
-    required this.current,
-    required this.total,
     required this.accent,
     required this.onTap,
+    this.onFullscreen,
   });
 
   final String meta;
-  final int current;
-  final int total;
   final Color accent;
   final VoidCallback onTap;
+  final VoidCallback? onFullscreen;
 
   @override
   State<_FeedWatchAllBar> createState() => _FeedWatchAllBarState();
@@ -370,9 +374,7 @@ class _FeedWatchAllBarState extends State<_FeedWatchAllBar> {
 
   @override
   Widget build(BuildContext context) {
-    final total = widget.total;
-    final label =
-        total > 0 ? '点击观看全剧 ${widget.current}/$total' : '点击观看全剧';
+    const label = '点击观看';
     final ambient = DefaultTextStyle.of(context).style;
     final ctaStyle = ambient.merge(TextStyle(
       fontSize: AppFontSize.body,
@@ -411,8 +413,7 @@ class _FeedWatchAllBarState extends State<_FeedWatchAllBar> {
           ),
           child: LayoutBuilder(
             builder: (context, constraints) {
-              // Cap the CTA and ellipsize its label: in a narrow window the
-              // fixed "点击观看全剧 1/559" ran past the right edge (53-211 px).
+              // Cap the CTA so the meta line keeps room on narrow windows.
               final ctaMax = constraints.maxWidth * 0.6;
               return Row(
                 children: [
@@ -434,6 +435,41 @@ class _FeedWatchAllBarState extends State<_FeedWatchAllBar> {
                       ),
                     ),
                     const SizedBox(width: AppSpacing.x4),
+                  ],
+                  if (widget.onFullscreen != null) ...[
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: widget.onFullscreen,
+                      child: Container(
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.42),
+                          borderRadius: BorderRadius.circular(15),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.fullscreen_rounded,
+                              size: 16,
+                              color: Colors.white,
+                            ),
+                            SizedBox(width: 5),
+                            Text(
+                              '全屏',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: AppSpacing.x3),
                   ],
                   ConstrainedBox(
                     constraints: BoxConstraints(maxWidth: ctaMax),
@@ -500,7 +536,8 @@ class _FeedTitleState extends State<_FeedTitle> {
   @override
   Widget build(BuildContext context) {
     const base = TextStyle(
-      fontSize: AppFontSize.h2,
+      fontSize: 20,
+      height: 1.25,
       fontWeight: FontWeight.w700,
       color: Colors.white,
       shadows: [Shadow(color: Color(0x99000000), blurRadius: 8)],
@@ -519,8 +556,7 @@ class _FeedTitleState extends State<_FeedTitle> {
           duration: AppDuration.micro,
           curve: AppDuration.ease,
           style: style.copyWith(
-            decoration:
-                _hover ? TextDecoration.underline : TextDecoration.none,
+            decoration: _hover ? TextDecoration.underline : TextDecoration.none,
             decorationColor: widget.accent,
             decorationThickness: 2,
           ),
@@ -530,81 +566,6 @@ class _FeedTitleState extends State<_FeedTitle> {
             overflow: TextOverflow.ellipsis,
           ),
         ),
-      ),
-    );
-  }
-}
-
-class FeedLoading extends StatelessWidget {
-  const FeedLoading({this.leftInset = 0});
-
-  /// Centres in the picture area to the right of the floating navigation.
-  final double leftInset;
-
-  @override
-  Widget build(BuildContext context) {
-    return ColoredBox(
-      color: const Color(0x33000000),
-      child: Padding(
-        padding: EdgeInsets.only(left: leftInset),
-        child: const Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: 30,
-                height: 30,
-                child: CircularProgressIndicator(strokeWidth: 3),
-              ),
-              SizedBox(height: AppSpacing.x2),
-              Text(
-                '加载中…',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: AppFontSize.xs,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Shown while the list fetches the page after the last card. Without it a
-/// timed-out page looked exactly like the end of the feed.
-class FeedMoreBadge extends StatelessWidget {
-  const FeedMoreBadge();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: const Color(0x66000000),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 14,
-            height: 14,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: Colors.white70,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            '正在加载下一页…',
-            style: TextStyle(
-              color: Colors.white70,
-              fontSize: AppFontSize.xs,
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -679,32 +640,112 @@ class FeedError extends StatelessWidget {
   }
 }
 
-class FeedProgress extends StatelessWidget {
-  const FeedProgress({required this.engine, required this.colors});
+class FeedProgress extends StatefulWidget {
+  const FeedProgress({super.key, required this.engine, required this.colors});
 
   final PlaybackEngine engine;
   final AppColors colors;
 
   @override
+  State<FeedProgress> createState() => _FeedProgressState();
+}
+
+class _FeedProgressState extends State<FeedProgress>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _shimmer = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1150),
+  );
+
+  @override
+  void dispose() {
+    _shimmer.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<Duration>(
-      valueListenable: engine.position,
-      builder: (context, position, _) {
-        final total = engine.snapshot.value.duration.inMilliseconds;
-        final value = total <= 0
-            ? 0.0
-            : (position.inMilliseconds / total).clamp(0.0, 1.0);
-        return SizedBox(
-          height: 3,
-          child: LinearProgressIndicator(
-            value: value,
-            backgroundColor: Colors.white24,
-            valueColor: AlwaysStoppedAnimation<Color>(colors.accent),
-          ),
+    return ValueListenableBuilder<PlaybackSnapshot>(
+      valueListenable: widget.engine.snapshot,
+      builder: (context, snapshot, _) {
+        // A feed that is fetching (or stalled) shows the sweep, so the bar
+        // never looks like a dead 3 px line while the user is scrolling.
+        final buffering = !snapshot.ready || snapshot.buffering;
+        if (buffering) {
+          if (!_shimmer.isAnimating) _shimmer.repeat();
+        } else if (_shimmer.isAnimating) {
+          _shimmer.stop();
+          _shimmer.value = 0;
+        }
+        return ValueListenableBuilder<Duration>(
+          valueListenable: widget.engine.position,
+          builder: (context, position, _) {
+            final total = snapshot.duration.inMilliseconds;
+            final value = total <= 0
+                ? 0.0
+                : (position.inMilliseconds / total).clamp(0.0, 1.0);
+            return SizedBox(
+              height: 3,
+              child: AnimatedBuilder(
+                animation: _shimmer,
+                builder: (context, _) => CustomPaint(
+                  painter: _FeedProgressPainter(
+                    value: value,
+                    accent: widget.colors.accent,
+                    shimmer: buffering ? _shimmer.value : null,
+                  ),
+                  size: Size.infinite,
+                ),
+              ),
+            );
+          },
         );
       },
     );
   }
+}
+
+class _FeedProgressPainter extends CustomPainter {
+  const _FeedProgressPainter({
+    required this.value,
+    required this.accent,
+    required this.shimmer,
+  });
+
+  final double value;
+  final Color accent;
+  final double? shimmer;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    canvas.drawRect(rect, Paint()..color = Colors.white24);
+    if (value > 0) {
+      canvas.drawRect(
+        Rect.fromLTWH(0, 0, size.width * value, size.height),
+        Paint()..color = accent,
+      );
+    }
+    final phase = shimmer;
+    if (phase == null) return;
+    // A soft highlight runs across the whole track while buffering.
+    final band = size.width * 0.3;
+    final left = (phase * (size.width + band)) - band;
+    final sweep = Rect.fromLTWH(left, 0, band, size.height);
+    canvas.drawRect(
+      sweep.intersect(rect),
+      Paint()
+        ..shader = const LinearGradient(
+          colors: [Color(0x00FFFFFF), Color(0x66FFFFFF), Color(0x00FFFFFF)],
+        ).createShader(sweep),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_FeedProgressPainter oldDelegate) =>
+      oldDelegate.value != value ||
+      oldDelegate.shimmer != shimmer ||
+      oldDelegate.accent != accent;
 }
 
 class FeedScrollBehavior extends MaterialScrollBehavior {

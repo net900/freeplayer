@@ -202,7 +202,8 @@ class AlbumRow extends StatelessWidget {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: current ? tokens.colors.accent : tokens.colors.text,
+                      color:
+                          current ? tokens.colors.accent : tokens.colors.text,
                       fontSize: AppFontSize.body,
                     ),
                   ),
@@ -241,9 +242,11 @@ class AlbumRow extends StatelessWidget {
                             ? const SizedBox(
                                 width: 12,
                                 height: 12,
-                                child: CircularProgressIndicator(strokeWidth: 1.5),
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 1.5),
                               )
-                            : const Text('预约', style: TextStyle(fontSize: AppFontSize.xs)),
+                            : const Text('预约',
+                                style: TextStyle(fontSize: AppFontSize.xs)),
                       ),
               ),
           ],

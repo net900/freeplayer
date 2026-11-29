@@ -10,17 +10,24 @@ import '../gateway/source_api.dart';
 import '../sp/models.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
+import '../widgets/film.dart';
 
 /// Login for the gateway account: QR scan or SMS code. The session stays in
 /// the gateway; the shell only displays the QR image and submits the code.
-Future<bool> showLoginSheet(BuildContext context, {required SourceApi api}) async {
-  final labels =
-      AppScope.controllerOf(context).uiManifest?.labels ?? const <String, String>{};
+Future<bool> showLoginSheet(BuildContext context,
+    {required SourceApi api}) async {
+  final labels = AppScope.controllerOf(context).uiManifest?.labels ??
+      const <String, String>{};
   final done = await showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: AppTokens.of(context).colors.surface,
-    builder: (sheetContext) => LoginSheet(api: api, labels: labels),
+    backgroundColor: Film.inkSoft,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (sheetContext) => FilmTheme(
+      child: LoginSheet(api: api, labels: labels),
+    ),
   );
   return done ?? false;
 }
@@ -125,7 +132,8 @@ class _LoginSheetState extends State<LoginSheet> {
         _status = 'new';
         _message = _label('login.message', '请登录');
       });
-      _poll = Timer.periodic(const Duration(milliseconds: 2100), (_) => _check());
+      _poll =
+          Timer.periodic(const Duration(milliseconds: 2100), (_) => _check());
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
@@ -387,8 +395,8 @@ class _LoginSheetState extends State<LoginSheet> {
       if (field.required && value.isEmpty) {
         final name = field.label.isEmpty ? field.key : field.label;
         setState(() {
-          _error = _label('login.required', '必填项不能为空')
-              .replaceAll('{field}', name);
+          _error =
+              _label('login.required', '必填项不能为空').replaceAll('{field}', name);
         });
         return;
       }
@@ -435,8 +443,7 @@ class _LoginSheetState extends State<LoginSheet> {
                         _error = null;
                         _message = entry.$1 == _LoginMode.qr
                             ? (_status == 'expired'
-                                ? _label('login.expired',
-                                    '二维码已过期，请点击刷新二维码')
+                                ? _label('login.expired', '二维码已过期，请点击刷新二维码')
                                 : _label('login.message', '请登录'))
                             : _label('login.sms_hint', '输入手机号获取验证码');
                       }),

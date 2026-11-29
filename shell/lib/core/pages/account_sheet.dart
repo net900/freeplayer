@@ -112,8 +112,7 @@ class _ProfileDialog extends StatelessWidget {
       ),
       actions: [
         TextButton(
-          onPressed: () =>
-              Navigator.of(context).pop(_AccountAction.logout),
+          onPressed: () => Navigator.of(context).pop(_AccountAction.logout),
           child: const Text('退出登录'),
         ),
         TextButton(

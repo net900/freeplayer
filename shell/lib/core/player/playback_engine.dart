@@ -69,9 +69,18 @@ abstract class PlaybackEngine {
   /// widget that only cares about play/pause, volume or errors.
   ValueListenable<Duration> get position;
 
+  /// Decoded video dimensions. The player uses this to rotate the phone when
+  /// the episode itself is landscape; engines that cannot report it keep zero.
+  ValueListenable<Size> get videoSize;
+
   /// Loads [plan]; [autoPlay] false decodes the first frame but stays paused,
   /// which lets a second engine preload the next item.
   Future<void> open(MediaPlan plan, {bool autoPlay = true});
+
+  /// Warms a hidden engine's decoder and first frame: plays muted for a
+  /// moment, pauses and seeks back to the start. Implementations must not
+  /// claim playback coordination, because the visible item keeps playing.
+  Future<void> warmPreview() async {}
 
   /// Appends the next item to the player's own playlist without touching the
   /// picture that is playing. libmpv can prefetch that entry, so the eventual
@@ -89,6 +98,12 @@ abstract class PlaybackEngine {
   Future<String> hardwareDecoder() async => '';
 
   Future<void> pause();
+
+  /// Raises the demux/decoder read-ahead once the first picture is stable or
+  /// playback is paused. The initial profile stays small so opening an episode
+  /// does not pull the whole file at once; after that the player may cache as
+  /// much of the episode as the link allows.
+  Future<void> deepenCache() async {}
 
   /// Drops the loaded media of an idle engine, releasing its buffers.
   Future<void> release();

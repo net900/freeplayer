@@ -2,6 +2,8 @@
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
 
+#include <string>
+
 #include "flutter_window.h"
 #include "utils.h"
 
@@ -18,6 +20,20 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   flutter::DartProject project(L"data");
+
+  // Flutter 3.47 defaults to Impeller on Windows (OpenGLESSDF). On low-end and
+  // hybrid-GPU laptops that backend is measurably slower for our
+  // gradient/opacity-heavy screens: a scripted scroll here rasterized at
+  // 15-20 ms/frame (many frames over 33 ms) versus 1-3 ms on Skia. Windows
+  // therefore defaults to Skia; FP_RENDERER=impeller re-enables Impeller for
+  // A/B testing with the same binary.
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
+  if (char renderer[32] = {};
+      GetEnvironmentVariableA("FP_RENDERER", renderer, sizeof(renderer)) > 0) {
+    if (std::string(renderer) == "impeller") {
+      project.set_impeller_switch(flutter::ImpellerSwitch::Enabled);
+    }
+  }
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();

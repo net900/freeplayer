@@ -1,21 +1,24 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/app_scope.dart';
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../gateway/gateway_errors.dart';
+import '../logging/app_log.dart';
 import '../gateway/source_api.dart';
 import '../library/local_library.dart';
+import '../platform/platform.dart';
 import '../renderer/page_registry.dart';
 import '../sp/emoji.dart';
 import '../sp/models.dart';
 import '../sp/quality.dart';
-import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
-import '../widgets/app_badge.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/film.dart';
 import 'comment_sheet.dart';
 import 'common.dart';
 import 'login_sheet.dart';
@@ -24,9 +27,8 @@ import '../downloads/download_sheet.dart';
 import 'navigation.dart';
 import 'page_title.dart';
 import 'player_page.dart';
-import 'poster_card.dart';
+import 'player_sheets.dart';
 import 'route.dart';
-import 'series_album.dart';
 
 class DetailPage extends StatelessWidget {
   const DetailPage({super.key, required this.ctx});
@@ -94,18 +96,18 @@ class _DetailContentState extends State<DetailContent> {
   bool _albumFailed = false;
   Set<String> _reservedAlbum = const {};
   List<Item> _related = const [];
-  static const int _tabEpisodes = 0;
-  static const int _tabSeries = 1;
-  static const int _tabReviews = 2;
-  static const int _tabRelated = 3;
-  int _tab = _tabEpisodes;
   List<Comment> _comments = const [];
   bool _commentsLoading = false;
   bool _commentsLoaded = false;
   bool _commentsLoadingMore = false;
+  bool _commentsAuthRequired = false;
+  bool _commentsReloadPending = false;
+  String _commentsEpisodeId = '';
   String _commentNext = '';
-  final ScrollController _commentsScroll = ScrollController();
   String? _commentsError;
+  int? _episodeWindowStart;
+  final ScrollController _pageScroll = ScrollController();
+  late final _DetailAgentProbe _agentProbe = _DetailAgentProbe(this);
 
   String get _seriesKey => '${widget.api.sourceId}:${widget.item.id}';
 
@@ -115,14 +117,13 @@ class _DetailContentState extends State<DetailContent> {
     final extra = widget.item.extra;
     _liked = extra['liked'] == true;
     _reserved = extra['followed'] == true;
-    _likeCount = extra['like_count'] is num
-        ? (extra['like_count'] as num).toInt()
-        : 0;
+    _likeCount =
+        extra['like_count'] is num ? (extra['like_count'] as num).toInt() : 0;
     _commentCount = extra['comment_count'] is num
         ? (extra['comment_count'] as num).toInt()
         : 0;
     _score = (extra['score'] ?? '').toString().trim();
-    _commentsScroll.addListener(_maybeLoadMoreComments);
+    AgentProbes.push(_agentProbe);
   }
 
   void _initialDone() {
@@ -132,10 +133,32 @@ class _DetailContentState extends State<DetailContent> {
     });
   }
 
+  /// One quiet retry for every first-screen request: a single timeout from
+  /// the upstream should not turn the section into a failure panel.
+  Future<T> _retryOnce<T>(String what, Future<T> Function() run) async {
+    try {
+      return await run();
+    } on Object catch (first) {
+      AppLog.write('detail $what failed, retrying: $first');
+      await Future<void>.delayed(const Duration(milliseconds: 420));
+      try {
+        return await run();
+      } on Object catch (second) {
+        AppLog.write('detail $what failed after retry: $second');
+        rethrow;
+      }
+    }
+  }
+
   /// The detail payload has no rating for every title; a suggestion lookup is
   /// cheap and runs after the page is already usable.
   Future<void> _loadScoreFallback(String title) async {
     if (title.isEmpty) return;
+    // The rating can arrive while the viewer is reading. Firing the search
+    // lookup in the same burst as the episode list and the first stream made
+    // all of them slower on a slow upstream.
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (!mounted) return;
     try {
       final result = await widget.api.suggest(title, limit: 5);
       var next = '';
@@ -159,9 +182,7 @@ class _DetailContentState extends State<DetailContent> {
     if (_albumLoading) return;
     final albumId = (widget.item.extra['album_id'] ?? '').toString();
     final attempts =
-        albumId.isNotEmpty || widget.item.extra['multi_season'] == true
-            ? 3
-            : 2;
+        albumId.isNotEmpty || widget.item.extra['multi_season'] == true ? 3 : 2;
     setState(() {
       _albumLoading = true;
       _albumFailed = false;
@@ -219,19 +240,12 @@ class _DetailContentState extends State<DetailContent> {
     if (mounted) setState(() => _reservedAlbum = ids);
   }
 
-  Future<bool> _reserveAlbumItem(Item item) async {
-    final ok = await _runAuthAware(
-      () => widget.api.setReservation(item.id, true),
-    );
-    if (ok && mounted) {
-      setState(() => _reservedAlbum = {..._reservedAlbum, item.id});
-    }
-    return ok;
-  }
-
   Future<void> _loadRelated() async {
     try {
-      final page = await widget.api.related(widget.item.id);
+      final page = await _retryOnce(
+        'related',
+        () => widget.api.related(widget.item.id),
+      );
       if (!mounted) return;
       setState(() => _related = page.items);
     } on Object {
@@ -243,7 +257,10 @@ class _DetailContentState extends State<DetailContent> {
   /// gateway rebuilds them. Refresh them when the page opens.
   Future<void> _loadStats() async {
     try {
-      final fresh = await widget.api.detail(widget.item.id);
+      final fresh = await _retryOnce(
+        'stats',
+        () => widget.api.detail(widget.item.id),
+      );
       if (!mounted) return;
       final extra = fresh.extra;
       final freshScore = (extra['score'] ?? '').toString().trim();
@@ -273,45 +290,63 @@ class _DetailContentState extends State<DetailContent> {
 
   @override
   void dispose() {
-    _commentsScroll.removeListener(_maybeLoadMoreComments);
-    _commentsScroll.dispose();
+    AgentProbes.remove(_agentProbe);
+    _pageScroll.dispose();
     super.dispose();
   }
 
-  void _maybeLoadMoreComments() {
-    if (!_commentsScroll.hasClients) return;
-    if (_commentsScroll.position.extentAfter < 400) {
-      unawaited(_loadComments(more: true));
-    }
-  }
-
-  void _selectTab(int index) {
-    if (_tab == index) return;
-    setState(() => _tab = index);
-    if (index == _tabReviews) unawaited(_loadComments());
+  /// Comment groups are keyed by the episode vid. A series id reads back
+  /// empty, so the first episode id is the only reliable key. Reading it at
+  /// call time (instead of caching the empty pre-episode answer) is what makes
+  /// 剧评 appear on the first visit.
+  String get _commentEpisodeId {
+    final episodes = _episodes?.episodes ?? const <Episode>[];
+    return episodes.isEmpty ? '' : episodes.first.id;
   }
 
   Future<void> _loadComments({bool more = false}) async {
+    final target = _commentEpisodeId;
     if (more) {
-      if (_commentsLoadingMore || _commentNext.isEmpty) return;
+      if (_commentsLoadingMore ||
+          _commentNext.isEmpty ||
+          _commentsEpisodeId != target) {
+        return;
+      }
       setState(() => _commentsLoadingMore = true);
     } else {
-      if (_commentsLoaded || _commentsLoading) return;
+      if (_commentsLoading) {
+        _commentsReloadPending = true;
+        return;
+      }
+      if (_commentsLoaded && _commentsEpisodeId == target) return;
       setState(() {
         _commentsLoading = true;
         _commentsError = null;
+        _commentsAuthRequired = false;
       });
     }
     try {
-      final episodes = _episodes?.episodes ?? const <Episode>[];
-      final page = await widget.api.comments(
-        itemId: widget.item.id,
-        episodeId: episodes.isEmpty ? '' : episodes.first.id,
-        kind: 'review',
-        cursor: more ? _commentNext : '',
-        limit: 30,
+      final page = await _retryOnce(
+        'comments',
+        () => widget.api.comments(
+          itemId: widget.item.id,
+          episodeId: target,
+          kind: 'review',
+          cursor: more ? _commentNext : '',
+          limit: 30,
+        ),
       );
       if (!mounted) return;
+      // Episodes can land while this request is in flight. The empty answer
+      // for the series id must not win over the episode-keyed one.
+      if (target != _commentEpisodeId) {
+        _commentsReloadPending = true;
+        setState(() {
+          _commentsLoading = false;
+          _commentsLoadingMore = false;
+        });
+        return;
+      }
       setState(() {
         final seen = _comments.map((comment) => comment.id).toSet();
         _comments = more
@@ -322,17 +357,27 @@ class _DetailContentState extends State<DetailContent> {
             : page.items;
         _commentNext = page.next;
         _commentsLoaded = true;
+        _commentsEpisodeId = target;
         _commentsLoading = false;
         _commentsLoadingMore = false;
+        _commentsAuthRequired = false;
         if (page.total > 0) _commentCount = page.total;
       });
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
         _commentsError = describeGatewayError(error);
+        _commentsAuthRequired =
+            error is SpException && error.code == SpErrorCode.unauthorized;
         _commentsLoading = false;
         _commentsLoadingMore = false;
       });
+    } finally {
+      if (mounted && _commentsReloadPending) {
+        _commentsReloadPending = false;
+        _commentsLoaded = false;
+        unawaited(_loadComments());
+      }
     }
   }
 
@@ -445,20 +490,31 @@ class _DetailContentState extends State<DetailContent> {
 
   Future<void> _openComments() async {
     final api = widget.api;
+    final episodeId = _commentEpisodeId;
+    if (episodeId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('正在载入剧集，请稍候')),
+      );
+      return;
+    }
     // The comment groups are keyed by the episode vid: a series id accepts
     // writes but reads back empty, so 剧评 also uses the first episode.
-    final episodes = _episodes?.episodes ?? const <Episode>[];
     final changed = await showCommentSheet(
       context,
       api: api,
       itemId: widget.item.id,
-      episodeId: episodes.isEmpty ? '' : episodes.first.id,
+      episodeId: episodeId,
       kind: 'review',
       title: '剧评',
       emptyText: '这部剧还没有剧评',
     );
     if (changed && mounted) {
-      setState(() => _commentCount += 1);
+      setState(() {
+        _commentsLoaded = false;
+        _commentsError = null;
+        _commentsAuthRequired = false;
+      });
+      unawaited(_loadComments());
     }
   }
 
@@ -497,7 +553,10 @@ class _DetailContentState extends State<DetailContent> {
       // Read the scope before awaiting: the element can be gone by the time
       // the request returns.
       final library = AppScope.of(context).library;
-      final page = await widget.api.episodes(widget.item.id);
+      final page = await _retryOnce(
+        'episodes',
+        () => widget.api.episodes(widget.item.id),
+      );
       final positions = await library.episodePositions(_seriesKey);
       if (!mounted) return;
       setState(() {
@@ -505,10 +564,11 @@ class _DetailContentState extends State<DetailContent> {
         _localPositions = positions;
         _loading = false;
       });
-      // Comments opened before this list existed had no episode id and came
-      // back empty; fetch them again now that one is known.
-      if (_commentsLoaded && _comments.isEmpty) {
-        _commentsLoaded = false;
+      // 剧评 can only be read with an episode id. Wait for the list instead
+      // of caching the empty answer fetched with the series id.
+      if (_commentEpisodeId.isNotEmpty &&
+          _commentsEpisodeId != _commentEpisodeId) {
+        _commentsReloadPending = false;
         unawaited(_loadComments());
       }
       unawaited(_loadAccountProgress());
@@ -523,9 +583,19 @@ class _DetailContentState extends State<DetailContent> {
 
   /// Reads the account's last position so another device's progress shows up
   /// here too. Best-effort: logged-out or offline keeps the local record.
+  DateTime? _progressFetchedAt;
+
   Future<void> _loadAccountProgress() async {
+    // Called at start and again once the episode list arrives; both hit the
+    // same endpoint. One answer is enough for several seconds.
+    final at = _progressFetchedAt;
+    if (at != null &&
+        DateTime.now().difference(at) < const Duration(seconds: 5)) {
+      return;
+    }
     try {
       final payload = await widget.api.progress(widget.item.id);
+      _progressFetchedAt = DateTime.now();
       if (!mounted || payload['logged_in'] == false) return;
       for (final row in _progressRows(payload)) {
         final id =
@@ -667,7 +737,13 @@ class _DetailContentState extends State<DetailContent> {
 
   bool _watched(Episode episode) {
     if ((_localPositions[episode.id] ?? 0) > 5) return true;
-    return _remoteIndex >= 0 && episode.index <= _remoteIndex;
+    if (_remoteIndex >= 0) return episode.index <= _remoteIndex;
+    // Some progress payloads only carry the last episode vid. Treat the
+    // episodes up to it as watched so the header and the "current" cell agree.
+    final episodes = _episodes?.episodes;
+    if (episodes == null) return false;
+    final remote = _remoteEpisode(episodes);
+    return remote != null && episode.index <= remote.index;
   }
 
   String _playLabel() {
@@ -730,7 +806,6 @@ class _DetailContentState extends State<DetailContent> {
     }
   }
 
-
   @override
   Widget build(BuildContext context) {
     final item = _fresh ?? widget.item;
@@ -738,326 +813,1282 @@ class _DetailContentState extends State<DetailContent> {
     final poster = widget.poster.isNotEmpty
         ? widget.poster
         : (widget.item.cover.isNotEmpty ? widget.item.cover : item.cover);
+    final title = item.title.trim().isNotEmpty ? item.title : widget.item.title;
+    final ownBackdrop = item.extra['backdrop']?.toString() ?? '';
+    final art = ownBackdrop.isNotEmpty
+        ? ownBackdrop
+        : (widget.item.extra['backdrop']?.toString() ?? poster);
     return PageTitleBinding(
-      title: item.title.trim().isNotEmpty ? item.title : widget.item.title,
+      title: title,
       hideInChrome: true,
-      child: CoverBackdrop(
-        cover: poster,
-        child: ContentFrame(
-        scrollable: true,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (_pendingInitial > 0)
-              const Padding(
-                padding: EdgeInsets.only(bottom: AppSpacing.x2),
-                child: LinearProgressIndicator(minHeight: 2),
-              ),
-            LayoutBuilder(
-          builder: (context, constraints) {
-            final wide = constraints.maxWidth >= 880;
-            final rail = _rail(context, item, poster, episodes);
-            final main = _main(context, item, episodes);
-            if (!wide) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  rail,
-                  const SizedBox(height: AppSpacing.x6),
-                  main,
-                ],
-              );
-            }
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(width: 224, child: rail),
-                const SizedBox(width: AppSpacing.x8),
-                Expanded(child: main),
-              ],
-            );
-          },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+        Positioned.fill(
+          child: RepaintBoundary(child: _detailBackdrop(art, title)),
         ),
+        CustomScrollView(
+          controller: _pageScroll,
+          slivers: [
+            SliverToBoxAdapter(
+              child: _hero(context, item, title, poster, episodes),
+            ),
+            SliverToBoxAdapter(
+              child: _padded(
+                context,
+                child: _episodesSection(context, episodes),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: _padded(
+                context,
+                child: _seriesBlock(context),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: _padded(
+                context,
+                child: _commentsBlock(context),
+              ),
+            ),
+            if (_related.isNotEmpty)
+              SliverToBoxAdapter(
+                child: _padded(
+                  context,
+                  child: _relatedBlock(context),
+                ),
+              ),
+            const SliverToBoxAdapter(child: SizedBox(height: 80)),
           ],
         ),
-      ),
+        if (isMobilePlatform)
+          Positioned(
+            left: 14,
+            top: MediaQuery.paddingOf(context).top + 10,
+            child: Material(
+              color: Colors.black.withValues(alpha: 0.34),
+              shape: CircleBorder(
+                side: BorderSide(color: Film.hairlineStrong),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => Navigator.of(context).maybePop(),
+                child: SizedBox(
+                  width: 42,
+                  height: 42,
+                  child: Icon(
+                    Icons.arrow_back_ios_new_rounded,
+                    size: 18,
+                    color: Film.silver,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
       ),
     );
   }
 
-  // ------------------------------------------------------------- left rail
+  Widget _detailBackdrop(String art, String title) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (art.isNotEmpty)
+          Opacity(
+            opacity: dark ? 0.72 : 0.26,
+            child: CoverImage(
+              url: art,
+              seed: title,
+              fit: BoxFit.cover,
+              decodeWidth: 360,
+              blurSigma: 26,
+            ),
+          )
+        else
+          ColoredBox(
+            color: dark ? const Color(0xFF0A0B0B) : const Color(0xFFF2F3F5),
+          ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: dark
+                  ? const [
+                      Color(0xB3070809),
+                      Color(0x66070809),
+                      Color(0xE6070809),
+                    ]
+                  : const [
+                      Color(0xD9FFFFFF),
+                      Color(0x99F7F8FA),
+                      Color(0xFAF6F7F9),
+                    ],
+              stops: const [0, 0.45, 1],
+            ),
+          ),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+              colors: dark
+                  ? const [
+                      Color(0x80070809),
+                      Color(0x14070809),
+                      Color(0x40070809),
+                    ]
+                  : const [
+                      Color(0x66FFFFFF),
+                      Color(0x14FFFFFF),
+                      Color(0x33FFFFFF),
+                    ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 
-  /// Poster, primary action, account actions and counters. Kept narrow so the
-  /// title and episode sheet own the reading column.
-  Widget _rail(
+  /// A dossier, not a banner: the work's name belongs with its poster and
+  /// facts, so it never becomes a second page header floating over the blur.
+  Widget _hero(
     BuildContext context,
     Item item,
+    String title,
     String poster,
     List<Episode> episodes,
   ) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final railWidth = constraints.maxWidth.clamp(0.0, 208.0);
-        final posterHeight = railWidth * 296 / 208;
-        return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: railWidth,
-          height: posterHeight,
-          child: _Cover(
-            cover: poster,
-            title: item.title,
-            width: railWidth,
-            height: posterHeight,
-          ),
-        ),
-        const SizedBox(height: AppSpacing.x4),
-        SizedBox(
-          width: railWidth,
-          height: 44,
-          child: FilledButton.icon(
-            onPressed: episodes.isEmpty || _playing ? null : _playResume,
-            style: FilledButton.styleFrom(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(AppRadius.sm),
-              ),
-              textStyle: const TextStyle(
-                fontSize: AppFontSize.body,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            icon: _playing
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.play_arrow, size: 20),
-            label: Text(
-              _playLabel(),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ),
-        const SizedBox(height: AppSpacing.x3),
-        Row(
-          children: [
-            Expanded(
-              child: _RailAction(
-                icon: _favorite ? Icons.favorite : Icons.favorite_border,
-                label: _favorite ? '已收藏' : '收藏',
-                active: _favorite,
-                onTap: _toggleFavorite,
-              ),
-            ),
-            const SizedBox(width: AppSpacing.x2),
-            Expanded(
-              child: _RailAction(
-                icon: _liked ? Icons.thumb_up : Icons.thumb_up_outlined,
-                label: _liked ? '已赞' : '点赞',
-                active: _liked,
-                onTap: _toggleLike,
-              ),
-            ),
-            const SizedBox(width: AppSpacing.x2),
-            Expanded(
-              child: _RailAction(
-                icon: _reserved
-                    ? Icons.notifications_active
-                    : Icons.notifications_none,
-                label: _released
-                    ? (_reserved ? '已追更' : '追更')
-                    : (_reserved ? '已预约' : '预约'),
-                active: _reserved,
-                onTap: _toggleReservation,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.x2),
-        Row(
-          children: [
-            Expanded(
-              child: _RailAction(
-                icon: Icons.share_outlined,
-                label: '分享',
-                onTap: _share,
-              ),
-            ),
-            const SizedBox(width: AppSpacing.x2),
-            Expanded(
-              child: _RailAction(
-                icon: Icons.download_outlined,
-                label: '下载',
-                onTap: episodes.isEmpty
-                    ? null
-                    : () => showDownloadSheet(
-                          context,
-                          api: widget.api,
-                          item: item,
-                          episodes: episodes,
-                          cover: poster,
-                        ),
-              ),
-            ),
-          ],
-        ),
-      ],
-        );
-      },
-    );
-  }
-
-  // ------------------------------------------------------------- main column
-
-  Widget _main(BuildContext context, Item item, List<Episode> episodes) {
-    final tokens = AppTokens.of(context);
-    // Some detail payloads come back with an empty series_title/categories;
-    // the list item that opened the page is the reliable fallback.
-    final title = item.title.trim().isNotEmpty ? item.title : widget.item.title;
-    final ownCategories = stringList(item.extra['categories']);
-    final categories = ownCategories.isNotEmpty
-        ? ownCategories
-        : stringList(widget.item.extra['categories']);
+    final media = MediaQuery.sizeOf(context);
+    final wide = media.width >= 900;
+    final categories = stringList(item.extra['categories']);
+    final status =
+        _released ? (item.extra['finished'] == true ? '已完结' : '连载中') : '待上线';
+    final count = episodes.isNotEmpty ? episodes.length : item.episodeCount;
     final description = item.description.isNotEmpty
         ? item.description
         : widget.item.description;
-    final ownBadges = item.badges.isNotEmpty ? item.badges : widget.item.badges;
-    // The tab already carries the episode count and the score has its own
-    // cell, so those badges would repeat data.
-    final badges = ownBadges
-        .where((badge) => !RegExp(r'^共\d+集$').hasMatch(badge.trim()))
-        .where((badge) => !RegExp(r'^\d+(\.\d+)?分$').hasMatch(badge.trim()))
-        .toList(growable: false);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    final facts = <String>[
+      if (count > 0) '全 $count 集',
+      if (_score.isNotEmpty) '$_score 分',
+      if (item.updatedAt.isNotEmpty) '更新 ${item.updatedAt}',
+    ];
+    final eyebrow = Row(
       children: [
-        if (categories.isNotEmpty)
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: AppSpacing.x2,
-            runSpacing: AppSpacing.x1,
-            children: [
-              for (var i = 0; i < categories.take(6).length; i++) ...[
-                _CategoryLink(
-                  label: categories[i],
-                  onTap: () => openCategory(
-                    context,
-                    widget.api,
-                    tags: [categories[i]],
-                  ),
-                ),
-                if (i < categories.take(6).length - 1)
-                  Text(
-                    '·',
-                    style: TextStyle(
-                      fontSize: AppFontSize.xs,
-                      color: tokens.colors.text3,
-                    ),
-                  ),
-              ],
-            ],
-          ),
-        const SizedBox(height: AppSpacing.x2),
-        SelectionArea(
-          child: Text(
-            title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: AppFontSize.display,
-              height: 1.2,
-              fontWeight: FontWeight.w700,
-              letterSpacing: -0.4,
-              color: tokens.colors.text,
-            ),
+        Text(
+          status,
+          style: Film.body(
+            12.5,
+            weight: FontWeight.w800,
+            color: Film.amber,
+            height: 1.2,
           ),
         ),
-        if (badges.isNotEmpty) ...[
-          const SizedBox(height: AppSpacing.x2),
-          AppBadgeRow(labels: badges, max: 4),
+        if (categories.isNotEmpty) ...[
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              categories.take(3).join(' / '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Film.body(
+                12.5,
+                weight: FontWeight.w500,
+                color: Film.silverDim,
+                height: 1.2,
+              ),
+            ),
+          ),
         ],
-        if (description.isNotEmpty) ...[
-          const SizedBox(height: AppSpacing.x3),
-          Text(
+      ],
+    );
+    final factsText = facts.isEmpty
+        ? const SizedBox.shrink()
+        : Text(
+            facts.join('   ·   '),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: Film.body(
+              wide ? 12.5 : 11.5,
+              weight: FontWeight.w500,
+              color: Film.silverFaint,
+              height: 1.5,
+            ),
+          );
+    final titleText = Text(
+      title,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: Film.display(
+        wide ? 30 : 22,
+        height: 1.18,
+        letterSpacing: wide ? -0.8 : -0.4,
+      ),
+    );
+    final descriptionText = description.isEmpty
+        ? const SizedBox.shrink()
+        : Text(
             description,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: AppFontSize.body,
+            style: Film.body(
+              wide ? 13.5 : 13,
+              color: Film.silverDim,
               height: 1.7,
-              color: tokens.colors.text2,
+            ),
+          );
+    final primary = AgentTarget(
+      id: 'detail.play',
+      label: _playLabel(),
+      child: FilmPrimaryButton(
+        label: _playLabel(),
+        busy: _playing,
+        onPressed: episodes.isEmpty || _playing ? null : _playResume,
+        height: wide ? 48 : 46,
+      ),
+    );
+    if (!wide) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(20, 58, 20, 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Semantics(
+                  label: title,
+                  image: true,
+                  child: _heroPoster(
+                    poster,
+                    title,
+                    width: 96,
+                    height: 134,
+                    compact: true,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      eyebrow,
+                      if (facts.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        factsText,
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            titleText,
+            if (description.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              descriptionText,
+            ],
+            const SizedBox(height: 16),
+            SizedBox(width: double.infinity, child: primary),
+            const SizedBox(height: 13),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: _actions(item, episodes, compact: true),
+            ),
+            const SizedBox(height: 14),
+            _metricsLine(item),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        48,
+        AppSizes.titleBar + AppSpacing.x4,
+        48,
+        8,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Semantics(
+            label: title,
+            image: true,
+            child: _heroPoster(poster, title, width: 216, height: 300),
+          ),
+          const SizedBox(width: 38),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                eyebrow,
+                const SizedBox(height: 10),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 900),
+                  child: titleText,
+                ),
+                if (facts.isNotEmpty) ...[
+                  const SizedBox(height: 11),
+                  factsText,
+                ],
+                if (description.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 820),
+                    child: descriptionText,
+                  ),
+                ],
+                const SizedBox(height: 28),
+                Row(
+                  children: [
+                    SizedBox(width: 236, child: primary),
+                    const SizedBox(width: 30),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: _actions(item, episodes),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                _metricsLine(item),
+              ],
             ),
           ),
         ],
-        _statStrip(context, item),
-        const SizedBox(height: AppSpacing.x6),
-        _DetailTabs(
-          selected: _tab,
-          onPick: _selectTab,
-          episodeCount: episodes.length,
-          seriesCount: _albumItems.length,
-          commentCount: _commentCount,
-          relatedCount: _related.length,
-        ),
-        const SizedBox(height: AppSpacing.x3),
-        SizedBox(
-          // Fills short windows without forcing the old fixed 500 px box
-          // (which produced a scroll area inside a scroll page).
-          height: (MediaQuery.sizeOf(context).height - 430)
-              .clamp(320.0, 560.0)
-              .toDouble(),
-          child: AnimatedSwitcher(
-            duration: AppDuration.page,
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            transitionBuilder: (child, animation) =>
-                FadeTransition(opacity: animation, child: child),
-            child: KeyedSubtree(
-              key: ValueKey(_tab),
-              child: _tabBody(context, episodes),
+      ),
+    );
+  }
+
+  Widget _heroPoster(
+    String poster,
+    String title, {
+    required double width,
+    required double height,
+    bool compact = false,
+  }) {
+    final count = _episodes?.episodes.length ?? 0;
+    return SizedBox(
+      width: width,
+      height: height,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Container(
+            decoration: BoxDecoration(
+              border: Border.all(color: Film.hairlineStrong),
             ),
+            clipBehavior: Clip.hardEdge,
+            child: CoverImage(
+              url: poster,
+              seed: title,
+              fit: BoxFit.cover,
+              decodeWidth: compact ? 220 : 420,
+            ),
+          ),
+          if (!compact) ...[
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.transparent, Color(0xB3070809)],
+                  stops: [0.55, 1],
+                ),
+              ),
+            ),
+            if (count > 0)
+              Positioned(
+                top: 10,
+                right: 10,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 4,
+                  ),
+                  color: const Color(0x99070809),
+                  child: Text(
+                    '全 $count 集',
+                    style: Film.body(
+                      11,
+                      weight: FontWeight.w600,
+                      color: Film.silver,
+                      height: 1.2,
+                    ),
+                  ),
+                ),
+              ),
+            if (_score.isNotEmpty)
+              Positioned(
+                left: 16,
+                bottom: 15,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      _score,
+                      style: Film.display(
+                        26,
+                        color: Film.amber,
+                        height: 1,
+                        letterSpacing: -0.8,
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 5, bottom: 5),
+                      child: Text(
+                        '分',
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: Film.silverDim,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _metricsLine(Item item) {
+    final rows = <(String, String)>[
+      if (_extraInt(item, 'hot_score') > 0)
+        ('热度', formatCountPrecise(_extraInt(item, 'hot_score'))),
+      if (_extraInt(item, 'follow_count') > 0)
+        ('追剧', formatCountPrecise(_extraInt(item, 'follow_count'))),
+      if (_extraInt(item, 'play_count') > 0)
+        ('播放', formatCountPrecise(_extraInt(item, 'play_count'))),
+    ];
+    if (rows.isEmpty) return const SizedBox.shrink();
+    return Wrap(
+      spacing: 22,
+      runSpacing: 7,
+      children: [
+        for (final row in rows)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                row.$2,
+                style: Film.body(
+                  13,
+                  weight: FontWeight.w700,
+                  color: Film.silver,
+                  height: 1.2,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                row.$1,
+                style: Film.body(
+                  10.5,
+                  weight: FontWeight.w500,
+                  color: Film.silverFaint,
+                  height: 1.2,
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _padded(BuildContext context, {required Widget child}) {
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final pad = wide ? 48.0 : 20.0;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(pad, 0, pad, 0),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1360),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  Widget _actions(
+    Item item,
+    List<Episode> episodes, {
+    bool compact = false,
+  }) {
+    final gap = SizedBox(width: compact ? 14 : 20);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AgentTarget(
+          id: 'detail.favorite',
+          label: _favorite ? '已收藏' : '收藏',
+          child: FilmAction(
+            compact: compact,
+            icon: _favorite
+                ? Icons.bookmark_added_rounded
+                : Icons.bookmark_border_rounded,
+            label: _favorite ? '已收藏' : '收藏',
+            active: _favorite,
+            onTap: _toggleFavorite,
+          ),
+        ),
+        gap,
+        AgentTarget(
+          id: 'detail.like',
+          label: _liked ? '已赞' : '点赞',
+          child: FilmAction(
+            compact: compact,
+            icon: _liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+            label: _liked ? '已赞' : '点赞',
+            active: _liked,
+            onTap: _toggleLike,
+          ),
+        ),
+        gap,
+        AgentTarget(
+          id: 'detail.follow',
+          label: _reserved ? '已追更' : '追更',
+          child: FilmAction(
+            compact: compact,
+            icon: _reserved
+                ? Icons.notifications_active_rounded
+                : Icons.notifications_none_rounded,
+            label: _released
+                ? (_reserved ? '已追更' : '追更')
+                : (_reserved ? '已预约' : '预约'),
+            active: _reserved,
+            onTap: _toggleReservation,
+          ),
+        ),
+        gap,
+        AgentTarget(
+          id: 'detail.share',
+          label: '分享',
+          child: FilmAction(
+            compact: compact,
+            icon: Icons.ios_share_rounded,
+            label: '分享',
+            onTap: _share,
+          ),
+        ),
+        gap,
+        AgentTarget(
+          id: 'detail.download',
+          label: '下载',
+          child: FilmAction(
+            compact: compact,
+            icon: Icons.download_rounded,
+            label: '下载',
+            onTap: episodes.isEmpty
+                ? null
+                : () => showDownloadSheet(
+                      context,
+                      api: widget.api,
+                      item: item,
+                      episodes: episodes,
+                      cover: widget.poster,
+                    ),
           ),
         ),
       ],
     );
   }
 
-  /// Rating, heat, followers and plays in one strip. Counts live here only;
-  /// the poster rail does not repeat them.
-  Widget _statStrip(BuildContext context, Item item) {
+  void _showAllEpisodes(
+    BuildContext context,
+    List<Episode> episodes, {
+    String currentId = '',
+  }) {
+    showEpisodesDrawer(
+      context,
+      episodes: episodes,
+      currentId: currentId.isNotEmpty ? currentId : episodes.first.id,
+      watched: {
+        for (final episode in episodes)
+          if (_watched(episode)) episode.id,
+      },
+      onSelect: _play,
+    );
+  }
+
+  Widget _episodesSection(BuildContext context, List<Episode> episodes) {
+    final width = MediaQuery.sizeOf(context).width;
+    final wide = width >= 900;
+    final contentWidth = math.min(width - (wide ? 96 : 40), 1360);
+    final columns = contentWidth >= 1400
+        ? 20
+        : contentWidth >= 1050
+            ? 15
+            : contentWidth >= 700
+                ? 10
+                : 5;
+    if (_error != null && episodes.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 28, bottom: 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const FilmSectionTitle(title: '选集'),
+            const SizedBox(height: 14),
+            Text(
+              '选集暂时不可用',
+              style: Film.body(13.5, weight: FontWeight.w700, color: Film.amber),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _error.toString(),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: Film.body(12, color: Film.silverFaint),
+            ),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: _loadEpisodes,
+              style: TextButton.styleFrom(
+                foregroundColor: Film.amber,
+                padding: EdgeInsets.zero,
+                minimumSize: const Size(0, 32),
+              ),
+              child: const Text('重新载入'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_loading) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 28, bottom: 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const FilmSectionTitle(title: '选集'),
+            const SizedBox(height: 14),
+            Text(
+              '正在载入选集…',
+              style: Film.body(12.5, color: Film.silverFaint),
+            ),
+          ],
+        ),
+      );
+    }
+    if (episodes.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 28, bottom: 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const FilmSectionTitle(title: '选集'),
+            const SizedBox(height: 14),
+            Text(
+              '暂无可播放剧集',
+              style: Film.body(13, color: Film.silverDim),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final remote = _remoteEpisode(episodes);
+    var currentIndex = remote == null ? -1 : episodes.indexOf(remote);
+    if (currentIndex < 0) {
+      for (var i = 0; i < episodes.length; i++) {
+        if ((_localPositions[episodes[i].id] ?? 0) > 5) currentIndex = i;
+      }
+    }
+    final currentId = currentIndex >= 0 ? episodes[currentIndex].id : '';
+    final pageSize = wide ? columns * 2 : columns * 4;
+    final autoStart =
+        currentIndex < 0 ? 0 : (currentIndex ~/ pageSize) * pageSize;
+    final start = (_episodeWindowStart ?? autoStart)
+        .clamp(0, math.max(0, episodes.length - 1))
+        .toInt();
+    final end = math.min(start + pageSize, episodes.length);
+    final shown = episodes.sublist(start, end);
+    final watchedCount = episodes.where(_watched).length;
+    final currentOutside = currentIndex >= 0 &&
+        (currentIndex < start || currentIndex >= end);
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 30, bottom: 30),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          FilmSectionTitle(
+            title: '选集',
+            trailing: TextButton(
+              onPressed: () => _showAllEpisodes(
+                context,
+                episodes,
+                currentId: currentId,
+              ),
+              style: TextButton.styleFrom(
+                foregroundColor: Film.amber,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                minimumSize: const Size(0, 32),
+                textStyle: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.2,
+                ),
+              ),
+              child: Text('全部 ${episodes.length} 集'),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Text(
+                '已看 $watchedCount / ${episodes.length} 集',
+                style: Film.body(
+                  11.5,
+                  weight: FontWeight.w500,
+                  color: Film.silverFaint,
+                  height: 1.3,
+                ),
+              ),
+              const Spacer(),
+              _EpisodePageKey(
+                icon: Icons.chevron_left_rounded,
+                enabled: start > 0,
+                onTap: () => setState(
+                  () => _episodeWindowStart = math.max(0, start - pageSize),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Text(
+                  '${start + 1}–$end',
+                  style: Film.body(
+                    11.5,
+                    weight: FontWeight.w700,
+                    color: Film.silverDim,
+                    height: 1.3,
+                  ),
+                ),
+              ),
+              _EpisodePageKey(
+                icon: Icons.chevron_right_rounded,
+                enabled: end < episodes.length,
+                onTap: () => setState(
+                  () => _episodeWindowStart =
+                      math.min(episodes.length - 1, end),
+                ),
+              ),
+            ],
+          ),
+          if (currentOutside) ...[
+            const SizedBox(height: 6),
+            GestureDetector(
+              onTap: () => setState(() => _episodeWindowStart = null),
+              child: Text(
+                '正在看第 ${episodes[currentIndex].index} 集 · 回到当前',
+                style: Film.body(
+                  11.5,
+                  weight: FontWeight.w600,
+                  color: Film.amber,
+                  height: 1.3,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 11),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            padding: EdgeInsets.zero,
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columns,
+              mainAxisSpacing: 6,
+              crossAxisSpacing: 6,
+              childAspectRatio: 1.55,
+            ),
+            itemCount: shown.length,
+            itemBuilder: (context, index) {
+              final episode = shown[index];
+              final number =
+                  episode.index > 0 ? episode.index : start + index + 1;
+              return AgentTarget(
+                id: 'detail.ep.${episode.id}',
+                label: '第$number集',
+                child: _EpisodeTile(
+                  number: number,
+                  current: episode.id == currentId,
+                  watched: _watched(episode),
+                  onTap: () => _play(episode),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _seriesBlock(BuildContext context) {
+    // An empty answer means "this work has no collection", not an error. The
+    // section disappears instead of leaving another placeholder on the page.
+    if (_albumItems.isEmpty && !_albumLoading && !_albumFailed) {
+      return const SizedBox.shrink();
+    }
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    // Poster size, not a stretched grid cell: filling the row made two
+    // seasons on a phone look like banners.
+    final maxCardWidth = wide ? 132.0 : 96.0;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 32),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          FilmSectionTitle(
+            title: '系列',
+            trailing: Text(
+              _albumItems.isEmpty ? '' : '共 ${_albumItems.length} 季',
+              style: Film.body(11.5, color: Film.silverFaint, height: 1.3),
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (_albumLoading && _albumItems.isEmpty)
+            SizedBox(
+              height: 56,
+              child: Row(
+                children: [
+                  for (var i = 0; i < 3; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: Container(
+                        width: 42,
+                        height: 56,
+                        color: Film.hairline,
+                      ),
+                    ),
+                  Text(
+                    '正在载入系列…',
+                    style: Film.body(12.5, color: Film.silverFaint),
+                  ),
+                ],
+              ),
+            )
+          else if (_albumFailed && _albumItems.isEmpty)
+            Row(
+              children: [
+                Text(
+                  '系列暂时不可用',
+                  style: Film.body(12.5, color: Film.silverFaint),
+                ),
+                const SizedBox(width: 10),
+                TextButton(
+                  onPressed: _loadAlbum,
+                  style: TextButton.styleFrom(
+                    foregroundColor: Film.amber,
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(0, 30),
+                  ),
+                  child: const Text('重试'),
+                ),
+              ],
+            )
+          else
+            // Every season stays on the page instead of hiding behind a
+            // horizontal scroll: a long collection in a rail looked truncated
+            // and the later seasons were never discovered. The grid wraps and
+            // the page itself scrolls.
+            LayoutBuilder(
+              builder: (context, constraints) {
+                const gap = 14.0;
+                final available = constraints.maxWidth;
+                if (available <= 0) return const SizedBox.shrink();
+                var columns = ((available + gap) / (maxCardWidth + gap))
+                    .floor()
+                    .clamp(2, 8);
+                if (columns > _albumItems.length) {
+                  columns = _albumItems.length;
+                }
+                if (columns < 2) columns = 2;
+                final stretched =
+                    (available - gap * (columns - 1)) / columns;
+                final cardWidth =
+                    stretched > maxCardWidth ? maxCardWidth : stretched;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: 18,
+                  children: [
+                    for (final item in _albumItems)
+                      SizedBox(
+                        width: cardWidth,
+                        child: FilmPosterFrame(
+                          cover: item.cover,
+                          title: item.title,
+                          titleLines: 2,
+                          selected: item.id == widget.item.id,
+                          meta: _seriesMeta(
+                            item,
+                            item.id == widget.item.id,
+                          ),
+                          onTap: item.id == widget.item.id
+                              ? null
+                              : () => Navigator.of(context).push(
+                                    instantRoute(
+                                      (_) => OpaquePage(
+                                        transparent: true,
+                                        child: DetailContent(
+                                          item: item,
+                                          api: widget.api,
+                                        ),
+                                      ),
+                                      name: detailRouteName,
+                                    ),
+                                  ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _seriesMeta(Item item, bool current) {
+    if (current) return '正在看';
+    if (_reservedAlbum.contains(item.id)) return '已预约';
+    final season = item.extra['season'];
+    if (season is num && season > 0) return '第 $season 季';
+    if (item.episodeCount > 0) return '全 ${item.episodeCount} 集';
+    return '系列';
+  }
+
+  Widget _commentsBlock(BuildContext context) {
     final labels = AppScope.controllerOf(context).uiManifest?.labels ??
         const <String, String>{};
-    final score = _score;
-    final scoreCount = _extraInt(item, 'score_count');
-    final hot = _extraInt(item, 'hot_score');
-    final follow = _extraInt(item, 'follow_count');
-    final play = _extraInt(item, 'play_count');
-    final cells = <Widget>[
-      _ScoreCell(score: score, count: scoreCount),
-      _StatCell(
-        label: labels['detail.hot_label'] ?? '热度',
-        value: hot > 0 ? formatCountPrecise(hot) : '—',
-      ),
-      _StatCell(
-        label: labels['detail.follows_label'] ?? '追剧',
-        value: formatCountPrecise(follow),
-      ),
-      _StatCell(
-        label: labels['detail.plays_label'] ?? '播放',
-        value: formatCountPrecise(play),
-      ),
-    ];
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final shown = _comments.take(wide ? 6 : 4).toList(growable: false);
+    final hasMore = _comments.length < _commentCount ||
+        _commentNext.isNotEmpty ||
+        _commentsLoadingMore;
     return Padding(
-      padding: const EdgeInsets.only(top: AppSpacing.x3),
-      child: Wrap(
-        spacing: AppSpacing.x6,
-        runSpacing: AppSpacing.x2,
+      padding: const EdgeInsets.only(top: 2, bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (var i = 0; i < cells.length; i++)
-            SizedBox(width: i == 0 ? 168 : 132, child: cells[i]),
+          FilmSectionTitle(
+            title: labels['detail.tab.reviews'] ?? '剧评',
+            trailing: TextButton(
+              onPressed: _openComments,
+              style: TextButton.styleFrom(
+                foregroundColor: Film.amber,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                minimumSize: const Size(0, 32),
+                textStyle: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.2,
+                ),
+              ),
+              child: Text(
+                _commentCount > 0 ? '全部 $_commentCount 条' : '写剧评',
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          if ((_commentsLoading || _loading) && shown.isEmpty)
+            Column(
+              children: [
+                for (var i = 0; i < 3; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Container(
+                      height: 52,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.025),
+                        border: Border.all(color: Film.hairline),
+                      ),
+                    ),
+                  ),
+              ],
+            )
+          else if (_error != null && _episodes == null)
+            _commentsState(
+              text: '选集载入失败，剧评暂时无法读取',
+              action: '重试选集',
+              onTap: _loadEpisodes,
+            )
+          else if (_commentsAuthRequired && shown.isEmpty)
+            _commentsState(
+              text: '登录后可以查看这部剧的剧评',
+              action: '登录',
+              onTap: () async {
+                final ok = await showLoginSheet(context, api: widget.api);
+                if (ok && mounted) {
+                  setState(() {
+                    _commentsLoaded = false;
+                    _commentsError = null;
+                    _commentsAuthRequired = false;
+                  });
+                  unawaited(_loadComments());
+                }
+              },
+            )
+          else if (_commentsError != null && shown.isEmpty)
+            _commentsState(
+              text: '剧评暂时不可用：${_commentsError!}',
+              action: '重新载入',
+              onTap: () {
+                setState(() {
+                  _commentsLoaded = false;
+                  _commentsError = null;
+                });
+                unawaited(_loadComments());
+              },
+            )
+          else if (shown.isEmpty)
+            Row(
+              children: [
+                Text(
+                  '还没有剧评。',
+                  style: Film.body(13, color: Film.silverFaint),
+                ),
+                const SizedBox(width: 10),
+                TextButton(
+                  onPressed: _openComments,
+                  style: TextButton.styleFrom(
+                    foregroundColor: Film.amber,
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size(0, 30),
+                  ),
+                  child: const Text('写第一条'),
+                ),
+              ],
+            )
+          else ...[
+            for (final comment in shown) _commentRow(comment),
+            if (hasMore)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: _openComments,
+                  style: TextButton.styleFrom(
+                    foregroundColor: Film.amber,
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    minimumSize: const Size(0, 34),
+                  ),
+                  child: Text(
+                    '查看全部 $_commentCount 条剧评',
+                    style: Film.body(
+                      12.5,
+                      weight: FontWeight.w600,
+                      color: Film.amber,
+                      height: 1.3,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _commentsState({
+    required String text,
+    required String action,
+    required VoidCallback onTap,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            text,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: Film.body(12.5, color: Film.silverFaint),
+          ),
+        ),
+        const SizedBox(width: 10),
+        TextButton(
+          onPressed: onTap,
+          style: TextButton.styleFrom(
+            foregroundColor: Film.amber,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            minimumSize: const Size(0, 32),
+          ),
+          child: Text(action),
+        ),
+      ],
+    );
+  }
+
+  Widget _commentRow(Comment comment) {
+    final name = comment.userName.isEmpty ? '匿名观众' : comment.userName;
+    final initial = name.isEmpty ? '匿' : name.substring(0, 1);
+    final time = _commentTime(comment.createdAt);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                border: Border.all(color: Film.hairlineStrong),
+                color: Colors.white.withValues(alpha: 0.03),
+              ),
+              child: Text(
+                initial,
+                style: Film.body(
+                  15,
+                  weight: FontWeight.w800,
+                  color: Film.amber,
+                  height: 1.2,
+                ),
+              ),
+            ),
+            const SizedBox(width: 13),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Film.body(
+                            12.5,
+                            weight: FontWeight.w700,
+                            color: Film.silver,
+                            height: 1.3,
+                          ),
+                        ),
+                      ),
+                      if (time.isNotEmpty) ...[
+                        const SizedBox(width: 9),
+                        Text(
+                          time,
+                          style: Film.body(
+                            10.5,
+                            color: Film.silverFaint,
+                            height: 1.3,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    renderEmoji(comment.text),
+                    maxLines: 5,
+                    overflow: TextOverflow.ellipsis,
+                    style: Film.body(
+                      13.5,
+                      weight: FontWeight.w400,
+                      color: Film.silver,
+                      height: 1.72,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (comment.likeCount > 0) ...[
+              const SizedBox(width: 14),
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.favorite_border_rounded,
+                      size: 13,
+                      color: Film.silverFaint,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      formatCount(comment.likeCount),
+                      style: Film.body(
+                        10.5,
+                        color: Film.silverFaint,
+                        height: 1.2,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 15),
+        const CueLine(endSquare: false),
+        const SizedBox(height: 15),
+      ],
+    );
+  }
+
+  String _commentTime(int ts) {
+    if (ts <= 0) return '';
+    final date = DateTime.fromMillisecondsSinceEpoch(ts * 1000);
+    return '${date.month}月${date.day}日';
+  }
+
+  Widget _relatedBlock(BuildContext context) {
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          FilmSectionTitle(
+            title: '相关推荐',
+            trailing: Text(
+              '${_related.length} 部',
+              style: Film.body(11.5, color: Film.silverFaint, height: 1.3),
+            ),
+          ),
+          const SizedBox(height: 16),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final columns = wide ? 6 : 3;
+              final width =
+                  (constraints.maxWidth - 12 * (columns - 1)) / columns;
+              return Wrap(
+                spacing: 12,
+                runSpacing: 20,
+                children: [
+                  for (final item in _related.take(12))
+                    SizedBox(
+                      width: width,
+                      child: FilmPosterFrame(
+                        cover: item.cover,
+                        title: item.title,
+                        meta: item.episodeCount > 0
+                            ? '全 ${item.episodeCount} 集'
+                            : '相关',
+                        onTap: () => Navigator.of(context).push(
+                          instantRoute(
+                            (_) => OpaquePage(
+                              transparent: true,
+                              child: DetailContent(
+                                item: item,
+                                api: widget.api,
+                              ),
+                            ),
+                            name: detailRouteName,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
         ],
       ),
     );
@@ -1065,386 +2096,59 @@ class _DetailContentState extends State<DetailContent> {
 
   int _extraInt(Item item, String key) =>
       item.extra[key] is num ? (item.extra[key] as num).toInt() : 0;
-
-  Widget _tabBody(BuildContext context, List<Episode> episodes) {
-    switch (_tab) {
-      case _tabSeries:
-        return _seriesView(context);
-      case _tabReviews:
-        return _commentsView(context);
-      case _tabRelated:
-        return _relatedView(context);
-      default:
-        return SingleChildScrollView(
-          child: _episodesView(context, episodes),
-        );
-    }
-  }
-
-  Widget _seriesView(BuildContext context) {
-    if (_albumLoading) {
-      return const Center(child: LoadingLine());
-    }
-    if (_albumItems.isEmpty && _albumFailed) {
-      return StatePanel(
-        icon: Icons.collections_bookmark_outlined,
-        title: '作品系列加载失败',
-        body: '源站暂时没有返回合集数据。',
-        action: FilledButton(
-          onPressed: _loadAlbum,
-          child: const Text('重试'),
-        ),
-      );
-    }
-    if (_albumItems.isEmpty) {
-      return const StatePanel(
-        icon: Icons.collections_bookmark_outlined,
-        title: '暂无作品系列',
-      );
-    }
-    return ListView.separated(
-      padding: EdgeInsets.zero,
-      itemCount: _albumItems.length,
-      separatorBuilder: (_, __) => const SizedBox(height: AppSpacing.x2),
-      itemBuilder: (context, index) {
-        final item = _albumItems[index];
-        final current = item.extra['current'] == true;
-        final online = item.extra['is_online'] != false;
-        return AlbumRow(
-          item: item,
-          current: current,
-          online: online,
-          reserved: _reservedAlbum.contains(item.id),
-          onTap: current || !online
-              ? null
-              : () => Navigator.of(context).push(
-                    instantRoute(
-                      (_) => OpaquePage(
-                        child: DetailContent(item: item, api: widget.api),
-                      ),
-                    ),
-                  ),
-          onReserve: online ? null : () => _reserveAlbumItem(item),
-        );
-      },
-    );
-  }
-
-  Widget _relatedView(BuildContext context) {
-    if (_related.isEmpty) {
-      final labels = AppScope.controllerOf(context).uiManifest?.labels ??
-          const <String, String>{};
-      return StatePanel(
-        icon: Icons.movie_filter_outlined,
-        title: labels['detail.related_empty'] ?? '暂无相关内容',
-      );
-    }
-    return GridView.builder(
-      padding: EdgeInsets.zero,
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 180,
-        mainAxisSpacing: AppSpacing.x4,
-        crossAxisSpacing: AppSpacing.x4,
-        childAspectRatio: AppSizes.posterAspect,
-      ),
-      itemCount: _related.length,
-      itemBuilder: (context, index) {
-        final related = _related[index];
-        return PosterCard(
-          item: related,
-          onTap: () => Navigator.of(context).push(
-            instantRoute(
-              (_) => OpaquePage(
-                child: DetailContent(item: related, api: widget.api),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _commentsView(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    if (_commentsLoading) {
-      return const LoadingView(skeleton: SkeletonList());
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Text(
-              _comments.isEmpty ? '还没有剧评' : '全部剧评',
-              style: TextStyle(fontSize: AppFontSize.body, color: tokens.colors.text3),
-            ),
-            const Spacer(),
-            OutlinedButton.icon(
-              onPressed: _openComments,
-              icon: const Icon(Icons.edit_outlined, size: 16),
-              label: const Text('写剧评'),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.x2),
-        Expanded(
-          child: _commentsError != null && _comments.isEmpty
-              ? StatePanel(
-                  icon: Icons.error_outline,
-                  title: AppStrings.errorTitle,
-                  body: _commentsError!,
-                  action: OutlinedButton(
-                    onPressed: () {
-                      setState(() {
-                        _commentsError = null;
-                        _commentsLoaded = false;
-                        _commentNext = '';
-                      });
-                      unawaited(_loadComments());
-                    },
-                    child: const Text(AppStrings.retry),
-                  ),
-                )
-              : NotificationListener<ScrollNotification>(
-                  onNotification: (notification) {
-                    if (notification.metrics.extentAfter < 400) {
-                      unawaited(_loadComments(more: true));
-                    }
-                    return false;
-                  },
-                  child: ListView.separated(
-                  controller: _commentsScroll,
-                  padding: EdgeInsets.zero,
-                  itemCount: _comments.length + (_commentsLoadingMore ? 1 : 0),
-                  separatorBuilder: (_, __) => Divider(
-                    height: AppSpacing.x6,
-                    color: tokens.colors.border,
-                  ),
-                  itemBuilder: (context, index) {
-                    if (index >= _comments.length) {
-                      return const Padding(
-                        padding: EdgeInsets.all(AppSpacing.x4),
-                        child: Center(child: CircularProgressIndicator()),
-                      );
-                    }
-                    return _ReviewRow(comment: _comments[index]);
-                  },
-                ),
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _episodesView(BuildContext context, List<Episode> episodes) {
-    if (_loading) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Padding(
-            padding: EdgeInsets.only(bottom: AppSpacing.x2),
-            child: LoadingLine(compact: true),
-          ),
-          Wrap(
-            spacing: AppSpacing.x2,
-            runSpacing: AppSpacing.x2,
-            children: List.generate(
-              12,
-              (index) => const SkeletonBox(
-                  width: 64, height: 34, radius: AppRadius.sm),
-            ),
-          ),
-        ],
-      );
-    }
-    if (_error != null) {
-      return StatePanel(
-        icon: Icons.error_outline,
-        title: AppStrings.errorTitle,
-        body: describeGatewayError(_error!),
-        action: OutlinedButton(
-          onPressed: _loadEpisodes,
-          child: const Text(AppStrings.retry),
-        ),
-      );
-    }
-    if (episodes.isEmpty) {
-      return const StatePanel(
-        icon: Icons.video_library_outlined,
-        title: AppStrings.noEpisodes,
-      );
-    }
-    final chunks = <Widget>[];
-    for (var start = 0; start < episodes.length; start += 50) {
-      final end =
-          start + 50 > episodes.length ? episodes.length : start + 50;
-      if (start > 0) chunks.add(const SizedBox(height: AppSpacing.x4));
-      chunks.add(
-        Text(
-          '${start + 1}-$end',
-          style: TextStyle(
-            fontSize: AppFontSize.xxs,
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.4,
-            color: AppTokens.of(context).colors.text3,
-          ),
-        ),
-      );
-      chunks.add(const SizedBox(height: AppSpacing.x2));
-      chunks.add(
-        Wrap(
-          spacing: AppSpacing.x2,
-          runSpacing: AppSpacing.x2,
-          children: [
-            for (final episode in episodes.sublist(start, end))
-              _EpisodeChip(
-                episode: episode,
-                watched: _watched(episode),
-                onTap: () => _play(episode),
-              ),
-          ],
-        ),
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: chunks,
-    );
-  }
 }
 
-class _EpisodeChip extends StatelessWidget {
-  const _EpisodeChip({
-    required this.episode,
+class _EpisodeTile extends StatefulWidget {
+  const _EpisodeTile({
+    required this.number,
+    required this.current,
     required this.watched,
     required this.onTap,
   });
 
-  final Episode episode;
+  final int number;
+  final bool current;
   final bool watched;
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final label = episode.title.isEmpty ? '${episode.index}' : episode.title;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: Container(
-        width: 84,
-        height: 34,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: watched
-              ? tokens.colors.accentWeak
-              : tokens.colors.surface2.withValues(alpha: 0.48),
-          borderRadius: BorderRadius.circular(AppRadius.sm),
-          border: Border.all(
-            color: watched
-                ? tokens.colors.accent.withValues(alpha: 0.45)
-                : tokens.colors.border.withValues(alpha: 0.55),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (watched) ...[
-              Icon(Icons.check, size: 12, color: tokens.colors.accent),
-              const SizedBox(width: 2),
-            ],
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: AppFontSize.xs,
-                  color: watched ? tokens.colors.accent : tokens.colors.text2,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  State<_EpisodeTile> createState() => _EpisodeTileState();
 }
 
-class _Cover extends StatelessWidget {
-  const _Cover({
-    required this.cover,
-    required this.title,
-    required this.width,
-    required this.height,
-  });
-
-  final String cover;
-  final String title;
-  final double width;
-  final double height;
+class _EpisodeTileState extends State<_EpisodeTile> {
+  bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        boxShadow: Theme.of(context).brightness == Brightness.dark
-            ? AppShadows.dark
-            : AppShadows.light,
-      ),
-      child: SizedBox(
-        width: width,
-        height: height,
-        child: CoverImage(
-          url: cover,
-          seed: title,
-          decodeWidth: 400,
-          radius: AppRadius.md,
-        ),
-      ),
-    );
-  }
-}
-
-/// Inline category link above the title. No chip: the text itself is the
-/// affordance, separated by middots.
-class _CategoryLink extends StatefulWidget {
-  const _CategoryLink({required this.label, this.onTap});
-
-  final String label;
-  final VoidCallback? onTap;
-
-  @override
-  State<_CategoryLink> createState() => _CategoryLinkState();
-}
-
-class _CategoryLinkState extends State<_CategoryLink> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
+    final active = widget.current;
+    final seen = widget.watched;
+    final fg =
+        active ? Film.ink : (seen || _hover ? Film.amber : Film.silverDim);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: InkWell(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
         onTap: widget.onTap,
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active
+                ? Film.silver
+                : (_hover ? Colors.white.withValues(alpha: 0.05) : null),
+            border: Border.all(
+              color: active
+                  ? Film.silver
+                  : (seen ? Film.amber.withValues(alpha: 0.55) : Film.hairline),
+            ),
+          ),
           child: Text(
-            widget.label,
-            style: TextStyle(
-              fontSize: AppFontSize.xs,
-              fontWeight: FontWeight.w600,
-              color: _hovered
-                  ? tokens.colors.accent
-                  : tokens.colors.accent.withValues(alpha: 0.82),
-              decoration:
-                  _hovered ? TextDecoration.underline : TextDecoration.none,
-              decorationColor: tokens.colors.accent,
+            '${widget.number}',
+            style: Film.body(
+              13.5,
+              weight: active || seen ? FontWeight.w700 : FontWeight.w500,
+              color: fg,
             ),
           ),
         ),
@@ -1453,349 +2157,145 @@ class _CategoryLinkState extends State<_CategoryLink> {
   }
 }
 
-/// Small icon-over-label action in the poster rail.
-class _RailAction extends StatelessWidget {
-  const _RailAction({
+class _EpisodePageKey extends StatefulWidget {
+  const _EpisodePageKey({
     required this.icon,
-    required this.label,
-    this.onTap,
-    this.active = false,
+    required this.enabled,
+    required this.onTap,
   });
 
   final IconData icon;
-  final String label;
-  final VoidCallback? onTap;
-  final bool active;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  State<_EpisodePageKey> createState() => _EpisodePageKeyState();
+}
+
+class _EpisodePageKeyState extends State<_EpisodePageKey> {
+  bool _hover = false;
 
   @override
   Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final color = onTap == null
-        ? tokens.colors.text3
-        : active
-            ? tokens.colors.accent
-            : tokens.colors.text2;
-    return InkWell(
-      onTap: onTap,
-      mouseCursor: SystemMouseCursors.click,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: AppSpacing.x1),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 20, color: color),
-            const SizedBox(height: 3),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: AppFontSize.xxs,
-                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                color: color,
-              ),
+    final enabled = widget.enabled;
+    return MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hover = enabled),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: enabled ? widget.onTap : null,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          width: 30,
+          height: 30,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: _hover ? Colors.white.withValues(alpha: 0.06) : null,
+            border: Border.all(
+              color: enabled ? Film.hairlineStrong : Film.hairline,
             ),
-          ],
+          ),
+          child: Icon(
+            widget.icon,
+            size: 18,
+            color: enabled ? Film.silverDim : Film.silverFaint,
+          ),
         ),
       ),
     );
   }
 }
 
-/// Rating with a score band: ≥8 green, 5–8 amber, <5 red.
-class _ScoreCell extends StatelessWidget {
-  const _ScoreCell({required this.score, required this.count});
+/// Detail commands: play a specific episode and toggle the account actions.
+/// The state methods are the same ones the buttons call, so a probe action and
+/// a tap produce identical side effects; the probe only skips hit testing.
+class _DetailAgentProbe implements AgentProbe {
+  _DetailAgentProbe(this.state);
 
-  final String score;
-  final int count;
+  final _DetailContentState state;
 
   @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final value = double.tryParse(score);
-    final color = value == null
-        ? tokens.colors.text3
-        : value > 8
-            ? tokens.colors.badgeNew
-            : value >= 5
-                ? tokens.colors.badgeGold
-                : tokens.colors.danger;
-    final display = score.trim().isEmpty ? '—' : score.trim();
-    return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppSpacing.x3,
-        vertical: AppSpacing.x2,
-      ),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: value == null ? 0.06 : 0.12),
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        border: Border.all(
-          color: color.withValues(alpha: value == null ? 0.18 : 0.34),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '评分',
-            style: TextStyle(
-              fontSize: AppFontSize.xxs,
-              color: tokens.colors.text3,
-            ),
-          ),
-          const SizedBox(height: 1),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: [
-              Text(
-                display,
-                style: TextStyle(
-                  fontSize: 26,
-                  height: 1.05,
-                  fontWeight: FontWeight.w800,
-                  color: color,
-                ),
-              ),
-              if (display != '—')
-                Text(
-                  ' 分',
-                  style: TextStyle(
-                    fontSize: AppFontSize.xs,
-                    fontWeight: FontWeight.w600,
-                    color: color,
-                  ),
-                ),
-            ],
-          ),
-          if (count > 0)
-            Text(
-              '$count人评分',
-              style: TextStyle(
-                fontSize: AppFontSize.xxs,
-                color: tokens.colors.text3,
-              ),
-            ),
-        ],
-      ),
-    );
+  String get pageType => 'detail';
+
+  @override
+  List<String> get actions => const [
+        'play',
+        'favorite',
+        'like',
+        'follow',
+        'comments',
+        'back',
+      ];
+
+  @override
+  Map<String, Object?> describe() => {
+        'itemId': state.widget.item.id,
+        'title': state.widget.item.title,
+        'episodes': state._episodes?.episodes.length ?? 0,
+        'episodeId': state._remoteVid,
+        'episodeIndex': state._remoteIndex,
+        'playing': state._playing,
+        'favorite': state._favorite,
+        'liked': state._liked,
+        'reserved': state._reserved,
+        'likes': state._likeCount,
+        'comments': state._commentCount,
+        'loaded': !state._loading,
+      };
+
+  @override
+  Future<Object?> invoke(String action, Map<String, Object?> args) async {
+    final episodes = state._episodes?.episodes ?? const <Episode>[];
+    switch (action) {
+      case 'play':
+        final episode = _episode(episodes, args);
+        if (episode == null) {
+          throw const AgentProbeError('没有可播放的选集（详情可能还在加载）');
+        }
+        // Opening the player awaits its route until the viewer closes it.
+        // The probe returns as soon as the route is pushed; the step report
+        // still captures the push and first frame.
+        unawaited(state._play(episode));
+        return {'episodeId': episode.id, 'index': episode.index};
+      case 'favorite':
+        unawaited(state._toggleFavorite());
+        return {'dispatched': 'favorite', 'was': state._favorite};
+      case 'like':
+        unawaited(state._toggleLike());
+        return {'dispatched': 'like', 'was': state._liked};
+      case 'follow':
+        unawaited(state._toggleReservation());
+        return {'dispatched': 'follow', 'was': state._reserved};
+      case 'comments':
+        unawaited(state._openComments());
+        return {'dispatched': 'comments'};
+      case 'back':
+        final popped = await Navigator.of(state.context).maybePop();
+        return {'popped': popped};
+      default:
+        throw AgentProbeError('详情页不支持 $action');
+    }
   }
-}
 
-/// One metric in the rating/heat/followers/plays strip.
-class _StatCell extends StatelessWidget {
-  const _StatCell({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: AppFontSize.xxs,
-            color: tokens.colors.text3,
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          value,
-          style: TextStyle(
-            fontSize: AppFontSize.title,
-            fontWeight: FontWeight.w700,
-            color: tokens.colors.text,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// The detail page's content surfaces; every label comes from the source.
-class _DetailTabs extends StatelessWidget {
-  const _DetailTabs({
-    required this.selected,
-    required this.onPick,
-    required this.episodeCount,
-    required this.seriesCount,
-    required this.commentCount,
-    required this.relatedCount,
-  });
-
-  final int selected;
-  final ValueChanged<int> onPick;
-  final int episodeCount;
-  final int seriesCount;
-  final int commentCount;
-  final int relatedCount;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final labels = AppScope.controllerOf(context).uiManifest?.labels ??
-        const <String, String>{};
-    final tabs = <(String, int)>[
-      (labels['detail.tab.episodes'] ?? '选集', episodeCount),
-      (labels['detail.tab.series'] ?? '系列', seriesCount),
-      (labels['detail.tab.reviews'] ?? '剧评', commentCount),
-      (labels['detail.tab.related'] ?? '相关', relatedCount),
-    ];
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: tokens.colors.border),
-        ),
-      ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-        children: [
-          for (var i = 0; i < tabs.length; i++)
-            InkWell(
-              onTap: () => onPick(i),
-              mouseCursor: SystemMouseCursors.click,
-              child: Container(
-                margin: const EdgeInsets.only(right: AppSpacing.x6),
-                padding: const EdgeInsets.only(bottom: AppSpacing.x2),
-                decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(
-                      color: selected == i
-                          ? tokens.colors.accent
-                          : Colors.transparent,
-                      width: 2,
-                    ),
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.baseline,
-                  textBaseline: TextBaseline.alphabetic,
-                  children: [
-                    Text(
-                      tabs[i].$1,
-                      style: TextStyle(
-                        fontSize: AppFontSize.bodyLg,
-                        fontWeight:
-                            selected == i ? FontWeight.w700 : FontWeight.w500,
-                        color: selected == i
-                            ? tokens.colors.text
-                            : tokens.colors.text2,
-                      ),
-                    ),
-                    if (tabs[i].$2 > 0) ...[
-                      const SizedBox(width: AppSpacing.x1),
-                      Text(
-                        '${tabs[i].$2}',
-                        style: TextStyle(
-                          fontSize: AppFontSize.xxs,
-                          color: tokens.colors.text3,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-        ],
-        ),
-      ),
-    );
-  }
-}
-
-/// One 剧评 row in the detail page (read-only; replying happens in the sheet).
-class _ReviewRow extends StatelessWidget {
-  const _ReviewRow({required this.comment});
-
-  final Comment comment;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        CircleAvatar(
-          radius: 18,
-          backgroundColor: tokens.colors.surface3,
-          backgroundImage: comment.avatar.isEmpty
-              ? null
-              : NetworkImage(comment.avatar),
-          child: comment.avatar.isEmpty
-              ? Text(
-                  comment.userName.isEmpty ? '?' : comment.userName.characters.first,
-                  style: TextStyle(
-                    fontSize: AppFontSize.xs,
-                    color: tokens.colors.text2,
-                  ),
-                )
-              : null,
-        ),
-        const SizedBox(width: AppSpacing.x3),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      comment.userName.isEmpty ? '匿名用户' : comment.userName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: AppFontSize.xs,
-                        color: tokens.colors.text3,
-                      ),
-                    ),
-                  ),
-                  if (comment.likeCount > 0)
-                    Row(
-                      children: [
-                        Icon(
-                          comment.liked
-                              ? Icons.favorite_rounded
-                              : Icons.favorite_border_rounded,
-                          size: 14,
-                          color: comment.liked
-                              ? tokens.colors.accent
-                              : tokens.colors.text3,
-                        ),
-                        const SizedBox(width: 2),
-                        Text(
-                          '${comment.likeCount}',
-                          style: TextStyle(
-                            fontSize: AppFontSize.xxs,
-                            color: tokens.colors.text3,
-                          ),
-                        ),
-                      ],
-                    ),
-                ],
-              ),
-              const SizedBox(height: 2),
-              Text(
-                renderEmoji(comment.text),
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: AppFontSize.body,
-                  height: AppLineHeight.body,
-                  color: tokens.colors.text2,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
+  Episode? _episode(List<Episode> episodes, Map<String, Object?> args) {
+    final id = args['episodeId']?.toString() ?? args['id']?.toString() ?? '';
+    if (id.isNotEmpty) {
+      for (final episode in episodes) {
+        if (episode.id == id) return episode;
+      }
+      return null;
+    }
+    final rawIndex = args['index'] ?? args['episode'];
+    if (rawIndex != null) {
+      final index = rawIndex is num
+          ? rawIndex.toInt()
+          : int.tryParse(rawIndex.toString()) ?? 0;
+      for (final episode in episodes) {
+        if (episode.index == index) return episode;
+      }
+      if (index > 0 && index <= episodes.length) return episodes[index - 1];
+    }
+    return state._remoteEpisode(episodes) ??
+        (episodes.isEmpty ? null : episodes.first);
   }
 }

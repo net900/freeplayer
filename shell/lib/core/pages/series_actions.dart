@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app/app_scope.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../gateway/source_api.dart';
 import '../library/local_library.dart';
 import '../theme/app_theme.dart';
@@ -18,12 +19,16 @@ class RailAction extends StatefulWidget {
     required this.color,
     required this.value,
     this.onTap,
+    this.dense = false,
   });
 
   final IconData icon;
   final Color color;
   final String value;
   final VoidCallback? onTap;
+
+  /// Compact circles for the player's horizontal strip.
+  final bool dense;
 
   @override
   State<RailAction> createState() => _RailActionState();
@@ -53,12 +58,11 @@ class _RailActionState extends State<RailAction> {
               AnimatedContainer(
                 duration: AppDuration.micro,
                 curve: AppDuration.ease,
-                width: 44,
-                height: 44,
+                width: widget.dense ? 36 : 44,
+                height: widget.dense ? 36 : 44,
                 decoration: BoxDecoration(
-                  color: hover
-                      ? const Color(0x73000000)
-                      : const Color(0x40000000),
+                  color:
+                      hover ? const Color(0x73000000) : const Color(0x40000000),
                   shape: BoxShape.circle,
                   boxShadow: hover
                       ? [
@@ -70,16 +74,22 @@ class _RailActionState extends State<RailAction> {
                         ]
                       : const [],
                 ),
-                child: Icon(widget.icon, color: widget.color, size: 24),
+                child: Icon(
+                  widget.icon,
+                  color: widget.color,
+                  size: widget.dense ? 19 : 24,
+                ),
               ),
-              const SizedBox(height: 2),
+              SizedBox(height: widget.dense ? 1 : 2),
               Text(
                 widget.value,
-                style: const TextStyle(
-                  fontSize: AppFontSize.xxs,
+                style: TextStyle(
+                  fontSize: widget.dense ? 10 : AppFontSize.xxs,
                   color: Colors.white,
                   fontWeight: FontWeight.w600,
-                  shadows: [Shadow(color: Color(0x99000000), blurRadius: 6)],
+                  shadows: const [
+                    Shadow(color: Color(0x99000000), blurRadius: 6),
+                  ],
                 ),
               ),
             ],
@@ -103,6 +113,8 @@ class SeriesActionRail extends StatefulWidget {
     this.kind = 'comment',
     this.title = '评论',
     this.onLikeChanged,
+    this.horizontal = false,
+    this.dense = false,
   });
 
   final SourceApi api;
@@ -119,6 +131,11 @@ class SeriesActionRail extends StatefulWidget {
   /// Lets the owner (the player) remember a per-episode like across episode
   /// switches, where the episode DTO is still the pre-write snapshot.
   final void Function(bool liked, int likeCount)? onLikeChanged;
+
+  /// A row instead of the vertical feed rail. The full player uses this on
+  /// phones where a tall rail would cover the picture.
+  final bool horizontal;
+  final bool dense;
 
   @override
   State<SeriesActionRail> createState() => _SeriesActionRailState();
@@ -254,33 +271,65 @@ class _SeriesActionRailState extends State<SeriesActionRail> {
   @override
   Widget build(BuildContext context) {
     final colors = AppTokens.of(context).colors;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        RailAction(
+    final actions = [
+      AgentTarget(
+        id: 'rail.like',
+        label: '点赞',
+        child: RailAction(
           icon: _liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
           color: _liked ? colors.like : Colors.white,
-          value: formatCount(_likeCount),
+          value: _likeCount > 0 ? formatCount(_likeCount) : '',
           onTap: _toggleLike,
+          dense: widget.dense,
         ),
-        SizedBox(height: widget.spacing),
-        RailAction(
+      ),
+      AgentTarget(
+        id: 'rail.favorite',
+        label: '收藏',
+        child: RailAction(
           icon: _favorite
               ? Icons.bookmark_added_rounded
               : Icons.bookmark_border_rounded,
           color: _favorite ? colors.favorite : Colors.white,
-          value: formatCount(
-            widget.stats?.followCount ?? _extraInt(widget.item.extra['follow_count']),
-          ),
+          value: () {
+            final count = widget.stats?.followCount ??
+                _extraInt(widget.item.extra['follow_count']);
+            return count > 0 ? formatCount(count) : '';
+          }(),
           onTap: _toggleFavorite,
+          dense: widget.dense,
         ),
-        SizedBox(height: widget.spacing),
-        RailAction(
+      ),
+      AgentTarget(
+        id: 'rail.comments',
+        label: '评论',
+        child: RailAction(
           icon: Icons.mode_comment_rounded,
           color: Colors.white,
-          value: formatCount(_commentCount),
+          value: _commentCount > 0 ? formatCount(_commentCount) : '',
           onTap: _openComments,
+          dense: widget.dense,
         ),
+      ),
+    ];
+    if (widget.horizontal) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < actions.length; i++) ...[
+            if (i > 0) SizedBox(width: widget.spacing),
+            actions[i],
+          ],
+        ],
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < actions.length; i++) ...[
+          if (i > 0) SizedBox(height: widget.spacing),
+          actions[i],
+        ],
       ],
     );
   }

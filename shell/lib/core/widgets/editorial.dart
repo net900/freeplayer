@@ -163,12 +163,12 @@ class FilterText extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: AppSpacing.x1,
-          vertical: 3,
+          vertical: 5,
         ),
         child: Text(
           label,
           style: TextStyle(
-            fontSize: AppFontSize.xs,
+            fontSize: 15,
             fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
             color: selected ? tokens.colors.accent : tokens.colors.text2,
             decoration:
