@@ -64,14 +64,14 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
                     end: Alignment.bottomCenter,
                     colors: dark
                         ? const [
-                            Color(0xFF23589B),
-                            Color(0xFF163A63),
+                            Color(0xFF2A66B8),
+                            Color(0xFF163E6E),
                             Color(0xFF0C0D0F),
                             Color(0xFF0C0D0F),
                           ]
                         : const [
-                            Color(0xFFB9D2F4),
-                            Color(0xFFDCE8FA),
+                            Color(0xFF8FB6E8),
+                            Color(0xFFCFE0F7),
                             Color(0xFFF4F4F2),
                             Color(0xFFF4F4F2),
                           ],
