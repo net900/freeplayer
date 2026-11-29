@@ -78,4 +78,19 @@ abstract final class AndroidHost {
       // The Files app may not expose the directory.
     }
   }
+
+  /// Opens the system package installer for a downloaded APK. The user still
+  /// confirms the install; "install unknown apps" must be allowed for this
+  /// app (Android's own prompt covers that).
+  static Future<bool> installApk(String path) async {
+    if (!_enabled) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('installApk', {'path': path});
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 }

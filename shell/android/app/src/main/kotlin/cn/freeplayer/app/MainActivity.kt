@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.core.content.FileProvider
 import cn.freeplayer.app.bvc2.Bvc2Player
 import cn.freeplayer.app.cenc.CencMedia
 import io.flutter.embedding.android.FlutterActivity
@@ -62,6 +63,20 @@ class MainActivity : FlutterActivity() {
                     // Android has no standard intent for app-private folders;
                     // the settings screen shows the path instead.
                     result.success(null)
+                }
+                "installApk" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    if (path.isEmpty()) {
+                        result.error("args", "missing path", null)
+                    } else {
+                        try {
+                            installApk(path)
+                            result.success(true)
+                        } catch (error: Exception) {
+                            Log.w(TAG, "install $path failed", error)
+                            result.error("install", error.message, null)
+                        }
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -380,6 +395,23 @@ class MainActivity : FlutterActivity() {
         } catch (error: Exception) {
             null
         }
+    }
+
+    /**
+     * Hands a downloaded APK to the system installer. The app cannot install
+     * silently; Android shows its own confirmation (and the "unknown apps"
+     * switch the first time).
+     */
+    private fun installApk(path: String) {
+        val file = File(path)
+        if (!file.isFile) throw IllegalArgumentException("apk not found")
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 
     private fun openUrl(url: String) {

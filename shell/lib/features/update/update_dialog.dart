@@ -74,6 +74,12 @@ class _UpdateDialogState extends State<UpdateDialog> {
       if (!mounted) return;
       setState(() => _phase = _Phase.installing);
       await UpdateService.launch(stage);
+      if (Platform.isAndroid) {
+        // The system installer takes over; the package manager ends this
+        // process when it replaces the APK.
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
       // update.exe waits for this pid, replaces the files and restarts us.
       await Future<void>.delayed(const Duration(milliseconds: 400));
       exit(0);

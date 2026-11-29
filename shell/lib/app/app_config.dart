@@ -33,6 +33,66 @@ const String updateCheckEndpoint = String.fromEnvironment(
   defaultValue: 'https://freeplayer.8a5.cn/api/update/check',
 );
 
+/// Tiny assets attached to every release so the update check never needs the
+/// GitHub API: the mirror serves release files, but proxying api.github.com is
+/// not reliable for users in mainland China.
+const String updateVersionUrl = String.fromEnvironment(
+  'FP_UPDATE_VERSION_URL',
+  defaultValue:
+      'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/version.txt',
+);
+const String updateVersionUrlDirect =
+    'https://github.com/net900/freeplayer/releases/latest/download/version.txt';
+const String updateShaUrl =
+    'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/sha256.txt';
+const String updateShaUrlDirect =
+    'https://github.com/net900/freeplayer/releases/latest/download/sha256.txt';
+
+/// Release feed used by the update check.
+///
+/// The public GitHub API is not reachable for many users, so both the check
+/// and the download go through the gh-proxy mirror; the direct addresses stay
+/// as fallbacks. The client compares the release tag with [appVersion].
+const String updateGithubApi = String.fromEnvironment(
+  'FP_UPDATE_API',
+  defaultValue:
+      'https://v4.gh-proxy.org/https://api.github.com/repos/net900/freeplayer/releases/latest',
+);
+
+/// Direct GitHub API, tried when the mirror does not answer.
+const String updateGithubApiDirect =
+    'https://api.github.com/repos/net900/freeplayer/releases/latest';
+
+/// Fixed installer address: `latest/download/...` always resolves to the
+/// newest published release, so no per-version URL is baked into the client.
+const String updateDownloadUrl = String.fromEnvironment(
+  'FP_UPDATE_DOWNLOAD',
+  defaultValue:
+      'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe',
+);
+
+/// Android installer asset: every release uploads the APK under this fixed
+/// name so `latest/download/...` never changes.
+const String updateApkUrl = String.fromEnvironment(
+  'FP_UPDATE_APK',
+  defaultValue:
+      'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/freeplayer-arm64.apk',
+);
+const String updateApkUrlDirect =
+    'https://github.com/net900/freeplayer/releases/latest/download/freeplayer-arm64.apk';
+const String updateApkShaUrl =
+    'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/apk-sha256.txt';
+const String updateApkShaUrlDirect =
+    'https://github.com/net900/freeplayer/releases/latest/download/apk-sha256.txt';
+
+/// Direct GitHub download, offered as the mirror.
+const String updateDownloadDirect =
+    'https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe';
+
+/// GitHub release page for the manual download link.
+const String updateReleasePage =
+    'https://github.com/net900/freeplayer/releases/latest';
+
 /// Where the client learns which source core (DLL) to download. The source
 /// gateway announces the version and address; the file itself is fetched and
 /// verified by the client. Override when packaging:
