@@ -722,7 +722,7 @@ class _ShellPageState extends State<ShellPage> {
                             !overDetail &&
                             (!isMobilePlatform ||
                                 !useBottomNav ||
-                                _mobileTab != 0 ||
+                                (_mobileTab != 0 && _mobileTab != 2) ||
                                 contentCanPop))
                           SizedBox(height: titleBarInset),
                         if (!maximized && controller.error != null)

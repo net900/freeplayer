@@ -66,6 +66,11 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- Impeller's OpenGLES path crashes the raster thread on older Adreno
+             drivers (observed: SIGSEGV in libflutter.so on Android 10 / MIUI). -->
+        <meta-data
+            android:name="io.flutter.embedding.android.EnableImpeller"
+            android:value="false" />
         <!-- Hands a downloaded update APK to the system installer; the file
              lives in the app cache, which is what file_paths.xml exposes. -->
         <provider

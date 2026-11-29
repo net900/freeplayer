@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -37,6 +39,10 @@ class AgentServer {
     );
     await bridge.publishEndpoint(port, _token);
     AgentEvents.instance.log('agent bridge listening on 127.0.0.1:$port');
+    // Loopback only, and only in builds where the bridge was compiled in: the
+    // line lets `adb logcat` (an already-trusted channel) reach the token on a
+    // release phone build, which has no readable data directory.
+    debugPrint('agent bridge 127.0.0.1:$port token=$_token');
   }
 
   Future<HttpServer> _bind() async {
