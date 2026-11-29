@@ -11,8 +11,8 @@
 ;   scripts\assemble.ps1 -FfmpegDir D:\ffmpeg\bin
 
 #define MyAppName "Free Player"
-#define MyAppVersion "0.1.7"
-#define MyAppWinVersion "0.1.7.0"
+#define MyAppVersion "0.1.6"
+#define MyAppWinVersion "0.1.6.0"
 #define MyAppPublisher "net900"
 #define MyAppURL "https://freeplayer.8a5.cn"
 #define MyAppExeName "free_player.exe"
