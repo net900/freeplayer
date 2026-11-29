@@ -158,7 +158,7 @@ class UpdateService {
           manualUrl: updateReleasePage,
           sha256: sha256,
           size: 0,
-          filename: android ? 'freeplayer-arm64.apk' : 'FreePlayer-Setup.exe',
+          filename: android ? 'FreePlayer-Android.apk' : 'FreePlayer-Setup.exe',
           mode: 'replace',
           declineKey: 'v$version',
           force: false,

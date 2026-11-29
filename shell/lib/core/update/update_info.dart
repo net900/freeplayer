@@ -63,7 +63,7 @@ class UpdateInfo {
     }
 
     final wanted = android ? '.apk' : '.exe';
-    var filename = android ? 'freeplayer-arm64.apk' : 'FreePlayer-Setup.exe';
+    var filename = android ? 'FreePlayer-Android.apk' : 'FreePlayer-Setup.exe';
     var size = 0;
     var sha256 = '';
     final assets = json['assets'];

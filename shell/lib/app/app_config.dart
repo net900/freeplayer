@@ -76,10 +76,10 @@ const String updateDownloadUrl = String.fromEnvironment(
 const String updateApkUrl = String.fromEnvironment(
   'FP_UPDATE_APK',
   defaultValue:
-      'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/freeplayer-arm64.apk',
+      'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk',
 );
 const String updateApkUrlDirect =
-    'https://github.com/net900/freeplayer/releases/latest/download/freeplayer-arm64.apk';
+    'https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk';
 const String updateApkShaUrl =
     'https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/apk-sha256.txt';
 const String updateApkShaUrlDirect =

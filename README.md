@@ -49,8 +49,8 @@ Free Player 是一个通用播放器外壳：它负责界面、播放、缓存�
 ## 快速开始
 
 1. 打开 [Releases](../../releases) 页面
-   - Windows：下载 `FreePlayer-<版本>-Setup.exe`
-   - Android：下载 `freeplayer-arm64.apk`
+   - Windows：下载 `FreePlayer-Setup.exe`
+   - Android：下载 `FreePlayer-Android.apk`
 2. 安装 / 安装 APK（Windows 安装到当前用户目录，不需要管理员权限；Android 首次安装需允许「安装未知应用」）
 3. 首次启动进入「选择一个源」：选一个网友推荐源，或添加自己的源
 4. 如果该源声明了自带组件，客户端会下载并校验一次，之后启动只比对哈希
@@ -92,7 +92,7 @@ Free Player 是一个通用播放器外壳：它负责界面、播放、缓存�
 
 ```
 https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe
-https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/freeplayer-arm64.apk
+https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk
 ```
 
 ---
