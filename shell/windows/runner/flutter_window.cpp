@@ -57,6 +57,42 @@ bool FlutterWindow::OnCreate() {
         } else if (method == "minimize") {
           ShowWindow(hwnd, SW_MINIMIZE);
           result->Success();
+        } else if (method == "setSize") {
+          // The agent bridge uses this to exercise the narrow/mobile layout.
+          // Sizes are logical pixels; convert through the window DPI so the
+          // Flutter view keeps the requested logical size.
+          double width = 0;
+          double height = 0;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto read_number = [&](const char* key) -> double {
+              auto it = args->find(flutter::EncodableValue(key));
+              if (it == args->end()) return 0;
+              if (const auto* d = std::get_if<double>(&it->second)) return *d;
+              if (const auto* i = std::get_if<int32_t>(&it->second)) {
+                return static_cast<double>(*i);
+              }
+              if (const auto* i = std::get_if<int64_t>(&it->second)) {
+                return static_cast<double>(*i);
+              }
+              return 0;
+            };
+            width = read_number("width");
+            height = read_number("height");
+          }
+          if (width > 0 && height > 0) {
+            UINT dpi = GetDpiForWindow(hwnd);
+            int px_w = static_cast<int>(width * dpi / 96.0 + 0.5);
+            int px_h = static_cast<int>(height * dpi / 96.0 + 0.5);
+            RECT rect = {0, 0, px_w, px_h};
+            AdjustWindowRectExForDpi(&rect, GetWindowLong(hwnd, GWL_STYLE),
+                                     FALSE, GetWindowLong(hwnd, GWL_EXSTYLE),
+                                     dpi);
+            SetWindowPos(hwnd, nullptr, 0, 0, rect.right - rect.left,
+                         rect.bottom - rect.top,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+          }
+          result->Success();
         } else if (method == "toggleMaximize") {
           ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
           result->Success(flutter::EncodableValue(IsZoomed(hwnd) != 0));

@@ -9,19 +9,23 @@ import '../sp/models.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
 import 'common.dart';
+import 'list_page_cache.dart';
 import 'loading.dart';
 import 'navigation.dart';
+import 'page_title.dart';
 import '../widgets/app_badge.dart';
 import '../widgets/cover_image.dart';
-import '../widgets/editorial.dart';
-import 'poster_card.dart';
+import '../widgets/film.dart';
 
 /// The new-items page has two surfaces: a recommendation list with audience
 /// filters, and a release calendar with 15 selectable days.
 class NewPage extends StatefulWidget {
-  const NewPage({super.key, required this.ctx});
+  const NewPage({super.key, required this.ctx, this.embedded = false});
 
   final PageContext ctx;
+
+  /// Embedded in 发现: no page binding, no second stage, no second header.
+  final bool embedded;
 
   @override
   State<NewPage> createState() => _NewPageState();
@@ -43,12 +47,9 @@ class _NewPageState extends State<NewPage> {
     }
     final controller = AppScope.controllerOf(context);
     final labels = controller.uiManifest?.labels ?? const <String, String>{};
-    // A source without calendar data advertises no `new.tab.calendar` label;
-    // showing an empty second tab only wastes a click.
-    final hasCalendar =
-        (labels['new.tab.calendar'] ?? '').isNotEmpty ||
-            (controller.sourceApi?.manifest.capabilities.contains('calendar') ??
-                false);
+    final hasCalendar = (labels['new.tab.calendar'] ?? '').isNotEmpty ||
+        (controller.sourceApi?.manifest.capabilities.contains('calendar') ??
+            false);
     final genders = [
       (labels['new.gender.all'] ?? '全部', '2'),
       (labels['new.gender.male'] ?? '男频', '1'),
@@ -56,46 +57,64 @@ class _NewPageState extends State<NewPage> {
     ];
     final showGenders =
         AppScope.controllerOf(context).uiManifest?.newGenderTabs ?? true;
-    return ContentFrame(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          UnderlineTabBar(
-            labels: [
-              labels['new.tab.recommend'] ?? '最新',
-              if (hasCalendar) labels['new.tab.calendar'] ?? '日历',
-            ],
-            selected: hasCalendar ? _tab : 0,
-            onPick: (value) => setState(() => _tab = value),
-          ),
-          const SizedBox(height: AppSpacing.x3),
-          if (_tab == 0) ...[
-            if (showGenders) ...[
-              Row(
-                children: [
-                  for (final entry in genders) ...[
-                    UnderlineTab(
-                      label: entry.$1,
-                      selected: _gender == entry.$2,
-                      onTap: () => setState(() => _gender = entry.$2),
-                      compact: true,
-                    ),
-                    const SizedBox(width: AppSpacing.x6),
-                  ],
-                ],
-              ),
-              const SizedBox(height: AppSpacing.x2),
-            ],
-            Expanded(
-              child: _NewList(
-                key: ValueKey('new-$_gender'),
-                api: api,
-                gender: _gender,
-              ),
+    final title = labels['new.title'] ?? AppStrings.navNew;
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final genderIndex =
+        genders.indexWhere((entry) => entry.$2 == _gender).clamp(0, 2);
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        FilmTabs(
+          labels: [
+            labels['new.tab.recommend'] ?? '最新',
+            if (hasCalendar) labels['new.tab.calendar'] ?? '日历',
+          ],
+          selected: hasCalendar ? _tab : 0,
+          onPick: (value) => setState(() => _tab = value),
+          dense: true,
+          agentPrefix: 'new.tab',
+        ),
+        const SizedBox(height: 12),
+        if (_tab == 0) ...[
+          if (showGenders) ...[
+            FilmTabs(
+              labels: [for (final entry in genders) entry.$1],
+              selected: genderIndex,
+              onPick: (index) {
+                setState(() => _gender = genders[index].$2);
+              },
+              dense: true,
+              agentPrefix: 'new.gender',
             ),
-          ] else
-            Expanded(child: _CalendarView(api: api)),
-        ],
+            const SizedBox(height: 8),
+          ],
+          Expanded(
+            child: _NewList(
+              key: ValueKey('new-$_gender'),
+              api: api,
+              gender: _gender,
+            ),
+          ),
+        ] else
+          Expanded(child: _CalendarView(api: api)),
+      ],
+    );
+    if (widget.embedded) return body;
+    return PageTitleBinding(
+      title: title,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          wide ? 48 : 20,
+          wide ? 26 : 16,
+          wide ? 48 : 20,
+          0,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: body),
+          ],
+        ),
       ),
     );
   }
@@ -292,8 +311,7 @@ class _DateTab extends StatelessWidget {
         '${date.substring(0, 4)}-${date.substring(4, 6)}-${date.substring(6, 8)}',
       );
       if (parsed != null) {
-        weekday = const ['一', '二', '三', '四', '五', '六', '日'][
-            parsed.weekday - 1];
+        weekday = const ['一', '二', '三', '四', '五', '六', '日'][parsed.weekday - 1];
       }
     }
     final day = date.length >= 8
@@ -450,8 +468,33 @@ class _NewListState extends State<_NewList> {
   @override
   void initState() {
     super.initState();
+    // Reopen with the list already painted; refresh quietly only when the
+    // snapshot has aged past a minute.
+    final cached = ListPageCache.read(_cacheKey);
+    if (cached != null && cached.items.isNotEmpty) {
+      _items.addAll(cached.items);
+      _next = cached.next;
+      _loading = false;
+      // Do not top up the list right away: the snapshot is what the viewer
+      // left. Scrolling asks for the next page when it is actually needed.
+      return;
+    }
     _load(reset: true);
     WidgetsBinding.instance.addPostFrameCallback((_) => _fillIfNeeded());
+  }
+
+  String get _cacheKey => 'new:${widget.api.sourceId}:${widget.gender}';
+
+  void _saveCache() {
+    if (_items.isEmpty) return;
+    ListPageCache.write(
+      _cacheKey,
+      ListPageSnapshot(
+        items: List<Item>.unmodifiable(_items),
+        next: _next,
+        at: DateTime.now(),
+      ),
+    );
   }
 
   void _prefetch(int index) {
@@ -473,7 +516,8 @@ class _NewListState extends State<_NewList> {
 
   @override
   void dispose() {
-    _scroll.dispose();
+    _saveCache();
+    _scroll.dispose();_scroll.dispose();
     super.dispose();
   }
 
@@ -541,28 +585,39 @@ class _NewListState extends State<_NewList> {
         title: AppStrings.emptyTitle,
       );
     }
+    final wide = MediaQuery.sizeOf(context).width >= 1000;
     return GridView.builder(
-        controller: _scroll,
-        padding: const EdgeInsets.all(AppSpacing.x1),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: 180,
-          mainAxisSpacing: AppSpacing.x4,
-          crossAxisSpacing: AppSpacing.x4,
-          childAspectRatio: AppSizes.posterAspect,
-        ),
-        itemCount: _items.length + (_loadingMore ? 1 : 0),
-        itemBuilder: (context, index) {
-          _prefetch(index);
-          if (index >= _items.length) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          final item = _items[index];
-          return PosterCard(
-            item: item,
-            forceNewBadge: true,
-            onTap: () => openDetail(context, widget.api, item),
+      controller: _scroll,
+      padding: EdgeInsets.zero,
+      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: wide ? 190 : 150,
+        childAspectRatio: 0.63,
+        mainAxisSpacing: wide ? 22 : 16,
+        crossAxisSpacing: wide ? 16 : 11,
+      ),
+      itemCount: _items.length + (_loadingMore ? 1 : 0),
+      itemBuilder: (context, index) {
+        _prefetch(index);
+        if (index >= _items.length) {
+          return Center(
+            child: SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.5,
+                color: Film.amber,
+              ),
+            ),
           );
-        },
+        }
+        final item = _items[index];
+        return FilmPosterFrame(
+          cover: item.cover,
+          title: item.title,
+          meta: item.updatedAt.isNotEmpty ? 'NEW / ${item.updatedAt}' : 'NEW',
+          onTap: () => openDetail(context, widget.api, item),
+        );
+      },
     );
   }
 }

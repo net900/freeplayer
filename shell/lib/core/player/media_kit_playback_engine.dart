@@ -143,29 +143,25 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
     _set(error: message);
   }
 
-  /// Cache profile of the engine that is playing: a minute of read-ahead so
-  /// dragging stays instant, bounded in bytes so three engines cannot eat the
-  /// machine.
-  static const Map<String, String> _playingProfile = {
-    'demuxer-readahead-secs': '60',
-    'cache-secs': '60',
-    'cache-pause': 'no',
-    'network-timeout': '20',
-    // The core may still be growing a remuxed/transcoded file when the player
-    // opens it; without this, seeking in that stream is rejected.
-    'force-seekable': 'yes',
-    'demuxer-max-bytes': '32MiB',
-    'demuxer-max-back-bytes': '8MiB',
-    // Read the next playlist entry before the current one ends. The episode
-    // switch then loads a file that is already in the demuxer cache instead of
-    // tearing down the pipeline and showing a black frame.
-    'prefetch-playlist': 'yes',
-    // libavcodec scales its thread count with the core count, and for a VVC
-    // stream that meant ~7 cores of decoding for a picture that needs one:
-    // a 1080p episode decodes at 6x realtime on a single thread. Two leaves
-    // headroom for slower machines without pinning the machine.
-    'vd-lavc-threads': '2',
-  };
+  /// Cache profile of the engine that is playing. Read-ahead is bounded: a
+  /// full minute made mpv pull almost the whole short episode through the
+  /// local decrypt proxy at open, competing with the first picture on slow
+  /// machines. 20/30 still covers a switch.
+  static Map<String, String> get _playingProfile => {
+        // Cache the whole episode: the window is longer than any episode we
+        // serve, and the byte cap is the only real bound (RAM).
+        'demuxer-readahead-secs': '86400',
+        'cache-secs': '86400',
+        'cache-pause': 'no',
+        // Fail a dead CDN connection in 10 s instead of mpv's 60 s default;
+        // the caller retries with a fresh asset URL.
+        'network-timeout': '10',
+        'force-seekable': 'yes',
+        'demuxer-max-bytes': Platform.isAndroid ? '384MiB' : '2GiB',
+        'demuxer-max-back-bytes': Platform.isAndroid ? '64MiB' : '256MiB',
+        'prefetch-playlist': 'yes',
+        'vd-lavc-threads': '2',
+      };
 
   /// Applied once per engine instance: these mpv properties survive media
   /// changes, so reapplying them on every open/play only added FFI round
@@ -223,6 +219,7 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   // restarts. Track the intent so the UI does not flash a pause badge during
   // playback.
   bool _pausedByUser = false;
+  bool _deepCache = false;
   // The rate the user asked for; libmpv drops it on every media load.
   double _desiredRate = 1.0;
   double _desiredVolume = 1.0;
@@ -247,6 +244,26 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   @override
   ValueListenable<Duration> get position => _position;
 
+  @override
+  ValueListenable<Size> get videoSize => _videoSize;
+
+  int _lastCacheLogMs = 0;
+
+  Future<void> _logCacheAhead() async {
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    try {
+      final ahead = await platform.getProperty('demuxer-cache-time');
+      final state = await platform.getProperty('cache-buffering-state');
+      AppLog.write(
+        'mpv cache ahead=$ahead state=$state '
+        'pos=${_position.value.inSeconds}s',
+      );
+    } on Object {
+      // Properties are diagnostic only.
+    }
+  }
+
   void _onPosition(Duration value) {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastUiPositionMs >= _positionUiMs) {
@@ -256,6 +273,10 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
     if (now - _lastSnapshotPositionMs >= _positionSnapshotMs) {
       _lastSnapshotPositionMs = now;
       _set(position: value);
+    }
+    if (now - _lastCacheLogMs >= 3000) {
+      _lastCacheLogMs = now;
+      unawaited(_logCacheAhead());
     }
   }
 
@@ -296,7 +317,21 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
     if (decryption.required &&
         decryption.location == 'client' &&
         decryption.keyHex.isNotEmpty) {
-      url = await DecryptProxy.instance.register(url, decryption.keyHex);
+      try {
+        url = await DecryptProxy.instance.register(url, decryption.keyHex);
+        AppLog.write(
+          'decrypt proxy ready ep=${plan.episodeId} '
+          'quality=${stream.quality} url=${Uri.tryParse(url)?.host ?? '-'}',
+        );
+      } on Object catch (error) {
+        AppLog.write('decrypt proxy failed ep=${plan.episodeId}: $error');
+        rethrow;
+      }
+    } else {
+      AppLog.write(
+        'player open stream ep=${plan.episodeId} quality=${stream.quality} '
+        'codec=${stream.codec} url=${Uri.tryParse(url)?.host ?? '-'}',
+      );
     }
     // Direct CDN opens carry the same UA/identity headers as the decrypting
     // proxy.
@@ -314,6 +349,10 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
     // position while profiles are applied and the coordinator claims, and the
     // page uses `ready` + position to decide that the new episode started.
     _planDuration = plan.duration;
+    // mpv properties persist across media, but open() reapplies the shallow
+    // startup profile. Allow the next deepenCache() to raise the read-ahead
+    // again for this episode.
+    _deepCache = false;
     _queuedDuration = Duration.zero;
     _snapshot.value = PlaybackSnapshot(
       rate: _desiredRate,
@@ -360,7 +399,46 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
         duration: reported > Duration.zero ? reported : _planDuration,
       );
     } on Object catch (error) {
+      AppLog.write('player open failed ep=${plan.episodeId}: $error');
       _snapshot.value = PlaybackSnapshot(error: error.toString());
+    }
+  }
+
+  /// Warms a spare engine without claiming the coordinator: play muted just
+  /// long enough for the decoder to emit a picture, then pause in place.
+  /// Seeking back to zero here flushed that picture and made the next play()
+  /// refetch the head, which showed as the previous card frozen for ~2 s.
+  /// The pause is on a short fixed timer: waiting for the position property to
+  /// move looked safer but it lags on a paused-then-played spare, so every
+  /// preload burned its whole timeout and the swipe after it waited for the
+  /// open to finish.
+  @override
+  Future<void> warmPreview() async {
+    try {
+      _desiredVolume = 0;
+      await _player.setVolume(0);
+      _pausedByUser = false;
+      await _player.play();
+      await Future<void>.delayed(const Duration(milliseconds: 320));
+      await _player.pause();
+      _pausedByUser = true;
+      var at = _player.state.position;
+      if (at > const Duration(seconds: 2)) {
+        // A slow start overshot; resume near the top rather than mid-scene.
+        await _player.seek(Duration.zero);
+        at = Duration.zero;
+      }
+      _position.value = at;
+      _snapshot.value = PlaybackSnapshot(
+        ready: true,
+        playing: false,
+        position: at,
+        rate: _desiredRate,
+        volume: 0,
+        duration: _planDuration,
+      );
+    } on Object catch (error) {
+      AppLog.write('player warm preview: $error');
     }
   }
 
@@ -401,8 +479,7 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   Future<bool> playQueuedNext(String episodeId) async {
     if (episodeId.isEmpty || episodeId != _queuedEpisodeId) return false;
     final queuedAt = _queuedAt;
-    if (queuedAt != null &&
-        DateTime.now().difference(queuedAt) > _queuedTtl) {
+    if (queuedAt != null && DateTime.now().difference(queuedAt) > _queuedTtl) {
       AppLog.write('player queue stale: $episodeId');
       // Forget the stale identity so the caller's fresh queueNext() can add
       // a new playlist entry instead of being skipped as a duplicate.
@@ -467,9 +544,8 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
     // VVC software decode is the fallback when the gateway cannot hand back
     // an H.264 copy. Use up to four threads, but leave at least two cores for
     // the UI, the gateway and the background transcode.
-    final threads = vvc
-        ? math.max(2, math.min(4, Platform.numberOfProcessors - 2))
-        : 2;
+    final threads =
+        vvc ? math.max(2, math.min(4, Platform.numberOfProcessors - 2)) : 2;
     try {
       await platform.setProperty('vd-lavc-threads', '$threads');
     } on Object catch (error) {
@@ -510,8 +586,37 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   @override
   Future<void> pause() async {
     _pausedByUser = true;
+    // Paused playback has no frames to protect: use the idle link to cache as
+    // much of this episode (and the queued next one) as possible.
+    unawaited(deepenCache());
     await _player.pause();
     _set(playing: false);
+  }
+
+  @override
+  Future<void> deepenCache() async {
+    if (_deepCache) return;
+    _deepCache = true;
+    final platform = _player.platform;
+    if (platform is! NativePlayer) return;
+    // No time window at all: the demuxer reads until the episode ends or the
+    // byte cap is reached. The cap keeps a long 4K file from eating the
+    // machine; short episodes finish well inside it.
+    final maxBytes = Platform.isAndroid ? '384MiB' : '2GiB';
+    final backBytes = Platform.isAndroid ? '64MiB' : '256MiB';
+    const readAhead = '86400';
+    for (final entry in {
+      'cache-secs': readAhead,
+      'demuxer-readahead-secs': readAhead,
+      'demuxer-max-bytes': maxBytes,
+      'demuxer-max-back-bytes': backBytes,
+    }.entries) {
+      try {
+        await platform.setProperty(entry.key, entry.value);
+      } on Object catch (error) {
+        AppLog.write('mpv: cannot set ${entry.key}=${entry.value}: $error');
+      }
+    }
   }
 
   @override
@@ -555,6 +660,10 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   /// drama fills, while a landscape film keeps its whole frame instead of
   /// losing most of its width to the short screen.
   BoxFit _fitFor(Size video, Size view) {
+    // The full-screen player is configured with `contain`: never crop the
+    // frame there. In landscape it used to pick `cover`, so a 16:9 stream in a
+    // 20:9 phone window was scaled up and ran off the screen.
+    if (fit == BoxFit.contain) return BoxFit.contain;
     if (video.width <= 0 ||
         video.height <= 0 ||
         view.width <= 0 ||

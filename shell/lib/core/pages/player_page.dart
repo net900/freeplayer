@@ -10,6 +10,7 @@ import '../../app/app_scope.dart';
 import '../../app/local_window_mode.dart';
 import '../../l10n/strings.dart';
 import '../decryptor/decrypt_proxy.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../logging/app_log.dart';
 import '../gateway/gateway_errors.dart';
 import '../gateway/source_api.dart';
@@ -29,6 +30,8 @@ import '../sp/page_types.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/film.dart';
+import '../widgets/short_video_gestures.dart';
 import '../window/window_controls.dart';
 import 'common.dart';
 import 'loading.dart';
@@ -68,7 +71,8 @@ class PlayerExit {
 /// so the shell's back button still works.
 Future<PlayerExit?> openFullPlayer(
   BuildContext context, {
-  required MediaPlan plan,
+  MediaPlan? plan,
+  Future<MediaPlan> Function()? resolve,
   required String title,
   required SourceApi api,
   required String itemId,
@@ -76,29 +80,199 @@ Future<PlayerExit?> openFullPlayer(
   String episodeId = '',
   Duration initialPosition = Duration.zero,
   String cover = '',
+  bool startLandscape = false,
 }) async {
+  assert(plan != null || resolve != null);
+  // Drop search/comment field focus before the full-window route: a still
+  // focused text field leaves the OS IME candidate window floating over the
+  // player and over the top-bar back control.
+  FocusManager.instance.primaryFocus?.unfocus();
+  unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
   // Never let a feed or another player keep decoding under the new route.
   await PlaybackCoordinator.instance.pauseAll();
   if (!context.mounted) return null;
   final navigator = Navigator.of(context, rootNavigator: true);
   return navigator.push<PlayerExit>(
     PageRouteBuilder<PlayerExit>(
+      settings: const RouteSettings(name: PageTypes.player),
       opaque: true,
-      transitionDuration: Duration.zero,
-      reverseTransitionDuration: Duration.zero,
-      pageBuilder: (_, __, ___) => PlayerScreen(
-        plan: plan,
-        title: title,
-        api: api,
+      transitionDuration: const Duration(milliseconds: 220),
+      reverseTransitionDuration: const Duration(milliseconds: 180),
+      transitionsBuilder: (context, animation, secondaryAnimation, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(opacity: curved, child: child);
+      },
+      pageBuilder: (_, __, ___) => AgentPageScope(
+        type: PageTypes.player,
+        sourceId: api.sourceId,
         itemId: itemId,
-        episodes: episodes,
-        episodeId: episodeId,
-        initialPosition: initialPosition,
-        cover: cover,
-        fullWindow: true,
+        // Resolving a stream can take seconds (detail page, play page, m3u8
+        // probe). Open the player at once and let it fill in, otherwise the
+        // button looks dead for the whole upstream round trip.
+        child: plan != null
+            ? PlayerScreen(
+                plan: plan,
+                title: title,
+                api: api,
+                itemId: itemId,
+                episodes: episodes,
+                episodeId: episodeId,
+                initialPosition: initialPosition,
+                cover: cover,
+                fullWindow: true,
+                startLandscape: startLandscape,
+              )
+            : _PlayerOpening(
+                resolve: resolve!,
+                title: title,
+                api: api,
+                itemId: itemId,
+                episodes: episodes,
+                initialPosition: initialPosition,
+                cover: cover,
+                startLandscape: startLandscape,
+              ),
       ),
     ),
   );
+}
+
+/// Black player frame shown while the source resolves the stream. It is the
+/// real player route, so the shell chrome is gone and the user sees their
+/// click land immediately.
+class _PlayerOpening extends StatefulWidget {
+  const _PlayerOpening({
+    required this.resolve,
+    required this.title,
+    required this.api,
+    required this.itemId,
+    required this.episodes,
+    required this.initialPosition,
+    required this.cover,
+    required this.startLandscape,
+  });
+
+  final Future<MediaPlan> Function() resolve;
+  final String title;
+  final SourceApi api;
+  final String itemId;
+  final List<Episode> episodes;
+  final Duration initialPosition;
+  final String cover;
+  final bool startLandscape;
+
+  @override
+  State<_PlayerOpening> createState() => _PlayerOpeningState();
+}
+
+class _PlayerOpeningState extends State<_PlayerOpening> {
+  late final Future<MediaPlan> _plan = widget.resolve();
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<MediaPlan>(
+      future: _plan,
+      builder: (context, snapshot) {
+        final plan = snapshot.data;
+        if (plan != null) {
+          return PlayerScreen(
+            plan: plan,
+            title: widget.title,
+            api: widget.api,
+            itemId: widget.itemId,
+            episodes: widget.episodes,
+            episodeId: plan.episodeId,
+            initialPosition: widget.initialPosition,
+            cover: widget.cover,
+            fullWindow: true,
+            startLandscape: widget.startLandscape,
+          );
+        }
+        final failed = snapshot.hasError;
+        // A Material frame, not a bare ColoredBox: without a Material ancestor
+        // Flutter paints the fallback red style with a yellow double underline
+        // under every Text.
+        return Material(
+          color: Colors.black,
+          child: SafeArea(
+            child: Stack(
+              children: [
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  child: IconButton(
+                    tooltip: '返回',
+                    onPressed: () => Navigator.of(context).maybePop(),
+                    icon: const Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 18,
+                      color: Colors.white70,
+                    ),
+                  ),
+                ),
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 40),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (!failed)
+                          const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white70,
+                            ),
+                          )
+                        else
+                          const Icon(
+                            Icons.error_outline_rounded,
+                            size: 26,
+                            color: Colors.white54,
+                          ),
+                        const SizedBox(height: 16),
+                        Text(
+                          widget.title,
+                          maxLines: 2,
+                          textAlign: TextAlign.center,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                            decoration: TextDecoration.none,
+                            decorationColor: Colors.transparent,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          failed ? describeGatewayError(snapshot.error!) : '正在连接播放源…',
+                          maxLines: 2,
+                          textAlign: TextAlign.center,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 12,
+                            decoration: TextDecoration.none,
+                            decorationColor: Colors.transparent,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// Registered `player` page: expected to receive a MediaPlan in context data.
@@ -139,6 +313,7 @@ class PlayerScreen extends StatefulWidget {
     this.localFiles = const [],
     this.windowToggle = false,
     this.fullWindow = false,
+    this.startLandscape = false,
   });
 
   final MediaPlan plan;
@@ -163,6 +338,10 @@ class PlayerScreen extends StatefulWidget {
   /// video and must stay dark regardless of the page that opened it.
   final bool fullWindow;
 
+  /// Opened from the feed's fullscreen action: start sideways. A normal entry
+  /// stays portrait and rotates only when the viewer asks.
+  final bool startLandscape;
+
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
@@ -175,6 +354,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   PlaybackEngine get _engine => _pool.active;
   final FocusNode _pageFocus = FocusNode(debugLabel: 'player');
+  late final _PlayerAgentProbe _agentProbe = _PlayerAgentProbe(this);
+
   /// Signed stream URLs (this source's HLS links carry an auth key) stop
   /// working after a few minutes. A cached plan is therefore only trusted for
   /// a short window — reusing an older one is exactly what made a scrolled-to
@@ -195,6 +376,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _storePlan(String key, MediaPlan plan) {
     _planCache[key] = (plan: plan, at: DateTime.now());
   }
+
   final Set<String> _warming = {};
 
   late List<Episode> _episodes;
@@ -233,6 +415,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // Remote sprites are HEIF; the bundled ffmpeg converts them to a local JPEG
   // keyed by their gateway URL, and the decoded size supplies the tile size.
   final Map<String, SpriteImage> _spriteFiles = {};
+
   /// Last attempt per sheet URL. One attempt per URL for the session meant
   /// a single timeout (a CDN hiccup) left the episode with no preview at all.
   final Map<String, int> _spriteRequestedAt = {};
@@ -240,6 +423,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _downloadNoticeTimer;
 
   Timer? _hideTimer;
+  bool _volumePanelOpen = false;
   Timer? _tick;
   Timer? _noticeTimer;
   Timer? _thumbsTimer;
@@ -250,6 +434,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _albumLoading = false;
   int _albumToken = 0;
   bool _controlsVisible = true;
+  Timer? _stallTimer;
+  Duration _lastStallPosition = Duration.zero;
+  int _stallMs = 0;
+  bool _stalled = false;
+  bool _cacheDeepened = false;
+  PageTitleController? _titleController;
+  int _titleWake = 0;
   bool _loading = true;
   // True once this player has shown a frame. Repeat episode switches keep the
   // old picture instead of dropping a full-screen cover and spinner; only the
@@ -271,13 +462,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
   final Map<String, List<DanmakuLine>> _pendingDanmaku = {};
   bool _danmakuOn = true;
   bool _danmakuTimedToDuration = false;
+  bool _danmakuReady = false;
   bool _danmakuNeedsLogin = false;
   int _lastDanmakuRetryMs = 0;
   int _danmakuWindow = -1;
   int _lastDanmakuLoadMs = 0;
+  // The initial open and the first duration event both request the same
+  // window; the duplicate response used to setState twice while the first
+  // picture was still being composited.
+  String _danmakuLoadingFor = '';
   bool _advancing = false;
   bool _completedNoticeShown = false;
   bool _fullscreen = false;
+  bool _landscape = false;
   LocalWindowMode? _windowMode;
   bool _windowMaximized = false;
   double _lastVolume = 1;
@@ -289,8 +486,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Set<String> _watchedIds = <String>{};
   bool _watchedLoaded = false;
 
-  String get _seriesKey =>
-      '${widget.api?.sourceId ?? 'local'}:$_itemId';
+  // Short-video gestures. Long-press the left/right third for 2x; slide up
+  // while holding to lock it, slide down at the edge to release. A horizontal
+  // drag anywhere on the picture scrubs, with a small preview pill.
+  final ShortVideoGestureController _gestures = ShortVideoGestureController();
+
+  String get _seriesKey => '${widget.api?.sourceId ?? 'local'}:$_itemId';
   String get _cacheKey => '$_episodeId|$_quality';
 
   /// bytevc2 (VVC) episodes have no decoder in the player: the core rebuilds
@@ -314,6 +515,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _library = AppScope.of(context).library;
     _windowMode = AppScope.of(context).windowMode;
     _appController = AppScope.controllerOf(context);
+    final titleController = PageTitleScope.maybeOf(context);
+    if (!identical(titleController, _titleController)) {
+      _titleController?.videoChromeWake.removeListener(_onTitleChromeWake);
+      _titleController = titleController;
+      _titleWake = titleController?.videoChromeWake.value ?? 0;
+      titleController?.videoChromeWake.addListener(_onTitleChromeWake);
+    }
     if (!_playbackReady) {
       _playbackReady = true;
       _initPlayback();
@@ -322,6 +530,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _watchedLoaded = true;
       unawaited(_loadWatched());
     }
+  }
+
+  /// The pointer entering the window title bar must not leave the bar fading
+  /// out under it: show the player overlays, which also keeps the bar visible.
+  void _onTitleChromeWake() {
+    if (!mounted) return;
+    final value = _titleController?.videoChromeWake.value ?? _titleWake;
+    if (value == _titleWake) return;
+    _titleWake = value;
+    _showControls();
   }
 
   Future<void> _loadWatched() async {
@@ -420,31 +638,39 @@ class _PlayerScreenState extends State<PlayerScreen> {
             ? widget.localFiles.first
             : widget.plan.episodeId);
     _episodeLabel = _labelFor(_episodeId);
-    // Metadata does not depend on playback: start every request now so the
-    // page is populated by the time the first frame is on screen.
+    // Metadata and neighbour warm-up share one serial background chain. They
+    // still all run, just one at a time and only once the current picture has
+    // buffer headroom, so the first frame never competes with them.
     if (widget.api != null) {
       unawaited(_loadEpisodes());
-      unawaited(_loadDanmaku());
-      if (_itemId.isNotEmpty) {
-        unawaited(_loadInfo());
-        unawaited(_loadAlbum());
-      }
+      _enqueueMetadata(() async {
+        await _waitForPlaybackHeadroom(const Duration(seconds: 2));
+        if (!mounted) return;
+        _danmakuReady = true;
+        if (_engine.snapshot.value.duration.inSeconds > 30) {
+          _danmakuTimedToDuration = true;
+        }
+        await _loadDanmaku();
+      });
+      _enqueueMetadata(() async {
+        await _waitForPlaybackHeadroom(const Duration(seconds: 4));
+        if (!mounted || _itemId.isEmpty) return;
+        await _loadInfo();
+        await _loadAlbum();
+      });
     }
   }
 
   /// The pool needs the settings (inherited), and playback must not start
   /// before the pool exists: both happen on the first dependency pass.
   void _initPlayback() {
-    _volume =
-        AppScope.controllerOf(context).settings.volume.clamp(0.0, 1.0);
+    _volume = AppScope.controllerOf(context).settings.volume.clamp(0.0, 1.0);
 
     // Pool size follows the setting; only the immediate next episode is
     // actually opened in a spare engine (see _prefetchNext), so a larger pool
     // costs slots, not decoding threads.
-    final preload = AppScope.controllerOf(context)
-        .settings
-        .preloadAhead
-        .clamp(1, 4);
+    final preload =
+        AppScope.controllerOf(context).settings.preloadAhead.clamp(1, 4);
     _pool = PlaybackPool(size: preload + 1, fit: BoxFit.contain);
     String? localPath;
     if (widget.localFiles.isNotEmpty) {
@@ -452,9 +678,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       localPath = _episodeId;
       _plan = widget.plan;
     } else {
-      localPath = AppScope.of(context)
-          .downloads
-          .localPathFor(_seriesKey, _episodeId);
+      localPath =
+          AppScope.of(context).downloads.localPathFor(_seriesKey, _episodeId);
       if (localPath != null) {
         _isLocal = true;
         _plan = LocalMedia.buildPlan(localPath);
@@ -470,14 +695,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _quality = _plan?.bestStream?.quality ?? '';
     _storePlan(_cacheKey, _plan!);
     _engine.snapshot.addListener(_onSnapshot);
+
     // Prepare the next two episodes before the current one starts: a viewer
     // can hit "next" immediately, and the playlist then already has the
     // prefetched media.
     _prefetchNext(2);
     _switchStartedAt = DateTime.now();
+    _landscape = widget.startLandscape && isMobilePlatform;
+    if (_landscape) {
+      unawaited(
+        SystemChrome.setPreferredOrientations(
+          const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ],
+        ),
+      );
+    }
     _start();
     _prefetchSprites();
     _scheduleHide();
+    AgentProbes.push(_agentProbe);
     // Local persistence is not a per-second concern: pausing, switching and
     // closing all save explicitly. A slower tick also stops the two library
     // mutations from competing with playback.
@@ -485,12 +723,79 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _saveProgress();
       _retryDanmakuIfNeeded();
     });
+    _stallTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _checkPlaybackStall(),
+    );
+  }
+
+  /// A frozen picture with cached frames looks like a broken app. Treat a
+  /// playhead that does not move for 2.5 s while playing as buffering and show
+  /// the network hint. Seeking, pausing, switching and completed playback are
+  /// explicitly excluded.
+  void _checkPlaybackStall() {
+    if (!mounted) return;
+    final snapshot = _engine.snapshot.value;
+    final position = _engine.position.value;
+    final active = _hadFrame &&
+        !_loading &&
+        !_switching &&
+        snapshot.playing &&
+        !snapshot.completed &&
+        !_gestures.scrubbing;
+    if (!active) {
+      _stallMs = 0;
+      _lastStallPosition = position;
+      if (_stalled) setState(() => _stalled = false);
+      return;
+    }
+    if (position != _lastStallPosition) {
+      _lastStallPosition = position;
+      _stallMs = 0;
+      if (_stalled) setState(() => _stalled = false);
+      return;
+    }
+    _stallMs += 1000;
+    if (_stallMs >= 2500 && !_stalled) {
+      setState(() => _stalled = true);
+    }
+  }
+
+  /// Phone playback starts portrait; landscape is an explicit choice from
+  /// the fullscreen button (a landscape episode no longer rotates on entry).
+  /// A single tap on the picture shows or hides the player chrome.
+  void _toggleChrome() {
+    if (_controlsVisible) {
+      _hideControls();
+    } else {
+      _showControls();
+    }
+  }
+
+  Future<void> _toggleLandscape() async {
+    final next = !_landscape;
+    setState(() => _landscape = next);
+    await SystemChrome.setPreferredOrientations(
+      next
+          ? const [
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]
+          : const [DeviceOrientation.portraitUp],
+    );
   }
 
   void _onSnapshot() {
     final snapshot = _engine.snapshot.value;
     if (!_hadFrame && _engine.position.value > Duration.zero) {
       setState(() => _hadFrame = true);
+    }
+    // Raise the read-ahead as soon as the first picture is up. Waiting for a
+    // couple of seconds (or a stall) meant the stream was still being pulled
+    // segment by segment exactly when the viewer noticed the stutter.
+    if (!_cacheDeepened && _hadFrame && !_switching && snapshot.playing) {
+      _cacheDeepened = true;
+      unawaited(_engine.deepenCache());
     }
     final switchStarted = _switchStartedAt;
     final position = _engine.position.value;
@@ -510,7 +815,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // Without this the player sat on a black frame with no message at all.
     final engineError = snapshot.error;
     if (engineError != null && _error == null) {
-      AppLog.write('player error: $engineError');
+      AppLog.write(
+        'player error ep=$_episodeId quality=$_quality '
+        'url=${_urlTag(_plan?.bestStream?.url)}: $engineError',
+      );
       if (!_autoRetried && widget.api != null && !_isLocal) {
         _autoRetried = true;
         unawaited(_retryCurrent());
@@ -539,13 +847,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // playlist switch; ignore it instead of advancing a second time.
       return;
     }
-    if (!_danmakuTimedToDuration && snapshot.duration.inSeconds > 30) {
+    if (_danmakuReady &&
+        !_danmakuTimedToDuration &&
+        snapshot.duration.inSeconds > 30) {
       // The first danmaku fetch happens before the container reports its
       // duration; re-time the lines once it is known.
       _danmakuTimedToDuration = true;
       _loadDanmaku();
     }
-    if (!_danmakuNeedsLogin && snapshot.duration > Duration.zero) {
+    if (_danmakuReady &&
+        !_danmakuNeedsLogin &&
+        snapshot.duration > Duration.zero) {
       // Danmaku is served in 30s windows: follow the playhead so lines from
       // the current minute actually arrive.
       final window = _engine.position.value.inSeconds ~/ 30;
@@ -635,12 +947,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _quality = plan.bestStream?.quality ?? _quality;
         _storePlan('$_episodeId|$_quality', plan);
       }
+      final stream = plan.bestStream;
+      AppLog.write(
+        'player start ep=$_episodeId quality=${stream?.quality} '
+        'codec=${stream?.codec} streams=${plan.streams.length} '
+        'url=${_urlTag(stream?.url)} '
+        'decrypt=${stream?.decryption?.location ?? plan.decryption.location}',
+      );
       await _pool.openActive(_episodeId, plan);
       await _applySavedRate();
       await _engine.play();
       if (!mounted) return;
       final engineError = _engine.snapshot.value.error;
-      if (engineError != null && !_autoRetried && widget.api != null && !_isLocal) {
+      if (engineError != null &&
+          !_autoRetried &&
+          widget.api != null &&
+          !_isLocal) {
         // The plan handed in may already be a minute old; one fresh request
         // usually plays the same episode.
         _autoRetried = true;
@@ -665,6 +987,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       await _restoreProgress();
       _prefetchNext(3);
     } on Object catch (error) {
+      AppLog.write('player start failed ep=$_episodeId: $error');
       if (!mounted) return;
       setState(() {
         _error = describeGatewayError(error);
@@ -673,15 +996,34 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  /// Log-safe stream identity: signed CDN paths and asset tokens are very
+  /// long, so the file keeps only the host and whether this is a local asset.
+  String _urlTag(String? url) {
+    if (url == null || url.isEmpty) return '-';
+    final uri = Uri.tryParse(url);
+    if (uri == null) return '${url.length}b';
+    final asset = uri.path.startsWith('/v1/') && uri.path.contains('/asset/');
+    return '${uri.host}${asset ? '/asset' : ''}';
+  }
+
   @override
   void dispose() {
+    AgentProbes.remove(_agentProbe);
     _hideTimer?.cancel();
     _tick?.cancel();
+    _stallTimer?.cancel();
     _noticeTimer?.cancel();
     _switchWatchdog?.cancel();
     _thumbsTimer?.cancel();
     _volumeSaveTimer?.cancel();
     _engine.snapshot.removeListener(_onSnapshot);
+    if (isMobilePlatform && widget.fullWindow) {
+      unawaited(
+        SystemChrome.setPreferredOrientations(
+          const [DeviceOrientation.portraitUp],
+        ),
+      );
+    }
     _saveProgress();
     if (_fullscreen) {
       WindowControls.setFullscreen(false);
@@ -693,6 +1035,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final mode = _windowMode;
       WidgetsBinding.instance.addPostFrameCallback((_) => mode?.reset());
     }
+    _titleController?.videoChromeWake.removeListener(_onTitleChromeWake);
+    _titleController = null;
     _pageFocus.dispose();
     // Stop decoding before the (unawaited) async teardown completes. The
     // whole pool has to go: the spare engines are real libmpv instances, and
@@ -744,8 +1088,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           // A finished work has no resume point even if an older build
           // stored its end position in the history row.
           if (row.finished ||
-              (row.durationSec > 0 &&
-                  row.positionSec >= row.durationSec - 5)) {
+              (row.durationSec > 0 && row.positionSec >= row.durationSec - 5)) {
             break;
           }
           seconds = row.positionSec;
@@ -943,7 +1286,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     for (final episode in _episodes) {
       if (episode.id != _episodeId) continue;
       final extra = episode.extra;
-      int read(String key) => extra[key] is num ? (extra[key] as num).toInt() : 0;
+      int read(String key) =>
+          extra[key] is num ? (extra[key] as num).toInt() : 0;
       final override = _likeOverrides[episode.id];
       return ItemStats(
         likeCount: override?.likeCount ?? read('like_count'),
@@ -973,9 +1317,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (index < 0) return _episodeLabel;
     final current =
         _episodes[index].index > 0 ? _episodes[index].index : index + 1;
-    final total = (_item?.episodeCount ?? 0) > 0
-        ? _item!.episodeCount
-        : _episodes.length;
+    final total =
+        (_item?.episodeCount ?? 0) > 0 ? _item!.episodeCount : _episodes.length;
     return '当前$current/$total';
   }
 
@@ -1152,6 +1495,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
         'source=${widget.api?.sourceId ?? '-'} '
         'local=$_isLocal',
       );
+      AppLog.write(
+        'player watchdog ep=$_episodeId quality=$_quality '
+        'pos=${position.inMilliseconds} dur=${snapshot.duration.inMilliseconds} '
+        'buffering=${snapshot.buffering} err=${snapshot.error} '
+        'url=${_urlTag(_plan?.bestStream?.url)} local=$_isLocal',
+      );
       if (_revertTo != null) {
         unawaited(_restoreAfterFailedSwitch());
         return;
@@ -1183,9 +1532,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
     _planCache.remove(_cacheKey);
     try {
-      var localPath = AppScope.of(context)
-          .downloads
-          .localPathFor(_seriesKey, _episodeId);
+      var localPath =
+          AppScope.of(context).downloads.localPathFor(_seriesKey, _episodeId);
       if (localPath == null &&
           widget.localFiles.isNotEmpty &&
           File(_episodeId).existsSync()) {
@@ -1428,6 +1776,59 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// No spare player is opened — the single engine opens the stream when the
   /// switch actually happens. This is what prepares episode 3 while episode 1
   /// is still playing.
+  /// Background metadata lane: danmaku, detail and album run in order, one at
+  /// a time, and only once the playing picture has buffer runway.
+  Future<void> _metadataChain = Future.value();
+
+  void _enqueueMetadata(Future<void> Function() job) {
+    _metadataChain = _metadataChain.then((_) async {
+      if (!mounted) return;
+      try {
+        await job();
+      } on Object {
+        // Metadata is best effort and must never take the player down.
+      }
+    });
+  }
+
+  /// Neighbour warm-up has its own lane. It still yields to playback through
+  /// the headroom gate, but it is not stuck behind slow album/detail calls.
+  Future<void> _prefetchChain = Future.value();
+
+  void _enqueuePrefetch(Future<void> Function() job) {
+    _prefetchChain = _prefetchChain.then((_) async {
+      if (!mounted) return;
+      try {
+        await job();
+      } on Object {
+        // Warm-up is best effort and must never take the player down.
+      }
+    });
+  }
+
+  Future<void> _waitForPlaybackHeadroom(Duration need) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 12));
+    while (mounted) {
+      final snapshot = _engine.snapshot.value;
+      final position = _engine.position.value;
+      // Paused playback consumes no bandwidth: this is the best moment to
+      // cache the current and next episodes, so do not wait for headroom.
+      if (_hadFrame && !snapshot.playing && !snapshot.buffering) return;
+      if (_hadFrame && snapshot.playing && !snapshot.buffering) {
+        final buffered = snapshot.buffered;
+        if (buffered > Duration.zero) {
+          if (buffered - position >= need) return;
+        } else if (position >= need) {
+          // Some streams report no buffered range; the playhead itself is the
+          // only runway signal available.
+          return;
+        }
+      }
+      if (DateTime.now().isAfter(deadline)) return;
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+  }
+
   void _prefetchNext(int count) {
     if (_episodes.isEmpty) return;
     final index = _episodes.indexWhere((episode) => episode.id == _episodeId);
@@ -1441,12 +1842,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final token = ++_prefetchToken;
     final episodes = _episodes;
     final quality = _quality;
-    unawaited(() async {
-      // Start almost immediately: switching right after an episode opens must
-      // also find a queued entry. A short pause keeps it behind the first
-      // frame's own request.
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+    _enqueuePrefetch(() async {
+      if (!mounted || token != _prefetchToken || quality != _quality) return;
+      // Queued, not timed out: start as soon as the current picture has a
+      // real buffer runway, and yield again before every later episode.
+      await _waitForPlaybackHeadroom(const Duration(seconds: 4));
       for (var i = index + 1; i <= index + limit && i < episodes.length; i++) {
+        if (!mounted || token != _prefetchToken || quality != _quality) return;
+        await _waitForPlaybackHeadroom(const Duration(seconds: 3));
         if (!mounted || token != _prefetchToken || quality != _quality) return;
         final id = episodes[i].id;
         if (!_warming.add(id)) continue;
@@ -1469,7 +1872,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         // time, and gaps keep the one on screen ahead of the queue.
         await Future<void>.delayed(const Duration(seconds: 3));
       }
-    }());
+    });
   }
 
   /// Builds the decryption proxy for an episode that is only queued: opening
@@ -1499,6 +1902,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // fetching; only the latest one may touch the engine or the page state.
     final token = ++_episodeToken;
     _switchStartedAt = DateTime.now();
+    // A new episode gets its own cache window; the previous episode's deepen
+    // must not mark this one as done.
+    _cacheDeepened = false;
+    // 2x belongs to the picture it was started on; the new episode applies the
+    // saved speed after it opens.
+    _gestures.reset(restore: false);
     // The old chain would otherwise keep warming the episode we just left.
     _prefetchToken++;
     _autoRetried = false;
@@ -1511,9 +1920,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     try {
       // A local playlist's episode id is its file path; downloads also
       // resolve through the manager. Either way the episode is local.
-      var localPath = AppScope.of(context)
-          .downloads
-          .localPathFor(_seriesKey, episode.id);
+      var localPath =
+          AppScope.of(context).downloads.localPathFor(_seriesKey, episode.id);
       if (localPath == null &&
           widget.localFiles.isNotEmpty &&
           File(episode.id).existsSync()) {
@@ -1536,8 +1944,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // The next episode is normally already in libmpv's playlist. Advancing
       // there keeps the video output alive and plays the prefetched file.
       final queuedId = plan.episodeId.isNotEmpty ? plan.episodeId : episode.id;
-      var advanced = localPath == null &&
-          await _engine.playQueuedNext(queuedId);
+      var advanced =
+          localPath == null && await _engine.playQueuedNext(queuedId);
       if (!mounted || token != _episodeToken) return;
       if (!advanced && localPath == null) {
         // Switching immediately after playback starts means the prefetcher
@@ -1604,6 +2012,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final api = widget.api;
     if (api == null) return;
     final episodeId = _episodeId;
+    if (_danmakuLoadingFor == episodeId) return;
+    _danmakuLoadingFor = episodeId;
     try {
       final snapshot = _engine.snapshot.value;
       final duration = snapshot.duration.inSeconds;
@@ -1645,6 +2055,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _danmakuNeedsLogin =
             error is SpException && error.code == SpErrorCode.unauthorized;
       });
+    } finally {
+      if (_danmakuLoadingFor == episodeId) _danmakuLoadingFor = '';
     }
   }
 
@@ -1667,8 +2079,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final api = widget.api;
     if (api == null || _episodes.isEmpty) return;
     unawaited(_saveProgress());
-    final item = _item ??
-        Item(id: _itemId, title: _title, cover: _cover);
+    final item = _item ?? Item(id: _itemId, title: _title, cover: _cover);
     final queued = await showDownloadSheet(
       context,
       api: api,
@@ -1709,6 +2120,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       lines: _danmaku,
       onChanged: _loadDanmaku,
       onSent: _addLocalDanmaku,
+      enabled: _danmakuOn,
+      onToggleEnabled: (value) {
+        if (!mounted) return;
+        setState(() => _danmakuOn = value);
+      },
     );
     if (!mounted) return;
     _loadDanmaku();
@@ -1871,7 +2287,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           borderRadius: BorderRadius.circular(AppRadius.md),
           border: Border.all(color: tokens.colors.glassStrongBorder),
         ),
-            child: Row(
+        child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
@@ -1904,17 +2320,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 setState(() => _downloadQueued = 0);
               },
               padding: EdgeInsets.zero,
-              constraints:
-                  const BoxConstraints.tightFor(width: 26, height: 26),
+              constraints: const BoxConstraints.tightFor(width: 26, height: 26),
               icon: Icon(
                 Icons.close,
                 size: 14,
                 color: tokens.colors.text3,
               ),
             ),
-            ],
-          ),
+          ],
         ),
+      ),
     );
   }
 
@@ -1929,8 +2344,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _hideControls() {
     _hideTimer?.cancel();
+    // The volume slider floats above the bar; the pointer leaves the page to
+    // grab it, which must not close the chrome under it.
+    if (_volumePanelOpen) return;
     if (!mounted || !_controlsVisible) return;
     setState(() => _controlsVisible = false);
+  }
+
+  void _setVolumePanel(bool open) {
+    _volumePanelOpen = open;
+    if (open) {
+      _hideTimer?.cancel();
+      if (!_controlsVisible && mounted) setState(() => _controlsVisible = true);
+    } else {
+      _scheduleHide();
+    }
   }
 
   void _showControls() {
@@ -1943,9 +2371,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _scheduleHide();
   }
 
+  /// Probe entry point: [setState] is protected, so the toggle lives here
+  /// rather than in the probe object.
+  void _agentSetDanmaku(bool enabled) {
+    if (!mounted || _danmakuOn == enabled) return;
+    setState(() => _danmakuOn = enabled);
+  }
+
   Future<void> _togglePlay() async {
     final snapshot = _engine.snapshot.value;
     if (snapshot.playing) {
+      unawaited(_engine.deepenCache());
       await _engine.pause();
       _saveProgress();
     } else {
@@ -2069,194 +2505,201 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   Widget build(BuildContext context) {
     final tokens = AppTokens.of(context);
-    return PageTitleBinding(
-      title: _episodeLabel.isEmpty
-          ? _title
-          : '${_title} · $_episodeLabel',
-      overVideo: widget.fullWindow,
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: Focus(
-          focusNode: _pageFocus,
-          autofocus: true,
-          onKeyEvent: _onKey,
-          child: MouseRegion(
-            onHover: (_) => _showControls(),
-            onExit: (_) => _hideControls(),
-            child: Listener(
-              onPointerSignal: _onPointerSignal,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _togglePlay,
-                // On phones the feed switches episodes by swiping up/down;
-                // the full player follows the same convention.
-                onVerticalDragEnd: (details) {
-                  if (!isMobilePlatform) return;
-                  final velocity = details.primaryVelocity ?? 0;
-                  if (velocity < -200) {
-                    _stepEpisode(1);
-                  } else if (velocity > 200) {
-                    _stepEpisode(-1);
-                  }
-                },
-                // Desktop players use double-click for fullscreen; ±10 s is
-                // on explicit buttons and the arrow keys instead.
-                onDoubleTap: () {
-                  _toggleFullscreen();
-                },
-                onSecondaryTapUp: (details) =>
-                    _showVideoMenu(details.globalPosition),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    // The decoder shows black until the first frame lands:
-                    // keep the artwork behind it so a switch never reads as
-                    // a dead screen.
-                    if (_cover.isNotEmpty)
-                      Positioned.fill(
-                        child: ListenableBuilder(
-                          listenable: Listenable.merge(
-                            [_engine.snapshot, _engine.position],
-                          ),
-                          builder: (context, child) {
-                            // A full-screen 26px blur behind the video is
-                            // re-composited with every frame; once a picture is
-                            // on screen the artwork adds nothing but cost.
-                            final snapshot = _engine.snapshot.value;
-                            final covered = snapshot.ready &&
-                                (snapshot.playing ||
-                                    _engine.position.value > Duration.zero);
-                            if (covered) return const SizedBox.shrink();
-                            return child!;
-                          },
-                          child: CoverImage(
-                            url: _cover,
-                            seed: _title,
-                            fit: BoxFit.cover,
-                            decodeWidth: 240,
-                            blurSigma: 26,
+    return FilmTheme(
+      child: PageTitleBinding(
+        title: _episodeLabel.isEmpty ? _title : '${_title} · $_episodeLabel',
+        overVideo: widget.fullWindow,
+        chromeVisible: _controlsVisible,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Focus(
+            focusNode: _pageFocus,
+            autofocus: true,
+            onKeyEvent: _onKey,
+            child: MouseRegion(
+              onHover: (_) => _showControls(),
+              onExit: (_) {
+                if (_volumePanelOpen) return;
+                _hideControls();
+              },
+              child: Listener(
+                onPointerSignal: _onPointerSignal,
+                child: ShortVideoGestures(
+                  engine: _engine,
+                  controller: _gestures,
+                  // On phones one tap toggles the chrome (hide when it is up,
+                  // wake it when it is not) — never pause, and no double tap
+                  // needed to clear the overlays. A desktop click keeps
+                  // toggling playback.
+                  onTap: isMobilePlatform ? _toggleChrome : _togglePlay,
+                  // Never start a seek from the window border: on desktop the
+                  // player paints under the title bar and the resize border,
+                  // so dragging the window there also scrubbed the video.
+                  safeInset: isDesktopPlatform
+                      ? EdgeInsets.fromLTRB(
+                          12,
+                          _fullscreen ? 12 : AppSizes.titleBar + 8,
+                          12,
+                          12,
+                        )
+                      : EdgeInsets.zero,
+                  // On phones the feed switches episodes by swiping up/down;
+                  // the full player follows the same convention.
+                  enableVerticalSwipe: isMobilePlatform,
+                  onVerticalSwipe: (delta) {
+                    unawaited(_stepEpisode(delta));
+                  },
+                  // Desktop players use double-click for fullscreen; ±10 s is
+                  // on explicit buttons and the arrow keys instead.
+                  onDoubleTap: () {
+                    _toggleFullscreen();
+                  },
+                  onSecondaryTapUp: (details) =>
+                      _showVideoMenu(details.globalPosition),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      // The decoder shows black until the first frame lands:
+                      // keep the artwork behind it so a switch never reads as
+                      // a dead screen.
+                      if (_cover.isNotEmpty)
+                        Positioned.fill(
+                          child: ListenableBuilder(
+                            listenable: Listenable.merge(
+                              [_engine.snapshot, _engine.position],
+                            ),
+                            builder: (context, child) {
+                              // A full-screen blur here is re-composited while
+                              // the decoder starts; the 240px cover already
+                              // reads as a soft backdrop without the filter.
+                              final snapshot = _engine.snapshot.value;
+                              final covered = snapshot.ready &&
+                                  (snapshot.playing ||
+                                      _engine.position.value > Duration.zero);
+                              if (covered) return const SizedBox.shrink();
+                              return child!;
+                            },
+                            child: CoverImage(
+                              url: _cover,
+                              seed: _title,
+                              fit: BoxFit.cover,
+                              decodeWidth: 240,
+                            ),
                           ),
                         ),
-                      ),
-                    // The video texture is its own layer: control fades and
-                    // danmaku repaints do not force the picture to repaint.
-                    RepaintBoundary(child: _engine.buildSurface(context)),
-                    // Only the first frame (or a different work) needs the
-                    // full cover. Switching episodes keeps the previous
-                    // picture until the new one paints, which is what makes
-                    // the hand-off feel continuous.
-                    if ((_switching || _loading) && !_hadFrame)
-                      Positioned.fill(
-                        child: _SwitchCurtain(cover: _cover, title: _title),
-                      ),
-                    if (_danmakuOn && _danmaku.isNotEmpty && widget.api != null)
-                      ListenableBuilder(
-                        listenable: AppScope.controllerOf(context),
-                        builder: (context, _) {
-                          final style =
-                              AppScope.controllerOf(context).settings;
-                          return RepaintBoundary(
-                            child: DanmakuLayer(
-                              engine: _engine,
-                              lines: _danmaku,
-                              api: widget.api!,
-                              itemId: _itemId,
-                              episodeId: _episodeId,
-                              onChanged: _loadDanmaku,
-                              fontSize: style.danmakuFontSize,
-                              opacity: style.danmakuOpacity,
-                              speed: style.danmakuSpeed,
+                      // The video texture is its own layer: control fades and
+                      // danmaku repaints do not force the picture to repaint.
+                      RepaintBoundary(child: _engine.buildSurface(context)),
+                      // Only the first frame (or a different work) needs the
+                      // full cover. Switching episodes keeps the previous
+                      // picture until the new one paints, which is what makes
+                      // the hand-off feel continuous.
+                      if ((_switching || _loading) && !_hadFrame)
+                        Positioned.fill(
+                          child: _SwitchCurtain(cover: _cover, title: _title),
+                        ),
+                      if (_danmakuOn &&
+                          _danmaku.isNotEmpty &&
+                          widget.api != null)
+                        ListenableBuilder(
+                          listenable: AppScope.controllerOf(context),
+                          builder: (context, _) {
+                            final style =
+                                AppScope.controllerOf(context).settings;
+                            return RepaintBoundary(
+                              child: DanmakuLayer(
+                                engine: _engine,
+                                lines: _danmaku,
+                                api: widget.api!,
+                                itemId: _itemId,
+                                episodeId: _episodeId,
+                                onChanged: _loadDanmaku,
+                                fontSize: style.danmakuFontSize,
+                                opacity: style.danmakuOpacity,
+                                speed: style.danmakuSpeed,
+                                rows: style.danmakuRows,
+                                density: style.danmakuDensity,
+                                hideDuplicate: style.danmakuHideDuplicate,
+                                antiOcclusion: style.danmakuAntiOcclusion,
+                              ),
+                            );
+                          },
+                        ),
+                      ValueListenableBuilder<PlaybackSnapshot>(
+                        valueListenable: _engine.snapshot,
+                        builder: (context, snapshot, _) {
+                          // A growing remuxed stream can report no duration even
+                          // after frames are on screen. A moving playhead or a
+                          // painted frame proves playback started, so do not
+                          // leave the spinner over a playing picture just
+                          // because `duration` is still zero.
+                          final hasPicture = _hadFrame ||
+                              _engine.position.value > Duration.zero;
+                          final show = _loading ||
+                              (snapshot.error == null && !hasPicture);
+                          if (show) {
+                            return IgnorePointer(
+                              child: DelayedVisible(
+                                visible: true,
+                                delay: _hadFrame
+                                    ? const Duration(milliseconds: 800)
+                                    : Duration.zero,
+                                child: LoadingOverlay(label: _preparingLabel),
+                              ),
+                            );
+                          }
+                          final buffering = _stalled || snapshot.buffering;
+                          if (!buffering) return const SizedBox.shrink();
+                          final ahead = snapshot.buffered > snapshot.position
+                              ? snapshot.buffered - snapshot.position
+                              : Duration.zero;
+                          return IgnorePointer(
+                            child: DelayedVisible(
+                              visible: true,
+                              delay: const Duration(milliseconds: 900),
+                              child: BufferingNotice(ahead: ahead),
                             ),
                           );
                         },
                       ),
-                    ValueListenableBuilder<PlaybackSnapshot>(
-                      valueListenable: _engine.snapshot,
-                      builder: (context, snapshot, _) {
-                        // A growing remuxed stream can report no duration even
-                        // after frames are on screen. A moving playhead or a
-                        // painted frame proves playback started, so do not
-                        // leave the spinner over a playing picture just
-                        // because `duration` is still zero.
-                        final hasPicture = _hadFrame ||
-                            _engine.position.value > Duration.zero;
-                        final show = _loading ||
-                            (snapshot.error == null && !hasPicture);
-                        if (!show) return const SizedBox.shrink();
-                        return IgnorePointer(
-                          child: DelayedVisible(
-                            visible: show,
-                            delay: _hadFrame
-                                ? const Duration(milliseconds: 800)
-                                : Duration.zero,
-                            child: LoadingOverlay(label: _preparingLabel),
-                          ),
-                        );
-                      },
-                    ),
-                    if (_error != null)
-                      PlayerNotReady(
-                        error: _error!,
-                        onBack: () => Navigator.of(context).maybePop(),
-                        onRetry: _retryCurrent,
-                      ),
-                    // Back button: the only chrome besides the controls. In
-                    // whole-window local playback the transparent title bar
-                    // floats above the player, so clear its drag strip.
-                    Positioned(
-                      left: AppSpacing.x2,
-                      top: AppSpacing.x2 +
-                          (_windowMaximized ? AppSizes.titleBar : 0),
-                      child: SafeArea(
-                        child: AnimatedOpacity(
-                          opacity: _controlsVisible ? 1 : 0,
-                          duration: AppDuration.overlay,
-                          child: IconButton(
-                            tooltip: '返回',
-                            color: Colors.white,
-                            icon: const Icon(Icons.arrow_back),
-                            onPressed: () =>
-                                Navigator.of(context).maybePop(),
-                          ),
+                      if (_error != null)
+                        PlayerNotReady(
+                          error: _error!,
+                          onBack: () => Navigator.of(context).maybePop(),
+                          onRetry: _retryCurrent,
                         ),
-                      ),
-                    ),
-                    // Download and status notices cross-fade instead of
-                    // popping in and out.
-                    Positioned(
-                      right: AppSpacing.x4,
-                      bottom: 132,
-                      child: IgnorePointer(
-                        ignoring: !_controlsVisible,
-                        child: AnimatedSwitcher(
-                          duration: AppDuration.overlay,
-                          switchInCurve: AppDuration.ease,
-                          switchOutCurve: AppDuration.ease,
-                          transitionBuilder: (child, animation) =>
-                              FadeTransition(
-                            opacity: animation,
-                            child: SlideTransition(
-                              position: Tween<Offset>(
-                                begin: const Offset(0, 0.2),
-                                end: Offset.zero,
-                              ).animate(animation),
-                              child: child,
+                      // Back button: desktop only. Android keeps the player's
+                      // top edge free for the picture; the system back gesture
+                      // already leaves the page. In whole-window local playback
+                      // the transparent title bar floats above the player, so
+                      // clear its drag strip.
+                      if (!isMobilePlatform)
+                        Positioned(
+                          left: AppSpacing.x2,
+                          top: AppSpacing.x2 +
+                              (_windowMaximized ? AppSizes.titleBar : 0),
+                          child: SafeArea(
+                            child: AnimatedOpacity(
+                              opacity: _controlsVisible ? 1 : 0,
+                              duration: AppDuration.overlay,
+                              child: IconButton(
+                                tooltip: '返回',
+                                color: Colors.white,
+                                icon: const Icon(Icons.arrow_back),
+                                onPressed: () =>
+                                    Navigator.of(context).maybePop(),
+                              ),
                             ),
                           ),
-                          child: _downloadQueued > 0
-                              ? _downloadNotice(context)
-                              : const SizedBox.shrink(
-                                  key: ValueKey('no-download-notice'),
-                                ),
                         ),
-                      ),
-                    ),
-                    Positioned(
-                      top: 76,
-                      left: 0,
-                      right: 0,
-                      child: IgnorePointer(
-                        child: Center(
+                      if (isMobilePlatform) _mobileTopChrome(context),
+                      // Download and status notices cross-fade instead of
+                      // popping in and out.
+                      Positioned(
+                        right: AppSpacing.x4,
+                        bottom: 132,
+                        child: IgnorePointer(
+                          ignoring: !_controlsVisible,
                           child: AnimatedSwitcher(
                             duration: AppDuration.overlay,
                             switchInCurve: AppDuration.ease,
@@ -2266,77 +2709,152 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               opacity: animation,
                               child: SlideTransition(
                                 position: Tween<Offset>(
-                                  begin: const Offset(0, -0.2),
+                                  begin: const Offset(0, 0.2),
                                   end: Offset.zero,
                                 ).animate(animation),
                                 child: child,
                               ),
                             ),
-                            child: _notice == null
-                                ? const SizedBox.shrink(
-                                    key: ValueKey('no-notice'),
-                                  )
-                                : Container(
-                                    key: ValueKey(_notice),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: AppSpacing.x4,
-                                      vertical: AppSpacing.x2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: tokens.colors.glassStrong,
-                                      borderRadius: BorderRadius.circular(
-                                        AppRadius.md,
-                                      ),
-                                      border: Border.all(
-                                        color: tokens.colors.glassStrongBorder,
-                                      ),
-                                    ),
-                                    child: Text(
-                                      _notice!,
-                                      style: TextStyle(
-                                        color: tokens.colors.text,
-                                        fontSize: AppFontSize.xs,
-                                      ),
-                                    ),
+                            child: _downloadQueued > 0
+                                ? _downloadNotice(context)
+                                : const SizedBox.shrink(
+                                    key: ValueKey('no-download-notice'),
                                   ),
                           ),
                         ),
                       ),
-                    ),
-                    // The title card, action rail and transport bar are one
-                    // bottom-anchored surface: a single fade + slide, one
-                    // scrim, and no absolute offsets that drift when the
-                    // window changes shape.
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: AnimatedSlide(
-                        offset: _controlsVisible
-                            ? Offset.zero
-                            : const Offset(0, 0.03),
-                        duration: const Duration(milliseconds: 320),
-                        curve: Curves.easeOutCubic,
-                        child: AnimatedOpacity(
-                          opacity: _controlsVisible ? 1 : 0,
+                      Positioned(
+                        top: 76,
+                        left: 0,
+                        right: 0,
+                        child: IgnorePointer(
+                          child: Center(
+                            child: AnimatedSwitcher(
+                              duration: AppDuration.overlay,
+                              switchInCurve: AppDuration.ease,
+                              switchOutCurve: AppDuration.ease,
+                              transitionBuilder: (child, animation) =>
+                                  FadeTransition(
+                                opacity: animation,
+                                child: SlideTransition(
+                                  position: Tween<Offset>(
+                                    begin: const Offset(0, -0.2),
+                                    end: Offset.zero,
+                                  ).animate(animation),
+                                  child: child,
+                                ),
+                              ),
+                              child: _notice == null
+                                  ? const SizedBox.shrink(
+                                      key: ValueKey('no-notice'),
+                                    )
+                                  : Container(
+                                      key: ValueKey(_notice),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: AppSpacing.x4,
+                                        vertical: AppSpacing.x2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: tokens.colors.glassStrong,
+                                        borderRadius: BorderRadius.circular(
+                                          AppRadius.md,
+                                        ),
+                                        border: Border.all(
+                                          color:
+                                              tokens.colors.glassStrongBorder,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        _notice!,
+                                        style: TextStyle(
+                                          color: tokens.colors.text,
+                                          fontSize: AppFontSize.xs,
+                                        ),
+                                      ),
+                                    ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (isMobilePlatform)
+                        Positioned.fill(
+                          child: ValueListenableBuilder<PlaybackSnapshot>(
+                            valueListenable: _engine.snapshot,
+                            builder: (context, snapshot, _) {
+                              // Visible with the chrome while playing, and
+                              // always when paused so resuming needs one tap.
+                              final show = snapshot.ready &&
+                                  (_controlsVisible || !snapshot.playing);
+                              return IgnorePointer(
+                                ignoring: !show,
+                                child: Center(
+                                  child: AnimatedOpacity(
+                                    opacity: show ? 1 : 0,
+                                    duration: AppDuration.overlay,
+                                    curve: AppDuration.ease,
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: _togglePlay,
+                                      child: Container(
+                                        width: 76,
+                                        height: 76,
+                                        decoration: BoxDecoration(
+                                          color: const Color(0x73000000),
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: Colors.white24,
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          snapshot.playing
+                                              ? Icons.pause_rounded
+                                              : Icons.play_arrow_rounded,
+                                          size: 44,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      // The title card, action rail and transport bar are one
+                      // bottom-anchored surface: a single fade + slide, one
+                      // scrim, and no absolute offsets that drift when the
+                      // window changes shape.
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: AnimatedSlide(
+                          offset: _controlsVisible
+                              ? Offset.zero
+                              : const Offset(0, 0.03),
                           duration: const Duration(milliseconds: 320),
                           curve: Curves.easeOutCubic,
-                          child: IgnorePointer(
-                            ignoring: !_controlsVisible,
-                            child: RepaintBoundary(
-                              // Resting on a control must not let the idle
-                              // timer hide the bar under the pointer.
-                              child: MouseRegion(
-                                onEnter: (_) => _hideTimer?.cancel(),
-                                onExit: (_) => _scheduleHide(),
-                                child: _bottomChrome(context),
+                          child: AnimatedOpacity(
+                            opacity: _controlsVisible ? 1 : 0,
+                            duration: const Duration(milliseconds: 320),
+                            curve: Curves.easeOutCubic,
+                            child: IgnorePointer(
+                              ignoring: !_controlsVisible,
+                              child: RepaintBoundary(
+                                // Resting on a control must not let the idle
+                                // timer hide the bar under the pointer.
+                                child: MouseRegion(
+                                  onEnter: (_) => _hideTimer?.cancel(),
+                                  onExit: (_) => _scheduleHide(),
+                                  child: _bottomChrome(context),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -2416,34 +2934,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Right-click on the picture: the operations a desktop player is expected
   /// to expose without moving the pointer to the control bar.
   Future<void> _showVideoMenu(Offset globalPosition) async {
-    final overlay =
-        Overlay.of(context).context.findRenderObject() as RenderBox?;
-    if (overlay == null) return;
-    final local = overlay.globalToLocal(globalPosition);
     final playing = _engine.snapshot.value.playing;
-    final action = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromRect(
-        Rect.fromLTWH(local.dx, local.dy, 0, 0),
-        Offset.zero & overlay.size,
-      ),
-      items: [
-        PopupMenuItem(value: 'play', child: Text(playing ? '暂停' : '播放')),
-        PopupMenuItem(
-          value: 'full',
-          child: Text(_fullscreen ? '退出全屏' : '全屏'),
+    final action = await _showPlayerMenu<String>(
+      context,
+      anchor: globalPosition,
+      actions: [
+        _MenuAction(
+          'play',
+          playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          playing ? '暂停' : '播放',
+        ),
+        _MenuAction(
+          'full',
+          _fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+          _fullscreen ? '退出全屏' : '全屏',
         ),
         if (_episodes.isNotEmpty)
-          const PopupMenuItem(value: 'episodes', child: Text('选集')),
+          const _MenuAction('episodes', Icons.list, '选集'),
         if (widget.api != null && _itemId.isNotEmpty)
-          const PopupMenuItem(value: 'detail', child: Text('详情')),
+          const _MenuAction('detail', Icons.info_outline, '详情'),
         if (isDesktopPlatform && widget.windowToggle && _windowMode != null)
-          PopupMenuItem(
-            value: 'window',
-            child: Text(_windowMaximized ? '退出最大化' : '程序内最大化'),
+          _MenuAction(
+            'window',
+            _windowMaximized ? Icons.close_fullscreen : Icons.open_in_full,
+            _windowMaximized ? '退出最大化' : '程序内最大化',
           ),
-        const PopupMenuDivider(),
-        const PopupMenuItem(value: 'copy', child: Text('复制标题')),
       ],
     );
     if (!mounted || action == null) return;
@@ -2464,20 +2979,164 @@ class _PlayerScreenState extends State<PlayerScreen> {
         unawaited(_openDetail());
       case 'window':
         _toggleWindowMaximized();
-      case 'copy':
-        unawaited(Clipboard.setData(ClipboardData(text: _title)));
-        _showNotice('已复制标题');
     }
+  }
+
+  /// Phone chrome: a thin scrim carries the back button, the work title and
+  /// the two player-level toggles. The title is the way back to the detail
+  /// page, so the bottom chrome does not need a second large info card.
+  Widget _mobileTopChrome(BuildContext context) {
+    final meta = [
+      if (_episodeLabel.isNotEmpty) _episodeLabel,
+      if (!_isLocal && _quality.isNotEmpty) _quality,
+    ].join(' · ');
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: IgnorePointer(
+        ignoring: !_controlsVisible,
+        child: AnimatedOpacity(
+          opacity: _controlsVisible ? 1 : 0,
+          duration: AppDuration.overlay,
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xC7000000), Color(0x00000000)],
+              ),
+            ),
+            child: SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(2, 2, 4, 34),
+                child: Row(
+                  children: [
+                    _mobileTopIcon(
+                      Icons.arrow_back_ios_new_rounded,
+                      '返回',
+                      () => Navigator.of(context).maybePop(),
+                    ),
+                    const SizedBox(width: 2),
+                    Expanded(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: widget.api != null && _itemId.isNotEmpty
+                            ? _openDetail
+                            : null,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Film.display(
+                                16,
+                                color: Colors.white,
+                                height: 1.05,
+                                letterSpacing: -0.3,
+                              ).copyWith(
+                                shadows: const [
+                                  Shadow(
+                                    color: Color(0xB3000000),
+                                    blurRadius: 8,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (meta.isNotEmpty)
+                              Text(
+                                meta,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Film.mono(
+                                  8.5,
+                                  color: Colors.white70,
+                                  letterSpacing: 0.8,
+                                ).copyWith(
+                                  shadows: const [
+                                    Shadow(
+                                      color: Color(0x99000000),
+                                      blurRadius: 6,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (widget.api != null)
+                      _mobileTopIcon(
+                        _danmakuOn
+                            ? Icons.subtitles_rounded
+                            : Icons.subtitles_off_rounded,
+                        '弹幕设置',
+                        () => unawaited(_openDanmaku()),
+                        active: _danmakuOn,
+                      ),
+                    _mobileTopIcon(
+                      _landscape
+                          ? Icons.fullscreen_exit_rounded
+                          : Icons.fullscreen_rounded,
+                      _landscape ? '退出全屏' : '横屏全屏',
+                      _toggleLandscape,
+                    ),
+                    _moreMenu(
+                      context,
+                      compact: true,
+                      streams: _plan?.streams ?? const <Stream>[],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _mobileTopIcon(
+    IconData icon,
+    String tooltip,
+    VoidCallback onTap, {
+    bool active = false,
+  }) {
+    return SizedBox(
+      width: 38,
+      height: 40,
+      child: IconButton(
+        padding: EdgeInsets.zero,
+        tooltip: tooltip,
+        onPressed: onTap,
+        icon: Icon(
+          icon,
+          size: 20,
+          color: active ? CinemaColors.dark.ember : Colors.white,
+          shadows: const [Shadow(color: Color(0x99000000), blurRadius: 8)],
+        ),
+      ),
+    );
   }
 
   /// One bottom surface: title card + action rail above the transport bar, so
   /// the chrome moves as a unit and a single scrim covers everything drawn
   /// over the picture.
   Widget _bottomChrome(BuildContext context) {
-    final showInfo = _item != null || _isLocal || _title.isNotEmpty;
+    // Phones get the title in the top bar and the actions as a compact strip
+    // above the transport row; a large info card plus a vertical rail would
+    // cover half the picture.
+    final mobile = isMobilePlatform;
+    final showInfo =
+        !mobile && (_item != null || _isLocal || _title.isNotEmpty);
     // On short windows the rail would cover the picture; the transport bar
     // and title card carry enough context on their own.
-    final showRail = widget.api != null &&
+    final showRail = !mobile &&
+        widget.api != null &&
         _itemId.isNotEmpty &&
         MediaQuery.sizeOf(context).height >= 620;
     return DecoratedBox(
@@ -2575,6 +3234,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
           builder: (context, constraints) {
             final roomy = constraints.maxWidth >= 620;
             final wide = constraints.maxWidth >= 900;
+            if (isMobilePlatform) {
+              // Phones keep the action strip and the timeline only: the
+              // transport row duplicated the centre play button and covered
+              // the picture.
+              return _mobileControls(context, snapshot: snapshot);
+            }
             return Padding(
               padding: const EdgeInsets.fromLTRB(
                 AppSpacing.x4,
@@ -2608,8 +3273,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               position: position,
                               duration: snapshot.duration,
                               buffered: snapshot.buffered,
+                              loading: _stalled || snapshot.buffering,
                               thumbs: _stripFor(plan),
-                              accent: tokens.colors.accent,
+                              accent: Film.amber,
                               onChanged: duration <= 0
                                   ? null
                                   : (value) {
@@ -2639,8 +3305,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       IconButton(
                         tooltip: '上一集',
                         color: Colors.white,
-                        onPressed:
-                            hasPrevious ? () => _stepEpisode(-1) : null,
+                        onPressed: hasPrevious ? () => _stepEpisode(-1) : null,
                         icon: const Icon(Icons.skip_previous),
                       ),
                       if (roomy)
@@ -2650,15 +3315,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           onPressed: () => _seekBy(-10),
                           icon: const Icon(Icons.replay_10),
                         ),
-                      IconButton(
-                        tooltip: snapshot.playing ? '暂停 (空格)' : '播放 (空格)',
-                        color: Colors.white,
-                        iconSize: 32,
-                        onPressed: snapshot.ready ? _togglePlay : null,
-                        icon: Icon(
-                          snapshot.playing
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
+                      AgentTarget(
+                        id: 'player.play',
+                        label: snapshot.playing ? '暂停' : '播放',
+                        child: IconButton(
+                          tooltip:
+                              snapshot.playing ? '暂停 (空格)' : '播放 (空格)',
+                          color: Colors.white,
+                          iconSize: 32,
+                          onPressed: snapshot.ready ? _togglePlay : null,
+                          icon: Icon(
+                            snapshot.playing
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                          ),
                         ),
                       ),
                       if (roomy)
@@ -2683,16 +3353,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           ),
                         ),
                       const Spacer(),
+                      // One entry for the list and the on/off switch: the
+                      // sheet is the danmaku settings surface now.
                       IconButton(
-                        tooltip: _danmakuOn ? '关闭弹幕' : '打开弹幕',
-                        color: _danmakuOn
-                            ? tokens.colors.accent
-                            : Colors.white70,
-                        onPressed: () =>
-                            setState(() => _danmakuOn = !_danmakuOn),
+                        tooltip: '弹幕设置',
+                        color:
+                            _danmakuOn ? tokens.colors.accent : Colors.white70,
+                        onPressed: widget.api == null
+                            ? null
+                            : () => unawaited(_openDanmaku()),
                         icon: const Icon(Icons.subtitles_rounded),
                       ),
-                      if (wide && _episodes.isNotEmpty)
+                      if (!_isLocal && widget.api != null)
+                        IconButton(
+                          tooltip: '下载',
+                          color: Colors.white70,
+                          onPressed: _episodes.isEmpty
+                              ? null
+                              : () => unawaited(_openDownload()),
+                          icon: const Icon(Icons.download_outlined),
+                        ),
+                      if (roomy && _episodes.isNotEmpty)
                         TextButton.icon(
                           onPressed: () => showEpisodesDrawer(
                             context,
@@ -2740,10 +3421,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                       '${rate}×',
                                       style: TextStyle(
                                         fontSize: AppFontSize.xs,
-                                        color: (rate - snapshot.rate).abs() <
-                                                0.001
-                                            ? tokens.colors.accent
-                                            : tokens.colors.text2,
+                                        color:
+                                            (rate - snapshot.rate).abs() < 0.001
+                                                ? tokens.colors.accent
+                                                : tokens.colors.text2,
                                       ),
                                     ),
                                     const Spacer(),
@@ -2790,16 +3471,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             ),
                           ),
                         ),
-                      _moreMenu(
-                        context,
-                        compact: !wide,
-                        streams: streams,
-                      ),
                       _PlayerVolumeControl(
                         volume: snapshot.volume,
-                        showSlider: roomy,
                         onChanged: _setVolume,
                         onToggleMute: _toggleMute,
+                        onPopupChanged: _setVolumePanel,
                       ),
                       IconButton(
                         tooltip: _fullscreen ? '退出全屏 (F)' : '全屏 (F)',
@@ -2822,158 +3498,274 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  /// The phone transport. A compact action strip, one thin timeline and a
+  /// single row of controls: the picture stays the page, not the buttons.
+  Widget _mobileControls(
+    BuildContext context, {
+    required PlaybackSnapshot snapshot,
+  }) {
+    final duration = snapshot.duration.inMilliseconds;
+    final item = _item ??
+        Item(
+          id: _itemId,
+          title: _title,
+          cover: _cover,
+          type: 'series',
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.x4,
+        0,
+        AppSpacing.x3,
+        AppSpacing.x1,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.api != null && _itemId.isNotEmpty && _episodes.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: AppSpacing.x2),
+              child: Row(
+                children: [
+                  SeriesActionRail(
+                    horizontal: true,
+                    dense: true,
+                    spacing: AppSpacing.x4,
+                    api: widget.api!,
+                    item: item,
+                    episodeId: _episodeId,
+                    stats: _episodeStats,
+                    onLikeChanged: (liked, likeCount) {
+                      setState(() {
+                        _likeOverrides[_episodeId] = (
+                          liked: liked,
+                          likeCount: likeCount,
+                        );
+                      });
+                    },
+                  ),
+                  const Spacer(),
+                  if (_episodes.isNotEmpty)
+                    Text(
+                      _episodeCounter,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: AppFontSize.xxs,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                        shadows: [
+                          Shadow(color: Color(0x99000000), blurRadius: 6)
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ValueListenableBuilder<Duration>(
+            valueListenable: _engine.position,
+            builder: (context, position, _) {
+              return Row(
+                children: [
+                  Text(
+                    _format(position),
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: AppFontSize.xxs,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  Expanded(
+                    child: PlayerSeekBar(
+                      value: duration <= 0
+                          ? 0
+                          : (position.inMilliseconds / duration)
+                              .clamp(0.0, 1.0),
+                      position: position,
+                      duration: snapshot.duration,
+                      buffered: snapshot.buffered,
+                      loading: _stalled || snapshot.buffering,
+                      thumbs: _stripFor(_plan),
+                      accent: Film.amber,
+                      onChanged: duration <= 0
+                          ? null
+                          : (value) {
+                              _engine.seek(
+                                Duration(
+                                  milliseconds: (duration * value).round(),
+                                ),
+                              );
+                              _showControls();
+                            },
+                    ),
+                  ),
+                  Text(
+                    _format(snapshot.duration),
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: AppFontSize.xxs,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _moreMenu(
     BuildContext context, {
     required bool compact,
     required List<Stream> streams,
   }) {
-    final tokens = AppTokens.of(context);
-    return PopupMenuButton<_PlayerMenuAction>(
-      tooltip: '更多',
-      color: tokens.colors.surface2,
-      onSelected: (action) {
-        switch (action) {
-          case _PlayerMenuAction.quality:
-            showQualitySheet(
-              context,
-              streams: streams,
-              current: _quality,
-              onSelected: _switchQuality,
-            );
-          case _PlayerMenuAction.speed:
-            unawaited(_pickSpeed());
-          case _PlayerMenuAction.episodes:
-            showEpisodesDrawer(
-              context,
-              episodes: _episodes,
-              currentId: _episodeId,
-              watched: _watchedIds,
-              onSelect: _playEpisode,
-            );
-          case _PlayerMenuAction.danmaku:
-            unawaited(_openDanmaku());
-          case _PlayerMenuAction.download:
-            unawaited(_openDownload());
-          case _PlayerMenuAction.album:
-            unawaited(_openAlbum());
-          case _PlayerMenuAction.windowMax:
-            _toggleWindowMaximized();
-          case _PlayerMenuAction.copyTitle:
-            unawaited(Clipboard.setData(ClipboardData(text: _title)));
-            _showNotice('已复制标题');
-        }
-      },
-      itemBuilder: (context) => [
-        if (compact && !_isLocal)
-          PopupMenuItem(
-            value: _PlayerMenuAction.quality,
-            enabled: streams.isNotEmpty,
-            child: _menuRow(
-              context,
-              Icons.high_quality_outlined,
-              '清晰度',
-              _quality.isEmpty ? '自动' : _quality,
-            ),
-          ),
-        if (compact)
-          PopupMenuItem(
-            value: _PlayerMenuAction.speed,
-            child: _menuRow(
-              context,
-              Icons.speed_rounded,
-              '倍速',
-              '${_engine.snapshot.value.rate}×',
-            ),
-          ),
-        if (compact && _episodes.isNotEmpty)
-          PopupMenuItem(
-            value: _PlayerMenuAction.episodes,
-            child: _menuRow(
-              context,
-              Icons.list,
-              '选集',
-              _episodeCounter,
-            ),
-          ),
-        PopupMenuItem(
-          value: _PlayerMenuAction.danmaku,
-          enabled: widget.api != null,
-          child: _menuRow(context, Icons.forum_outlined, '弹幕列表', ''),
+    final rate = _engine.snapshot.value.rate;
+    final rateLabel = rate == rate.roundToDouble()
+        ? '${rate.toInt()}×'
+        : '${rate.toStringAsFixed(2)}×';
+    final actions = <_MenuAction>[
+      if (compact && !_isLocal)
+        _MenuAction(
+          'quality',
+          Icons.high_quality_outlined,
+          '清晰度',
+          trailing: _quality.isEmpty ? '自动' : _quality,
+          enabled: streams.isNotEmpty,
         ),
-        PopupMenuItem(
-          value: _PlayerMenuAction.download,
-          enabled: !_isLocal && _episodes.isNotEmpty && widget.api != null,
-          child: _menuRow(context, Icons.download_outlined, '下载', ''),
+      if (compact)
+        _MenuAction(
+          'speed',
+          Icons.speed_rounded,
+          '倍速',
+          trailing: rateLabel,
         ),
-        if (_albumItems.isNotEmpty)
-          PopupMenuItem(
-            value: _PlayerMenuAction.album,
-            child: _menuRow(
-              context,
-              Icons.collections_bookmark_outlined,
-              '作品系列',
-              '',
-            ),
-          ),
-        if (isDesktopPlatform && widget.windowToggle && _windowMode != null)
-          PopupMenuItem(
-            value: _PlayerMenuAction.windowMax,
-            child: _menuRow(
-              context,
-              _windowMaximized
-                  ? Icons.close_fullscreen
-                  : Icons.open_in_full,
-              _windowMaximized ? '退出最大化' : '程序内最大化',
-              '',
-            ),
-          ),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: _PlayerMenuAction.copyTitle,
-          child: _menuRow(context, Icons.copy_rounded, '复制标题', ''),
+      if (compact && _episodes.isNotEmpty)
+        _MenuAction(
+          'episodes',
+          Icons.list,
+          '选集',
+          trailing: _episodeCounter,
         ),
-      ],
-      child: SizedBox(
-        width: 38,
-        height: 40,
-        child: Icon(Icons.more_horiz, color: tokens.colors.text2),
+      if (isMobilePlatform && !_isLocal && _episodes.isNotEmpty)
+        const _MenuAction(
+          'download',
+          Icons.download_outlined,
+          '下载',
+        ),
+      if (_albumItems.isNotEmpty)
+        const _MenuAction(
+          'album',
+          Icons.collections_bookmark_outlined,
+          '作品系列',
+        ),
+      if (isDesktopPlatform && widget.windowToggle && _windowMode != null)
+        _MenuAction(
+          'windowMax',
+          _windowMaximized ? Icons.close_fullscreen : Icons.open_in_full,
+          _windowMaximized ? '退出最大化' : '程序内最大化',
+        ),
+    ];
+    return Builder(
+      builder: (buttonContext) => IconButton(
+        tooltip: '更多',
+        color: Colors.white70,
+        onPressed: actions.isEmpty
+            ? null
+            : () async {
+                final String? action;
+                if (isMobilePlatform) {
+                  action = await _showMoreSheet(actions);
+                } else {
+                  final box =
+                      buttonContext.findRenderObject() as RenderBox?;
+                  if (box == null) return;
+                  final origin = box.localToGlobal(Offset.zero);
+                  action = await _showPlayerMenu<String>(
+                    context,
+                    anchor: Offset(
+                      origin.dx - 216 + box.size.width,
+                      origin.dy - actions.length * 46 - 26,
+                    ),
+                    actions: actions,
+                  );
+                }
+                if (!mounted || action == null) return;
+                _runMenuAction(action, streams);
+              },
+        icon: const Icon(Icons.more_horiz),
       ),
     );
   }
 
-  Widget _menuRow(
-    BuildContext context,
-    IconData icon,
-    String label,
-    String value,
-  ) {
-    final tokens = AppTokens.of(context);
-    return Row(
-      children: [
-        Icon(icon, size: 16, color: tokens.colors.text2),
-        const SizedBox(width: AppSpacing.x2),
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: AppFontSize.xs,
-            color: tokens.colors.text,
+  /// Phone 更多: a dark, full-width sheet with 46 px rows. The old popup menu
+  /// used the theme surface (grey in dark mode) and 32 px rows, which was
+  /// hard to hit on a phone.
+  Future<String?> _showMoreSheet(List<_MenuAction> actions) {
+    return showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: false,
+      builder: (sheetContext) => Padding(
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: const Color(0xF7181A1E),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: const Color(0x1AFFFFFF)),
           ),
-        ),
-        if (value.isNotEmpty) ...[
-          const Spacer(),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: AppFontSize.xxs,
-              color: tokens.colors.text3,
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: 8),
+                for (final action in actions)
+                  _PlayerMenuRow(
+                    action: action,
+                    onTap: () =>
+                        Navigator.of(sheetContext).pop(action.value as String),
+                  ),
+                const SizedBox(height: 8),
+              ],
             ),
           ),
-        ],
-      ],
+        ),
+      ),
     );
   }
 
+  void _runMenuAction(String action, List<Stream> streams) {
+    switch (action) {
+      case 'quality':
+        showQualitySheet(
+          context,
+          streams: streams,
+          current: _quality,
+          onSelected: _switchQuality,
+        );
+      case 'speed':
+        unawaited(_pickSpeed());
+      case 'episodes':
+        showEpisodesDrawer(
+          context,
+          episodes: _episodes,
+          currentId: _episodeId,
+          watched: _watchedIds,
+          onSelect: _playEpisode,
+        );
+      case 'download':
+        unawaited(_openDownload());
+      case 'album':
+        unawaited(_openAlbum());
+      case 'windowMax':
+        _toggleWindowMaximized();
+    }
+  }
+
   Future<void> _pickSpeed() async {
+    // A locked 2x would otherwise show up as the "current" speed in the list.
+    await _gestures.resetAsync();
+    if (!mounted) return;
     final current = _engine.snapshot.value.rate;
     final picked = await showDialog<double>(
       context: context,
@@ -3001,9 +3793,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _showNotice('${picked}× 倍速');
   }
 
-
-
-
   static String _format(Duration value) {
     final total = value.inSeconds;
     final minutes = (total ~/ 60).toString().padLeft(2, '0');
@@ -3012,16 +3801,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 }
 
-enum _PlayerMenuAction {
-  quality,
-  speed,
-  episodes,
-  danmaku,
-  download,
-  album,
-  windowMax,
-  copyTitle,
-}
+
 
 /// Mute button plus a volume slider that only becomes visible while the
 /// pointer is over the group. The slider keeps its space so the row never
@@ -3029,71 +3809,157 @@ enum _PlayerMenuAction {
 class _PlayerVolumeControl extends StatefulWidget {
   const _PlayerVolumeControl({
     required this.volume,
-    required this.showSlider,
     required this.onChanged,
     required this.onToggleMute,
+    this.onPopupChanged,
   });
 
   final double volume;
-  final bool showSlider;
   final ValueChanged<double> onChanged;
   final VoidCallback onToggleMute;
+
+  /// Tells the player that the floating slider is open, so the chrome does
+  /// not disappear while the pointer is on it.
+  final ValueChanged<bool>? onPopupChanged;
 
   @override
   State<_PlayerVolumeControl> createState() => _PlayerVolumeControlState();
 }
 
 class _PlayerVolumeControlState extends State<_PlayerVolumeControl> {
-  bool _hovering = false;
+  final OverlayPortalController _portal = OverlayPortalController();
+  final LayerLink _link = LayerLink();
+  Timer? _closeTimer;
+  bool _inPanel = false;
   bool _dragging = false;
+  bool _showing = false;
+
+  @override
+  void dispose() {
+    _closeTimer?.cancel();
+    super.dispose();
+  }
+
+  void _open() {
+    _closeTimer?.cancel();
+    if (_portal.isShowing) return;
+    _portal.show();
+    _showing = true;
+    widget.onPopupChanged?.call(true);
+  }
+
+  void _hide() {
+    if (!_showing) return;
+    if (_portal.isShowing) _portal.hide();
+    _showing = false;
+    widget.onPopupChanged?.call(false);
+  }
+
+  void _closeSoon() {
+    _closeTimer?.cancel();
+    _closeTimer = Timer(const Duration(milliseconds: 320), () {
+      if (!mounted || _dragging || _inPanel) return;
+      _hide();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
     final mute = widget.volume <= 0.001;
-    final visible = _hovering || _dragging;
-    final slider = SizedBox(
-      width: 84,
-      child: SliderTheme(
-        data: SliderTheme.of(context).copyWith(
-          trackHeight: 2,
-          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
-          overlayShape: SliderComponentShape.noOverlay,
-          activeTrackColor: tokens.colors.accent,
-          inactiveTrackColor: Colors.white24,
-          thumbColor: Colors.white,
-        ),
-        child: Slider(
-          value: widget.volume.clamp(0.0, 1.0),
-          onChangeStart: (_) => setState(() => _dragging = true),
-          onChanged: widget.onChanged,
-          onChangeEnd: (_) => setState(() => _dragging = false),
+    return OverlayPortal(
+      controller: _portal,
+      // Hovering the icon floats a vertical slider above the control bar;
+      // the bar keeps its width and the pointer never has to leave it.
+      overlayChildBuilder: (context) => Positioned(
+        left: 0,
+        top: 0,
+        child: CompositedTransformFollower(
+          link: _link,
+          showWhenUnlinked: false,
+          targetAnchor: Alignment.topCenter,
+          followerAnchor: Alignment.bottomCenter,
+          offset: const Offset(0, -10),
+          child: MouseRegion(
+            onEnter: (_) {
+              _inPanel = true;
+              _closeTimer?.cancel();
+            },
+            onExit: (_) {
+              _inPanel = false;
+              _closeSoon();
+            },
+            child: Material(
+              color: const Color(0xF21A1D22),
+              elevation: 14,
+              shadowColor: const Color(0xAA000000),
+              borderRadius: BorderRadius.circular(22),
+              child: SizedBox(
+                width: 44,
+                height: 176,
+                child: Column(
+                  children: [
+                    const SizedBox(height: 10),
+                    Text(
+                      '${(widget.volume.clamp(0.0, 1.0) * 100).round()}',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 10.5,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Expanded(
+                      child: RotatedBox(
+                        quarterTurns: 3,
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 2,
+                            thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 5,
+                            ),
+                            overlayShape: SliderComponentShape.noOverlay,
+                            activeTrackColor: Film.amber,
+                            inactiveTrackColor: Colors.white24,
+                            thumbColor: Colors.white,
+                          ),
+                          child: Slider(
+                            value: widget.volume.clamp(0.0, 1.0),
+                            onChangeStart: (_) {
+                              _dragging = true;
+                              _closeTimer?.cancel();
+                            },
+                            onChanged: widget.onChanged,
+                            onChangeEnd: (_) => _dragging = false,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Icon(
+                      mute ? Icons.volume_off : Icons.volume_up,
+                      size: 16,
+                      color: Colors.white54,
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ),
       ),
-    );
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovering = true),
-      onExit: (_) => setState(() => _hovering = false),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
+      child: CompositedTransformTarget(
+        link: _link,
+        child: MouseRegion(
+          onEnter: (_) => _open(),
+          onExit: (_) => _closeSoon(),
+          child: IconButton(
             tooltip: mute ? '取消静音 (M)' : '静音 (M)',
             color: Colors.white,
             onPressed: widget.onToggleMute,
             icon: Icon(mute ? Icons.volume_off : Icons.volume_up),
           ),
-          if (widget.showSlider)
-            AnimatedOpacity(
-              opacity: visible ? 1 : 0,
-              duration: AppDuration.micro,
-              curve: AppDuration.ease,
-              child: IgnorePointer(
-                ignoring: !visible,
-                child: ExcludeFocus(excluding: !visible, child: slider),
-              ),
-            ),
-        ],
+        ),
       ),
     );
   }
@@ -3125,6 +3991,340 @@ class _SwitchCurtain extends StatelessWidget {
         const ColoredBox(color: Color(0x99000000)),
         const Center(child: LoadingMark()),
       ],
+    );
+  }
+}
+
+/// Player commands. Tapping a control is still possible through the element
+/// tree, but transport actions need no hit test and keep working while the
+/// controls are auto-hidden (they are IgnorePointer after three seconds).
+class _PlayerAgentProbe implements AgentProbe {
+  _PlayerAgentProbe(this.state);
+
+  final _PlayerScreenState state;
+
+  @override
+  String get pageType => PageTypes.player;
+
+  @override
+  List<String> get actions => const [
+        'play',
+        'pause',
+        'toggle',
+        'seek',
+        'episode',
+        'speed',
+        'volume',
+        'quality',
+        'danmaku',
+        'fullscreen',
+        'controls',
+        'back',
+      ];
+
+  @override
+  Map<String, Object?> describe() {
+    final snapshot = state._engine.snapshot.value;
+    var index = 0;
+    for (final episode in state._episodes) {
+      if (episode.id == state._episodeId) index = episode.index;
+    }
+    return {
+      'itemId': state._itemId,
+      'title': state._title,
+      'episodeId': state._episodeId,
+      'episodeIndex': index,
+      'episodeCount': state._episodes.length,
+      'quality': state._quality,
+      'streams': [
+        for (final stream in state._plan?.streams ?? const []) stream.quality,
+      ],
+      'ready': snapshot.ready,
+      'playing': snapshot.playing,
+      'positionMs': snapshot.position.inMilliseconds,
+      'durationMs': snapshot.duration.inMilliseconds,
+      'rate': snapshot.rate,
+      'volume': snapshot.volume,
+      'buffering': snapshot.buffering,
+      'bufferedMs': snapshot.buffered.inMilliseconds,
+      'error': snapshot.error,
+      'danmakuOn': state._danmakuOn,
+      'controlsVisible': state._controlsVisible,
+      'switching': state._switching,
+      'loading': state._loading,
+      'local': state._isLocal,
+    };
+  }
+
+  @override
+  Future<Object?> invoke(String action, Map<String, Object?> args) async {
+    switch (action) {
+      case 'play':
+        await state._engine.play();
+        state._showControls();
+        return {'playing': true};
+      case 'pause':
+        await state._engine.pause();
+        state._saveProgress();
+        state._showControls();
+        return {'playing': false};
+      case 'toggle':
+        await state._togglePlay();
+        return {'playing': state._engine.snapshot.value.playing};
+      case 'seek':
+        return _seek(args);
+      case 'episode':
+        final episode = _episode(args);
+        if (episode == null) {
+          throw const AgentProbeError('没有找到该选集');
+        }
+        await state._playEpisode(episode);
+        return {'episodeId': episode.id, 'index': episode.index};
+      case 'speed':
+        final value = _number(args) ?? 1.0;
+        final rate = value.clamp(0.25, 4.0).toDouble();
+        await state._engine.setRate(rate);
+        return {'rate': rate};
+      case 'volume':
+        final value = (_number(args) ?? 1.0).clamp(0.0, 1.0).toDouble();
+        state._setVolume(value);
+        return {'volume': value};
+      case 'quality':
+        final quality = args['quality']?.toString() ?? '';
+        final streams = state._plan?.streams ?? const [];
+        if (streams.isEmpty) {
+          throw const AgentProbeError('当前没有可切换的清晰度');
+        }
+        final stream = quality.isEmpty
+            ? streams.first
+            : streams.firstWhere(
+                (item) => item.quality == quality,
+                orElse: () => streams.first,
+              );
+        await state._switchQuality(stream);
+        return {'quality': stream.quality};
+      case 'danmaku':
+        final enabled = args['enabled'] is bool
+            ? args['enabled'] as bool
+            : (args['value'] is bool ? args['value'] as bool : true);
+        if (state._danmakuOn != enabled) {
+          state._agentSetDanmaku(enabled);
+        }
+        return {'danmakuOn': enabled};
+      case 'fullscreen':
+        await state._toggleFullscreen();
+        return {'fullscreen': state._fullscreen};
+      case 'controls':
+        state._showControls();
+        return {'visible': true};
+      case 'back':
+        final popped = await Navigator.of(state.context).maybePop();
+        return {'popped': popped};
+      default:
+        throw AgentProbeError('播放器不支持 $action');
+    }
+  }
+
+  Future<Object?> _seek(Map<String, Object?> args) async {
+    final snapshot = state._engine.snapshot.value;
+    Duration target;
+    if (args['positionMs'] != null) {
+      target = Duration(
+        milliseconds: args['positionMs'] is num
+            ? (args['positionMs'] as num).toInt()
+            : int.tryParse('${args['positionMs']}') ?? 0,
+      );
+    } else if (args['seconds'] != null) {
+      final seconds = _number(args) ?? 0;
+      target = Duration(milliseconds: (seconds * 1000).round());
+    } else {
+      final delta = _number(args) ?? 10;
+      target = state._engine.position.value +
+          Duration(milliseconds: (delta * 1000).round());
+    }
+    if (target < Duration.zero) target = Duration.zero;
+    final duration = snapshot.duration;
+    if (duration > Duration.zero && target > duration) target = duration;
+    await state._engine.seek(target);
+    return {'positionMs': target.inMilliseconds};
+  }
+
+  Episode? _episode(Map<String, Object?> args) {
+    final id = args['episodeId']?.toString() ?? args['id']?.toString() ?? '';
+    if (id.isNotEmpty) {
+      for (final episode in state._episodes) {
+        if (episode.id == id) return episode;
+      }
+      return null;
+    }
+    final raw = args['index'] ?? args['episode'];
+    if (raw != null) {
+      final index = raw is num ? raw.toInt() : int.tryParse('$raw') ?? 0;
+      for (final episode in state._episodes) {
+        if (episode.index == index) return episode;
+      }
+      if (index > 0 && index <= state._episodes.length) {
+        return state._episodes[index - 1];
+      }
+    }
+    return null;
+  }
+
+  double? _number(Map<String, Object?> args) {
+    final value = args['value'] ??
+        args['seconds'] ??
+        args['delta'] ??
+        args['deltaSeconds'] ??
+        args['rate'] ??
+        args['volume'];
+    if (value is num) return value.toDouble();
+    return double.tryParse(value?.toString() ?? '');
+  }
+}
+
+/// One row in a player menu. Values are read back through `_showPlayerMenu`.
+class _MenuAction {
+  const _MenuAction(
+    this.value,
+    this.icon,
+    this.label, {
+    this.trailing = '',
+    this.enabled = true,
+  });
+
+  final Object value;
+  final IconData icon;
+  final String label;
+  final String trailing;
+  final bool enabled;
+}
+
+/// A player menu anchored at a window point. `showMenu` positions a zero-size
+/// anchor to the left when the pointer is on the right half of the window;
+/// a plain overlay puts the panel at the cursor and clamps it to the window.
+Future<T?> _showPlayerMenu<T>(
+  BuildContext context, {
+  required Offset anchor,
+  required List<_MenuAction> actions,
+  double width = 216,
+}) {
+  if (actions.isEmpty) return Future<T?>.value();
+  const rowHeight = 46.0;
+  const padding = 10.0;
+  final height = actions.length * rowHeight + padding * 2;
+  final screen = MediaQuery.sizeOf(context);
+  var left = anchor.dx;
+  var top = anchor.dy;
+  if (left + width > screen.width - 8) left = screen.width - width - 8;
+  if (left < 8) left = 8;
+  if (top + height > screen.height - 8) top = screen.height - height - 8;
+  if (top < 8) top = 8;
+  return showGeneralDialog<T>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: '关闭菜单',
+    barrierColor: const Color(0x1A000000),
+    transitionDuration: AppDuration.micro,
+    pageBuilder: (dialogContext, _, __) {
+      return Stack(
+        children: [
+          Positioned(
+            left: left,
+            top: top,
+            child: Material(
+              color: const Color(0xF21A1D22),
+              elevation: 18,
+              shadowColor: const Color(0xCC000000),
+              borderRadius: BorderRadius.circular(10),
+              clipBehavior: Clip.antiAlias,
+              child: SizedBox(
+                width: width,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: padding),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final action in actions)
+                        _PlayerMenuRow(
+                          action: action,
+                          onTap: () =>
+                              Navigator.of(dialogContext).pop(action.value as T),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+class _PlayerMenuRow extends StatefulWidget {
+  const _PlayerMenuRow({required this.action, required this.onTap});
+
+  final _MenuAction action;
+  final VoidCallback onTap;
+
+  @override
+  State<_PlayerMenuRow> createState() => _PlayerMenuRowState();
+}
+
+class _PlayerMenuRowState extends State<_PlayerMenuRow> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final action = widget.action;
+    final enabled = action.enabled;
+    final text = enabled ? const Color(0xFFF3F1EC) : const Color(0xFF6E6B66);
+    return MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? widget.onTap : null,
+        child: Container(
+          height: 46,
+          color: _hover && enabled
+              ? Colors.white.withValues(alpha: 0.06)
+              : Colors.transparent,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          child: Row(
+            children: [
+              Icon(
+                action.icon,
+                size: 17,
+                color: enabled ? const Color(0xFFB9B5AD) : const Color(0xFF6E6B66),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  action.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: text,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              if (action.trailing.isNotEmpty)
+                Text(
+                  action.trailing,
+                  style: const TextStyle(
+                    color: Color(0xFF8F8B84),
+                    fontSize: 11.5,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

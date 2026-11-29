@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
+import 'dart:typed_data';
 import 'dart:io';
 
 import '../logging/app_log.dart';
@@ -875,25 +877,21 @@ class GatewayClient {
 
     final response = await request.close().timeout(requestTimeout);
     onStatus(response.statusCode);
-    final bytes = await response.timeout(requestTimeout).fold<List<int>>(
-      <int>[],
-      (acc, chunk) => acc..addAll(chunk),
-    );
-    final text = utf8.decode(bytes, allowMalformed: true);
-
-    Map<String, dynamic> decoded = const {};
-    if (text.trim().isEmpty && response.statusCode == 200) {
-      // A proxy or a restarting gateway can answer 200 with nothing; treating
-      // that as a valid empty payload once blanked the stored UI manifest.
-      throw SpException(
-        _statusToCode(response.statusCode),
-        '地址返回了空响应',
-      );
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response.timeout(requestTimeout)) {
+      builder.add(chunk);
     }
-    if (text.trim().isNotEmpty) {
-      final Object? value;
+    final bytes = builder.takeBytes();
+
+    // Decoding a large catalogue/detail payload on the UI isolate was visible
+    // as a hitch whenever a page fetched data; hand it to a short-lived
+    // isolate and keep the frame loop free.
+    Object? value;
+    if (bytes.isNotEmpty) {
       try {
-        value = jsonDecode(text);
+        value = bytes.length >= 32 * 1024
+            ? await Isolate.run<Object?>(() => decodeJsonBytes(bytes))
+            : decodeJsonBytes(bytes);
       } on FormatException {
         // A plain web page or an nginx error page landed here.
         throw SpException(
@@ -903,9 +901,18 @@ class GatewayClient {
               : '地址返回的不是接口数据',
         );
       }
-      if (value is Map) {
-        decoded = value.map((key, value) => MapEntry(key.toString(), value));
-      }
+    }
+    Map<String, dynamic> decoded = const {};
+    if (value == null && response.statusCode == 200) {
+      // A proxy or a restarting gateway can answer 200 with nothing; treating
+      // that as a valid empty payload once blanked the stored UI manifest.
+      throw SpException(
+        _statusToCode(response.statusCode),
+        '地址返回了空响应',
+      );
+    }
+    if (value is Map) {
+      decoded = value.map((key, value) => MapEntry(key.toString(), value));
     }
 
     final envelope = ApiEnvelope.fromJson(decoded);
@@ -1565,4 +1572,11 @@ class GatewaySourceApi implements SourceApi {
 
   @override
   Future<List<Map<String, dynamic>>> endpoints() => _client.endpoints(sourceId);
+}
+
+/// Runs on a worker isolate: UTF-8 decode + JSON parse for large payloads.
+Object? decodeJsonBytes(List<int> bytes) {
+  final text = utf8.decode(bytes, allowMalformed: true);
+  if (text.trim().isEmpty) return null;
+  return jsonDecode(text);
 }

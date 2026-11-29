@@ -13,7 +13,7 @@ const String recommendedSourcesEndpoint = String.fromEnvironment(
 /// Version reported to the update service; stamped at build time.
 const String appVersion = String.fromEnvironment(
   'FP_APP_VERSION',
-  defaultValue: '0.1.5',
+  defaultValue: '0.1.6',
 );
 
 /// The source served by the embedded core. Adding it installs the core.
@@ -39,6 +39,14 @@ const String updateCheckEndpoint = String.fromEnvironment(
 /// `--dart-define=FP_CORE_URL=https://example.com/api/core/check`
 const String coreCheckEndpoint = String.fromEnvironment(
   'FP_CORE_URL',
+  defaultValue: 'https://free-hg.8a5.cn/api/core/check',
+);
+
+/// Where Android learns which gateway binary to download. Same manifest shape
+/// as the core; the client adds `platform=android-arm64`. Override for a local
+/// server: `--dart-define=FP_GATEWAY_URL=http://10.0.2.2:8090/api/core/check`
+const String gatewayManifestEndpoint = String.fromEnvironment(
+  'FP_GATEWAY_URL',
   defaultValue: 'https://free-hg.8a5.cn/api/core/check',
 );
 

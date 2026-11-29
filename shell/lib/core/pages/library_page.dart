@@ -1,13 +1,16 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 
 import '../../app/app_scope.dart';
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../downloads/download_manager.dart';
 import '../gateway/gateway_errors.dart';
 import '../gateway/source_api.dart';
 import '../library/local_library.dart';
+import '../logging/app_log.dart';
 import '../local/local_media.dart';
 import '../platform/platform.dart';
 import '../sp/models.dart';
@@ -16,14 +19,15 @@ import '../sp/quality.dart';
 import '../sp/page_types.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
-import '../widgets/app_badge.dart';
 import '../widgets/cover_image.dart';
-import '../widgets/editorial.dart';
+import '../widgets/fade_in.dart';
+import '../widgets/film.dart';
 import 'common.dart';
 import 'likes_view.dart';
 import 'loading.dart';
 import 'login_sheet.dart';
 import 'navigation.dart';
+import 'page_title.dart';
 import 'poster_card.dart';
 import 'player_page.dart';
 import 'resume.dart';
@@ -33,25 +37,26 @@ class LibraryPage extends StatefulWidget {
   const LibraryPage({
     super.key,
     required this.type,
+    this.showHeader = true,
   });
 
   final String type;
+
+  /// The mobile 我的 page supplies its own tab headers.
+  final bool showHeader;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
 }
 
-String _timeLabel(String raw) {
-  final parsed = DateTime.tryParse(raw);
-  if (parsed == null) return raw;
-  final local = parsed.toLocal();
-  String two(int value) => value.toString().padLeft(2, '0');
-  return '${two(local.month)}-${two(local.day)} '
-      '${two(local.hour)}:${two(local.minute)}';
-}
-
 class _LibraryPageState extends State<LibraryPage> {
-  Future<List<LibraryRecord>>? _records;
+  // Local records paint immediately; the account shelf merges in the
+  // background. The old single future waited for up to ten cloud pages before
+  // showing anything, which is what made 历史记录 feel slow.
+  List<LibraryRecord>? _recordItems;
+  Object? _recordsError;
+  bool _recordsLoading = false;
+  int _recordToken = 0;
   Future<ItemPage>? _remote;
   bool _didInit = false;
   int _historyFilter = 0; // 0 全部, 1 未看完, 2 已看完
@@ -67,6 +72,20 @@ class _LibraryPageState extends State<LibraryPage> {
   List<LibraryRecord> _lastRecords = const [];
   int _followTab = 0; // 0 追更, 1 预约待上线, 2 预约已上线
   final Map<int, Future<ItemPage>?> _reservationPages = {};
+  String? _openingRecordKey;
+  late final _LibraryAgentProbe _agentProbe = _LibraryAgentProbe(this);
+
+  @override
+  void initState() {
+    super.initState();
+    AgentProbes.push(_agentProbe);
+  }
+
+  @override
+  void dispose() {
+    AgentProbes.remove(_agentProbe);
+    super.dispose();
+  }
 
   @override
   void didChangeDependencies() {
@@ -81,6 +100,33 @@ class _LibraryPageState extends State<LibraryPage> {
       _likesReload++;
       _startLoad();
     });
+  }
+
+  /// Probe entry point: the tab fields differ per library type.
+  void _agentSetTab(int index) {
+    if (!mounted) return;
+    switch (widget.type) {
+      case PageTypes.libraryHistory:
+        if (index < 0 || index > 2) return;
+        setState(() => _historyFilter = index);
+      case PageTypes.libraryFavorites:
+        if (index < 0 || index > 1) return;
+        setState(() {
+          _savedTab = index;
+          _selectingRecords = false;
+          _selectedRecords.clear();
+        });
+        _reload();
+      case PageTypes.libraryFollow:
+      case PageTypes.libraryReservations:
+        if (index < 0 || index > 2) return;
+        setState(() {
+          _followTab = index;
+          _selectingRemote = false;
+          _selectedRemote.clear();
+        });
+        if (index > 0) _loadReservationState(index == 2);
+    }
   }
 
   /// 点赞 has its own selection inside LikesView.
@@ -119,20 +165,25 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   void _startLoad() {
-    final library = AppScope.of(context).library;
     // 下载 is driven by DownloadManager; nothing to prefetch here.
     if (widget.type == PageTypes.libraryDownloads) return;
     if ((widget.type == PageTypes.libraryFavorites && _savedTab == 1) ||
         widget.type == PageTypes.libraryLikes) {
       // LikesView owns its paging; nothing to prefetch here.
-      _records = null;
+      _recordToken++;
+      _recordItems = null;
+      _recordsError = null;
+      _recordsLoading = false;
       _remote = null;
     } else if (_isRemoteList) {
-      _records = null;
+      _recordToken++;
+      _recordItems = null;
+      _recordsError = null;
+      _recordsLoading = false;
       final api = AppScope.of(context).controller.sourceApi;
       _remote = _remotePage(api);
     } else {
-      _records = _loadRecords(library);
+      _startRecordsLoad();
     }
   }
 
@@ -205,81 +256,164 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
-  /// Pulls every page so client-side category tabs see the whole list.
+  /// Pulls pages so client-side tabs see the whole list. [maxItems] stops a
+  /// shelf that already returned a huge first page (the account history can
+  /// answer with ~500 rows at once) instead of walking every cursor.
   Future<ItemPage> _fetchAll(
     Future<ItemPage> Function(String cursor) fetch, {
     int maxPages = 10,
+    int maxItems = 0,
   }) async {
     final items = <Item>[];
     var cursor = '';
     for (var page = 0; page < maxPages; page++) {
       final result = await fetch(cursor);
       items.addAll(result.items);
+      if (maxItems > 0 && items.length >= maxItems) break;
       if (result.next.isEmpty) break;
       cursor = result.next;
     }
     return ItemPage(items: items);
   }
 
-  Future<List<LibraryRecord>> _loadRecords(LocalLibrary library) async {
-    final favorites = widget.type == PageTypes.libraryFavorites;
-    // Resolve the scope before awaiting (the element may be gone afterwards).
+  /// Shows the device shelf first, then merges the account shelf in the
+  /// background. Waiting for the cloud before the first paint was the main
+  /// reason 历史记录/收藏 took seconds to appear.
+  void _startRecordsLoad() {
+    final library = AppScope.of(context).library;
     final controller = AppScope.of(context).controller;
     final api = controller.sourceApi;
-    // History and favourites belong to one source: local mode and each
-    // connected source keep their own shelf.
+    final favorites = widget.type == PageTypes.libraryFavorites;
     final scope = controller.localMode || api == null ? 'local' : api.sourceId;
-    final hidden = favorites
-        ? await library.hiddenFavorites()
-        : await library.hiddenHistory();
-    final local = (favorites
-            ? await library.favorites()
-            : await library.history())
-        .where((record) => record.sourceId == scope)
-        .where((record) => !hidden.contains(record.seriesKey))
-        .toList(growable: false);
-    if (api == null || widget.type == PageTypes.libraryDownloads) return local;
-    // A signed-in shelf is the account's, not this device's: no local rows and
-    // no local-only progress are mixed in. Signed out, the local shelf stays
-    // the only source.
-    final cloudOnly = !controller.localMode && controller.loggedIn;
+    final token = ++_recordToken;
+    final started = DateTime.now();
+    setState(() {
+      _recordsLoading = true;
+      _recordsError = null;
+      _recordItems = null;
+    });
+    unawaited(() async {
+      try {
+        final hidden = favorites
+            ? await library.hiddenFavorites()
+            : await library.hiddenHistory();
+        final local =
+            (favorites ? await library.favorites() : await library.history())
+                .where((record) => record.sourceId == scope)
+                .where((record) => !hidden.contains(record.seriesKey))
+                .toList(growable: false);
+        if (!mounted || token != _recordToken) return;
+        setState(() => _recordItems = local);
+        AppLog.write(
+          'library local ${widget.type} '
+          '${DateTime.now().difference(started).inMilliseconds}ms '
+          'n=${local.length}',
+        );
+        if (api == null) {
+          if (mounted && token == _recordToken) {
+            setState(() => _recordsLoading = false);
+          }
+          return;
+        }
+        await _mergeCloudRecords(
+          local: local,
+          hidden: hidden,
+          favorites: favorites,
+          api: api,
+          token: token,
+        );
+      } on Object catch (error) {
+        if (!mounted || token != _recordToken) return;
+        setState(() {
+          _recordsError = error;
+          _recordsLoading = false;
+        });
+      }
+    }());
+  }
+
+  Future<void> _mergeCloudRecords({
+    required List<LibraryRecord> local,
+    required Set<String> hidden,
+    required bool favorites,
+    required SourceApi api,
+    required int token,
+  }) async {
+    final controller = AppScope.of(context).controller;
+    final library = AppScope.of(context).library;
+    // Favourites belong to the account when signed in. History still merges
+    // device-only rows: the cloud list can lag or omit a title, and hiding the
+    // local row made a watched record look deleted.
+    final cloudOnly = favorites && !controller.localMode && controller.loggedIn;
+    final cloudStarted = DateTime.now();
     try {
+      // Always fresh: 历史/收藏/预约/点赞 must show what the user just
+      // watched or saved, so the account shelf is never served from a cache.
       final page = favorites
           ? await api.favorites(cursor: '', limit: 50)
-          : await api.history(limit: 50);
+          // The account history can answer with ~500 rows in one page.
+          // Walking ten cursors up front was pure startup latency.
+          : await _fetchAll(
+              (cursor) => api.history(cursor: cursor, limit: 50),
+              maxPages: 10,
+              maxItems: 500,
+            );
+      if (!mounted || token != _recordToken) return;
       final merged = <String, LibraryRecord>{};
-      final cloud = <LibraryRecord>[];
       for (final item in page.items) {
         final key = '${api.sourceId}:${item.id}';
         if (hidden.contains(key)) continue;
-        final record = _remoteRecord(api.sourceId, item, null);
-        merged[key] = record;
-        cloud.add(record);
+        // Pages arrive newest-first; an overlapping row on a later page must
+        // not replace the fresher copy.
+        if (merged.containsKey(key)) continue;
+        merged[key] = _remoteRecord(api.sourceId, item, null);
       }
-      if (cloudOnly) return cloud;
+      List<LibraryRecord> result;
+      // The local shelf is always merged, even for signed-in favourites: a
+      // record just favourited on this device must appear before the account
+      // list catches up. `hidden*` already filters local removals.
       for (final record in local) {
         merged.putIfAbsent(record.seriesKey, () => record);
       }
-      if (favorites) return merged.values.toList(growable: false);
-      // Only this device knows how far an episode really was played; the
-      // upstream history duration is not a per-episode length.
-      final positions = await library.episodeProgress();
-      return merged.values.map((record) {
-        final local = positions['${record.seriesKey}|${record.episodeId}'];
-        if (local != null) {
-          return record.copyWith(
-            positionSec: local.position,
-            durationSec: local.duration,
-            finished: local.position >= local.duration - 3,
-          );
-        }
-        return record.copyWith(positionSec: 0, durationSec: 0);
-      }).toList(growable: false);
-    } on Object {
-      // With an account the cloud list is the only truth; do not replace a
-      // failed request with this device's private history.
-      if (cloudOnly) rethrow;
-      return local;
+      if (favorites) {
+        result = merged.values.toList(growable: false);
+      } else {
+        // Only this device knows how far an episode really was played; the
+        // upstream history duration is not a per-episode length.
+        final positions = await library.episodeProgress();
+        result = merged.values.map((record) {
+          final local = positions['${record.seriesKey}|${record.episodeId}'];
+          if (local != null) {
+            return record.copyWith(
+              positionSec: local.position,
+              durationSec: local.duration,
+              finished: local.position >= local.duration - 3,
+            );
+          }
+          return record.copyWith(positionSec: 0, durationSec: 0);
+        }).toList(growable: false);
+      }
+      if (!mounted || token != _recordToken) return;
+      setState(() {
+        _recordItems = result;
+        _recordsLoading = false;
+        _recordsError = null;
+      });
+      AppLog.write(
+        'library cloud ${widget.type} '
+        '${DateTime.now().difference(cloudStarted).inMilliseconds}ms '
+        'n=${result.length}',
+      );
+    } on Object catch (error) {
+      AppLog.write('library cloud merge: $error');
+      if (!mounted || token != _recordToken) return;
+      final empty = (_recordItems ?? const <LibraryRecord>[]).isEmpty;
+      setState(() {
+        _recordsLoading = false;
+        // A failed cloud call must not erase a usable device shelf; only an
+        // empty signed-in favourites page surfaces the error.
+        if (cloudOnly && empty) _recordsError = error;
+      });
     }
   }
 
@@ -296,7 +430,7 @@ class _LibraryPageState extends State<LibraryPage> {
       episodeIndex: intOr(extra['vid_index']),
       positionSec: intOr(extra['position_sec']),
       durationSec: intOr(extra['duration_sec']),
-      updatedAt: base?.updatedAt ?? '',
+      updatedAt: base?.updatedAt ?? str(extra['updated_at']),
       episodeCount: intOr(extra['episode_count']) > 0
           ? intOr(extra['episode_count'])
           : item.episodeCount,
@@ -307,99 +441,149 @@ class _LibraryPageState extends State<LibraryPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ContentFrame(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          PageHeader(title: _title),
-          // The page actions sit at the end of the tab row so they do not
-          // claim a line of their own.
-          if (widget.type == PageTypes.libraryHistory)
-            UnderlineTabBar(
-              labels: const ['全部', '未看完', '已看完'],
-              selected: _historyFilter,
-              onPick: (value) => setState(() => _historyFilter = value),
-              trailing: _pageActions,
-            ),
-          if (widget.type == PageTypes.libraryFavorites)
-            UnderlineTabBar(
-              labels: const ['收藏', '点赞'],
-              selected: _savedTab,
-              onPick: (value) {
-                // The old selection belongs to the previous list; keeping it
-                // would let 批量删除 act on ids that are no longer shown.
-                setState(() {
-                  _savedTab = value;
-                  _selectingRecords = false;
-                  _selectedRecords.clear();
-                });
-                _reload();
-              },
-              trailing: _pageActions,
-            ),
-          if (widget.type == PageTypes.libraryFollow)
-            UnderlineTabBar(
-              labels: const ['追更', '待上线', '已上线'],
-              selected: _followTab,
-              onPick: (value) {
-                setState(() {
-                  _followTab = value;
-                  _selectingRemote = false;
-                  _selectedRemote.clear();
-                });
-                if (value > 0) _loadReservationState(value == 2);
-              },
-              trailing: _pageActions,
-            ),
-          if (widget.type == PageTypes.libraryDownloads)
-            Align(
-              alignment: Alignment.centerRight,
-              child: _pageActions,
-            ),
-          if (_selectingRemote) _remoteBatchBar(),
-          if (_selectingRecords)
-            Padding(
-              padding: const EdgeInsets.only(
-                top: AppSpacing.x2,
-                bottom: AppSpacing.x3,
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final pad = wide ? 48.0 : 20.0;
+    final bottom = MediaQuery.paddingOf(context).bottom;
+    return PageAmbienceBinding(
+      cover: _ambience,
+      seed: _title,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(pad, wide ? 26 : 16, pad, 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (widget.showHeader)
+              Align(
+                alignment: Alignment.centerRight,
+                child: _pageActions,
+              )
+            else
+              const SizedBox(height: 4),
+            if (widget.type == PageTypes.libraryHistory) _historyTabs(),
+            if (widget.type == PageTypes.libraryFavorites) _savedTabs(),
+            if (widget.type == PageTypes.libraryFollow) _followTabs(),
+            if (!widget.showHeader && widget.type == PageTypes.libraryDownloads)
+              Align(
+                alignment: Alignment.centerRight,
+                child: _pageActions,
               ),
-              child: Row(
-                children: [
-                  TextButton(
-                    onPressed: () => setState(() {
-                      final all = _lastRecords.map((r) => r.seriesKey).toSet();
-                      if (_selectedRecords.length == all.length) {
-                        _selectedRecords.clear();
-                      } else {
-                        _selectedRecords
-                          ..clear()
-                          ..addAll(all);
-                      }
-                    }),
-                    child: Text(
-                      _selectedRecords.length == _lastRecords.length
-                          ? '取消全选'
-                          : '全选',
+            if (_selectingRemote) _remoteBatchBar(),
+            if (_selectingRecords)
+              Padding(
+                padding: const EdgeInsets.only(top: 4, bottom: 10),
+                child: Row(
+                  children: [
+                    TextButton(
+                      onPressed: () => setState(() {
+                        final all =
+                            _lastRecords.map((r) => r.seriesKey).toSet();
+                        if (_selectedRecords.length == all.length) {
+                          _selectedRecords.clear();
+                        } else {
+                          _selectedRecords
+                            ..clear()
+                            ..addAll(all);
+                        }
+                      }),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Film.silverDim,
+                        minimumSize: const Size(0, 30),
+                      ),
+                      child: Text(
+                        _selectedRecords.length == _lastRecords.length
+                            ? '取消全选'
+                            : '全选',
+                        style: const TextStyle(fontSize: 11),
+                      ),
                     ),
-                  ),
-                  const Spacer(),
-                  FilledButton.icon(
-                    onPressed: _selectedRecords.isEmpty
-                        ? null
-                        : _deleteSelectedRecords,
-                    icon: const Icon(Icons.delete_outline, size: 16),
-                    label: Text('删除 ${_selectedRecords.length}'),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppTokens.of(context).colors.danger,
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: _selectedRecords.isEmpty
+                          ? null
+                          : _deleteSelectedRecords,
+                      style: TextButton.styleFrom(
+                        foregroundColor: Film.oxide,
+                        minimumSize: const Size(0, 30),
+                      ),
+                      icon: const Icon(Icons.delete_outline, size: 15),
+                      label: Text(
+                        '删除 ${_selectedRecords.length}',
+                        style: const TextStyle(fontSize: 11),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
+              ),
+            Expanded(
+              child: Padding(
+                padding: EdgeInsets.only(bottom: bottom + 10),
+                child: FadeIn(
+                  key: ValueKey(_bodyPhase),
+                  child: _body(context),
+                ),
               ),
             ),
-          Expanded(child: _body(context)),
-        ],
+          ],
+        ),
       ),
-      );
+    );
+  }
+
+  String get _bodyPhase =>
+      '${widget.type}|$_historyFilter|$_savedTab|$_followTab|'
+      '$_recordsLoading|${_recordsError != null}|${_remote == null}';
+
+  Widget _historyTabs() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: FilmTabs(
+        labels: const ['全部', '未看完', '已看完'],
+        selected: _historyFilter,
+        onPick: (value) => setState(() => _historyFilter = value),
+        dense: isMobilePlatform,
+        agentPrefix: 'library.history.tab',
+      ),
+    );
+  }
+
+  Widget _savedTabs() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: FilmTabs(
+        labels: const ['收藏', '点赞'],
+        selected: _savedTab,
+        onPick: (value) {
+          setState(() {
+            _savedTab = value;
+            _selectingRecords = false;
+            _selectedRecords.clear();
+          });
+          _reload();
+        },
+        dense: isMobilePlatform,
+        agentPrefix: 'library.favorites.tab',
+      ),
+    );
+  }
+
+  Widget _followTabs() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: FilmTabs(
+        labels: const ['追更', '待上线', '已上线'],
+        selected: _followTab,
+        onPick: (value) {
+          setState(() {
+            _followTab = value;
+            _selectingRemote = false;
+            _selectedRemote.clear();
+          });
+          if (value > 0) _loadReservationState(value == 2);
+        },
+        dense: isMobilePlatform,
+        agentPrefix: 'library.follow.tab',
+      ),
+    );
   }
 
   Widget _remoteBatchBar() {
@@ -450,8 +634,8 @@ class _LibraryPageState extends State<LibraryPage> {
           await api.setFollow(id, false);
         }
       } else {
-        final online = widget.type == PageTypes.libraryReservations ||
-            _followTab == 2;
+        final online =
+            widget.type == PageTypes.libraryReservations || _followTab == 2;
         // The reservation delete takes the reservation id when the source
         // exposes one, otherwise the series id.
         final targets = <String>[
@@ -500,9 +684,9 @@ class _LibraryPageState extends State<LibraryPage> {
                 _selectedRecords.clear();
               }),
               padding: EdgeInsets.zero,
+              color: Film.silverDim,
               visualDensity: VisualDensity.compact,
-              constraints:
-                  const BoxConstraints.tightFor(width: 32, height: 32),
+              constraints: const BoxConstraints.tightFor(width: 32, height: 32),
               icon: Icon(
                 _selectingRecords ? Icons.close : Icons.checklist,
                 size: 18,
@@ -511,7 +695,14 @@ class _LibraryPageState extends State<LibraryPage> {
           if (widget.type == PageTypes.libraryFavorites && _savedTab == 1)
             TextButton(
               onPressed: () => _likesKey.currentState?.toggleSelecting(),
-              child: Text(_likesSelecting ? '取消' : '批量'),
+              style: TextButton.styleFrom(
+                foregroundColor: Film.amber,
+                minimumSize: const Size(0, 30),
+              ),
+              child: Text(
+                _likesSelecting ? '取消' : '批量',
+                style: const TextStyle(fontSize: 10, letterSpacing: 0.6),
+              ),
             ),
           if (widget.type == PageTypes.libraryFollow ||
               widget.type == PageTypes.libraryReservations)
@@ -520,13 +711,21 @@ class _LibraryPageState extends State<LibraryPage> {
                 _selectingRemote = !_selectingRemote;
                 _selectedRemote.clear();
               }),
-              child: Text(_selectingRemote ? '取消' : '批量'),
+              style: TextButton.styleFrom(
+                foregroundColor: Film.amber,
+                minimumSize: const Size(0, 30),
+              ),
+              child: Text(
+                _selectingRemote ? '取消' : '批量',
+                style: const TextStyle(fontSize: 10, letterSpacing: 0.6),
+              ),
             ),
           if (widget.type == PageTypes.libraryDownloads)
             IconButton(
               tooltip: '打开下载目录',
               onPressed: _openDownloadsFolder,
               padding: EdgeInsets.zero,
+              color: Film.silverDim,
               visualDensity: VisualDensity.compact,
               constraints: const BoxConstraints.tightFor(width: 32, height: 32),
               icon: const Icon(Icons.folder_open, size: 18),
@@ -534,12 +733,20 @@ class _LibraryPageState extends State<LibraryPage> {
           if (widget.type == PageTypes.libraryDownloads)
             TextButton(
               onPressed: _clearDownloads,
-              child: const Text('清空'),
+              style: TextButton.styleFrom(
+                foregroundColor: Film.oxide,
+                minimumSize: const Size(0, 30),
+              ),
+              child: const Text(
+                '清空',
+                style: TextStyle(fontSize: 10, letterSpacing: 0.6),
+              ),
             ),
           IconButton(
             tooltip: AppStrings.reload,
             onPressed: _reload,
             padding: EdgeInsets.zero,
+            color: Film.silverDim,
             visualDensity: VisualDensity.compact,
             constraints: const BoxConstraints.tightFor(width: 32, height: 36),
             icon: const Icon(Icons.refresh, size: 18),
@@ -564,6 +771,21 @@ class _LibraryPageState extends State<LibraryPage> {
       default:
         return AppStrings.navLibrary;
     }
+  }
+
+  /// The newest poster lights the page. Only the first non-empty cover is
+  /// decoded and blurred by the shell; the list itself stays untouched.
+  String get _ambience {
+    for (final record in _recordItems ?? const <LibraryRecord>[]) {
+      if (record.cover.isNotEmpty) return record.cover;
+    }
+    for (final record in _lastRecords) {
+      if (record.cover.isNotEmpty) return record.cover;
+    }
+    for (final item in _lastRemoteItems) {
+      if (item.cover.isNotEmpty) return item.cover;
+    }
+    return '';
   }
 
   Widget _body(BuildContext context) {
@@ -706,12 +928,19 @@ class _LibraryPageState extends State<LibraryPage> {
         return ListView.separated(
           padding: EdgeInsets.zero,
           itemCount: items.length,
-          separatorBuilder: (_, __) =>
-              const SizedBox(height: AppSpacing.x2),
+          separatorBuilder: (_, __) => const SizedBox(height: AppSpacing.x2),
           itemBuilder: (context, index) {
             final item = items[index];
-            return _FollowRow(
+            final latest = intOr(item.extra['vid_index']);
+            final count = intOr(item.extra['episode_count']);
+            final upToDate = item.extra['up_to_date'] == true;
+            return _ScheduleRow(
               item: item,
+              leading: latest > 0 ? '$latest' : '—',
+              leadingCaption: '最新',
+              meta: count > 0 ? '共 $count 集' : '追更中',
+              status: upToDate ? null : '有更新',
+              statusColor: Film.amber,
               selecting: _selectingRemote,
               selected: _selectedRemote.contains(item.id),
               onTap: _selectingRemote
@@ -723,9 +952,11 @@ class _LibraryPageState extends State<LibraryPage> {
                   : api == null
                       ? null
                       : () => openDetail(context, api, item),
-              onUnfollow: api == null || _selectingRemote
+              onAction: api == null || _selectingRemote
                   ? null
                   : () => _unfollow(api, item),
+              actionIcon: Icons.bookmark_remove_outlined,
+              actionTooltip: '取消追更',
             );
           },
         );
@@ -734,7 +965,8 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   /// A like row is one episode: start exactly that vid, with the series rail.
-  Future<void> _playEpisode(BuildContext context, SourceApi api, Item item) async {
+  Future<void> _playEpisode(
+      BuildContext context, SourceApi api, Item item) async {
     final vid = str(item.extra['vid']);
     if (vid.isEmpty) {
       openDetail(context, api, item);
@@ -788,8 +1020,7 @@ class _LibraryPageState extends State<LibraryPage> {
     final key = online ? 2 : 1;
     if (_reservationPages.containsKey(key)) return;
     final api = AppScope.of(context).controller.sourceApi;
-    _reservationPages[key] =
-        api?.reservations(limit: 50, online: online);
+    _reservationPages[key] = api?.reservations(limit: 50, online: online);
   }
 
   Future<void> _cancelReservation(
@@ -859,19 +1090,33 @@ class _LibraryPageState extends State<LibraryPage> {
           );
         }
         _lastRemoteItems = items;
-        return ListView.separated(
+        return ListView.builder(
           padding: EdgeInsets.zero,
           itemCount: items.length,
-          separatorBuilder: (_, __) =>
-              const SizedBox(height: AppSpacing.x2),
           itemBuilder: (context, index) {
             final item = items[index];
-            return _ReservationRow(
+            final publish = item.extra['publish_at'];
+            var date = '待定';
+            if (publish is num && publish > 0) {
+              final at =
+                  DateTime.fromMillisecondsSinceEpoch(publish.toInt() * 1000);
+              String two(int value) => value.toString().padLeft(2, '0');
+              date = '${two(at.month)}-${two(at.day)}';
+            }
+            final category = str(item.extra['category']);
+            final count = intOr(item.extra['episode_count']);
+            final meta = [
+              if (category.isNotEmpty) category,
+              if (count > 0) '共 $count 集',
+            ].join(' · ');
+            return _ScheduleRow(
               item: item,
-              online: online,
+              leading: date,
+              leadingCaption: online ? '已上线' : '待上线',
+              meta: meta.isEmpty ? (online ? '已上线' : '预约中') : meta,
               selecting: _selectingRemote,
               selected: _selectedRemote.contains(item.id),
-              onOpen: api == null
+              onTap: api == null
                   ? null
                   : _selectingRemote
                       ? () => setState(() {
@@ -880,9 +1125,11 @@ class _LibraryPageState extends State<LibraryPage> {
                             }
                           })
                       : () => openDetail(context, api, item),
-              onCancel: api == null || _selectingRemote
+              onAction: api == null || _selectingRemote
                   ? null
                   : () => _cancelReservation(api, item, key, online),
+              actionIcon: Icons.close_rounded,
+              actionTooltip: online ? '移除' : '取消预约',
             );
           },
         );
@@ -911,55 +1158,53 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Widget _recordsBody(BuildContext context) {
-    final future = _records;
-    if (future == null) {
-      return const StatePanel(
-        icon: Icons.inbox_outlined,
+    final all = _recordItems;
+    if (all == null) {
+      if (_recordsError != null) return _recordsErrorPanel(_recordsError!);
+      return const LoadingView(skeleton: SkeletonList());
+    }
+    // An empty device shelf waits for the account shelf instead of flashing
+    // "no records" and then filling in.
+    if (all.isEmpty && _recordsLoading) {
+      return const LoadingView(skeleton: SkeletonList());
+    }
+    if (all.isEmpty && _recordsError != null) {
+      return _recordsErrorPanel(_recordsError!);
+    }
+    var records = widget.type == PageTypes.libraryHistory
+        ? all.where((record) {
+            if (_historyFilter == 1) return !_recordFinished(record);
+            if (_historyFilter == 2) return _recordFinished(record);
+            return true;
+          }).toList(growable: false)
+        : all;
+    _lastRecords = records;
+    if (records.isEmpty) {
+      return StatePanel(
+        icon: widget.type == PageTypes.libraryFavorites
+            ? Icons.favorite_border
+            : Icons.history,
         title: AppStrings.emptyTitle,
+        body: widget.type == PageTypes.libraryFavorites
+            ? AppStrings.favoritesEmptyBody
+            : AppStrings.historyEmptyBody,
       );
     }
-    return FutureBuilder<List<LibraryRecord>>(
-      future: future,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
-          return const LoadingView(skeleton: SkeletonList());
-        }
-        if (snapshot.hasError) {
-          return StatePanel(
-            icon: Icons.error_outline,
-            title: AppStrings.errorTitle,
-            body: describeGatewayError(snapshot.error!),
-            action: OutlinedButton(
-              onPressed: _reload,
-              child: const Text(AppStrings.retry),
-            ),
-          );
-        }
-        final all = snapshot.data ?? const <LibraryRecord>[];
-        var records = widget.type == PageTypes.libraryHistory
-            ? all.where((record) {
-                if (_historyFilter == 1) return !_recordFinished(record);
-                if (_historyFilter == 2) return _recordFinished(record);
-                return true;
-              }).toList(growable: false)
-            : all;
-        _lastRecords = records;
-        if (records.isEmpty) {
-          return StatePanel(
-            icon: widget.type == PageTypes.libraryFavorites
-                ? Icons.favorite_border
-                : Icons.history,
-            title: AppStrings.emptyTitle,
-            body: widget.type == PageTypes.libraryFavorites
-                ? AppStrings.favoritesEmptyBody
-                : AppStrings.historyEmptyBody,
-          );
-        }
-        if (widget.type == PageTypes.libraryFavorites) {
-          return _favoriteGrid(context, records);
-        }
-        return _historyBody(context, records);
-      },
+    if (widget.type == PageTypes.libraryFavorites) {
+      return _favoriteGrid(context, records);
+    }
+    return _historyBody(context, records);
+  }
+
+  Widget _recordsErrorPanel(Object error) {
+    return StatePanel(
+      icon: Icons.error_outline,
+      title: AppStrings.errorTitle,
+      body: describeGatewayError(error),
+      action: OutlinedButton(
+        onPressed: _reload,
+        child: const Text(AppStrings.retry),
+      ),
     );
   }
 
@@ -975,43 +1220,25 @@ class _LibraryPageState extends State<LibraryPage> {
     BuildContext context,
     List<LibraryRecord> records,
   ) {
+    final wide = MediaQuery.sizeOf(context).width >= 1000;
     return GridView.builder(
-      padding: const EdgeInsets.all(AppSpacing.x1),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 180,
-        mainAxisSpacing: AppSpacing.x4,
-        crossAxisSpacing: AppSpacing.x4,
-        childAspectRatio: AppSizes.posterAspect,
+      padding: const EdgeInsets.only(bottom: 20),
+      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: wide ? 240 : 180,
+        childAspectRatio: 0.72,
+        mainAxisSpacing: wide ? 18 : 12,
+        crossAxisSpacing: wide ? 16 : 9,
       ),
       itemCount: records.length,
       itemBuilder: (context, index) {
         final record = records[index];
-        final selected = _selectedRecords.contains(record.seriesKey);
-        final item = Item(
-          id: record.itemId,
-          title: record.title,
-          cover: record.cover,
-          type: 'series',
-          extra: {if (record.episodeId.isNotEmpty) 'vid': record.episodeId},
-        );
-        return Stack(
-          children: [
-            PosterCard(
-              item: item,
-              onTap: _selectingRecords
-                  ? () => _toggleRecordSelection(record)
-                  : () => _openRecord(record),
-            ),
-            if (_selectingRecords)
-              Positioned(
-                top: AppSpacing.x1,
-                right: AppSpacing.x1,
-                child: _SelectDot(
-                  selected: selected,
-                  onTap: () => _toggleRecordSelection(record),
-                ),
-              ),
-          ],
+        return _FavoriteTile(
+          record: record,
+          selecting: _selectingRecords,
+          selected: _selectedRecords.contains(record.seriesKey),
+          onTap: _selectingRecords
+              ? () => _toggleRecordSelection(record)
+              : () => _openRecord(record),
         );
       },
     );
@@ -1023,75 +1250,26 @@ class _LibraryPageState extends State<LibraryPage> {
   ) {
     final sorted = [...records]
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    final hero = _selectingRecords || sorted.isEmpty ? null : sorted.first;
-    final rest = hero == null ? sorted : sorted.skip(1);
     final groups = <String, List<LibraryRecord>>{};
-    for (final record in rest) {
+    for (final record in sorted) {
       groups.putIfAbsent(_dateLabel(record.updatedAt), () => []).add(record);
     }
     final children = <Widget>[];
-    // Local files carry no artwork: their history rows are text only.
-    final showCover = !AppScope.controllerOf(context).localMode;
-    if (hero != null) {
-      children.add(
-        _HistoryHero(
-          record: hero,
-          showCover: showCover,
-          onResume: () => _resume(hero),
-          onOpen: () => _openRecord(hero),
-        ),
-      );
-    }
-    for (final entry in groups.entries) {
-      children.add(
-        Padding(
-          padding: const EdgeInsets.only(
-            top: AppSpacing.x3,
-            bottom: AppSpacing.x1,
-          ),
-          child: Text(
-            entry.key,
-            style: TextStyle(
-              fontSize: AppFontSize.xxs,
-              fontWeight: FontWeight.w600,
-              color: AppTokens.of(context).colors.text3,
-            ),
-          ),
-        ),
-      );
-      for (final record in entry.value) {
-        final selected = _selectedRecords.contains(record.seriesKey);
+    final latest = sorted.isEmpty ? null : sorted.first;
+    for (final group in groups.entries) {
+      children.add(_HistoryDateHeader(label: group.key));
+      for (final record in group.value) {
         children.add(
-          _RecordTile(
+          _HistoryTimelineRow(
             record: record,
-            showCover: showCover,
-            showProgress: true,
+            resume: !_selectingRecords && identical(record, latest),
+            busy: _openingRecordKey == record.seriesKey,
             selecting: _selectingRecords,
-            selected: selected,
-            onToggleSelect: () => _toggleRecordSelection(record),
+            selected: _selectedRecords.contains(record.seriesKey),
             onTap: _selectingRecords
                 ? () => _toggleRecordSelection(record)
                 : () => _resume(record),
-            trailing: _selectingRecords
-                ? const SizedBox.shrink()
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        tooltip: '删除记录',
-                        onPressed: () => _deleteHistoryRecord(record),
-                        icon: const Icon(
-                          Icons.delete_outline,
-                          size: 18,
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: AppStrings.play,
-                        onPressed: () => _resume(record),
-                        icon: const Icon(Icons.play_arrow, size: 20),
-                      ),
-                    ],
-                  ),
+            onDelete: () => _deleteHistoryRecord(record),
           ),
         );
       }
@@ -1158,8 +1336,7 @@ class _LibraryPageState extends State<LibraryPage> {
         final groups = _downloadGroups(
           manager.records
               .where((record) =>
-                  sourceId.isEmpty ||
-                  record.seriesKey.startsWith('$sourceId:'))
+                  sourceId.isEmpty || record.seriesKey.startsWith('$sourceId:'))
               .toList(),
         );
         if (groups.isEmpty) {
@@ -1320,78 +1497,78 @@ class _LibraryPageState extends State<LibraryPage> {
                 child: ListenableBuilder(
                   listenable: manager,
                   builder: (context, _) => ListView.builder(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.x4,
-                    vertical: AppSpacing.x1,
-                  ),
-                  itemCount: group.episodes.length,
-                  itemBuilder: (context, index) {
-                    final record = group.episodes[index];
-                    final done = record.state == 'done';
-                    final failed = record.state == 'error';
-                    final paused = record.state == 'paused';
-                    final retryable = failed || paused;
-                    final percent = (manager.progressOf(record.assetId) ?? 0);
-                    return InkWell(
-                      onTap: done
-                          ? () {
-                              Navigator.of(sheetContext).pop();
-                              _playDownloaded(record);
-                            }
-                          : retryable
-                              ? () => _retryDownload(record)
-                              : null,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 10),
-                        child: Row(
-                          children: [
-                            Icon(
-                              done
-                                  ? Icons.play_circle_outline
-                                  : failed
-                                      ? Icons.error_outline
-                                      : Icons.downloading,
-                              size: 18,
-                              color: done
-                                  ? tokens.colors.accent
-                                  : failed
-                                      ? tokens.colors.danger
-                                      : tokens.colors.text3,
-                            ),
-                            const SizedBox(width: AppSpacing.x3),
-                            Expanded(
-                              child: Text(
-                                record.episodeLabel.isEmpty
-                                    ? '第${record.episodeIndex}集'
-                                    : record.episodeLabel,
-                                style:
-                                    const TextStyle(fontSize: AppFontSize.body),
-                              ),
-                            ),
-                            Text(
-                              done
-                                  ? _sizeLabel(record.bytes)
-                                  : failed
-                                      ? '失败 · 重试'
-                                      : paused
-                                          ? '已暂停 · 继续'
-                                          : record.state == 'queued'
-                                              ? '排队中'
-                                              : '下载中 ${(percent * 100).round()}%',
-                              style: TextStyle(
-                                fontSize: AppFontSize.xxs,
-                                color: failed
-                                    ? tokens.colors.danger
-                                    : paused
-                                        ? tokens.colors.accent
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.x4,
+                      vertical: AppSpacing.x1,
+                    ),
+                    itemCount: group.episodes.length,
+                    itemBuilder: (context, index) {
+                      final record = group.episodes[index];
+                      final done = record.state == 'done';
+                      final failed = record.state == 'error';
+                      final paused = record.state == 'paused';
+                      final retryable = failed || paused;
+                      final percent = (manager.progressOf(record.assetId) ?? 0);
+                      return InkWell(
+                        onTap: done
+                            ? () {
+                                Navigator.of(sheetContext).pop();
+                                _playDownloaded(record);
+                              }
+                            : retryable
+                                ? () => _retryDownload(record)
+                                : null,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          child: Row(
+                            children: [
+                              Icon(
+                                done
+                                    ? Icons.play_circle_outline
+                                    : failed
+                                        ? Icons.error_outline
+                                        : Icons.downloading,
+                                size: 18,
+                                color: done
+                                    ? tokens.colors.accent
+                                    : failed
+                                        ? tokens.colors.danger
                                         : tokens.colors.text3,
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: AppSpacing.x3),
+                              Expanded(
+                                child: Text(
+                                  record.episodeLabel.isEmpty
+                                      ? '第${record.episodeIndex}集'
+                                      : record.episodeLabel,
+                                  style: const TextStyle(
+                                      fontSize: AppFontSize.body),
+                                ),
+                              ),
+                              Text(
+                                done
+                                    ? _sizeLabel(record.bytes)
+                                    : failed
+                                        ? '失败 · 重试'
+                                        : paused
+                                            ? '已暂停 · 继续'
+                                            : record.state == 'queued'
+                                                ? '排队中'
+                                                : '下载中 ${(percent * 100).round()}%',
+                                style: TextStyle(
+                                  fontSize: AppFontSize.xxs,
+                                  color: failed
+                                      ? tokens.colors.danger
+                                      : paused
+                                          ? tokens.colors.accent
+                                          : tokens.colors.text3,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                    );
-                  },
+                      );
+                    },
                   ),
                 ),
               ),
@@ -1465,6 +1642,7 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Future<void> _resume(LibraryRecord record) async {
+    if (_openingRecordKey != null) return;
     final api = AppScope.controllerOf(context).sourceApi;
     if (record.sourceId == 'local' ||
         (record.episodeId.isNotEmpty &&
@@ -1477,6 +1655,7 @@ class _LibraryPageState extends State<LibraryPage> {
       _snack(AppStrings.switchSourceFirst);
       return;
     }
+    setState(() => _openingRecordKey = record.seriesKey);
     try {
       final exit = await resumeLibraryRecord(context, api, record);
       if (exit != null && mounted) {
@@ -1489,8 +1668,12 @@ class _LibraryPageState extends State<LibraryPage> {
       }
     } on Object catch (error) {
       _snack(describeGatewayError(error));
+    } finally {
+      if (mounted) {
+        setState(() => _openingRecordKey = null);
+        _reload();
+      }
     }
-    if (mounted) _reload();
   }
 
   Future<void> _deleteHistoryRecord(LibraryRecord record) async {
@@ -1557,8 +1740,7 @@ class _LibraryPageState extends State<LibraryPage> {
             episodes: withApi ? episodes : const [],
             episodeId: withApi ? download.episodeId : path,
             cover: download.cover,
-            localFiles:
-                withApi ? const [] : locals.map((r) => r.path).toList(),
+            localFiles: withApi ? const [] : locals.map((r) => r.path).toList(),
             windowToggle: true,
           ),
         ),
@@ -1569,350 +1751,8 @@ class _LibraryPageState extends State<LibraryPage> {
 
   void _snack(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
-  }
-}
-
-class _ReservationRow extends StatelessWidget {
-  const _ReservationRow({
-    required this.item,
-    required this.online,
-    required this.onOpen,
-    required this.onCancel,
-    this.selecting = false,
-    this.selected = false,
-  });
-
-  final Item item;
-  final bool online;
-  final VoidCallback? onOpen;
-  final VoidCallback? onCancel;
-  final bool selecting;
-  final bool selected;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final extra = item.extra;
-    final category = str(extra['category']);
-    final count = intOr(extra['episode_count']);
-    final publish = extra['publish_at'];
-    var date = '';
-    if (publish is num && publish > 0) {
-      final at = DateTime.fromMillisecondsSinceEpoch(publish.toInt() * 1000);
-      String two(int value) => value.toString().padLeft(2, '0');
-      date = '预计 ${two(at.month)}-${two(at.day)} 上线';
-    }
-    final meta = [
-      if (category.isNotEmpty) category,
-      if (count > 0) '共$count集',
-      if (!online && date.isNotEmpty) date,
-    ].join(' · ');
-    return InkWell(
-      onTap: onOpen,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.x1,
-          vertical: AppSpacing.x2,
-        ),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: tokens.colors.border.withValues(alpha: 0.6),
-            ),
-          ),
-        ),
-        child: Row(
-          children: [
-            if (selecting) ...[
-              _SelectDot(selected: selected, onTap: onOpen ?? () {}),
-              const SizedBox(width: AppSpacing.x2),
-            ],
-            SizedBox(
-              width: 52,
-              height: 70,
-              child: CoverImage(
-                url: item.cover,
-                seed: item.title,
-                radius: AppRadius.sm,
-              ),
-            ),
-            const SizedBox(width: AppSpacing.x3),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: AppFontSize.bodyLg,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  if (meta.isNotEmpty) ...[
-                    const SizedBox(height: AppSpacing.x1),
-                    Text(
-                      meta,
-                      style: TextStyle(
-                        fontSize: AppFontSize.xs,
-                        color: tokens.colors.text3,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: AppSpacing.x1),
-                  AppBadge(
-                    label: online ? '已上线' : '待上线',
-                    compact: true,
-                  ),
-                ],
-              ),
-            ),
-            if (!selecting)
-              TextButton(
-                onPressed: onCancel,
-                child: Text(online ? '移除' : '取消预约'),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _FollowRow extends StatelessWidget {
-  const _FollowRow({
-    required this.item,
-    required this.onTap,
-    this.selecting = false,
-    this.selected = false,
-    this.onUnfollow,
-  });
-
-  final Item item;
-  final VoidCallback? onTap;
-  final bool selecting;
-  final bool selected;
-  final VoidCallback? onUnfollow;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final extra = item.extra;
-    final latest = intOr(extra['vid_index']);
-    final count = intOr(extra['episode_count']);
-    final upToDate = extra['up_to_date'] == true;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.x1,
-          vertical: AppSpacing.x2,
-        ),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: tokens.colors.border.withValues(alpha: 0.6),
-            ),
-          ),
-        ),
-        child: Row(
-          children: [
-            if (selecting) ...[
-              _SelectDot(selected: selected, onTap: onTap ?? () {}),
-              const SizedBox(width: AppSpacing.x2),
-            ],
-            SizedBox(
-              width: 52,
-              height: 70,
-              child: CoverImage(
-                url: item.cover,
-                seed: item.title,
-                radius: AppRadius.sm,
-              ),
-            ),
-            const SizedBox(width: AppSpacing.x3),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: AppFontSize.bodyLg,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: AppSpacing.x1),
-                  Row(
-                    children: [
-                      Text(
-                        latest > 0
-                            ? '最新第$latest集 · 共$count集'
-                            : '共$count集',
-                        style: TextStyle(
-                          fontSize: AppFontSize.xs,
-                          color: tokens.colors.text3,
-                        ),
-                      ),
-                      if (!upToDate) ...[
-                        const SizedBox(width: AppSpacing.x2),
-                        const AppBadge(label: '有更新', compact: true),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            if (!selecting && onUnfollow != null)
-              IconButton(
-                tooltip: '取消追更',
-                onPressed: onUnfollow,
-                padding: EdgeInsets.zero,
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints.tightFor(
-                  width: 32,
-                  height: 32,
-                ),
-                icon: Icon(
-                  Icons.bookmark_remove_outlined,
-                  size: 18,
-                  color: tokens.colors.text3,
-                ),
-              ),
-            Icon(
-              Icons.chevron_right,
-              size: 18,
-              color: tokens.colors.text3,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _HistoryHero extends StatelessWidget {
-  const _HistoryHero({
-    required this.record,
-    required this.onResume,
-    required this.onOpen,
-    this.showCover = true,
-  });
-
-  final LibraryRecord record;
-  final VoidCallback onResume;
-  final VoidCallback onOpen;
-  final bool showCover;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final count = record.episodeCount;
-    final watched = record.episodeIndex;
-    final parts = [
-      if (watched > 0 && count > 0)
-        '已看 $watched/$count 集'
-      else if (watched > 0)
-        '第$watched集',
-      _timeLabel(record.updatedAt),
-      if (watched > 0 && count > 0 && watched >= count) '已看完',
-    ];
-    final meta = parts.join(' · ');
-    return Padding(
-      padding: const EdgeInsets.only(bottom: AppSpacing.x4),
-      child: Container(
-        padding: const EdgeInsets.all(AppSpacing.x3),
-        decoration: BoxDecoration(
-          color: tokens.colors.surface2.withValues(alpha: 0.50),
-          borderRadius: BorderRadius.circular(AppRadius.lg),
-          border: Border.all(color: tokens.colors.border),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (showCover) ...[
-              GestureDetector(
-                onTap: onOpen,
-                child: SizedBox(
-                  width: 96,
-                  height: 128,
-                  child: CoverImage(
-                    url: record.cover,
-                    seed: record.title,
-                    radius: AppRadius.sm,
-                  ),
-                ),
-              ),
-              const SizedBox(width: AppSpacing.x4),
-            ],
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '继续观看',
-                    style: TextStyle(
-                      fontSize: AppFontSize.xs,
-                      fontWeight: FontWeight.w700,
-                      color: tokens.colors.accent,
-                    ),
-                  ),
-                  const SizedBox(height: AppSpacing.x1),
-                  Text(
-                    record.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      height: 1.25,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: AppSpacing.x1),
-                  Text(
-                    meta,
-                    style: TextStyle(
-                      fontSize: AppFontSize.xs,
-                      color: tokens.colors.text3,
-                    ),
-                  ),
-                  if (count > 0) ...[
-                    const SizedBox(height: AppSpacing.x2),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(AppRadius.pill),
-                      child: LinearProgressIndicator(
-                        value: _seriesProgress(record),
-                        minHeight: 3,
-                        backgroundColor:
-                            tokens.colors.border.withValues(alpha: 0.9),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: AppSpacing.x3),
-                  FilledButton.icon(
-                    onPressed: onResume,
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(0, 34),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(AppRadius.sm),
-                      ),
-                    ),
-                    icon: const Icon(Icons.play_arrow, size: 18),
-                    label: const Text('继续观看'),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 }
 
@@ -1924,140 +1764,18 @@ class _SelectDot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        width: 24,
-        height: 24,
+        width: 18,
+        height: 18,
         decoration: BoxDecoration(
-          color: selected
-              ? tokens.colors.accent
-              : Colors.black.withValues(alpha: 0.45),
-          shape: BoxShape.circle,
-          border: Border.all(color: Colors.white70),
+          color: selected ? Film.amber : Colors.black.withValues(alpha: 0.3),
+          border: Border.all(color: Film.amber),
         ),
-        child: Icon(
-          selected ? Icons.check : Icons.add,
-          size: 14,
-          color: Colors.white,
-        ),
-      ),
-    );
-  }
-}
-
-class _RecordTile extends StatelessWidget {
-  const _RecordTile({
-    required this.record,
-    required this.showProgress,
-    required this.trailing,
-    this.showCover = true,
-    this.onTap,
-    this.selecting = false,
-    this.selected = false,
-    this.onToggleSelect,
-  });
-
-  final LibraryRecord record;
-  final bool showProgress;
-  final Widget trailing;
-  final bool showCover;
-  final VoidCallback? onTap;
-  final bool selecting;
-  final bool selected;
-  final VoidCallback? onToggleSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final count = record.episodeCount;
-    final watched = record.episodeIndex;
-    final meta = [
-      if (watched > 0 && count > 0)
-        '已看 $watched/$count 集'
-      else if (watched > 0)
-        '第$watched集'
-      else
-        _timeLabel(record.updatedAt),
-      if (showProgress && watched > 0 && count > 0 && watched >= count) '已看完',
-    ].join(' · ');
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.x1,
-          vertical: AppSpacing.x2,
-        ),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: tokens.colors.border.withValues(alpha: 0.6),
-            ),
-          ),
-        ),
-        child: Row(
-        children: [
-          if (selecting)
-            Padding(
-              padding: const EdgeInsets.only(right: AppSpacing.x1),
-              child: Checkbox(
-                value: selected,
-                onChanged: (_) => onToggleSelect?.call(),
-              ),
-            ),
-          if (showCover) ...[
-            SizedBox(
-              width: 44,
-              height: 60,
-              child: CoverImage(
-                url: record.cover,
-                seed: record.title,
-                radius: AppRadius.sm,
-              ),
-            ),
-            const SizedBox(width: AppSpacing.x3),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  record.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: AppFontSize.body,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  meta,
-                  style: TextStyle(
-                    fontSize: AppFontSize.xxs,
-                    color: tokens.colors.text3,
-                  ),
-                ),
-                if (showProgress && count > 0 && watched > 0) ...[
-                  const SizedBox(height: AppSpacing.x1),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(AppRadius.pill),
-                    child: LinearProgressIndicator(
-                      value: _seriesProgress(record),
-                      minHeight: 3,
-                      backgroundColor:
-                          tokens.colors.border.withValues(alpha: 0.9),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          trailing,
-          ],
-        ),
+        child: selected
+            ? const Icon(Icons.check, size: 12, color: Colors.black)
+            : null,
       ),
     );
   }
@@ -2101,66 +1819,70 @@ class _DownloadSeriesCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.md),
       child: Container(
-        padding: const EdgeInsets.all(AppSpacing.x2),
+        height: 92,
         decoration: BoxDecoration(
-          color: tokens.colors.surface2.withValues(alpha: 0.35),
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(
-            color: tokens.colors.border.withValues(alpha: 0.7),
-          ),
+          border: Border(bottom: BorderSide(color: Film.hairline)),
         ),
         child: Row(
           children: [
             SizedBox(
-              width: 52,
-              height: 70,
-              child: CoverImage(
-                url: group.cover,
-                seed: group.title,
-                radius: AppRadius.sm,
+              width: 46,
+              height: 62,
+              child: ClipRect(
+                child: CoverImage(
+                  url: group.cover,
+                  seed: group.title,
+                  decodeWidth: 180,
+                ),
               ),
             ),
-            const SizedBox(width: AppSpacing.x3),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(
                     group.title.isEmpty ? '未命名剧集' : group.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: AppFontSize.bodyLg,
-                      fontWeight: FontWeight.w600,
+                    style: Film.display(
+                      19,
+                      color: Film.silver,
+                      height: 1.05,
+                      letterSpacing: -0.4,
                     ),
                   ),
-                  const SizedBox(height: 3),
+                  const SizedBox(height: 5),
                   Text(
                     subtitle,
-                    style: TextStyle(
-                      fontSize: AppFontSize.xxs,
-                      color: tokens.colors.text3,
-                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Film.mono(8.5, color: Film.silverFaint),
                   ),
                   if (progress != null) ...[
-                    const SizedBox(height: AppSpacing.x1),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(AppRadius.pill),
-                      child: LinearProgressIndicator(
-                        value: progress,
-                        minHeight: 3,
+                    const SizedBox(height: 8),
+                    Container(
+                      height: 2,
+                      color: Colors.white.withValues(alpha: 0.12),
+                      alignment: Alignment.centerLeft,
+                      child: FractionallySizedBox(
+                        widthFactor: progress!.clamp(0.0, 1.0),
+                        child: Container(color: Film.amber),
                       ),
                     ),
                   ],
                 ],
               ),
             ),
-            Icon(Icons.chevron_right, size: 18, color: tokens.colors.text3),
+            Icon(
+              Icons.arrow_forward_rounded,
+              size: 15,
+              color: Film.silverFaint,
+            ),
           ],
         ),
       ),
@@ -2176,14 +1898,6 @@ String _sizeLabel(int bytes) {
       : '${mb.toStringAsFixed(1)} MB';
 }
 
-/// History bars describe the series, not one episode: how far through the
-/// episode list the viewer is.
-double _seriesProgress(LibraryRecord record) {
-  final count = record.episodeCount;
-  if (count <= 0 || record.episodeIndex <= 0) return 0;
-  return (record.episodeIndex / count).clamp(0.0, 1.0);
-}
-
 /// A series counts as finished when its last episode is the one reached, or
 /// when a single-file video sat at the end. Older records never wrote the
 /// flag, so the position is a second source of truth.
@@ -2196,4 +1910,569 @@ bool _recordFinished(LibraryRecord record) {
         record.positionSec >= record.durationSec - 2;
   }
   return index > 0 && index >= count;
+}
+
+class _HistoryDateHeader extends StatelessWidget {
+  const _HistoryDateHeader({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 14, bottom: 4),
+      child: Row(
+        children: [
+          Text(
+            label,
+            style: Film.body(
+              13.5,
+              weight: FontWeight.w600,
+              color: Film.silverDim,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(child: Divider(height: 1, color: Film.hairline)),
+        ],
+      ),
+    );
+  }
+}
+
+class _HistoryTimelineRow extends StatefulWidget {
+  const _HistoryTimelineRow({
+    required this.record,
+    this.resume = false,
+    this.busy = false,
+    required this.selecting,
+    required this.selected,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final LibraryRecord record;
+  final bool resume;
+  final bool busy;
+  final bool selecting;
+  final bool selected;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+
+  @override
+  State<_HistoryTimelineRow> createState() => _HistoryTimelineRowState();
+}
+
+class _HistoryTimelineRowState extends State<_HistoryTimelineRow> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final record = widget.record;
+    final total = record.episodeCount;
+    final ep = record.episodeIndex + 1;
+    final progress = record.finished ? 1.0 : record.progress;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: InkWell(
+        onTap: widget.onTap,
+        hoverColor: Colors.transparent,
+        splashColor: Film.amber.withValues(alpha: 0.05),
+        child: Container(
+          height: 86,
+          decoration: BoxDecoration(
+            color: _hover
+                ? Colors.white.withValues(alpha: 0.025)
+                : Colors.transparent,
+            border: Border(
+              bottom: BorderSide(color: Film.hairline),
+            ),
+          ),
+          child: Row(
+            children: [
+              if (widget.selecting) ...[
+                _SelectDot(selected: widget.selected, onTap: widget.onTap),
+                const SizedBox(width: 10),
+              ],
+              Container(
+                width: 50,
+                height: 68,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Film.hairline),
+                ),
+                clipBehavior: Clip.hardEdge,
+                child: CoverImage(
+                  url: record.cover,
+                  seed: record.title,
+                  decodeWidth: 180,
+                ),
+              ),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            record.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Film.body(
+                              18.5,
+                              weight: FontWeight.w600,
+                              color: _hover ? Film.silver : Film.silverDim,
+                            ),
+                          ),
+                        ),
+                        if (widget.resume) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            '继续观看',
+                            style: Film.body(
+                              10.5,
+                              weight: FontWeight.w600,
+                              color: Film.amber,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            [
+                              if (ep > 0) '第 $ep 集',
+                              if (total > 0) '共 $total 集',
+                              if (record.finished) '已看完',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Film.body(
+                              11.5,
+                              weight: FontWeight.w400,
+                              color: Film.silverFaint,
+                            ),
+                          ),
+                        ),
+                        if (!record.finished)
+                          Text(
+                            '${(progress * 100).round()}%',
+                            style: Film.body(
+                              11,
+                              weight: FontWeight.w600,
+                              color: Film.amber,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 7),
+                    ClipRect(
+                      child: Stack(
+                        children: [
+                          Container(height: 2, color: Film.hairline),
+                          FractionallySizedBox(
+                            widthFactor: progress,
+                            child: Container(height: 2, color: Film.amber),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (widget.busy)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.6,
+                      color: Film.amber,
+                    ),
+                  ),
+                )
+              else ...[
+                IconButton(
+                  tooltip: '删除记录',
+                  onPressed: widget.onDelete,
+                  color: Film.silverFaint,
+                  iconSize: 15,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 30,
+                    height: 30,
+                  ),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.arrow_forward_rounded,
+                  size: 15,
+                  color: _hover ? Film.amber : Film.silverFaint,
+                ),
+              ],
+              const SizedBox(width: 4),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FavoriteTile extends StatefulWidget {
+  const _FavoriteTile({
+    required this.record,
+    required this.selecting,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final LibraryRecord record;
+  final bool selecting;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_FavoriteTile> createState() => _FavoriteTileState();
+}
+
+class _FavoriteTileState extends State<_FavoriteTile> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final record = widget.record;
+    final ep = record.episodeIndex + 1;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border.all(
+              color: widget.selected
+                  ? Film.amber
+                  : (_hover
+                      ? Film.amber.withValues(alpha: 0.55)
+                      : Film.hairline),
+              width: widget.selected ? 2 : 1,
+            ),
+          ),
+          clipBehavior: Clip.hardEdge,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              CoverImage(
+                url: record.cover,
+                seed: record.title,
+                fit: BoxFit.cover,
+                decodeWidth: 520,
+              ),
+              const DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Color(0xC7070809)],
+                    stops: [0.42, 1],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 9,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      record.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Film.body(
+                        15.5,
+                        weight: FontWeight.w600,
+                        color: _hover ? Colors.white : Film.silver,
+                        height: 1.16,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      ep > 1 ? '看到第 $ep 集' : '已收藏',
+                      style: Film.body(
+                        10.5,
+                        weight: FontWeight.w500,
+                        color: Film.amber,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (widget.selecting)
+                Positioned(
+                  left: 8,
+                  top: 8,
+                  child: Container(
+                    width: 20,
+                    height: 20,
+                    color:
+                        widget.selected ? Film.amber : const Color(0x99070809),
+                    alignment: Alignment.center,
+                    child: widget.selected
+                        ? const Icon(
+                            Icons.check_rounded,
+                            size: 13,
+                            color: Colors.black,
+                          )
+                        : null,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScheduleRow extends StatefulWidget {
+  const _ScheduleRow({
+    required this.item,
+    required this.leading,
+    required this.leadingCaption,
+    required this.meta,
+    this.status,
+    this.statusColor,
+    this.selecting = false,
+    this.selected = false,
+    this.onTap,
+    this.onAction,
+    this.actionIcon = Icons.close_rounded,
+    this.actionTooltip = '移除',
+  });
+
+  final Item item;
+  final String leading;
+  final String leadingCaption;
+  final String meta;
+  final String? status;
+  final Color? statusColor;
+  final bool selecting;
+  final bool selected;
+  final VoidCallback? onTap;
+  final VoidCallback? onAction;
+  final IconData actionIcon;
+  final String actionTooltip;
+
+  @override
+  State<_ScheduleRow> createState() => _ScheduleRowState();
+}
+
+class _ScheduleRowState extends State<_ScheduleRow> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: InkWell(
+        onTap: widget.onTap,
+        hoverColor: Colors.transparent,
+        splashColor: Film.amber.withValues(alpha: 0.05),
+        child: Container(
+          height: 84,
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: Film.hairline)),
+          ),
+          child: Row(
+            children: [
+              if (widget.selecting) ...[
+                _SelectDot(
+                  selected: widget.selected,
+                  onTap: widget.onTap ?? () {},
+                ),
+                const SizedBox(width: 10),
+              ],
+              SizedBox(
+                width: 58,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.leading,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Film.body(
+                        18,
+                        weight: FontWeight.w700,
+                        color: widget.status != null
+                            ? widget.statusColor
+                            : Film.silverDim,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      widget.leadingCaption,
+                      style: Film.body(
+                        9.5,
+                        weight: FontWeight.w500,
+                        color: Film.silverFaint,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                width: 46,
+                height: 62,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Film.hairline),
+                ),
+                clipBehavior: Clip.hardEdge,
+                child: CoverImage(
+                  url: widget.item.cover,
+                  seed: widget.item.title,
+                  decodeWidth: 180,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Film.body(
+                        18,
+                        weight: FontWeight.w600,
+                        color: _hover ? Film.silver : Film.silverDim,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      widget.meta,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Film.body(
+                        11.5,
+                        weight: FontWeight.w400,
+                        color: Film.silverFaint,
+                      ),
+                    ),
+                    if (widget.status != null) ...[
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          Container(
+                            width: 4,
+                            height: 4,
+                            color: widget.statusColor,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            widget.status!,
+                            style: Film.body(
+                              10.5,
+                              weight: FontWeight.w500,
+                              color: widget.statusColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (!widget.selecting && widget.onAction != null)
+                IconButton(
+                  tooltip: widget.actionTooltip,
+                  onPressed: widget.onAction,
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 32,
+                    height: 32,
+                  ),
+                  icon: Icon(
+                    widget.actionIcon,
+                    size: 17,
+                    color: Film.silverFaint,
+                  ),
+                ),
+              Icon(
+                Icons.arrow_forward_rounded,
+                size: 15,
+                color: Film.silverFaint,
+              ),
+              const SizedBox(width: 4),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Library commands: filter tabs and refresh. Row opening is a tap on the
+/// row; the list already exposes readable titles, so no per-row id is needed
+/// for the first version.
+class _LibraryAgentProbe implements AgentProbe {
+  _LibraryAgentProbe(this.state);
+
+  final _LibraryPageState state;
+
+  @override
+  String get pageType => state.widget.type;
+
+  @override
+  List<String> get actions => const ['tab', 'refresh', 'back'];
+
+  @override
+  Map<String, Object?> describe() => {
+        'type': state.widget.type,
+        'historyFilter': state._historyFilter,
+        'savedTab': state._savedTab,
+        'followTab': state._followTab,
+        'records': state._lastRecords.length,
+        'remote': state._lastRemoteItems.length,
+        'loading': state._recordsLoading,
+        'error': state._recordsError?.toString(),
+      };
+
+  @override
+  Future<Object?> invoke(String action, Map<String, Object?> args) async {
+    switch (action) {
+      case 'tab':
+        final raw = args['index'] ?? args['tab'] ?? 0;
+        final index = raw is num ? raw.toInt() : int.tryParse('$raw') ?? 0;
+        state._agentSetTab(index);
+        return {'tab': index, 'type': state.widget.type};
+      case 'refresh':
+        state._reload();
+        return {'refreshing': true};
+      case 'back':
+        final popped = await Navigator.of(state.context).maybePop();
+        return {'popped': popped};
+      default:
+        throw AgentProbeError('${state.widget.type} 不支持 $action');
+    }
+  }
 }

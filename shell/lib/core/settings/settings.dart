@@ -32,11 +32,16 @@ class AppSettings {
     this.danmakuFontSize = 16,
     this.danmakuOpacity = 1.0,
     this.danmakuSpeed = 1.0,
+    this.danmakuRows = 0,
+    this.danmakuDensity = 1.0,
+    this.danmakuHideDuplicate = false,
+    this.danmakuAntiOcclusion = false,
     this.volume = 1.0,
     this.preloadAhead = 4,
     this.updateDeclinedKey = '',
     this.showRecommendedSources = true,
     this.legacySourcesRemoved = false,
+    this.diagnosticLogging = false,
   });
 
   final String clientId;
@@ -62,6 +67,20 @@ class AppSettings {
   final double danmakuOpacity;
   final double danmakuSpeed;
 
+  /// Lane count; 0 means fit as many as the safe band allows.
+  final int danmakuRows;
+
+  /// Share of incoming lines kept, 0.3..1.0. Lower values thin out the
+  /// overlay without changing lane spacing.
+  final double danmakuDensity;
+
+  /// Drop the same text repeated inside a short window.
+  final bool danmakuHideDuplicate;
+
+  /// Confine scrolling lines to the upper safe band so the bottom captions,
+  /// player controls and the top title do not sit under danmaku.
+  final bool danmakuAntiOcclusion;
+
   /// Player volume, so a new page and a preloaded engine start at the level
   /// the user set instead of 100%.
   final double volume;
@@ -78,6 +97,10 @@ class AppSettings {
 
   /// One-time cleanup flag for the old pre-added 555 / Hongguo entries.
   final bool legacySourcesRemoved;
+
+  /// Writes playback/gateway diagnostics to logs/app.log. Off by default;
+  /// crashes are still recorded. Useful when a single episode will not play.
+  final bool diagnosticLogging;
 
   AppSettings copyWith({
     ThemeMode? themeMode,
@@ -97,11 +120,16 @@ class AppSettings {
     double? danmakuFontSize,
     double? danmakuOpacity,
     double? danmakuSpeed,
+    int? danmakuRows,
+    double? danmakuDensity,
+    bool? danmakuHideDuplicate,
+    bool? danmakuAntiOcclusion,
     double? volume,
     int? preloadAhead,
     String? updateDeclinedKey,
     bool? showRecommendedSources,
     bool? legacySourcesRemoved,
+    bool? diagnosticLogging,
   }) {
     return AppSettings(
       clientId: clientId,
@@ -123,12 +151,19 @@ class AppSettings {
       danmakuFontSize: danmakuFontSize ?? this.danmakuFontSize,
       danmakuOpacity: danmakuOpacity ?? this.danmakuOpacity,
       danmakuSpeed: danmakuSpeed ?? this.danmakuSpeed,
+      danmakuRows: danmakuRows ?? this.danmakuRows,
+      danmakuDensity: danmakuDensity ?? this.danmakuDensity,
+      danmakuHideDuplicate:
+          danmakuHideDuplicate ?? this.danmakuHideDuplicate,
+      danmakuAntiOcclusion:
+          danmakuAntiOcclusion ?? this.danmakuAntiOcclusion,
       volume: volume ?? this.volume,
       preloadAhead: preloadAhead ?? this.preloadAhead,
       updateDeclinedKey: updateDeclinedKey ?? this.updateDeclinedKey,
       showRecommendedSources:
           showRecommendedSources ?? this.showRecommendedSources,
       legacySourcesRemoved: legacySourcesRemoved ?? this.legacySourcesRemoved,
+      diagnosticLogging: diagnosticLogging ?? this.diagnosticLogging,
     );
   }
 
@@ -151,11 +186,16 @@ class AppSettings {
         'danmaku_font_size': danmakuFontSize,
         'danmaku_opacity': danmakuOpacity,
         'danmaku_speed': danmakuSpeed,
+        'danmaku_rows': danmakuRows,
+        'danmaku_density': danmakuDensity,
+        'danmaku_hide_duplicate': danmakuHideDuplicate,
+        'danmaku_anti_occlusion': danmakuAntiOcclusion,
         'volume': volume,
         'preload_ahead': preloadAhead,
         'update_declined_key': updateDeclinedKey,
         'show_recommended_sources': showRecommendedSources,
         'legacy_sources_removed': legacySourcesRemoved,
+        'diagnostic_logging': diagnosticLogging,
       };
 
   factory AppSettings.fromJson(
@@ -207,6 +247,18 @@ class AppSettings {
               ? (json['danmaku_speed'] as num).toDouble()
               : defaults.danmakuSpeed)
           .clamp(0.5, 2.5),
+      danmakuRows:
+          intOr(json['danmaku_rows'], defaults.danmakuRows).clamp(0, 12),
+      danmakuDensity: (json['danmaku_density'] is num
+              ? (json['danmaku_density'] as num).toDouble()
+              : defaults.danmakuDensity)
+          .clamp(0.3, 1.0),
+      danmakuHideDuplicate: json['danmaku_hide_duplicate'] is bool
+          ? json['danmaku_hide_duplicate'] as bool
+          : defaults.danmakuHideDuplicate,
+      danmakuAntiOcclusion: json['danmaku_anti_occlusion'] is bool
+          ? json['danmaku_anti_occlusion'] as bool
+          : defaults.danmakuAntiOcclusion,
       volume: (json['volume'] is num
               ? (json['volume'] as num).toDouble()
               : defaults.volume)
@@ -221,6 +273,10 @@ class AppSettings {
       legacySourcesRemoved: boolOr(
         json['legacy_sources_removed'],
         defaults.legacySourcesRemoved,
+      ),
+      diagnosticLogging: boolOr(
+        json['diagnostic_logging'],
+        defaults.diagnosticLogging,
       ),
     );
   }

@@ -8,6 +8,7 @@ import '../sp/emoji.dart';
 import '../sp/models.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
+import '../widgets/film.dart';
 import 'login_sheet.dart';
 
 /// 评论 / 短评 / 弹幕 panel. One upstream endpoint serves all three; the
@@ -24,14 +25,19 @@ Future<bool> showCommentSheet(
   final result = await showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: AppTokens.of(context).colors.surface,
-    builder: (sheetContext) => CommentSheet(
-      api: api,
-      itemId: itemId,
-      episodeId: episodeId,
-      kind: kind,
-      title: title,
-      emptyText: emptyText,
+    backgroundColor: Film.inkSoft,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (sheetContext) => FilmTheme(
+      child: CommentSheet(
+        api: api,
+        itemId: itemId,
+        episodeId: episodeId,
+        kind: kind,
+        title: title,
+        emptyText: emptyText,
+      ),
     ),
   );
   return result ?? false;
@@ -212,13 +218,18 @@ class _CommentSheetState extends State<CommentSheet> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: AppTokens.of(context).colors.surface,
-      builder: (_) => _ReplySheet(
-        api: widget.api,
-        itemId: widget.itemId,
-        episodeId: widget.episodeId,
-        kind: _kind,
-        comment: comment,
+      backgroundColor: Film.inkSoft,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => FilmTheme(
+        child: _ReplySheet(
+          api: widget.api,
+          itemId: widget.itemId,
+          episodeId: widget.episodeId,
+          kind: _kind,
+          comment: comment,
+        ),
       ),
     );
   }
@@ -247,7 +258,8 @@ class _CommentSheetState extends State<CommentSheet> {
     final tokens = AppTokens.of(context);
     final height = MediaQuery.of(context).size.height * 0.68;
     return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      padding:
+          EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
       child: SafeArea(
         child: SizedBox(
           height: height,
@@ -280,7 +292,8 @@ class _CommentSheetState extends State<CommentSheet> {
               ),
               if (_error != null)
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: AppSpacing.x4),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: AppSpacing.x4),
                   child: Text(
                     _error!,
                     style: TextStyle(
@@ -310,9 +323,7 @@ class _CommentSheetState extends State<CommentSheet> {
             Text(
               _needsLogin
                   ? '登录后可查看评论和弹幕'
-                  : (_error == null
-                      ? (widget.emptyText ?? '还没有内容')
-                      : '加载失败'),
+                  : (_error == null ? (widget.emptyText ?? '还没有内容') : '加载失败'),
               style: TextStyle(color: tokens.colors.text3),
             ),
             if (_needsLogin) ...[
@@ -399,7 +410,8 @@ class _CommentSheetState extends State<CommentSheet> {
                     _replyTo = '';
                     _replyName = '';
                   }),
-                  child: Icon(Icons.close, size: 14, color: tokens.colors.text3),
+                  child:
+                      Icon(Icons.close, size: 14, color: tokens.colors.text3),
                 ),
               ],
             ),
@@ -477,9 +489,8 @@ class _CommentRow extends StatelessWidget {
           CircleAvatar(
             radius: 16,
             backgroundColor: tokens.colors.surface2,
-            backgroundImage: comment.avatar.isEmpty
-                ? null
-                : NetworkImage(comment.avatar),
+            backgroundImage:
+                comment.avatar.isEmpty ? null : NetworkImage(comment.avatar),
             child: comment.avatar.isEmpty
                 ? Icon(Icons.person, size: 16, color: tokens.colors.text3)
                 : null,
@@ -506,7 +517,8 @@ class _CommentRow extends StatelessWidget {
                       const SizedBox(width: AppSpacing.x2),
                       Text(
                         _time(comment.createdAt),
-                        style: TextStyle(color: tokens.colors.text3, fontSize: 10),
+                        style:
+                            TextStyle(color: tokens.colors.text3, fontSize: 10),
                       ),
                     ],
                   ],
@@ -602,7 +614,6 @@ class _CommentRow extends StatelessWidget {
     return '${date.month}-${date.day}';
   }
 }
-
 
 /// Replies of one comment. The reply list has its own endpoint
 /// (/reply/list/<comment_id>/v1/), so it stays a separate sheet.

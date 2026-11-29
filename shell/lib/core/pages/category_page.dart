@@ -2,18 +2,17 @@ import 'package:flutter/material.dart';
 
 import '../../app/app_scope.dart';
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../gateway/gateway_errors.dart';
 import '../gateway/source_api.dart';
 import '../renderer/page_registry.dart';
 import '../sp/models.dart';
-import '../theme/app_theme.dart';
-import '../theme/tokens.dart';
 import 'common.dart';
+import 'list_page_cache.dart';
 import 'loading.dart';
 import 'navigation.dart';
-import 'poster_card.dart';
-import '../widgets/editorial.dart';
-import '../widgets/hero_carousel.dart';
+import '../widgets/fade_in.dart';
+import '../widgets/film.dart';
 
 /// 分类: the landpage selector rows (体裁 / 主题 / 设定 / 背景 / 排序 / 受众 / 上新时间).
 class CategoryPage extends StatefulWidget {
@@ -33,6 +32,7 @@ class _CategoryPageState extends State<CategoryPage> {
   String _next = '';
   bool _metaLoading = true;
   bool _metaFailed = false;
+  bool _filtersOpen = false;
   bool _initialTagsApplied = false;
   bool _started = false;
   bool _loading = true;
@@ -44,9 +44,6 @@ class _CategoryPageState extends State<CategoryPage> {
   /// Passed to the source as `tag`, so 电影/剧集/综艺… load different lists.
   String _tag = '';
 
-  /// Wide editorial cards supplied by the source for the home page.
-  List<Item> _hero = const [];
-
   @override
   void didUpdateWidget(covariant CategoryPage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -56,7 +53,6 @@ class _CategoryPageState extends State<CategoryPage> {
     _selected.clear();
     _load(reset: true);
     _loadMeta();
-    _loadHero();
   }
 
   @override
@@ -65,11 +61,57 @@ class _CategoryPageState extends State<CategoryPage> {
     if (_started) return;
     _started = true;
     _tag = (widget.ctx.params['tags'] ?? '').trim();
+    // Paint the grid as it was left. A fresh snapshot skips the request
+    // entirely; an old one refreshes quietly underneath the painted cards.
+    final cached = ListPageCache.read(_cacheKey);
+    if (cached != null && cached.items.isNotEmpty) {
+      _items.addAll(cached.items);
+      _next = cached.next;
+      final selected = cached.extra['selected'];
+      if (selected is Map<String, Set<String>>) {
+        _selected
+          ..clear()
+          ..addAll(selected);
+      }
+      final groups = cached.extra['groups'];
+      if (groups is List<FilterGroup> && groups.isNotEmpty) {
+        _groups = groups;
+        _metaLoading = false;
+      }
+      _loading = false;
+      // Session cache: loaded once per app run; filters re-query on demand.
+      if (groups is! List<FilterGroup> || groups.isEmpty) _loadMeta();
+      // No automatic top-up after a cache restore; scrolling pages it in.
+      return;
+    }
     // Content first: the filter panel can arrive (or fail) independently.
     _load(reset: true);
     _loadMeta();
-    _loadHero();
     WidgetsBinding.instance.addPostFrameCallback((_) => _fillIfNeeded());
+  }
+
+  String get _cacheKey {
+    final api = _api;
+    return 'category:${api?.sourceId ?? widget.ctx.sourceId}:$_tag:initial';
+  }
+
+  void _saveCache() {
+    if (_items.isEmpty) return;
+    ListPageCache.write(
+      _cacheKey,
+      ListPageSnapshot(
+        items: List<Item>.unmodifiable(_items),
+        next: _next,
+        at: DateTime.now(),
+        extra: {
+          'selected': {
+            for (final entry in _selected.entries)
+              entry.key: Set<String>.from(entry.value),
+          },
+          if (_groups.isNotEmpty) 'groups': _groups,
+        },
+      ),
+    );
   }
 
   /// A short first page can leave the grid unscrollable, which would stop the
@@ -94,6 +136,7 @@ class _CategoryPageState extends State<CategoryPage> {
 
   @override
   void dispose() {
+    _saveCache();
     _scroll.dispose();
     super.dispose();
   }
@@ -131,22 +174,6 @@ class _CategoryPageState extends State<CategoryPage> {
       _metaLoading = false;
       _metaFailed = true;
     });
-  }
-
-  Future<void> _loadHero() async {
-    final api = _api;
-    if (api == null) return;
-    if (_tag.isNotEmpty) {
-      if (_hero.isNotEmpty) setState(() => _hero = const []);
-      return;
-    }
-    try {
-      final items = await api.hero();
-      if (!mounted || items.isEmpty) return;
-      setState(() => _hero = items);
-    } on Object {
-      // A source without a banner feed simply keeps the fallback cards.
-    }
   }
 
   /// Detail-page category chips pass human labels ("爱情"), not selector ids.
@@ -268,50 +295,73 @@ class _CategoryPageState extends State<CategoryPage> {
       );
     }
     final content = _content(api);
-    // A source without filter metadata (or one whose selector endpoint is
-    // down) has nothing to put in the rail. Showing an empty "筛选" panel and
-    // a load-failure note on the home page is worse than showing none.
-    if (!_metaLoading && _groups.isEmpty) {
-      return ContentFrame(child: content);
-    }
-    final rail = _FilterRail(
-      groups: _groups,
-      selected: _selected,
-      loading: _metaLoading,
-      failed: _metaFailed,
-      onToggle: _toggle,
-      onRetry: _loadMeta,
-      onClear: _clearFilters,
-    );
-    return ContentFrame(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          if (constraints.maxWidth < 760) {
-            return Column(
-              children: [
-                SizedBox(height: 220, child: rail),
-                const SizedBox(height: AppSpacing.x3),
-                Expanded(child: content),
-              ],
-            );
-          }
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(width: 224, child: rail),
-              const SizedBox(width: AppSpacing.x6),
-              Expanded(child: content),
-            ],
-          );
-        },
+    final active = _activeFilters;
+    final showFilters = _metaLoading || _groups.isNotEmpty;
+    return _catalogShell(
+      Column(
+        children: [
+          if (showFilters)
+            _FilterBar(
+              open: _filtersOpen,
+              loading: _metaLoading,
+              failed: _metaFailed,
+              active: active,
+              total: _items.length,
+              hasNext: _next.isNotEmpty,
+              onToggle: () => setState(() => _filtersOpen = !_filtersOpen),
+              onClear: _clearFilters,
+              onRemove: _toggle,
+              onRetry: _loadMeta,
+            ),
+          if (showFilters && _filtersOpen && _groups.isNotEmpty)
+            _CategoryFilterPanel(
+              groups: _groups,
+              selected: _selected,
+              onToggle: _toggle,
+            ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: FadeIn(
+              key: ValueKey(_contentPhase),
+              child: content,
+            ),
+          ),
+        ],
       ),
     );
+  }
+
+  Widget _catalogShell(Widget child) {
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        wide ? 48 : 20,
+        wide ? 16 : 58,
+        wide ? 48 : 20,
+        0,
+      ),
+      child: child,
+    );
+  }
+
+  List<({FilterGroup group, FilterOption option})> get _activeFilters {
+    final out = <({FilterGroup group, FilterOption option})>[];
+    for (final group in _groups) {
+      final ids = _selected[group.key];
+      if (ids == null || ids.isEmpty) continue;
+      for (final option in group.options) {
+        if (ids.contains(option.id)) out.add((group: group, option: option));
+      }
+    }
+    return out;
   }
 
   void _clearFilters() {
     setState(() => _selected.clear());
     _load(reset: true);
   }
+
+  String get _contentPhase => '$_loading|${_error != null}|${_items.isEmpty}';
 
   Widget _content(SourceApi api) {
     if (_loading) return const LoadingView(skeleton: SkeletonGrid());
@@ -330,9 +380,7 @@ class _CategoryPageState extends State<CategoryPage> {
       return StatePanel(
         icon: Icons.category_outlined,
         title: AppStrings.emptyTitle,
-        body: _selected.isEmpty
-            ? null
-            : '当前筛选组合可能过窄，减少一个条件再试试。',
+        body: _selected.isEmpty ? null : '当前筛选组合可能过窄，减少一个条件再试试。',
         action: _selected.isEmpty
             ? null
             : OutlinedButton.icon(
@@ -342,148 +390,406 @@ class _CategoryPageState extends State<CategoryPage> {
               ),
       );
     }
-    final feedHero = _hero.isNotEmpty;
-    final showHero = !_metaLoading &&
-        _groups.isEmpty &&
-        _tag.isEmpty &&
-        (feedHero || _items.length > 3);
-    final heroItems = showHero
-        ? (feedHero ? _hero : _items.take(4).toList(growable: false))
-        : const <Item>[];
-    final gridItems = showHero && !feedHero
-        ? _items.skip(heroItems.length).toList(growable: false)
-        : _items;
-
-    return CustomScrollView(
-      controller: _scroll,
-      slivers: [
-        if (heroItems.isNotEmpty)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: AppSpacing.x6),
-              child: HeroCarousel(
-                items: heroItems,
-                onTap: (item) => openDetail(context, api, item),
-              ),
-            ),
-          ),
-        SliverPadding(
-          padding: const EdgeInsets.all(AppSpacing.x1),
-          sliver: SliverGrid(
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 180,
-              mainAxisSpacing: AppSpacing.x4,
-              crossAxisSpacing: AppSpacing.x4,
-              childAspectRatio: AppSizes.posterAspect,
-            ),
-            delegate: SliverChildBuilderDelegate(
-              (context, index) {
-                _prefetch(index);
-                if (index >= gridItems.length) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                final item = gridItems[index];
-                return PosterCard(
-                  item: item,
-                  onTap: () => openDetail(context, api, item),
-                );
-              },
-              childCount: gridItems.length + (_loadingMore ? 1 : 0),
-            ),
-          ),
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        if (notification.metrics.extentAfter < 600) _load();
+        return false;
+      },
+      child: GridView.builder(
+        controller: _scroll,
+        padding: const EdgeInsets.only(bottom: 24),
+        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: wide ? 220 : 170,
+          childAspectRatio: 0.62,
+          mainAxisSpacing: wide ? 20 : 14,
+          crossAxisSpacing: wide ? 16 : 10,
         ),
-      ],
+        itemCount: _items.length + (_loadingMore ? 1 : 0),
+        itemBuilder: (context, index) {
+          _prefetch(index);
+          if (index >= _items.length) {
+            return Center(
+              child: SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.5,
+                  color: Film.amber,
+                ),
+              ),
+            );
+          }
+          final item = _items[index];
+          return AgentTarget(
+            id: 'category.card.${item.id}',
+            label: item.title,
+            child: FilmPosterFrame(
+              cover: item.cover,
+              title: item.title,
+              meta: item.episodeCount > 0 ? '全 ${item.episodeCount} 集' : '作品',
+              onTap: () => openDetail(context, api, item),
+            ),
+          );
+        },
+      ),
     );
   }
 }
 
 /// Left catalogue rail: every cloud filter dimension as text options. No
 /// rounded chip wall and no fixed-height panel with empty space.
-class _FilterRail extends StatelessWidget {
-  const _FilterRail({
-    required this.groups,
-    required this.selected,
+class _FilterBar extends StatelessWidget {
+  const _FilterBar({
+    required this.open,
     required this.loading,
     required this.failed,
+    required this.active,
+    required this.total,
+    required this.hasNext,
     required this.onToggle,
-    required this.onRetry,
     required this.onClear,
+    required this.onRemove,
+    required this.onRetry,
+  });
+
+  final bool open;
+  final bool loading;
+  final bool failed;
+  final List<({FilterGroup group, FilterOption option})> active;
+  final int total;
+  final bool hasNext;
+  final VoidCallback onToggle;
+  final VoidCallback onClear;
+  final void Function(FilterGroup group, FilterOption option) onRemove;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            _FilterButton(
+              open: open,
+              loading: loading,
+              count: active.length,
+              onTap: loading ? null : onToggle,
+            ),
+            if (failed) ...[
+              const SizedBox(width: 12),
+              Text(
+                '筛选项加载失败',
+                style: Film.body(12.5, color: Film.silverDim),
+              ),
+              _TextAction(label: '重试', onTap: onRetry),
+            ],
+            const Spacer(),
+            Text(
+              '$total${hasNext ? '+' : ''} 部',
+              style: Film.body(
+                12.5,
+                weight: FontWeight.w500,
+                color: Film.silverFaint,
+              ),
+            ),
+          ],
+        ),
+        if (active.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < active.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 7),
+                        _ActiveFilterTag(
+                          label:
+                              '${active[i].group.title} · ${active[i].option.label}',
+                          onRemove: () =>
+                              onRemove(active[i].group, active[i].option),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              _TextAction(label: '清空', onTap: onClear),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _FilterButton extends StatelessWidget {
+  const _FilterButton({
+    required this.open,
+    required this.loading,
+    required this.count,
+    required this.onTap,
+  });
+
+  final bool open;
+  final bool loading;
+  final int count;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      hoverColor: Colors.transparent,
+      splashColor: Colors.transparent,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        height: 42,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          color: open ? Film.silver : const Color(0x33070809),
+          border: Border.all(
+            color: open ? Film.silver : Film.hairlineStrong,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              open ? Icons.close_rounded : Icons.tune_rounded,
+              size: 17,
+              color: open ? Film.ink : Film.silver,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '筛选',
+              style: Film.body(
+                14,
+                weight: FontWeight.w600,
+                color: open ? Film.ink : Film.silver,
+              ),
+            ),
+            if (loading) ...[
+              const SizedBox(width: 8),
+              SizedBox(
+                width: 12,
+                height: 12,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.5,
+                  color: open ? Film.ink : Film.amber,
+                ),
+              ),
+            ] else if (count > 0) ...[
+              const SizedBox(width: 8),
+              Container(
+                constraints: const BoxConstraints(minWidth: 19),
+                height: 19,
+                alignment: Alignment.center,
+                color: open ? Film.ink : Film.amber,
+                child: Text(
+                  '$count',
+                  style: Film.body(
+                    10.5,
+                    weight: FontWeight.w700,
+                    color: open ? Film.silver : Film.ink,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActiveFilterTag extends StatelessWidget {
+  const _ActiveFilterTag({required this.label, required this.onRemove});
+
+  final String label;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onRemove,
+      hoverColor: Colors.transparent,
+      splashColor: Colors.transparent,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0x1AF0B45A),
+          border: Border.all(color: Film.amber.withValues(alpha: 0.42)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: Film.body(
+                12.5,
+                weight: FontWeight.w500,
+                color: Film.silver,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Icon(
+              Icons.close_rounded,
+              size: 12,
+              color: Film.silverFaint,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TextAction extends StatelessWidget {
+  const _TextAction({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      hoverColor: Colors.transparent,
+      splashColor: Colors.transparent,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        child: Text(
+          label,
+          style: Film.body(
+            12.5,
+            weight: FontWeight.w500,
+            color: Film.silverDim,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CategoryFilterPanel extends StatelessWidget {
+  const _CategoryFilterPanel({
+    required this.groups,
+    required this.selected,
+    required this.onToggle,
   });
 
   final List<FilterGroup> groups;
   final Map<String, Set<String>> selected;
-  final bool loading;
-  final bool failed;
   final void Function(FilterGroup group, FilterOption option) onToggle;
-  final VoidCallback onRetry;
-  final VoidCallback onClear;
 
   @override
   Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    return SingleChildScrollView(
-      padding: const EdgeInsets.only(right: AppSpacing.x2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SectionHeading(
-            title: '筛选',
-            trailing: TextButton(
-              onPressed: onClear,
-              child: const Text('清空'),
-            ),
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.42;
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+      decoration: BoxDecoration(
+        color: const Color(0x3D070809),
+        border: Border.all(color: Film.hairline),
+      ),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight.clamp(180.0, 320.0)),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final group in groups)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: wide ? 88 : 68,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            group.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Film.body(
+                              13.5,
+                              weight: FontWeight.w600,
+                              color: Film.silverDim,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (final option in group.options)
+                                _FilterOptionKey(
+                                  label: option.label,
+                                  selected:
+                                      (selected[group.key] ?? const <String>{})
+                                          .contains(option.id),
+                                  onTap: () => onToggle(group, option),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
           ),
-          if (loading)
-            const Padding(
-              padding: EdgeInsets.only(top: AppSpacing.x2),
-              child: LinearProgressIndicator(minHeight: 2),
-            ),
-          if (!loading && failed)
-            Padding(
-              padding: const EdgeInsets.only(top: AppSpacing.x2),
-              child: Row(
-                children: [
-                  Text(
-                    '筛选项加载失败',
-                    style: TextStyle(
-                      fontSize: AppFontSize.xs,
-                      color: tokens.colors.text3,
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: onRetry,
-                    child: const Text('重试'),
-                  ),
-                ],
-              ),
-            ),
-          for (final group in groups) ...[
-            const SizedBox(height: AppSpacing.x3),
-            Text(
-              group.title,
-              style: TextStyle(
-                fontSize: AppFontSize.xxs,
-                fontWeight: FontWeight.w600,
-                color: tokens.colors.text3,
-              ),
-            ),
-            const SizedBox(height: AppSpacing.x1),
-            Wrap(
-              spacing: AppSpacing.x2,
-              runSpacing: AppSpacing.x1,
-              children: [
-                for (final option in group.options)
-                  FilterText(
-                    label: option.label,
-                    selected:
-                        (selected[group.key] ?? const <String>{})
-                            .contains(option.id),
-                    onTap: () => onToggle(group, option),
-                  ),
-              ],
-            ),
-          ],
-        ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FilterOptionKey extends StatelessWidget {
+  const _FilterOptionKey({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      hoverColor: Colors.transparent,
+      splashColor: Colors.transparent,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 120),
+        margin: const EdgeInsets.only(right: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? Film.silver : Colors.transparent,
+          border: selected
+              ? null
+              : Border(bottom: BorderSide(color: Film.hairline)),
+        ),
+        child: Text(
+          label,
+          style: Film.body(
+            14,
+            weight: selected ? FontWeight.w600 : FontWeight.w400,
+            color: selected ? Film.ink : Film.silverDim,
+          ),
+        ),
       ),
     );
   }

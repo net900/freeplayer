@@ -73,7 +73,7 @@ void main() {
     expect(api.cursors, contains(''));
     expect(api.cursors, contains('10'));
 
-    await tester.drag(find.byType(ListView).last, const Offset(0, -2000));
+    await tester.drag(find.byType(GridView).last, const Offset(0, -2000));
     await tester.pumpAndSettle();
     expect(api.cursors, contains('20'));
   });
@@ -96,14 +96,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1));
     // Page two is now in flight; scrolling must not invalidate it.
     expect(api.cursors, contains('10'));
-    await tester.drag(find.byType(ListView).last, const Offset(0, -600));
+    await tester.drag(find.byType(GridView).last, const Offset(0, -600));
     await tester.pump();
 
     firstPage.complete(ItemPage(items: _page('b'), next: '20'));
     await tester.pumpAndSettle();
 
     // With the response applied, _next advances and a later scroll loads p3.
-    await tester.drag(find.byType(ListView).last, const Offset(0, -2000));
+    await tester.drag(find.byType(GridView).last, const Offset(0, -2000));
     await tester.pumpAndSettle();
     expect(api.cursors, contains('20'));
   });

@@ -7,10 +7,12 @@ import '../core/decryptor/cenc_native.dart';
 import '../core/decryptor/decryptor_registry.dart';
 import '../core/downloads/download_manager.dart';
 import '../core/gateway/core_download.dart';
+import '../core/gateway/downloaded_gateway.dart';
 import '../core/gateway/local_core.dart';
 import '../core/library/local_library.dart';
 import '../core/local_source/local_sources_service.dart';
 import '../core/local/file_association.dart';
+import '../core/logging/app_log.dart';
 import '../core/local/url_scheme.dart';
 import '../core/pages/page_builders.dart';
 import '../core/platform/platform.dart';
@@ -38,6 +40,7 @@ class AppServices {
     required this.localPlaylist,
     required this.windowMode,
     required this.localCore,
+    required this.downloadedGateway,
     required this.localSources,
   });
 
@@ -51,6 +54,7 @@ class AppServices {
   final LocalPlaylistState localPlaylist;
   final LocalWindowMode windowMode;
   final LocalCore localCore;
+  final DownloadedGateway downloadedGateway;
   final LocalSourcesService localSources;
 }
 
@@ -77,6 +81,8 @@ Future<AppServices> bootstrap() async {
     decryptors: decryptorRegistry,
   );
   await controller.init();
+  // AppLog is installed before settings load; apply the saved switch now.
+  AppLog.setDiagnostic(controller.settings.diagnosticLogging);
   // SQLite (Windows built-in) replaces the single JSON file that was
   // re-encoded on every progress tick; the JSON store stays as a fallback
   // and its contents are imported once.
@@ -94,6 +100,7 @@ Future<AppServices> bootstrap() async {
   );
   await localPlaylist.load();
   final localCore = LocalCore();
+  final downloadedGateway = DownloadedGateway();
   final localSources = LocalSourcesService(
     LocalStore(appDataFile('local_sources.json')),
   );
@@ -109,6 +116,7 @@ Future<AppServices> bootstrap() async {
     localPlaylist: localPlaylist,
     windowMode: LocalWindowMode(),
     localCore: localCore,
+    downloadedGateway: downloadedGateway,
     localSources: localSources,
   );
   await localSources.restore(controller);
@@ -126,6 +134,10 @@ const String coreUpdateName = '资源核心';
 /// from `addGateway`, so the download belongs to the install action instead
 /// of every launch.
 Future<bool> installSourceCore(AppServices services) async {
+  // Android runs a downloaded gateway binary; Windows downloads the DLL.
+  if (Platform.isAndroid) {
+    return _startDownloadedGateway(services, showProgress: true);
+  }
   if (!Platform.isWindows) return false;
   final controller = services.controller;
   final installed = LocalCore.findLibrary();
@@ -169,12 +181,51 @@ Future<bool> installSourceCore(AppServices services) async {
   return true;
 }
 
-/// Removes the core DLL with its source. The in-process library cannot be
-/// unloaded, so a locked file is retried on the next launch.
+/// Removes the core with its source: the DLL on Windows, the downloaded
+/// gateway binary on Android.
 Future<void> removeSourceCore(AppServices services) async {
+  if (Platform.isAndroid) {
+    await services.downloadedGateway.removeInstalled();
+    return;
+  }
   if (!isDesktopPlatform) return;
   services.localCore.stop();
   await CoreDownload().removeInstalled();
+}
+
+/// Starts the Android gateway: version check, download when needed, launch
+/// through the system linker, then register it like the desktop core.
+Future<bool> _startDownloadedGateway(
+  AppServices services, {
+  bool showProgress = true,
+}) async {
+  final controller = services.controller;
+  if (showProgress) controller.setCorePending(true);
+  var lastReportMs = 0;
+  try {
+    final url = await services.downloadedGateway.start(
+      onProgress: showProgress
+          ? (received, total) {
+              final now = DateTime.now().millisecondsSinceEpoch;
+              if (now - lastReportMs < 200) return;
+              lastReportMs = now;
+              controller.setCoreDownload(
+                CoreDownloadState(received: received, total: total),
+              );
+            }
+          : null,
+    );
+    if (url == null) return false;
+    await controller.attachLocalCore(url);
+    return true;
+  } on Object {
+    return false;
+  } finally {
+    if (showProgress) {
+      controller.setCorePending(false);
+      controller.setCoreDownload(null);
+    }
+  }
 }
 
 /// Startup path for the core, when its Hongguo source is present.
@@ -188,11 +239,24 @@ Future<void> removeSourceCore(AppServices services) async {
 /// A replacement is visible: the shell shows the download with its progress
 /// and restarts the app once the update pass is over.
 Future<void> startCore(AppServices services) async {
-  if (!Platform.isWindows) return;
+  if (!Platform.isWindows && !Platform.isAndroid) return;
   final controller = services.controller;
   final hasHongguo =
       controller.enabledSources.any((s) => s.sourceId == coreSourceId);
   if (!hasHongguo) return;
+  if (!Platform.isWindows) {
+    // Android: check the announced build, download it when it differs and
+    // run it. The download is visible while it happens.
+    controller.setCoreStarting(true);
+    try {
+      await _startDownloadedGateway(services);
+    } on Object {
+      // A failed gateway must never keep the app from opening.
+    } finally {
+      controller.setCoreStarting(false);
+    }
+    return;
+  }
   if (LocalCore.findLibrary() == null) {
     // Recovery, not a routine download: the source is installed but its core
     // is gone. Progress is shown because this is ~10 MB.

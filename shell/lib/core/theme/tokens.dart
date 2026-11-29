@@ -133,60 +133,63 @@ class AppColors {
   }
 
   static const AppColors dark = AppColors(
-    bg: Color(0xFF0D0F12),
-    surface: Color(0xFF15181D),
-    surface2: Color(0xFF1C2027),
-    surface3: Color(0xFF242932),
-    border: Color(0xFF282E37),
-    text: Color(0xFFECEEF2),
-    text2: Color(0xFFA2AAB8),
-    // 4.5:1 on bg at the 11 px badge size; the previous #6C7482 measured ~4.0.
-    text3: Color(0xFF7F8896),
-    // Darkened from #E8453C so white button text reaches AA (~4.6:1) and the
-    // brand red stops reading as another app's accent.
-    accent: Color(0xFFD93A31),
-    accentWeak: Color(0x24D93A31),
-    danger: Color(0xFFF05252),
-    success: Color(0xFF3DBE7A),
-    badgeNew: Color(0xFF34C77B),
-    badgeGold: Color(0xFFF0B44C),
-    badgeInfo: Color(0xFF9B8AFB),
-    badgeHot: Color(0xFFFF7A45),
-    glass: Color(0x4D000000),
-    glassBorder: Color(0x40FFFFFF),
+    // Silver Screen / 午夜场: graphite room, porcelain text, one vermilion
+    // accent used only for action and selection. No large red fields; the
+    // brass is reserved for ratings and editorial marks. Keep in sync with
+    // CinemaColors.dark.
+    bg: Color(0xFF0C0D0F),
+    surface: Color(0xFF131519),
+    surface2: Color(0xFF1A1D22),
+    surface3: Color(0xFF23272E),
+    border: Color(0xFF2A2E36),
+    text: Color(0xFFF3F1EC),
+    text2: Color(0xFFA6A29A),
+    // 4.5:1 on the graphite background at the 11 px badge size.
+    text3: Color(0xFF82807A),
+    accent: Color(0xFFE2543C),
+    accentWeak: Color(0x26E2543C),
+    danger: Color(0xFFF0614F),
+    success: Color(0xFF45BE86),
+    badgeNew: Color(0xFF45BE86),
+    badgeGold: Color(0xFFC8A468),
+    badgeInfo: Color(0xFF9C8DF2),
+    badgeHot: Color(0xFFEE7A4E),
+    glass: Color(0x80131519),
+    glassBorder: Color(0x1FFFFFFF),
     glassStrong: darkGlassStrong,
     glassStrongBorder: darkGlassStrongBorder,
-    like: Color(0xFFFF5A6E),
-    favorite: Color(0xFFFFC24B),
-    local: Color(0xFF4BD9A4),
+    like: Color(0xFFFF6376),
+    favorite: Color(0xFFC8A468),
+    local: Color(0xFF52D3A2),
     onImageAccent: Color(0xFFFFD8A8),
   );
 
   static const AppColors light = AppColors(
-    bg: Color(0xFFF5F6F8),
+    // 日场: neutral paper (never cream), ink text, the same vermilion held a
+    // little deeper so body-sized red passes on white.
+    bg: Color(0xFFF4F4F2),
     surface: Color(0xFFFFFFFF),
-    surface2: Color(0xFFF0F2F5),
-    surface3: Color(0xFFE6E9EE),
-    border: Color(0xFFDDE1E7),
-    text: Color(0xFF14181D),
-    text2: Color(0xFF5B6472),
-    // Darkened from #8C95A3; that measured ~2.8:1 on this background.
-    text3: Color(0xFF69717F),
-    accent: Color(0xFFD63A31),
-    accentWeak: Color(0x1AD63A31),
-    danger: Color(0xFFD92D20),
-    success: Color(0xFF12A150),
-    badgeNew: Color(0xFF0F9D58),
-    badgeGold: Color(0xFFB07B18),
-    badgeInfo: Color(0xFF6D5BD0),
-    badgeHot: Color(0xFFD9480F),
-    glass: Color(0x40FFFFFF),
-    glassBorder: Color(0x26000000),
+    surface2: Color(0xFFECECEA),
+    surface3: Color(0xFFE3E3E0),
+    border: Color(0xFFDCDCD8),
+    text: Color(0xFF15161A),
+    text2: Color(0xFF54565C),
+    text3: Color(0xFF7A7C82),
+    accent: Color(0xFFC33A26),
+    accentWeak: Color(0x1AC33A26),
+    danger: Color(0xFFB3261E),
+    success: Color(0xFF0F7B4C),
+    badgeNew: Color(0xFF0F7B4C),
+    badgeGold: Color(0xFF8A6420),
+    badgeInfo: Color(0xFF5B4BC4),
+    badgeHot: Color(0xFFC2410C),
+    glass: Color(0xCCFFFFFF),
+    glassBorder: Color(0x1A15161A),
     glassStrong: Color(0xF2FFFFFF),
     glassStrongBorder: Color(0x1F000000),
-    like: Color(0xFFE5484D),
-    favorite: Color(0xFFB07B18),
-    local: Color(0xFF0F9D58),
+    like: Color(0xFFC8323C),
+    favorite: Color(0xFF8A6420),
+    local: Color(0xFF0F7B4C),
     onImageAccent: Color(0xFFFFD8A8),
   );
 }
@@ -247,6 +250,7 @@ abstract final class AppSizes {
   static const double drawerWidth = 820;
   static const double posterAspect = 3 / 4;
   static const double playerAspect = 16 / 9;
+
   /// Browsing pages centre their content past this width instead of letting
   /// rows run edge to edge on 2K/4K monitors.
   static const double maxContentWidth = 1280;
@@ -261,4 +265,104 @@ abstract final class AppShadows {
   static const List<BoxShadow> dark = [
     BoxShadow(color: Color(0x73000000), blurRadius: 28, offset: Offset(0, 8)),
   ];
+}
+
+/// The cinematic layer used by every page except the short-drama home feed.
+///
+/// Home stays the pure screen: full-bleed video over ink. Everything else is a
+/// room lit by the current work's artwork — one blurred atmosphere, smoked
+/// glass surfaces, warm porcelain text, one ember accent, one muted gold for
+/// ratings/editorial marks.
+@immutable
+class CinemaColors {
+  const CinemaColors({
+    required this.ink,
+    required this.ink2,
+    required this.stage,
+    required this.glass,
+    required this.glassStrong,
+    required this.line,
+    required this.text,
+    required this.text2,
+    required this.text3,
+    required this.ember,
+    required this.gold,
+    required this.scrim,
+  });
+
+  /// Deepest surface, used behind the atmosphere.
+  final Color ink;
+
+  /// Stage/drawer surface just above ink.
+  final Color ink2;
+
+  /// Large content stage (flat tint; no BackdropFilter).
+  final Color stage;
+
+  /// Small floating surface.
+  final Color glass;
+
+  /// Chrome over video or a busy backdrop.
+  final Color glassStrong;
+
+  /// 1px hairline on glass.
+  final Color line;
+
+  final Color text;
+  final Color text2;
+  final Color text3;
+
+  /// The single action/attention accent.
+  final Color ember;
+
+  /// Editorial mark: ratings, curated badges. Never a second CTA colour.
+  final Color gold;
+
+  /// Dark wash for text over artwork.
+  final Color scrim;
+
+  static const CinemaColors dark = CinemaColors(
+    ink: Color(0xFF0C0D0F),
+    ink2: Color(0xFF131519),
+    stage: Color(0xCC121419),
+    glass: Color(0xB3131519),
+    glassStrong: Color(0xE60E1013),
+    line: Color(0x1FFFFFFF),
+    text: Color(0xFFF3F1EC),
+    text2: Color(0xFFA6A29A),
+    text3: Color(0xFF787671),
+    ember: Color(0xFFE2543C),
+    gold: Color(0xFFC8A468),
+    scrim: Color(0xCC000000),
+  );
+
+  static const CinemaColors light = CinemaColors(
+    ink: Color(0xFFF4F4F2),
+    ink2: Color(0xFFECECEA),
+    stage: Color(0xD9FFFFFF),
+    glass: Color(0xCCFFFFFF),
+    glassStrong: Color(0xF2FFFFFF),
+    line: Color(0x1F15161A),
+    text: Color(0xFF15161A),
+    text2: Color(0xFF54565C),
+    text3: Color(0xFF7A7C82),
+    ember: Color(0xFFC33A26),
+    gold: Color(0xFF8A6420),
+    scrim: Color(0x66000000),
+  );
+
+  static CinemaColors of(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark ? dark : light;
+
+  static bool isDark(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark;
+}
+
+abstract final class CinemaLayout {
+  static const double stageRadius = 24;
+  static const double cardRadius = 14;
+  static const double contentMax = 1440;
+  static const double mobileNav = 56;
+  static const double pagePad = 36;
+  static const double pagePadMobile = 20;
 }

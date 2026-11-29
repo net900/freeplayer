@@ -8,8 +8,8 @@ import '../gateway/source_api.dart';
 import '../sp/models.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
-import '../widgets/app_badge.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/film.dart';
 import 'common.dart';
 import 'loading.dart';
 import 'login_sheet.dart';
@@ -226,8 +226,7 @@ class LikesViewState extends State<LikesView> {
                 top: AppSpacing.x2,
                 bottom: AppSpacing.x4,
               ),
-              gridDelegate:
-                  const SliverGridDelegateWithMaxCrossAxisExtent(
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                 maxCrossAxisExtent: 240,
                 mainAxisExtent: 252,
                 mainAxisSpacing: AppSpacing.x4,
@@ -339,156 +338,161 @@ class _LikeSeriesCard extends StatelessWidget {
       onTap: selecting ? onSelect : onOpen,
       child: Container(
         decoration: BoxDecoration(
-          color: tokens.colors.surface2.withValues(alpha: 0.35),
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(
-            color: selected ? tokens.colors.accent : tokens.colors.border,
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? Film.amber : Film.hairline,
+              width: selected ? 1.5 : 1,
+            ),
           ),
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                height: 136,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    CoverImage(
-                      url: item.cover,
-                      seed: item.title,
-                      fit: BoxFit.cover,
-                      decodeWidth: 400,
-                    ),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            Colors.transparent,
-                            Colors.black.withValues(alpha: 0.78),
-                          ],
-                        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              height: 136,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  CoverImage(
+                    url: item.cover,
+                    seed: item.title,
+                    fit: BoxFit.cover,
+                    decodeWidth: 400,
+                  ),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Colors.transparent,
+                          Colors.black.withValues(alpha: 0.78),
+                        ],
                       ),
                     ),
-                    Positioned(
-                      left: AppSpacing.x2,
-                      right: AppSpacing.x2,
-                      bottom: AppSpacing.x2,
-                      child: Text(
-                        item.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: AppFontSize.bodyLg,
-                          height: 1.2,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                          shadows: [
-                            Shadow(color: Color(0x99000000), blurRadius: 6),
-                          ],
-                        ),
+                  ),
+                  Positioned(
+                    left: AppSpacing.x2,
+                    right: AppSpacing.x2,
+                    bottom: AppSpacing.x2,
+                    child: Text(
+                      item.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Film.display(
+                        19,
+                        color: Colors.white,
+                        height: 1.08,
+                        letterSpacing: -0.5,
+                      ).copyWith(
+                        shadows: const [
+                          Shadow(color: Color(0x99000000), blurRadius: 6),
+                        ],
                       ),
                     ),
-                    Positioned(
-                      top: AppSpacing.x1,
-                      right: AppSpacing.x1,
-                      child: selecting
-                          ? GestureDetector(
-                              onTap: onSelect,
-                              child: Container(
-                                width: 22,
-                                height: 22,
-                                decoration: BoxDecoration(
-                                  color: selected
-                                      ? tokens.colors.accent
-                                      : Colors.black.withValues(alpha: 0.45),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: Colors.white70),
-                                ),
-                                child: Icon(
-                                  selected ? Icons.check : Icons.add,
-                                  size: 13,
-                                  color: Colors.white,
-                                ),
+                  ),
+                  Positioned(
+                    top: AppSpacing.x1,
+                    right: AppSpacing.x1,
+                    child: selecting
+                        ? GestureDetector(
+                            onTap: onSelect,
+                            child: Container(
+                              width: 22,
+                              height: 22,
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? Film.amber
+                                    : Colors.black.withValues(alpha: 0.45),
+                                shape: BoxShape.rectangle,
+                                border: Border.all(color: Film.amber),
                               ),
-                            )
-                          : AppBadge(
-                              label: '已赞 ${group.episodes.length} 集',
-                              onImage: true,
-                              compact: true,
+                              child: Icon(
+                                selected ? Icons.check : Icons.add,
+                                size: 13,
+                                color: selected ? Colors.black : Film.amber,
+                              ),
                             ),
-                    ),
-                  ],
-                ),
+                          )
+                        : Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            color: Colors.black.withValues(alpha: 0.55),
+                            child: Text(
+                              '已赞 ${group.episodes.length} 集',
+                              style: Film.mono(
+                                8,
+                                color: Film.amber,
+                                letterSpacing: 0.6,
+                              ),
+                            ),
+                          ),
+                  ),
+                ],
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  AppSpacing.x2,
-                  AppSpacing.x2,
-                  AppSpacing.x1,
-                  AppSpacing.x2,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.x2,
+                AppSpacing.x2,
+                AppSpacing.x1,
+                AppSpacing.x2,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        intOr(item.extra['episode_count']) > 0
+                            ? '共${intOr(item.extra['episode_count'])}集'
+                            : '点赞记录',
+                        style: Film.mono(8.5, color: Film.silverFaint),
+                      ),
+                      const Spacer(),
+                      if (!selecting)
+                        IconButton(
+                          tooltip: '取消点赞',
+                          onPressed: onDelete,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 26,
+                            height: 26,
+                          ),
+                          icon: Icon(
+                            Icons.delete_outline,
+                            size: 16,
+                            color: tokens.colors.text3,
+                          ),
+                        ),
+                    ],
+                  ),
+                  Wrap(
+                    spacing: AppSpacing.x1,
+                    runSpacing: AppSpacing.x1,
+                    children: [
+                      for (final episode in group.episodes.take(5))
+                        _EpisodeChip(
+                          label: _episodeLabel(episode),
+                          onTap:
+                              selecting ? null : () => onPlayEpisode(episode),
+                        ),
+                      if (group.episodes.length > 5)
                         Text(
-                          intOr(item.extra['episode_count']) > 0
-                              ? '共${intOr(item.extra['episode_count'])}集'
-                              : '点赞记录',
+                          '+${group.episodes.length - 5}',
                           style: TextStyle(
                             fontSize: AppFontSize.xxs,
                             color: tokens.colors.text3,
                           ),
                         ),
-                        const Spacer(),
-                        if (!selecting)
-                          IconButton(
-                            tooltip: '取消点赞',
-                            onPressed: onDelete,
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints.tightFor(
-                              width: 26,
-                              height: 26,
-                            ),
-                            icon: Icon(
-                              Icons.delete_outline,
-                              size: 16,
-                              color: tokens.colors.text3,
-                            ),
-                          ),
-                      ],
-                    ),
-                    Wrap(
-                      spacing: AppSpacing.x1,
-                      runSpacing: AppSpacing.x1,
-                      children: [
-                        for (final episode in group.episodes.take(5))
-                          _EpisodeChip(
-                            label: _episodeLabel(episode),
-                            onTap: selecting
-                                ? null
-                                : () => onPlayEpisode(episode),
-                          ),
-                        if (group.episodes.length > 5)
-                          Text(
-                            '+${group.episodes.length - 5}',
-                            style: TextStyle(
-                              fontSize: AppFontSize.xxs,
-                              color: tokens.colors.text3,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

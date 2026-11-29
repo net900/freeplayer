@@ -2,17 +2,20 @@ import 'package:flutter/material.dart';
 
 import '../../app/app_scope.dart';
 import '../../l10n/strings.dart';
+import '../agent_bridge/agent_probe.dart';
 import '../gateway/source_api.dart';
 import '../renderer/page_registry.dart';
 import '../sp/models.dart';
 import '../theme/app_theme.dart';
 import '../theme/tokens.dart';
-import '../widgets/app_badge.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/editorial.dart';
+import '../widgets/fade_in.dart';
+import '../widgets/film.dart';
 import 'common.dart';
-import 'loading.dart';
+import 'list_page_cache.dart';
 import 'navigation.dart';
+import 'page_title.dart';
 import 'route.dart';
 import 'search_page.dart';
 
@@ -50,15 +53,60 @@ class _RankPageState extends State<RankPage> {
     super.didChangeDependencies();
     if (_started) return;
     _started = true;
+    // A revisit paints the board as it was left. Only an old snapshot pays for
+    // a silent refresh; a fresh one makes no request at all.
+    final cached = ListPageCache.read(_cacheKey);
+    if (cached != null && cached.items.isNotEmpty) {
+      _items.addAll(cached.items);
+      _next = cached.next;
+      final selected = cached.extra['selected'];
+      if (selected is Map<String, Set<String>>) {
+        _selected
+          ..clear()
+          ..addAll(selected);
+      }
+      final meta = cached.extra['meta'];
+      if (meta is RankMeta) {
+        _meta = meta;
+        _metaLoading = false;
+      }
+      _loading = false;
+      // Session cache: once a board is loaded it is reused until the app
+      // exits. The user refreshes explicitly by re-picking a filter.
+      if (meta is! RankMeta) _loadMeta();
+      // No automatic top-up after a cache restore; scrolling pages it in.
+      return;
+    }
     // Load the ranking immediately; the filter panel arrives separately so a
     // slow /rank/meta never blocks the list.
     _load(reset: true);
     _loadMeta();
   }
 
-  /// Fill the first screen or two before the reader reaches the end.
-  /// Scroll extent for a lazily built list is only estimated until the user
-  /// scrolls, so the item count — not maxScrollExtent — is the reliable signal.
+  String get _cacheKey {
+    final api = _api;
+    return 'rank:${api?.sourceId ?? widget.ctx.sourceId}:initial';
+  }
+
+  void _saveCache() {
+    if (_items.isEmpty) return;
+    ListPageCache.write(
+      _cacheKey,
+      ListPageSnapshot(
+        items: List<Item>.unmodifiable(_items),
+        next: _next,
+        at: DateTime.now(),
+        extra: {
+          'selected': {
+            for (final entry in _selected.entries)
+              entry.key: Set<String>.from(entry.value),
+          },
+          if (_meta != null) 'meta': _meta!,
+        },
+      ),
+    );
+  }
+
   void _fillIfNeeded() {
     if (!mounted || _next.isEmpty || _loading || _loadingMore) return;
     if (_items.length < 20) {
@@ -72,18 +120,18 @@ class _RankPageState extends State<RankPage> {
 
   void _prefetch(int index) {
     if (_next.isEmpty || _loadingMore || _loading) return;
-    if (index < _items.length ~/ 2) return;
+    if (index < _items.length - 6) return;
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
   @override
   void dispose() {
+    _saveCache();
     _scroll.dispose();
     super.dispose();
   }
 
-  SourceApi? get _api =>
-      widget.api ?? AppScope.controllerOf(context).sourceApi;
+  SourceApi? get _api => widget.api ?? AppScope.controllerOf(context).sourceApi;
 
   String _join(String key) => (_selected[key] ?? const <String>{}).join(',');
 
@@ -170,7 +218,8 @@ class _RankPageState extends State<RankPage> {
     if (item.type == 'actor') {
       Navigator.of(context).push(
         instantRoute(
-          (_) => OpaquePage(child: SearchPage(initialQuery: item.title)),
+          (_) => OpaquePage(
+              transparent: true, child: SearchPage(initialQuery: item.title)),
         ),
       );
       return;
@@ -302,101 +351,151 @@ class _RankPageState extends State<RankPage> {
         body: AppStrings.emptyBody,
       );
     }
-    final tokens = AppTokens.of(context);
+    final wide = MediaQuery.sizeOf(context).width >= 900;
     final panelGroups = (_meta?.groups ?? const <FilterGroup>[])
         .where((group) => group.key != 'outer' && group.key != 'sub')
         .toList(growable: false);
-    return ContentFrame(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const PageHeader(title: AppStrings.navRank),
-          if (_metaLoading) const LinearProgressIndicator(minHeight: 2),
-          if (_meta != null && !_metaLoading) _boardBar(context, panelGroups),
-          if (_metaFailed && _meta == null && !_metaLoading)
-            Padding(
-              padding: const EdgeInsets.only(bottom: AppSpacing.x1),
-              child: Row(
-                children: [
-                  Text(
-                    '榜单筛选项加载失败',
-                    style: TextStyle(
-                      fontSize: AppFontSize.xs,
-                      color: tokens.colors.text3,
+    return PageAmbienceBinding(
+      cover: _items.isNotEmpty ? _items.first.cover : '',
+      seed: _items.isNotEmpty ? _items.first.title : 'RANKING',
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          wide ? 48 : 20,
+          wide ? 26 : 64,
+          wide ? 48 : 20,
+          0,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_metaLoading)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 10),
+                child: CueLine(endSquare: false),
+              ),
+            if (_meta != null && !_metaLoading) _boardBar(context, panelGroups),
+            if (_metaFailed && _meta == null && !_metaLoading)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  children: [
+                    Text(
+                      '榜单筛选项加载失败',
+                      style: Film.body(11, color: Film.silverFaint),
                     ),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      setState(() {
-                        _metaLoading = true;
-                        _metaFailed = false;
-                      });
-                      _loadMeta();
-                    },
-                    child: const Text('重试'),
-                  ),
-                ],
+                    TextButton(
+                      onPressed: () {
+                        setState(() {
+                          _metaLoading = true;
+                          _metaFailed = false;
+                        });
+                        _loadMeta();
+                      },
+                      style: TextButton.styleFrom(
+                        foregroundColor: Film.amber,
+                        minimumSize: const Size(0, 30),
+                      ),
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
+            if (_filtersOpen && panelGroups.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _FilterPanel(
+                  groups: panelGroups,
+                  selected: _selected,
+                  onPick: _pick,
+                  onClear: _clearFilters,
+                ),
+              ),
+            Expanded(
+              child: FadeIn(
+                key: ValueKey(_listPhase),
+                child: _list(context, api),
               ),
             ),
-          if (_filtersOpen && panelGroups.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(bottom: AppSpacing.x2),
-              child: _FilterPanel(
-                groups: panelGroups,
-                selected: _selected,
-                onPick: _pick,
-                onClear: _clearFilters,
-              ),
-            ),
-          Expanded(child: _list(context, api, tokens)),
-        ],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _list(BuildContext context, SourceApi api, AppTokens tokens) {
+  String get _listPhase => '$_loading|${_error != null}|${_items.isEmpty}';
+
+  Widget _list(BuildContext context, SourceApi api) {
     if (_error != null && _items.isEmpty) {
-      return StatePanel(
-        icon: Icons.error_outline,
-        title: AppStrings.errorTitle,
-        body: _error!,
-        action: FilledButton(
-          onPressed: () => _load(reset: true),
-          child: const Text(AppStrings.retry),
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '榜单暂时不可用',
+              style: Film.display(26, color: Film.silver, height: 1),
+            ),
+            const SizedBox(height: 8),
+            Text(_error!, style: Film.body(12, color: Film.silverFaint)),
+            TextButton(
+              onPressed: () => _load(reset: true),
+              style: TextButton.styleFrom(foregroundColor: Film.amber),
+              child: const Text(AppStrings.retry),
+            ),
+          ],
         ),
       );
     }
-    if (_loading) return const LoadingView(skeleton: SkeletonList());
-    if (_items.isEmpty) {
-      return const StatePanel(
-        icon: Icons.leaderboard_outlined,
-        title: AppStrings.emptyTitle,
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final delegate = SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: wide ? 220 : 200,
+      childAspectRatio: 0.56,
+      mainAxisSpacing: wide ? 20 : 14,
+      crossAxisSpacing: wide ? 15 : 10,
+    );
+    if (_loading) {
+      return GridView.builder(
+        padding: EdgeInsets.only(top: wide ? 6 : 8, bottom: 24),
+        gridDelegate: delegate,
+        itemCount: 10,
+        itemBuilder: (context, index) => const _RankCardSkeleton(),
       );
     }
-    return ListView.builder(
+    if (_items.isEmpty) {
+      return Center(
+        child: Text(
+          '这个榜单还没有内容。',
+          style: Film.body(13, color: Film.silverFaint),
+        ),
+      );
+    }
+    return GridView.builder(
       controller: _scroll,
-      padding: const EdgeInsets.only(top: AppSpacing.x2, bottom: AppSpacing.x4),
+      padding: EdgeInsets.only(top: wide ? 6 : 8, bottom: 24),
+      gridDelegate: delegate,
       itemCount: _items.length + (_loadingMore ? 1 : 0),
       itemBuilder: (context, index) {
         _prefetch(index);
         if (index >= _items.length) {
-          return const Padding(
-            padding: EdgeInsets.all(AppSpacing.x4),
-            child: Center(child: CircularProgressIndicator()),
+          return Center(
+            child: SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.5,
+                color: Film.amber,
+              ),
+            ),
           );
         }
         final item = _items[index];
-        if (index == 0) {
-          return _RankHero(
+        return AgentTarget(
+          id: 'rank.card.${item.id}',
+          label: item.title,
+          child: _RankCard(
+            rank: index + 1,
             item: item,
             onTap: () => _openRankItem(context, api, item),
-          );
-        }
-        return _RankRow(
-          rank: index + 1,
-          item: item,
-          tokens: tokens,
-          onTap: () => _openRankItem(context, api, item),
+          ),
         );
       },
     );
@@ -426,98 +525,104 @@ class _RankPageState extends State<RankPage> {
         break;
       }
     }
-    // Only the boards that belong to the selected outer type.
+    final outerOptions = outer?.options ?? const <FilterOption>[];
+    final outerIndex =
+        outerOptions.indexWhere((option) => option.id == activeOuter);
     final subOptions = (sub?.options ?? const <FilterOption>[])
-        .where((option) =>
-            option.parent.isEmpty || option.parent == activeOuter)
+        .where(
+            (option) => option.parent.isEmpty || option.parent == activeOuter)
         .toList(growable: false);
     return Padding(
-      padding: const EdgeInsets.only(bottom: AppSpacing.x1),
+      padding: const EdgeInsets.only(bottom: 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      for (final option
-                          in outer?.options ?? const <FilterOption>[])
-                        Padding(
-                          padding: const EdgeInsets.only(
-                            right: AppSpacing.x6,
-                          ),
-                          child: UnderlineTab(
-                            label: option.label,
-                            selected: outerSelected.contains(option.id),
-                            onTap: () => _pick(outer!, option.id),
-                          ),
-                        ),
-                    ],
-                  ),
+                child: FilmTabs(
+                  labels: [for (final option in outerOptions) option.label],
+                  selected: outerIndex < 0 ? 0 : outerIndex,
+                  onPick: (index) => _pick(outer!, outerOptions[index].id),
+                  dense: true,
+                  agentPrefix: 'rank.tab',
                 ),
               ),
               if (panelGroups.isNotEmpty)
                 TextButton.icon(
-                  onPressed: () =>
-                      setState(() => _filtersOpen = !_filtersOpen),
+                  onPressed: () => setState(() => _filtersOpen = !_filtersOpen),
+                  style: TextButton.styleFrom(
+                    foregroundColor: _filtersOpen ? Film.amber : Film.silverDim,
+                    minimumSize: const Size(0, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
                   icon: Icon(
-                    _filtersOpen ? Icons.close : Icons.tune,
+                    _filtersOpen ? Icons.close_rounded : Icons.tune_rounded,
                     size: 16,
                   ),
-                  label: Text(_filtersOpen ? '收起' : '筛选'),
+                  label: Text(
+                    _filtersOpen ? '收起' : '筛选',
+                    style: const TextStyle(fontSize: 13, letterSpacing: 0.4),
+                  ),
                 ),
             ],
           ),
           if (subOptions.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.only(top: AppSpacing.x1),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(right: AppSpacing.x3),
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Text(
+                    outerLabel.isEmpty ? '节目单' : '$outerLabel 节目单',
+                    style: Film.body(
+                      13,
+                      color: Film.silverDim,
+                      weight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
                       child: Row(
                         children: [
-                          Text(
-                            outerLabel.isEmpty
-                                ? '子榜单'
-                                : '$outerLabel 榜单',
-                            style: TextStyle(
-                              fontSize: AppFontSize.xxs,
-                              fontWeight: FontWeight.w700,
-                              color: AppTokens.of(context).colors.text3,
+                          for (final option in subOptions)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 18),
+                              child: InkWell(
+                                onTap: () => _pick(sub!, option.id),
+                                child: Container(
+                                  padding: const EdgeInsets.only(bottom: 6),
+                                  decoration: BoxDecoration(
+                                    border: Border(
+                                      bottom: BorderSide(
+                                        color: subSelected.contains(option.id)
+                                            ? Film.amber
+                                            : Colors.transparent,
+                                      ),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    option.label,
+                                    style: TextStyle(
+                                      fontSize: 14.5,
+                                      color: subSelected.contains(option.id)
+                                          ? Film.silver
+                                          : Film.silverFaint,
+                                      fontWeight:
+                                          subSelected.contains(option.id)
+                                              ? FontWeight.w700
+                                              : FontWeight.w400,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: AppSpacing.x3),
-                          Container(
-                            width: 1,
-                            height: 12,
-                            color: AppTokens.of(context)
-                                .colors
-                                .border
-                                .withValues(alpha: 0.7),
-                          ),
                         ],
                       ),
                     ),
-                    for (final option in subOptions)
-                      Padding(
-                        padding:
-                            const EdgeInsets.only(right: AppSpacing.x4),
-                        child: UnderlineTab(
-                          label: option.label,
-                          selected: subSelected.contains(option.id),
-                          onTap: () => _pick(sub!, option.id),
-                          compact: true,
-                        ),
-                      ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
         ],
@@ -593,9 +698,9 @@ class _FilterPanel extends StatelessWidget {
                           for (final option in group.options)
                             FilterText(
                               label: option.label,
-                              selected: (selected[group.key] ??
-                                      const <String>{})
-                                  .contains(option.id),
+                              selected:
+                                  (selected[group.key] ?? const <String>{})
+                                      .contains(option.id),
                               onTap: () => onPick(group, option.id),
                             ),
                         ],
@@ -620,293 +725,300 @@ class _FilterPanel extends StatelessWidget {
 
 /// The #1 work as a cinematic cover card: blurred cover, sharp poster, a large
 /// ghosted rank numeral and a dark scrim for readable white type.
-class _RankHero extends StatefulWidget {
-  const _RankHero({required this.item, required this.onTap});
-
-  final Item item;
-  final VoidCallback onTap;
-
-  @override
-  State<_RankHero> createState() => _RankHeroState();
-}
-
-class _RankHeroState extends State<_RankHero> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = AppTokens.of(context);
-    final item = widget.item;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: AppSpacing.x4),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: AppDuration.micro,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-              boxShadow: _hovered
-                  ? (Theme.of(context).brightness == Brightness.dark
-                      ? AppShadows.dark
-                      : AppShadows.light)
-                  : null,
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-              child: SizedBox(
-                height: 220,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    CoverImage(
-                      url: item.cover,
-                      seed: item.title,
-                      fit: BoxFit.cover,
-                      decodeWidth: 400,
-                      blurSigma: 18,
-                    ),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            Colors.black.withValues(alpha: 0.22),
-                            Colors.black.withValues(alpha: 0.88),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      right: AppSpacing.x3,
-                      top: -10,
-                      child: Text(
-                        '01',
-                        style: TextStyle(
-                          fontSize: 104,
-                          height: 1,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.white.withValues(alpha: 0.14),
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.all(AppSpacing.x3),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          SizedBox(
-                            width: 110,
-                            height: 150,
-                            child: CoverImage(
-                              url: item.cover,
-                              seed: item.title,
-                              decodeWidth: 400,
-                              radius: AppRadius.sm,
-                            ),
-                          ),
-                          const SizedBox(width: AppSpacing.x3),
-                          Expanded(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '榜首',
-                                  style: TextStyle(
-                                    fontSize: AppFontSize.xs,
-                                    fontWeight: FontWeight.w700,
-                                    color: tokens.colors.badgeGold,
-                                  ),
-                                ),
-                                const SizedBox(height: AppSpacing.x1),
-                                Text(
-                                  item.title,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 22,
-                                    height: 1.2,
-                                    fontWeight: FontWeight.w800,
-                                    color: Colors.white,
-                                    shadows: [
-                                      Shadow(
-                                        color: Color(0x99000000),
-                                        blurRadius: 8,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                if (_rankMeta(item).isNotEmpty) ...[
-                                  const SizedBox(height: AppSpacing.x1),
-                                  Text(
-                                    _rankMeta(item),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: AppFontSize.xs,
-                                      color: Colors.white70,
-                                    ),
-                                  ),
-                                ],
-                                if (item.badges.isNotEmpty) ...[
-                                  const SizedBox(height: AppSpacing.x2),
-                                  AppBadgeRow(
-                                    labels: item.badges,
-                                    onImage: true,
-                                    compact: true,
-                                    max: 2,
-                                  ),
-                                ],
-                                const SizedBox(height: AppSpacing.x2),
-                                const Text(
-                                  '点击查看榜单详情',
-                                  style: TextStyle(
-                                    fontSize: AppFontSize.xxs,
-                                    color: Colors.white70,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _RankRow extends StatefulWidget {
-  const _RankRow({
+class _RankCard extends StatefulWidget {
+  const _RankCard({
     required this.rank,
     required this.item,
-    required this.tokens,
     required this.onTap,
   });
 
   final int rank;
   final Item item;
-  final AppTokens tokens;
   final VoidCallback onTap;
 
   @override
-  State<_RankRow> createState() => _RankRowState();
+  State<_RankCard> createState() => _RankCardState();
 }
 
-class _RankRowState extends State<_RankRow> {
-  bool _hovered = false;
+class _RankCardState extends State<_RankCard> {
+  bool _hover = false;
+
+  List<Color>? get _metal {
+    switch (widget.rank) {
+      case 1:
+        return const [Color(0xFFF7E3A1), Color(0xFFD4AF37), Color(0xFF8C6420)];
+      case 2:
+        return const [Color(0xFFF0F3F7), Color(0xFFB9C2CC), Color(0xFF707A85)];
+      case 3:
+        return const [Color(0xFFEAB48B), Color(0xFFB87445), Color(0xFF6F3D22)];
+      default:
+        return null;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final tokens = widget.tokens;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSpacing.x1,
-            vertical: AppSpacing.x2,
-          ),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? tokens.colors.surface2.withValues(alpha: 0.55)
-                : Colors.transparent,
-            border: Border(
-              bottom: BorderSide(
-                color: tokens.colors.border.withValues(alpha: 0.65),
-              ),
+    final item = widget.item;
+    final score = item.extra['score']?.toString() ?? '';
+    final tags =
+        item.tags.where((tag) => !RegExp(r'共\s*\d+\s*集').hasMatch(tag)).take(2);
+    final meta = [
+      if (tags.isNotEmpty) tags.join(' · '),
+      if (item.episodeCount > 0) '共 ${item.episodeCount} 集',
+    ].join(' · ');
+    final metal = _metal;
+    final top = metal != null;
+    final label = Container(
+      height: 28,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xB3070809),
+        border:
+            top ? Border(top: BorderSide(color: metal[1], width: 1.2)) : null,
+      ),
+      child: Row(
+        children: [
+          Text(
+            widget.rank.toString().padLeft(2, '0'),
+            style: Film.body(
+              12,
+              weight: FontWeight.w700,
+              color: top ? metal[1] : Film.silver,
             ),
           ),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 30,
+          if (top) ...[
+            const SizedBox(width: 8),
+            for (var i = 0; i < 3; i++)
+              Container(
+                width: 3,
+                height: 3,
+                margin: const EdgeInsets.only(right: 2),
+                color: metal[1].withValues(alpha: 0.62),
+              ),
+          ],
+          const Spacer(),
+          if (score.isNotEmpty)
+            Text(
+              '$score 分',
+              style: Film.body(
+                10.5,
+                weight: FontWeight.w600,
+                color: Film.silver.withValues(alpha: 0.82),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    final cover = CoverImage(
+      url: item.cover,
+      seed: item.title,
+      fit: BoxFit.cover,
+      decodeWidth: 520,
+    );
+    final poster = top
+        ? Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: _hover
+                    ? metal
+                    : [for (final c in metal) c.withValues(alpha: 0.9)],
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: metal[1].withValues(alpha: _hover ? 0.28 : 0.14),
+                  blurRadius: _hover ? 22 : 14,
+                  spreadRadius: -2,
+                ),
+              ],
+            ),
+            padding: const EdgeInsets.all(3),
+            child: Container(
+              color: const Color(0xFF0A0B0B),
+              padding: const EdgeInsets.all(2),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  cover,
+                  IgnorePointer(
+                    child: CustomPaint(
+                      painter: _AwardFramePainter(color: metal[1]),
+                    ),
+                  ),
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: label,
+                  ),
+                ],
+              ),
+            ),
+          )
+        : Container(
+            decoration: BoxDecoration(
+              border: Border.all(
+                color:
+                    _hover ? Film.amber.withValues(alpha: 0.55) : Film.hairline,
+              ),
+            ),
+            clipBehavior: Clip.hardEdge,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                cover,
+                Positioned(left: 0, right: 0, bottom: 0, child: label),
+              ],
+            ),
+          );
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: poster),
+            const SizedBox(height: 7),
+            Text(
+              item.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Film.body(
+                15.5,
+                weight: FontWeight.w600,
+                color: _hover ? Film.silver : Film.silverDim,
+              ),
+            ),
+            if (meta.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
                 child: Text(
-                  '${widget.rank}',
-                  style: TextStyle(
-                    fontSize: AppFontSize.title,
-                    fontWeight: FontWeight.w800,
-                    color: widget.rank <= 3
-                        ? tokens.colors.accent
-                        : tokens.colors.text3,
+                  meta,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Film.body(
+                    11,
+                    weight: FontWeight.w400,
+                    color: Film.silverFaint,
                   ),
                 ),
               ),
-              SizedBox(
-                width: 44,
-                height: 58,
-                child: CoverImage(
-                  url: widget.item.cover,
-                  seed: widget.item.title,
-                  radius: AppRadius.sm,
-                ),
-              ),
-              const SizedBox(width: AppSpacing.x3),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      widget.item.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: AppFontSize.bodyLg,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (_rankMeta(widget.item).isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        _rankMeta(widget.item),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: AppFontSize.xxs,
-                          color: tokens.colors.text3,
-                        ),
-                      ),
-                    ],
-                    if (widget.item.badges.isNotEmpty) ...[
-                      const SizedBox(height: AppSpacing.x1),
-                      AppBadgeRow(
-                        labels: widget.item.badges,
-                        compact: true,
-                        max: 2,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
+          ],
         ),
       ),
     );
   }
 }
 
-/// The source's category followed by the work's genre tags, so a rank row
-/// explains why a title is ranked without opening it.
-String _rankMeta(Item item, {int maxTags = 3}) {
-  final kind = str(item.extra['category']);
-  final tags = item.tags.take(maxTags).where((tag) => tag.isNotEmpty);
-  return [
-    if (kind.isNotEmpty) kind,
-    ...tags,
-  ].join(' · ');
+/// Art-deco award frame: stepped corner brackets, a top diamond medallion and
+/// a thin rule. Drawn around the poster, never over its centre.
+class _AwardFramePainter extends CustomPainter {
+  const _AwardFramePainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final line = Paint()
+      ..color = color.withValues(alpha: 0.9)
+      ..strokeWidth = 1.2
+      ..style = PaintingStyle.stroke;
+
+    void corner(double x, double y, double sx, double sy) {
+      final path = Path()
+        ..moveTo(x, y + 16 * sy)
+        ..lineTo(x, y)
+        ..lineTo(x + 16 * sx, y)
+        ..moveTo(x, y + 8 * sy)
+        ..lineTo(x + 8 * sx, y);
+      canvas.drawPath(path, line);
+    }
+
+    corner(5, 5, 1, 1);
+    corner(size.width - 5, 5, -1, 1);
+    corner(5, size.height - 5, 1, -1);
+    corner(size.width - 5, size.height - 5, -1, -1);
+
+    final cx = size.width / 2;
+    final diamond = Path()
+      ..moveTo(cx, 3)
+      ..lineTo(cx + 4, 7)
+      ..lineTo(cx, 11)
+      ..lineTo(cx - 4, 7)
+      ..close();
+    canvas.drawPath(diamond, Paint()..color = color);
+    canvas.drawLine(Offset(cx - 34, 7), Offset(cx - 9, 7), line);
+    canvas.drawLine(Offset(cx + 9, 7), Offset(cx + 34, 7), line);
+    canvas.drawLine(
+      Offset(cx - 14, size.height - 5),
+      Offset(cx + 14, size.height - 5),
+      line,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _AwardFramePainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+class _RankCardSkeleton extends StatelessWidget {
+  const _RankCardSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.025),
+              border: Border.all(color: Film.hairline),
+            ),
+            clipBehavior: Clip.hardEdge,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    height: 28,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    color: const Color(0x4D070809),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 18,
+                          height: 8,
+                          color: Film.hairline,
+                        ),
+                        const Spacer(),
+                        Container(
+                          width: 32,
+                          height: 8,
+                          color: Film.hairline,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Container(height: 11, color: Film.hairline),
+        const SizedBox(height: 6),
+        SizedBox(width: 84, child: Container(height: 8, color: Film.hairline)),
+      ],
+    );
+  }
 }

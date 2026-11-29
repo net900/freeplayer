@@ -50,6 +50,14 @@ class WindowControls {
     }
   }
 
+  /// Resizes the window to a logical size. Used by the agent bridge to test
+  /// the narrow/mobile layout without rebuilding with FP_MOBILE_UI.
+  static Future<void> setSize(double width, double height) async {
+    if (!isDesktopPlatform) return;
+    if (width <= 0 || height <= 0) return;
+    await _invoke('setSize', {'width': width, 'height': height});
+  }
+
   static Future<bool> isMaximized() async {
     if (!isDesktopPlatform) return false;
     try {
