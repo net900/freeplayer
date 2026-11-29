@@ -149,7 +149,13 @@ class MobileDiscoverPage extends StatelessWidget {
                     title: AppStrings.emptyTitle,
                     body: AppStrings.emptyBody,
                   )
-                : NewPage(ctx: ctx, embedded: true),
+                // The embedded list has no padding of its own: share the page
+                // gutter so it lines up with the cards above instead of
+                // hugging the screen edges.
+                : Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 0, 18, 4),
+                    child: NewPage(ctx: ctx, embedded: true),
+                  ),
           ),
         ],
       ),
