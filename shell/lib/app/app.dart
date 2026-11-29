@@ -189,9 +189,8 @@ class _FreePlayerAppState extends State<FreePlayerApp>
   /// Silent once-per-launch check, per `update_server/docs/CLIENT_UPDATE.md`:
   /// a failure is never shown, and a dismissed build is not prompted again.
   Future<void> _scheduleUpdateCheck() async {
-    // The update service packages Windows installers; an Android build is
-    // installed from the website instead.
-    if (isMobilePlatform) return;
+    // Android downloads the release APK and hands it to the system installer,
+    // so the silent check runs on phones too.
     await Future<void>.delayed(const Duration(seconds: 3));
     if (!mounted) return;
     final controller = widget.services.controller;

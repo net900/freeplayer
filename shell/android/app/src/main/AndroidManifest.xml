@@ -66,6 +66,17 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- Hands a downloaded update APK to the system installer; the file
+             lives in the app cache, which is what file_paths.xml exposes. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
