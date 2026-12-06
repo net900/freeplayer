@@ -6,7 +6,13 @@ import '../sp/models.dart';
 /// One sentence the user can act on. Raw exception text ("HandshakeException:
 /// ...") never reaches the UI — callers render this string instead.
 String describeGatewayError(Object error) {
-  if (error is SpException) return error.message;
+  if (error is SpException) {
+    final message = error.message.trim();
+    // Some upstream codes arrive with an empty message; an empty snackbar or
+    // error card reads as a broken app, so name the code instead.
+    if (message.isNotEmpty) return message;
+    return '播放失败（错误码 ${error.code}）';
+  }
   if (error is TlsException) {
     return 'HTTPS 握手失败：地址的证书无效或未被信任（自签证书、证书未部署或已过期）';
   }

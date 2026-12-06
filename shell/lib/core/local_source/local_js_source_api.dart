@@ -60,6 +60,11 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
     ..idleTimeout = const Duration(seconds: 20);
   final Map<String, Map<String, dynamic>> _detailCache = {};
   final Map<String, Future<Map<String, dynamic>>> _detailPending = {};
+
+  /// Host → whether it serves media without our Referer headers. Probed once
+  /// per run: direct HLS skips the loopback proxy, but only when the CDN
+  /// really accepts a plain request.
+  final Map<String, bool> _directHosts = {};
   final Map<String, List<FilterGroup>> _filterCache = {};
 
   @override
@@ -415,6 +420,31 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
     return Item.fromJson(mapOr(parsed['item']));
   }
 
+  /// A 1-byte ranged GET with no Referer/UA, mirroring what mpv would send.
+  /// Cached per host so the check costs one request per CDN, not per episode.
+  Future<bool> _directPlayable(String url) async {
+    final host = Uri.tryParse(url)?.host ?? '';
+    if (host.isEmpty) return false;
+    final cached = _directHosts[host];
+    if (cached != null) return cached;
+    var ok = false;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final request = await client.getUrl(Uri.parse(url));
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
+      final response = await request.close().timeout(const Duration(seconds: 6));
+      await response.drain<void>();
+      ok = response.statusCode == HttpStatus.ok ||
+          response.statusCode == HttpStatus.partialContent;
+    } on Object {
+      ok = false;
+    } finally {
+      client.close(force: true);
+    }
+    _directHosts[host] = ok;
+    return ok;
+  }
+
   Map<String, dynamic>? _primaryLine(List<dynamic> lines) {
     Map<String, dynamic>? best;
     var bestCount = -1;
@@ -545,12 +575,14 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
             final upstreamUrl = str(variant['url']);
             if (upstreamUrl.isEmpty) continue;
             final String playUrl;
-            // HLS goes through the loopback proxy even for direct-media
-            // sources: mpv's own HLS demuxer only pulls a segment when the
-            // playhead reaches it, while the proxy downloads the following
-            // segments into memory ahead of the playhead.
+            // A source that declares `direct_media` wants its own host to be
+            // the player's peer: no loopback hop, no per-segment copy in our
+            // isolate. The proxy used to force HLS through itself anyway,
+            // which is what made 极光 feel heavy.
             final isHls = upstreamUrl.toLowerCase().contains('.m3u8');
-            if (directMedia && !isHls) {
+            final direct = directMedia &&
+                (!isHls || await _directPlayable(upstreamUrl));
+            if (direct) {
               playUrl = upstreamUrl;
             } else {
               final headers = _mediaHeaders.isNotEmpty
@@ -577,11 +609,6 @@ class LocalJsSourceApi implements SourceApi, ClosableSourceApi {
             );
           }
           if (streams.isEmpty) continue;
-          if (directMedia &&
-              streams.first.url.toLowerCase().contains('.m3u8') &&
-              !await _validPlaylist(streams.first.url)) {
-            continue;
-          }
 
           var nextId = '';
           for (var index = 0; index < episodes.length; index++) {

@@ -973,7 +973,7 @@ class _LibraryPageState extends State<LibraryPage> {
       return;
     }
     try {
-      final quality = AppScope.controllerOf(context).settings.defaultQuality;
+      final quality = AppScope.controllerOf(context).playbackQuality;
       final plan = await api.play(PlayRequest(
         itemId: item.id,
         episodeId: vid,
@@ -988,6 +988,13 @@ class _LibraryPageState extends State<LibraryPage> {
         // The single episode still plays without the rail.
       }
       if (!mounted) return;
+      // History carries a featured video id, which is not necessarily an
+      // episode id. Anchor on the episode list so "next" has a position.
+      var episodeId = vid;
+      if (episodes.isNotEmpty &&
+          !episodes.any((episode) => episode.id == vid)) {
+        episodeId = episodes.first.id;
+      }
       final exit = await openFullPlayer(
         context,
         plan: plan,
@@ -995,7 +1002,7 @@ class _LibraryPageState extends State<LibraryPage> {
         api: api,
         itemId: item.id,
         episodes: episodes,
-        episodeId: vid,
+        episodeId: episodeId,
         cover: item.cover,
       );
       if (!mounted) return;
@@ -1309,8 +1316,10 @@ class _LibraryPageState extends State<LibraryPage> {
           title: record.title,
           current: path,
         );
-    await Navigator.of(context).push(
-      instantRoute(
+    // Root navigator: a page pushed inside the content navigator keeps the
+    // shell's status-bar inset, which is the white strip over local videos.
+    await Navigator.of(context, rootNavigator: true).push(
+      fullWindowRoute(
         (_) => OpaquePage(
           child: PlayerScreen(
             plan: LocalMedia.buildPlan(path),
@@ -1323,6 +1332,7 @@ class _LibraryPageState extends State<LibraryPage> {
             windowToggle: true,
           ),
         ),
+        name: PageTypes.player,
       ),
     );
   }
@@ -1346,7 +1356,12 @@ class _LibraryPageState extends State<LibraryPage> {
             body: AppStrings.downloadsEmptyBody,
           );
         }
-        return ListView.separated(
+        final failed = manager.records
+            .where((record) =>
+                record.state == 'error' &&
+                (sourceId.isEmpty || record.seriesKey.startsWith('$sourceId:')))
+            .toList();
+        final list = ListView.separated(
           padding: EdgeInsets.zero,
           itemCount: groups.length,
           separatorBuilder: (_, __) => const SizedBox(height: AppSpacing.x2),
@@ -1359,6 +1374,19 @@ class _LibraryPageState extends State<LibraryPage> {
               onTap: () => _showDownloadGroup(group),
             );
           },
+        );
+        if (failed.isEmpty) return list;
+        // One bar instead of hunting every series for its failed episode.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _ResumeDownloadsBar(
+              count: failed.length,
+              onTap: () => _resumeFailedDownloads(failed),
+            ),
+            const SizedBox(height: AppSpacing.x2),
+            Expanded(child: list),
+          ],
         );
       },
     );
@@ -1682,6 +1710,26 @@ class _LibraryPageState extends State<LibraryPage> {
     _reload();
   }
 
+  void _resumeFailedDownloads(List<DownloadRecord> failed) {
+    final api = AppScope.controllerOf(context).sourceApi;
+    if (api == null) {
+      _snack(AppStrings.switchSourceFirst);
+      return;
+    }
+    var queued = 0;
+    for (final record in failed) {
+      final sourceId = record.seriesKey.split(':').first;
+      if (api.sourceId != sourceId) continue;
+      AppScope.of(context).downloads.retry(api, record);
+      queued++;
+    }
+    if (queued == 0) {
+      _snack(AppStrings.switchSourceFirst);
+    } else {
+      _snack('已恢复 $queued 集下载');
+    }
+  }
+
   void _retryDownload(DownloadRecord record) {
     final api = AppScope.controllerOf(context).sourceApi;
     final sourceId = record.seriesKey.split(':').first;
@@ -1705,15 +1753,9 @@ class _LibraryPageState extends State<LibraryPage> {
     final api = AppScope.controllerOf(context).sourceApi;
     var episodes = const <Episode>[];
     var withApi = false;
-    if (api != null && api.sourceId == sourceId && itemId.isNotEmpty) {
-      try {
-        episodes = (await api.episodes(itemId)).episodes;
-        withApi = episodes.isNotEmpty;
-      } on Object {
-        // Offline: fall back to the downloaded files only.
-      }
-    }
-    if (!mounted) return;
+    // Downloaded episodes need no episode list from the network. Build it from
+    // the records: the viewer is watching local files, and fetching the list
+    // (plus the plan warm-ups that follow) was the traffic they asked about.
     final locals = manager.records
         .where((record) =>
             record.seriesKey == download.seriesKey &&
@@ -1723,14 +1765,33 @@ class _LibraryPageState extends State<LibraryPage> {
         .toList()
       ..sort((a, b) => a.episodeIndex.compareTo(b.episodeIndex));
     if (locals.isNotEmpty) {
+      episodes = [
+        for (final record in locals)
+          Episode(
+            id: record.episodeId,
+            index: record.episodeIndex,
+            title: record.episodeLabel,
+          ),
+      ];
+      withApi = api != null && api.sourceId == sourceId;
+    } else if (api != null && api.sourceId == sourceId && itemId.isNotEmpty) {
+      try {
+        episodes = (await api.episodes(itemId)).episodes;
+        withApi = episodes.isNotEmpty;
+      } on Object {
+        // Offline: fall back to the downloaded files only.
+      }
+    }
+    if (!mounted) return;
+    if (locals.isNotEmpty) {
       AppScope.of(context).localPlaylist.setPlaylist(
             locals.map((r) => r.path).toList(),
             title: download.title,
             current: path,
           );
     }
-    await Navigator.of(context).push(
-      instantRoute(
+    await Navigator.of(context, rootNavigator: true).push(
+      fullWindowRoute(
         (_) => OpaquePage(
           child: PlayerScreen(
             plan: LocalMedia.buildPlan(path),
@@ -1744,6 +1805,7 @@ class _LibraryPageState extends State<LibraryPage> {
             windowToggle: true,
           ),
         ),
+        name: PageTypes.player,
       ),
     );
     if (mounted) setState(() {});
@@ -1801,6 +1863,49 @@ class _DownloadGroup {
     return mb >= 1024
         ? '${(mb / 1024).toStringAsFixed(1)} GB'
         : '${mb.toStringAsFixed(1)} MB';
+  }
+}
+
+/// One-tap recovery for every failed episode of the current source.
+class _ResumeDownloadsBar extends StatelessWidget {
+  const _ResumeDownloadsBar({required this.count, required this.onTap});
+
+  final int count;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(4),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+          decoration: BoxDecoration(
+            border: Border.all(color: Film.hairline),
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.refresh_rounded, size: 15, color: Film.amber),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  '有 $count 集下载失败',
+                  style: Film.mono(9, color: Film.silver),
+                ),
+              ),
+              Text(
+                '全部恢复',
+                style: Film.mono(9, color: Film.amber)
+                    .copyWith(letterSpacing: 0.6),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

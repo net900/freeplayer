@@ -1,7 +1,11 @@
 package cn.freeplayer.app
 
 import android.app.Activity
+import android.content.Context
+import android.os.Build
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
@@ -59,6 +63,9 @@ class MainActivity : FlutterActivity() {
                     openUrl(call.argument<String>("url") ?: "")
                     result.success(null)
                 }
+                "networkType" -> result.success(networkType())
+                "deviceModel" ->
+                    result.success("${Build.MANUFACTURER} ${Build.MODEL}".trim())
                 "openFolder" -> {
                     // Android has no standard intent for app-private folders;
                     // the settings screen shows the path instead.
@@ -127,6 +134,24 @@ class MainActivity : FlutterActivity() {
                         )
                     } catch (error: Exception) {
                         result.error("open", error.message, null)
+                    }
+                }
+                "queue" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    val keyHex = call.argument<String>("keyHex") ?: ""
+                    val userAgent = call.argument<String>("userAgent") ?: ""
+                    try {
+                        result.success(player.queue(url, keyHex, userAgent))
+                    } catch (error: Exception) {
+                        result.error("queue", error.message, null)
+                    }
+                }
+                "playQueued" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    try {
+                        result.success(player.playQueued(url))
+                    } catch (error: Exception) {
+                        result.error("playQueued", error.message, null)
                     }
                 }
                 "warm" -> {
@@ -209,6 +234,21 @@ class MainActivity : FlutterActivity() {
     }
 
     /** The intent that launched this process, resolved once and cached. */
+    /// Wi-Fi vs cellular, so the shell can turn on the data saver. Only the
+    /// transport matters; VPNs report their underlying network.
+    private fun networkType(): String {
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? ConnectivityManager ?: return "unknown"
+        val network = manager.activeNetwork ?: return "none"
+        val caps = manager.getNetworkCapabilities(network) ?: return "none"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+    }
+
     private fun resolveInitial(result: MethodChannel.Result) {
         if (initialResolved) {
             result.success(initialValue)

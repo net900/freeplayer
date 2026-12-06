@@ -105,13 +105,21 @@ class HybridPlaybackEngine implements PlaybackEngine {
 
   @override
   Future<void> queueNext(MediaPlan plan) async {
-    if (_activeIsBvc2 || _isVvc(plan.bestStream?.codec)) return;
+    // The bytevc2 engine owns an ExoPlayer playlist too: append there so the
+    // next episode switches inside the same decoder instead of reopening it.
+    if (_activeIsBvc2) {
+      await _bvc2?.queueNext(plan);
+      return;
+    }
+    if (_isVvc(plan.bestStream?.codec)) return;
     await _mediaKit?.queueNext(plan);
   }
 
   @override
   Future<bool> playQueuedNext(String episodeId) async {
-    if (_activeIsBvc2) return false;
+    if (_activeIsBvc2) {
+      return await _bvc2?.playQueuedNext(episodeId) ?? false;
+    }
     return await _mediaKit?.playQueuedNext(episodeId) ?? false;
   }
 
@@ -171,7 +179,7 @@ class HybridPlaybackEngine implements PlaybackEngine {
   }
 
   @override
-  Widget buildSurface(BuildContext context) =>
-      _active?.buildSurface(context) ??
+  Widget buildSurface(BuildContext context, {BoxFit? fit}) =>
+      _active?.buildSurface(context, fit: fit) ??
       const ColoredBox(color: Color(0xFF000000));
 }

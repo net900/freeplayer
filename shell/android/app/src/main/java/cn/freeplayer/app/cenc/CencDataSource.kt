@@ -124,7 +124,7 @@ class CencDataSource(context: Context) : BaseDataSource(/* isNetwork= */ true) {
         const val TAG = "FreePlayerCenc"
         // Same hop sizes as the Dart proxy: a small first window gets the moov
         // parsing started quickly, larger ones keep CDN request counts low.
-        const val FIRST_HOP = 256 * 1024L
+        const val FIRST_HOP = 512 * 1024L
         const val HOP = 2 * 1024 * 1024L
     }
 }

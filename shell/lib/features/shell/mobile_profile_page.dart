@@ -17,10 +17,12 @@ class MobileProfilePage extends StatefulWidget {
     super.key,
     required this.onSettings,
     required this.onOpenSource,
+    required this.onFeedback,
   });
 
   final VoidCallback onSettings;
   final VoidCallback onOpenSource;
+  final VoidCallback onFeedback;
 
   @override
   State<MobileProfilePage> createState() => _MobileProfilePageState();
@@ -108,6 +110,48 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
                       icon: const Icon(Icons.settings_outlined, size: 20),
                     ),
                   ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.x4,
+                AppSpacing.x1,
+                AppSpacing.x4,
+                0,
+              ),
+              child: InkWell(
+                onTap: widget.onFeedback,
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                child: Semantics(
+                  button: true,
+                  label: '问题反馈',
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: AppSpacing.x2,
+                      horizontal: AppSpacing.x1,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.feedback_outlined,
+                          size: 15,
+                          color: Film.silverDim,
+                        ),
+                        const SizedBox(width: AppSpacing.x2),
+                        Text(
+                          '问题反馈',
+                          style: Film.mono(9.5, color: Film.silverDim),
+                        ),
+                        const Spacer(),
+                        Icon(
+                          Icons.arrow_forward_rounded,
+                          size: 14,
+                          color: Film.silverFaint,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),

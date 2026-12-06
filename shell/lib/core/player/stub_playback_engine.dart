@@ -8,6 +8,7 @@ import 'playback_engine.dart';
 /// Placeholder until a real kernel is integrated. It reports why nothing is
 /// playing instead of pretending to succeed.
 class StubPlaybackEngine implements PlaybackEngine {
+
   final ValueNotifier<PlaybackSnapshot> _snapshot =
       ValueNotifier(const PlaybackSnapshot());
   final ValueNotifier<Duration> _position = ValueNotifier(Duration.zero);
@@ -87,6 +88,6 @@ class StubPlaybackEngine implements PlaybackEngine {
   }
 
   @override
-  Widget buildSurface(BuildContext context) =>
+  Widget buildSurface(BuildContext context, {BoxFit? fit}) =>
       const ColoredBox(color: Colors.black);
 }

@@ -393,6 +393,16 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ),
       _SwitchRow(
+        agentId: 'settings.throttleMobile',
+        label: '移动网络节流',
+        subtitle: '使用流量时自动降到 720p 并停止预加载，避免跑流量',
+        value: settings.throttleOnMobile,
+        onChanged: (value) {
+          _update(controller, settings.copyWith(throttleOnMobile: value));
+          if (value) controller.announceThrottleIfNeeded();
+        },
+      ),
+      _SwitchRow(
         agentId: 'settings.autoNext',
         label: AppStrings.settingsAutoNext,
         subtitle: '一集结束后自动播放下一集',
@@ -588,17 +598,17 @@ class _SettingsPageState extends State<SettingsPage> {
       _SettingRow(
         label: '当前版本',
         subtitle: '$appVersion · $updateChannelLabel',
-        trailing: isMobilePlatform
-            ? null
-            : _GhostAction(
-                label: _checkingUpdate ? '检查中…' : '检查更新',
-                onTap: _checkingUpdate ? null : () => _checkUpdate(controller),
-              ),
+        // Android can check too: the update dialog downloads the APK and
+        // hands it to the system installer.
+        trailing: _GhostAction(
+          label: _checkingUpdate ? '检查中…' : '检查更新',
+          onTap: _checkingUpdate ? null : () => _checkUpdate(controller),
+        ),
       ),
       if (isMobilePlatform)
         const _SettingRow(
           label: 'Android 版',
-          subtitle: '新版本请从官网下载安装包覆盖安装',
+          subtitle: '发现新版本会下载 APK 并调起系统安装器',
         ),
       if (_updateStatus != null)
         _SettingRow(label: '', subtitle: _updateStatus),

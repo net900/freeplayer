@@ -13,6 +13,8 @@ import '../core/gateway/models.dart';
 import '../core/gateway/preview_source_api.dart';
 import '../core/gateway/source_api.dart';
 import '../core/logging/app_log.dart';
+import '../core/platform/android_host.dart';
+import '../core/platform/platform.dart';
 import '../core/settings/settings.dart';
 import '../core/settings/settings_store.dart';
 import '../core/sp/models.dart';
@@ -91,6 +93,16 @@ class AppController extends ChangeNotifier {
   String? _pendingLocalPath;
   bool _startupWarmStarted = false;
   bool _startupReady = false;
+
+  /// Global messenger so background state changes (mobile data detected) can
+  /// tell the viewer without a page-local context.
+  static final GlobalKey<ScaffoldMessengerState> messengerKey =
+      GlobalKey<ScaffoldMessengerState>();
+
+  /// 'wifi' | 'mobile' | 'ethernet' | 'other' | 'none' | 'unknown'.
+  String _networkType = 'unknown';
+  Timer? _networkTimer;
+  bool _throttleAnnounced = false;
   bool _firstFrameReady = false;
   String _startupStatus = '';
   CatalogPrefetch? _catalogPrefetch;
@@ -101,6 +113,52 @@ class AppController extends ChangeNotifier {
   bool get startupReady => _startupReady;
 
   String get startupStatus => _startupStatus;
+
+  /// Current transport; the data saver only reacts to 'mobile'.
+  String get networkType => _networkType;
+
+  bool get onMobileData => _networkType == 'mobile';
+
+  /// Data saver active: cellular + the setting is on.
+  bool get throttled => onMobileData && _settings.throttleOnMobile;
+
+  /// Quality every play request should ask for right now. The saver caps at
+  /// 720p instead of letting a 1080p stream burn a mobile allowance.
+  String get playbackQuality => throttled ? '720p' : _settings.defaultQuality;
+
+  /// Starts the cellular watch (Android only; a no-op elsewhere). Polling is
+  /// enough: transport changes are rare and the call is a couple of binder
+  /// reads.
+  void watchNetwork() {
+    if (!isMobilePlatform) return;
+    _networkTimer ??= Timer.periodic(
+      const Duration(seconds: 20),
+      (_) => unawaited(refreshNetwork()),
+    );
+    unawaited(refreshNetwork());
+  }
+
+  Future<void> refreshNetwork() async {
+    final type = await AndroidHost.networkType();
+    if (type.isEmpty || type == _networkType) return;
+    _networkType = type;
+    notifyListeners();
+    announceThrottleIfNeeded();
+  }
+
+  /// Called when the setting is switched on, or when the transport changed.
+  void announceThrottleIfNeeded() {
+    if (!throttled || _throttleAnnounced) return;
+    final messenger = messengerKey.currentState;
+    // Before the first frame there is nothing to show a snackbar on; the
+    // 20 s poll retries and announces then.
+    if (messenger == null) return;
+    _throttleAnnounced = true;
+    messenger.showSnackBar(const SnackBar(
+      content: Text('检测到移动网络，已开启节流模式（画质降到 720p）'),
+      duration: Duration(seconds: 5),
+    ));
+  }
 
   /// Home data fetched during the welcome (catalogue sources only).
   CatalogPrefetch? get catalogPrefetch => _catalogPrefetch;
@@ -409,20 +467,12 @@ class AppController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    _startupStatus = '正在同步账号…';
-    notifyListeners();
     final api = _sourceApi;
     if (api != null) {
-      for (var attempt = 0; attempt < 4; attempt++) {
-        final ok = await refreshLogin().timeout(
-          const Duration(seconds: 4),
-          onTimeout: () => false,
-        );
-        if (ok) break;
-        await Future<void>.delayed(
-          Duration(milliseconds: 300 + attempt * 300),
-        );
-      }
+      // The account is not on the critical path: the feed renders without it
+      // and the avatar appears when the (retried) sync lands. Blocking the
+      // welcome on four 4 s attempts is what made a cold 红果 start look stuck.
+      unawaited(_refreshLoginOnStart());
       _startupStatus = '正在准备推荐…';
       notifyListeners();
       ItemPage? page;
@@ -436,8 +486,6 @@ class AppController extends ChangeNotifier {
       final first =
           page != null && page.items.isNotEmpty ? page.items.first : null;
       if (first != null) {
-        _startupStatus = '正在准备首屏播放…';
-        notifyListeners();
         var vid =
             first.extra['vid'] is String ? first.extra['vid'] as String : '';
         if (vid.isEmpty) {
@@ -453,18 +501,25 @@ class AppController extends ChangeNotifier {
           }
         }
         if (vid.isNotEmpty) {
-          try {
-            await api
-                .play(PlayRequest(
-                  itemId: first.id,
-                  episodeId: vid,
-                  quality: 'auto',
-                  preview: true,
-                ))
-                .timeout(const Duration(seconds: 15));
-          } on Object {
-            // A single unplayable card must not block launch.
-          }
+          // Warm the first stream in the background: the feed opens the card
+          // itself, so the welcome must not sit on a decoder either.
+          unawaited(() async {
+            try {
+              await api
+                  .play(PlayRequest(
+                    itemId: first.id,
+                    episodeId: vid,
+                    // Same definition the feed will ask for: preparing a
+                    // second one for the same episode raced the first and
+                    // could leave the card without a playable stream.
+                    quality: playbackQuality,
+                    preview: true,
+                  ))
+                  .timeout(const Duration(seconds: 15));
+            } on Object {
+              // A single unplayable card must not block launch.
+            }
+          }());
         }
       }
     }

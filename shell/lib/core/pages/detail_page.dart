@@ -753,7 +753,7 @@ class _DetailContentState extends State<DetailContent> {
   }
 
   String get _qualityPref {
-    final quality = AppScope.controllerOf(context).settings.defaultQuality;
+    final quality = AppScope.controllerOf(context).playbackQuality;
     return quality == Quality.auto || quality.isEmpty ? 'auto' : quality;
   }
 

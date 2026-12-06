@@ -119,3 +119,10 @@ const String projectWebsite = String.fromEnvironment(
 );
 
 const String projectRepository = 'https://github.com/net900/freeplayer';
+
+/// Where 问题反馈 posts its payload. The endpoint is a small PHP forwarder;
+/// it holds the notification key server-side, so the app never ships it.
+const String feedbackEndpoint = String.fromEnvironment(
+  'FP_FEEDBACK_ENDPOINT',
+  defaultValue: 'https://freeplayer.8a5.cn/feedback.php',
+);

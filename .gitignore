@@ -26,3 +26,7 @@ server/coverage.out
 native/updater/build/
 dist/
 shot.png
+
+# Gradle/Flutter build output inside the Android project
+shell/android/build/
+shell/android/.gradle/

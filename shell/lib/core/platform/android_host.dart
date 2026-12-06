@@ -55,6 +55,31 @@ abstract final class AndroidHost {
     }
   }
 
+  /// Manufacturer + model, used by 问题反馈. Empty on other platforms.
+  static Future<String> deviceModel() async {
+    if (!_enabled) return '';
+    try {
+      return await _channel.invokeMethod<String>('deviceModel') ?? '';
+    } on MissingPluginException {
+      return '';
+    } on PlatformException {
+      return '';
+    }
+  }
+
+  /// 'wifi' | 'mobile' | 'ethernet' | 'other' | 'none' | 'unknown'.
+  /// Empty on non-Android platforms.
+  static Future<String> networkType() async {
+    if (!_enabled) return '';
+    try {
+      return await _channel.invokeMethod<String>('networkType') ?? '';
+    } on MissingPluginException {
+      return '';
+    } on PlatformException {
+      return '';
+    }
+  }
+
   static Future<void> openUrl(String url) async {
     if (!_enabled) return;
     try {

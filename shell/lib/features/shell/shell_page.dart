@@ -39,6 +39,7 @@ import '../../core/theme/tokens.dart';
 import '../../core/widgets/fade_in.dart';
 import '../../core/widgets/glass.dart';
 import '../../l10n/strings.dart';
+import '../feedback/feedback_page.dart';
 import '../settings/settings_page.dart';
 import '../source/source_page.dart';
 import 'mobile_discover_page.dart';
@@ -686,7 +687,9 @@ class _ShellPageState extends State<ShellPage> {
           // The mobile bar is opaque black now; the page stops above it.
           extendBody: false,
           backgroundColor: Colors.transparent,
-          drawer: narrow && !maximized && !useBottomNav
+          drawer: !maximized &&
+              !useBottomNav &&
+              (isMobilePlatform || narrow)
               ? Drawer(
                   width: 236,
                   child: isMobilePlatform
@@ -712,7 +715,15 @@ class _ShellPageState extends State<ShellPage> {
                 ),
               Row(
                 children: [
-                  if (!narrow && !maximized && !floatingNav) sidebar,
+                  // Phones and tablets navigate with the drawer / bottom bar.
+                  // A wide tablet used to get the desktop rail as a column,
+                  // which is what made it feel like the desktop build and left
+                  // taps landing on the wrong target.
+                  if (!isMobilePlatform &&
+                      !narrow &&
+                      !maximized &&
+                      !floatingNav)
+                    sidebar,
                   Expanded(
                     child: Column(
                       children: [
@@ -724,7 +735,14 @@ class _ShellPageState extends State<ShellPage> {
                                 !useBottomNav ||
                                 (_mobileTab != 0 && _mobileTab != 2) ||
                                 contentCanPop))
-                          SizedBox(height: titleBarInset),
+                          // Paint the status-bar strip with the page colour: a
+                          // pushed page over the feed has no atmosphere behind
+                          // it (tab 0 skips it), and a transparent strip showed
+                          // the OS window as a white bar.
+                          ColoredBox(
+                            color: AppTokens.of(context).colors.bg,
+                            child: SizedBox(height: titleBarInset),
+                          ),
                         if (!maximized && controller.error != null)
                           _StatusBanner(
                             message: controller.error!,
@@ -761,6 +779,37 @@ class _ShellPageState extends State<ShellPage> {
                   ),
                 ],
               ),
+              // Local mode has no bottom bar and no rail on phones: without
+              // this the viewer had no way back to a source at all.
+              if (!maximized &&
+                  isMobilePlatform &&
+                  localMode &&
+                  !contentCanPop)
+                Positioned(
+                  right: AppSpacing.x3,
+                  top: MediaQuery.paddingOf(context).top + AppSpacing.x2,
+                  child: Material(
+                    color: Colors.black.withValues(alpha: 0.42),
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () =>
+                          _scaffoldKey.currentState?.openDrawer(),
+                      child: Semantics(
+                        button: true,
+                        label: '切换源',
+                        child: const Padding(
+                          padding: EdgeInsets.all(AppSpacing.x2),
+                          child: Icon(
+                            Icons.swap_horiz_rounded,
+                            size: 20,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (!maximized && contentCanPop && !overDetail)
                 Positioned(
                   // On detail the back sits in the window title row, level with
@@ -952,6 +1001,7 @@ class _ShellPageState extends State<ShellPage> {
       case 2:
         child = MobileProfilePage(
           onSettings: _openSettings,
+          onFeedback: _openFeedback,
           onOpenSource: _openSourceManager,
         );
       default:
@@ -1140,6 +1190,8 @@ class _ShellPageState extends State<ShellPage> {
         });
       },
       onSettings: () => act(_openSettings),
+      onFeedback: () => act(_openFeedback),
+      onSwitchSource: () => act(_openSourceManager),
       onAction: (entry) => act(() => _pendingAction(entry)),
     );
   }
@@ -1203,6 +1255,22 @@ class _ShellPageState extends State<ShellPage> {
     );
   }
 
+  void _openFeedback() {
+    _contentNav.currentState?.push(
+      instantRoute(
+        (_) => AgentPageScope(
+          type: 'feedback',
+          sourceId: _controller?.activeSourceId ?? '',
+          child: const OpaquePage(
+            transparent: true,
+            child: FeedbackPage(),
+          ),
+        ),
+        name: 'feedback',
+      ),
+    );
+  }
+
   void _pendingAction(MenuEntry entry) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('${entry.title}: ${AppStrings.featurePending}')),
@@ -1248,6 +1316,8 @@ class _Sidebar extends StatefulWidget {
     required this.onAccount,
     required this.onSelect,
     required this.onSettings,
+    required this.onFeedback,
+    required this.onSwitchSource,
     required this.onAction,
     this.overlay = false,
     this.scrim = true,
@@ -1283,6 +1353,8 @@ class _Sidebar extends StatefulWidget {
   final VoidCallback onAccount;
   final void Function(MenuEntry entry) onSelect;
   final VoidCallback onSettings;
+  final VoidCallback onFeedback;
+  final VoidCallback onSwitchSource;
   final void Function(MenuEntry entry) onAction;
 
   @override
@@ -1482,6 +1554,22 @@ class _SidebarState extends State<_Sidebar> {
                   ),
                   const SizedBox(height: AppSpacing.x1),
                 ],
+                if (widget.localMode) ...[
+                  _FooterTile(
+                    icon: Icons.swap_horiz_rounded,
+                    label: '切换源',
+                    color: tokens.colors.accent,
+                    onTap: widget.onSwitchSource,
+                  ),
+                  const SizedBox(height: AppSpacing.x1),
+                ],
+                _FooterTile(
+                  icon: Icons.feedback_outlined,
+                  label: '问题反馈',
+                  color: tokens.colors.text2,
+                  onTap: widget.onFeedback,
+                ),
+                const SizedBox(height: AppSpacing.x1),
                 if (widget.loggedIn)
                   _UserFooter(
                     account: widget.account,

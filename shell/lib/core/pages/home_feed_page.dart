@@ -471,6 +471,11 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       if (_items.isEmpty) return;
       if (_pageController.hasClients) _pageController.jumpToPage(0);
       _jumpTarget = 0;
+      // Start the first card's /play while the page settles: the open then
+      // awaits an in-flight plan instead of issuing it in front of the viewer
+      // (measured 700+ ms on a cold card).
+      unawaited(_planFor(api, _items.first, transcode: false, preview: true)
+          .then<void>((_) {}, onError: (_) {}));
       if (!_opening) {
         if (_playingId != _items.first.id) {
           _openAt(0);
@@ -647,7 +652,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
 
   /// 设置 → 默认播放画质; 'auto' lets the gateway pick.
   String get _qualityPref {
-    final quality = AppScope.controllerOf(context).settings.defaultQuality;
+    final quality = AppScope.controllerOf(context).playbackQuality;
     return quality == Quality.auto || quality.isEmpty ? 'auto' : quality;
   }
 
@@ -790,7 +795,11 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       // Kick the next card off before waiting for this one: the spare then
       // has the whole plan+open window to get ready.
       final planFuture = _planFor(api, item, transcode: false, preview: true);
-      unawaited(_preloadWindow());
+      if (_hadFrame) {
+        unawaited(_preloadWindow());
+      } else {
+        _deferredPreload = true;
+      }
       final plan = await planFuture;
       final planMs = DateTime.now().difference(planStarted).inMilliseconds;
       if (planMs >= 300) {
@@ -808,6 +817,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
       // The next card was already kicked off above; now warm the remaining
       // plans and try this card's spare.
       _scheduleWarm();
+      final surfaceStarted = DateTime.now();
       final adopted = await _pool.adopt(item.id);
       if (adopted) _revealedOnAdopt = true;
       if (!mounted || token != _openToken) return;
@@ -833,6 +843,11 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
           if (!mounted || token != _openToken) return;
         }
       }
+      AppLog.write(
+        'feed open ${item.id} adopt=${adopted ? surfaceStarted.difference(openStarted).inMilliseconds : -1}ms '
+        'surface=${DateTime.now().difference(surfaceStarted).inMilliseconds}ms '
+        'plan=$planMs',
+      );
       _openWaitingSince = openStarted;
       _startFramePulse();
       _playingEpisodeId = plan.episodeId;
@@ -894,6 +909,9 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
   int _warmCursor = 0;
   bool _warmRunning = false;
   bool _warmAgain = false;
+  // Neighbour preloading waits for the first picture: a second engine plus a
+  // second CDN stream during the cold open roughly doubled time-to-frame.
+  bool _deferredPreload = false;
 
   /// Asks the plan worker to run. A swipe must not restart the worker: with a
   /// 2.5-4 s plan and a 1.2 s gap between cards, restarting on every swipe
@@ -920,6 +938,10 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     // watch one; the whole window has to be ready by then. Only the immediate
     // next card carries media warm-up: warming two 2 MiB heads in parallel
     // split the upstream bandwidth and slowed the video being opened now.
+    // Data saver on cellular: the plan chain stays (a few small gateway calls
+    // keep the next card quick to open), but no media is pulled for cards the
+    // viewer has not reached.
+    final throttled = controller.throttled;
     final local = controller.activeSourceRunsLocally;
     final ahead = local ? 5 : _preloadAhead;
     try {
@@ -951,7 +973,7 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
           // card is removed from the list instead of showing its cover.
           final probeUrl = plan.bestStream?.url ??
               (plan.streams.isEmpty ? '' : plan.streams.first.url);
-          if (probeUrl.isNotEmpty) {
+          if (probeUrl.isNotEmpty && !throttled) {
             final ok = await probeStreamUrl(probeUrl);
             if (!mounted || token != _planPrefetchToken) return;
             if (!ok) {
@@ -965,13 +987,15 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
           // proxy does while locating moov.
           final stream = plan.bestStream;
           final decryption = stream?.decryption ?? plan.decryption;
-          if (stream != null && Bvc2PlaybackEngine.handlesPlan(plan)) {
-            Bvc2PlaybackEngine.warm(plan);
-          } else if (stream != null &&
-              decryption.required &&
-              decryption.location == 'client' &&
-              decryption.keyHex.isNotEmpty) {
-            DecryptProxy.warm(stream.url, decryption.keyHex);
+          if (!throttled) {
+            if (stream != null && Bvc2PlaybackEngine.handlesPlan(plan)) {
+              Bvc2PlaybackEngine.warm(plan);
+            } else if (stream != null &&
+                decryption.required &&
+                decryption.location == 'client' &&
+                decryption.keyHex.isNotEmpty) {
+              DecryptProxy.warm(stream.url, decryption.keyHex);
+            }
           }
           // Media warm-up for the immediate next card is owned by
           // _preloadNext: this plan chain may already be past that index by
@@ -1001,6 +1025,9 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     if (!mounted) return;
     final api = AppScope.controllerOf(context).sourceApi;
     if (api == null) return;
+    // Spare engines stream the next cards: on a metered connection the card
+    // the viewer actually opens pays for its own media only.
+    if (AppScope.controllerOf(context).throttled) return;
     final token = ++_preloadToken;
     var start = _index + 1;
     if (start < 0) start = 0;
@@ -1615,13 +1642,13 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        _engine.buildSurface(context),
+                        _engine.buildSurface(context, fit: BoxFit.cover),
                         // The previous card's paused last frame stays on top
                         // until the new engine paints. This is the handover
                         // that replaces the old poster curtain.
                         if (_pool.outgoing != null)
                           IgnorePointer(
-                            child: _pool.outgoing!.buildSurface(context),
+                            child: _pool.outgoing!.buildSurface(context, fit: BoxFit.cover),
                           ),
                       ],
                     ),
@@ -1669,6 +1696,10 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
                               'feed frame ${_items[_index].id} '
                               '${frameMs}ms',
                             );
+                            if (_deferredPreload) {
+                              _deferredPreload = false;
+                              unawaited(_preloadWindow());
+                            }
                           }
                           _hadFrame = true;
                           if (!_startupFrameReported) {

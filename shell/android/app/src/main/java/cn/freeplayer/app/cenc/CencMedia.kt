@@ -224,7 +224,7 @@ class CencMedia private constructor(
 
     companion object {
         private const val TAG = "FreePlayerCenc"
-        private const val FIRST_HOP = 256 * 1024
+        private const val FIRST_HOP = 512 * 1024
         private const val MAX_WINDOW = 8 * 1024 * 1024
         private const val WHOLE_MAX = 64L * 1024 * 1024
         private const val MAX_ENTRIES = 8

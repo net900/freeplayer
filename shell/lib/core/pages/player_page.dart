@@ -475,6 +475,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _completedNoticeShown = false;
   bool _fullscreen = false;
   bool _landscape = false;
+
+  /// Phones are portrait-first. A tablet (shortest side >= 600 dp) must keep
+  /// following the device, otherwise leaving the player locks it to portrait
+  /// and the wide screen shows black bars left and right.
+  bool _portraitPhone = true;
   LocalWindowMode? _windowMode;
   bool _windowMaximized = false;
   double _lastVolume = 1;
@@ -512,6 +517,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _portraitPhone =
+        !isMobilePlatform || MediaQuery.sizeOf(context).shortestSide < 600;
     _library = AppScope.of(context).library;
     _windowMode = AppScope.of(context).windowMode;
     _appController = AppScope.controllerOf(context);
@@ -672,6 +679,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final preload =
         AppScope.controllerOf(context).settings.preloadAhead.clamp(1, 4);
     _pool = PlaybackPool(size: preload + 1, fit: BoxFit.contain);
+    // The feed's spares (keyed by card id) would otherwise occupy both slot
+    // positions and block the next-episode spare this page relies on.
+    _pool.forgetPreloads();
+    _queuedEpisodes.clear();
     String? localPath;
     if (widget.localFiles.isNotEmpty) {
       _isLocal = true;
@@ -781,8 +792,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
               DeviceOrientation.landscapeLeft,
               DeviceOrientation.landscapeRight,
             ]
-          : const [DeviceOrientation.portraitUp],
+          : _portraitPhone
+              ? const [DeviceOrientation.portraitUp]
+              : DeviceOrientation.values,
     );
+  }
+
+  /// Media3/ExoPlayer (the bytevc2 engine) reports raw strings such as
+  /// "Source error"; the card shows the situation, the log keeps the code.
+  String _friendlyError(String raw) {
+    final lower = raw.toLowerCase();
+    if (lower.contains('source error') || lower.contains('source_error')) {
+      return '当前线路播放失败，请重试';
+    }
+    if (lower.contains('failed to open') ||
+        lower.contains('loading failed') ||
+        lower.contains('unrecognized file format')) {
+      return '视频地址加载失败，请重试';
+    }
+    return raw;
   }
 
   void _onSnapshot() {
@@ -825,7 +853,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         return;
       }
       setState(() {
-        _error = engineError;
+        _error = _friendlyError(engineError);
         _switching = false;
         _loading = false;
       });
@@ -924,7 +952,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// episode it was chosen on. It lives in the settings, so this also covers
   /// a plan that arrived from a place that did not ask for it.
   Future<MediaPlan> _withSavedQuality(MediaPlan plan) async {
-    final saved = AppScope.controllerOf(context).settings.defaultQuality;
+    final saved = AppScope.controllerOf(context).playbackQuality;
     if (saved.isEmpty || saved == 'auto') return plan;
     if (plan.bestStream?.quality == saved) return plan;
     if (!plan.streams.any((stream) => stream.quality == saved)) return plan;
@@ -971,7 +999,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       setState(() {
         _loading = false;
-        _error = engineError;
+        _error = _friendlyError(engineError ?? '');
       });
       if (engineError != null) return;
       // The plan is only known now; without this the prefetch that ran from
@@ -1020,7 +1048,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (isMobilePlatform && widget.fullWindow) {
       unawaited(
         SystemChrome.setPreferredOrientations(
-          const [DeviceOrientation.portraitUp],
+          _portraitPhone
+              ? const [DeviceOrientation.portraitUp]
+              : DeviceOrientation.values,
         ),
       );
     }
@@ -1414,7 +1444,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       // the highest one the new source happens to offer first.
       final savedQuality = localPath != null
           ? ''
-          : AppScope.controllerOf(context).settings.defaultQuality;
+          : AppScope.controllerOf(context).playbackQuality;
       final plan = localPath != null
           ? LocalMedia.buildPlan(localPath)
           : await api.play(
@@ -1671,6 +1701,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final key = '$episodeId|$q';
     final cached = _cachedPlan(key);
     if (cached != null) return cached;
+    // A downloaded episode is a local file: never ask the gateway for it and
+    // never let the prefetcher stream the next episodes over the network.
+    final offline = AppScope.of(context)
+        .downloads
+        .localPathFor(_seriesKey, episodeId);
+    if (offline != null) {
+      final plan = LocalMedia.buildPlan(offline);
+      if (cache) _storePlan(key, plan);
+      return plan;
+    }
     final api = widget.api;
     if (api == null) {
       if (File(episodeId).existsSync()) {
@@ -1829,8 +1869,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  /// Episodes already appended to the active engine's playlist. Re-queueing
+  /// them on every prefetch pass duplicated entries (and their buffers).
+  final Set<String> _queuedEpisodes = {};
+
   void _prefetchNext(int count) {
     if (_episodes.isEmpty) return;
+    // Data saver: warm nothing beyond the episode on screen.
+    if (AppScope.controllerOf(context).throttled) return;
     final index = _episodes.indexWhere((episode) => episode.id == _episodeId);
     if (index < 0) return;
     final controller = AppScope.controllerOf(context);
@@ -1858,10 +1904,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
           // need a plan.
           final plan = await _planFor(id, skipWarm: i > index + 2);
           _warmProxy(plan);
-          if (i == index + 1 && mounted && token == _prefetchToken) {
-            // Put it in the player's own playlist: libmpv prefetches this
-            // entry, so the switch does not rebuild the video output.
-            await _engine.queueNext(plan);
+          final vvc = Bvc2PlaybackEngine.handlesPlan(plan);
+          // The bytevc2 ExoPlayer holds a real playlist, so two episodes can
+          // wait in it. libmpv's queueNext keeps exactly one entry (it
+          // replaces the previous one), so there it stays next-only.
+          final queueable = vvc ? i <= index + 2 : i == index + 1;
+          if (queueable && mounted && token == _prefetchToken) {
+            if (_queuedEpisodes.add(id)) {
+              await _engine.queueNext(plan);
+            }
+            // A decoded spare stays as the fallback for a queue miss.
+            if (i == index + 1 && vvc) {
+              unawaited(_pool.preload(id, plan, allowMobile: true));
+            }
           }
         } on Object {
           // Leave the next run free to retry this episode.
@@ -1911,7 +1966,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // The old chain would otherwise keep warming the episode we just left.
     _prefetchToken++;
     _autoRetried = false;
-    await _saveProgress();
+    // The progress POST is a network round trip (up to seconds on mobile):
+    // it must not sit between the tap and the next picture. Local state is
+    // written synchronously by the engine pause below.
+    unawaited(_saveProgress().catchError((Object _) {}));
     if (!mounted || token != _episodeToken) return;
     setState(() {
       _loading = true;
@@ -1998,9 +2056,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _stepEpisode(int delta) async {
+    if (_episodes.isEmpty) await _loadEpisodes();
     if (_episodes.isEmpty) return;
-    final index = _episodes.indexWhere((episode) => episode.id == _episodeId);
-    if (index < 0) return;
+    var index = _episodes.indexWhere((episode) => episode.id == _episodeId);
+    if (index < 0) {
+      // A series' featured vid (what history records) is not an episode id.
+      // Treat the picture on screen as the first episode so "next" advances
+      // instead of silently doing nothing.
+      index = delta > 0 ? -1 : 0;
+    }
     final next = index + delta;
     if (next < 0 || next >= _episodes.length) return;
     await _playEpisode(_episodes[next]);
@@ -2589,7 +2653,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                       // The video texture is its own layer: control fades and
                       // danmaku repaints do not force the picture to repaint.
-                      RepaintBoundary(child: _engine.buildSurface(context)),
+                      RepaintBoundary(
+                        child: _engine.buildSurface(
+                          context,
+                          fit: BoxFit.contain,
+                        ),
+                      ),
                       // Only the first frame (or a different work) needs the
                       // full cover. Switching episodes keeps the previous
                       // picture until the new one paints, which is what makes
@@ -2662,22 +2731,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           );
                         },
                       ),
-                      if (_error != null)
+                      // An empty message must not paint an empty panel over a
+                      // stream that is actually playing.
+                      if (_error != null && _error!.trim().isNotEmpty)
                         PlayerNotReady(
                           error: _error!,
                           onBack: () => Navigator.of(context).maybePop(),
                           onRetry: _retryCurrent,
                         ),
-                      // Back button: desktop only. Android keeps the player's
-                      // top edge free for the picture; the system back gesture
-                      // already leaves the page. In whole-window local playback
-                      // the transparent title bar floats above the player, so
-                      // clear its drag strip.
-                      if (!isMobilePlatform)
-                        Positioned(
+                      // Back button on every platform. Android's back gesture
+                      // is not enough: local playback (and a restored route)
+                      // left the viewer with no visible way out.
+                      Positioned(
                           left: AppSpacing.x2,
-                          top: AppSpacing.x2 +
-                              (_windowMaximized ? AppSizes.titleBar : 0),
+                          top: isMobilePlatform
+                              ? AppSpacing.x2
+                              : AppSpacing.x2 +
+                                  (_windowMaximized ? AppSizes.titleBar : 0),
                           child: SafeArea(
                             child: AnimatedOpacity(
                               opacity: _controlsVisible ? 1 : 0,
@@ -3772,7 +3842,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       builder: (dialogContext) => SimpleDialog(
         title: const Text('播放速度'),
         children: [
-          for (final rate in const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0])
+          for (final rate in const [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 5.0])
             SimpleDialogOption(
               onPressed: () => Navigator.of(dialogContext).pop(rate),
               child: Row(
@@ -4082,7 +4152,7 @@ class _PlayerAgentProbe implements AgentProbe {
         return {'episodeId': episode.id, 'index': episode.index};
       case 'speed':
         final value = _number(args) ?? 1.0;
-        final rate = value.clamp(0.25, 4.0).toDouble();
+        final rate = value.clamp(0.25, 5.0).toDouble();
         await state._engine.setRate(rate);
         return {'rate': rate};
       case 'volume':
