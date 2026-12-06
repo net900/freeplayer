@@ -8,6 +8,14 @@ import '../sp/models.dart';
 String describeGatewayError(Object error) {
   if (error is SpException) {
     final message = error.message.trim();
+    final lower = message.toLowerCase();
+    // The core forwards the raw upstream rejection (host, HTTP body and the
+    // upstream code). That belongs in the log, not in a snackbar.
+    if (lower.contains('upstream rejected') ||
+        message.contains('110001') ||
+        lower.contains('service_error')) {
+      return '当前线路暂时不可用，请稍后重试或切换源';
+    }
     // Some upstream codes arrive with an empty message; an empty snackbar or
     // error card reads as a broken app, so name the code instead.
     if (message.isNotEmpty) return message;

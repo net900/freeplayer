@@ -1377,9 +1377,16 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
     final feedEpisodeId = _playingEpisodeId;
     final feedPosition = _engine.position.value;
     try {
-      final episodePage = await api.episodes(item.id);
+      // The episode list is nice to have, not a gate: a source whose read
+      // route is rejected upstream used to abort the whole 观看 tap even
+      // though the feed already held a playable plan.
+      var episodes = const <Episode>[];
+      try {
+        episodes = (await api.episodes(item.id)).episodes;
+      } on Object {
+        episodes = const <Episode>[];
+      }
       if (!mounted) return;
-      final episodes = episodePage.episodes;
       final rawVid = item.extra['vid'];
       var first = episodes.isEmpty
           ? null
@@ -1401,17 +1408,25 @@ class _HomeFeedPageState extends State<HomeFeedPage> {
         }
         break;
       }
-      final plan = first != null && first.id == rawVid
-          ? await _planFor(api, item)
-          : await api.play(
-              PlayRequest(
-                itemId: item.id,
-                episodeId: first?.id ?? '',
-                quality: _qualityPref,
-              ),
-            );
+      final MediaPlan plan;
+      if (episodes.isEmpty || (first != null && first.id == rawVid)) {
+        // Reuse the preview plan already warmed for this card; it needs no
+        // extra read request.
+        plan = await _planFor(api, item);
+      } else {
+        plan = await api.play(
+          PlayRequest(
+            itemId: item.id,
+            episodeId: first?.id ?? '',
+            quality: _qualityPref,
+          ),
+        );
+      }
       if (!mounted) return;
-      final startEpisode = first?.id ?? plan.episodeId;
+      final startEpisode = first?.id ??
+          (plan.episodeId.isNotEmpty
+              ? plan.episodeId
+              : (rawVid is String ? rawVid : ''));
       await _engine.pause();
       final exit = await openFullPlayer(
         context,
