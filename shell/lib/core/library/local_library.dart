@@ -434,7 +434,7 @@ class LocalLibrary {
     if (db != null) return db.playbackRate();
     final data = await _store.read();
     final raw = data['playback_rate'];
-    if (raw is num && raw >= 0.25 && raw <= 4) return raw.toDouble();
+    if (raw is num && raw >= 0.25 && raw <= 5) return raw.toDouble();
     return 1.0;
   }
 

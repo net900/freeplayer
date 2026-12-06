@@ -53,8 +53,10 @@ class PlaybackPool {
 
   /// A preload older than this is not adopted: its signed stream URL may have
   /// expired, and reopening the same card is cheaper than a failed decoder
-  /// setup in front of the viewer.
-  static const Duration _preloadTtl = Duration(seconds: 120);
+  /// setup in front of the viewer. The gateway signs asset URLs for six
+  /// hours, so ten minutes is safe; at 120 s a three-minute episode outlived
+  /// its own next-episode spare and every 下一集 reopened the decoder.
+  static const Duration _preloadTtl = Duration(minutes: 10);
 
   PlaybackEngine get active =>
       _activeEngine ??= HybridPlaybackEngine(fit: _fit);
@@ -204,6 +206,12 @@ class PlaybackPool {
     if (slot.key != key) return false;
     final at = slot.at;
     if (at == null || DateTime.now().difference(at) > _preloadTtl) {
+      _clearSlot(slot);
+      return false;
+    }
+    // A spare whose decoder already reported an error would hand the viewer a
+    // dead picture (ExoPlayer's "Source error"); let the caller open fresh.
+    if (next.snapshot.value.error != null) {
       _clearSlot(slot);
       return false;
     }

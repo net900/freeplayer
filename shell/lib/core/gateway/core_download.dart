@@ -41,6 +41,10 @@ class CoreDownload {
     await cleanupPendingRemoval();
     final installed = _installedPath();
     final target = installed ?? _targetPath();
+    // A build staged by the previous run is swapped in here, before the DLL
+    // is mapped anywhere: an update costs a local rename at launch instead of
+    // a 10 MB download in front of the welcome.
+    await _promoteStaged(target);
     final current = await _sha256Of(File(target));
     // A locally built core can be pinned: the desktop app is also the place
     // where that DLL is developed, and the public manifest would otherwise
@@ -58,6 +62,14 @@ class CoreDownload {
       return target;
     }
     if (_recentFailure(manifest.sha256)) return installed;
+    if (current != null) {
+      // Serve the installed build now and stage the new one in the background;
+      // the next launch promotes it. The core is 10-14 MB and downloads at
+      // roughly 50 KB/s on the current host, so awaiting it parked the welcome
+      // for minutes on every core release.
+      unawaited(_stage(manifest, target));
+      return target;
+    }
     onUpdateStart?.call();
     final result = await _download(manifest, target, onProgress);
     if (result.path != null) {
@@ -257,7 +269,7 @@ class CoreDownload {
     for (final target in targets) {
       final descriptor =
           joinPath(File(target).parent.path, 'freeplayer_core.json');
-      for (final path in [target, '$target.part', descriptor]) {
+      for (final path in [target, '$target.part', '$target.next', descriptor]) {
         try {
           final file = File(path);
           if (await file.exists()) await file.delete();
@@ -285,7 +297,7 @@ class CoreDownload {
       final descriptor =
           joinPath(File(target).parent.path, 'freeplayer_core.json');
       var cleared = true;
-      for (final path in [target, '$target.part', descriptor]) {
+      for (final path in [target, '$target.part', '$target.next', descriptor]) {
         try {
           final file = File(path);
           if (await file.exists()) await file.delete();
@@ -335,6 +347,49 @@ class CoreDownload {
       return File(explicit).existsSync() ? explicit : null;
     }
     return LocalCore.findLibrary();
+  }
+
+  /// Downloads [manifest] beside the installed core without touching it: a
+  /// mapped DLL cannot be replaced, and the viewer should not wait for the
+  /// transfer. The descriptor records what was staged so [_promoteStaged] can
+  /// verify it on the next launch.
+  Future<void> _stage(CoreManifest manifest, String target) async {
+    final stagedPath = '$target.next';
+    final staged = File(stagedPath);
+    final digest = manifest.sha256.toLowerCase();
+    if (await staged.exists()) {
+      final have = await _sha256Of(staged);
+      if (have == digest) return;
+      await _delete(staged);
+    }
+    final result = await _download(manifest, stagedPath, null);
+    if (result.path == null) return;
+    final descriptor = Map<String, dynamic>.from(_readDescriptor() ?? const {});
+    descriptor['staged_sha256'] = digest;
+    descriptor['staged_size'] = manifest.size;
+    _writeJson(descriptor);
+    AppLog.write('core update: staged ${manifest.version} for the next launch');
+  }
+
+  /// Renames a verified staged build over the installed one. Runs at startup
+  /// before the core is loaded, so the rename cannot hit a locked DLL.
+  Future<void> _promoteStaged(String target) async {
+    final staged = File('$target.next');
+    if (!await staged.exists()) return;
+    final descriptor = _readDescriptor();
+    final want = (descriptor?['staged_sha256'] ?? '').toString().toLowerCase();
+    final have = await _sha256Of(staged);
+    if (want.isEmpty || have == null || have != want) {
+      await _delete(staged);
+      return;
+    }
+    if (!await _replace(staged, target)) return;
+    final next = Map<String, dynamic>.from(descriptor ?? const {});
+    next.remove('staged_sha256');
+    next.remove('staged_size');
+    next['sha256'] = want;
+    _writeJson(next);
+    AppLog.write('core update: staged build promoted');
   }
 
   void _writeDescriptor(CoreManifest manifest) {

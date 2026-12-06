@@ -12,6 +12,7 @@ import '../logging/app_log.dart';
 import '../sp/models.dart';
 import 'playback_coordinator.dart';
 import 'playback_engine.dart';
+import 'surface_fit.dart';
 
 /// media_kit (libmpv) adapter for the playback contract. The engine owns the
 /// player and the video surface; pages only see [snapshot] and [buildSurface].
@@ -659,27 +660,8 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   /// a vertical one. A portrait pane (a phone) does the opposite: a vertical
   /// drama fills, while a landscape film keeps its whole frame instead of
   /// losing most of its width to the short screen.
-  BoxFit _fitFor(Size video, Size view) {
-    // The full-screen player is configured with `contain`: never crop the
-    // frame there. In landscape it used to pick `cover`, so a 16:9 stream in a
-    // 20:9 phone window was scaled up and ran off the screen.
-    if (fit == BoxFit.contain) return BoxFit.contain;
-    if (video.width <= 0 ||
-        video.height <= 0 ||
-        view.width <= 0 ||
-        view.height <= 0) {
-      return fit;
-    }
-    final videoLandscape = video.width / video.height >= 1.2;
-    final viewLandscape = view.width > view.height;
-    if (viewLandscape) {
-      return videoLandscape ? BoxFit.cover : BoxFit.contain;
-    }
-    return videoLandscape ? BoxFit.contain : BoxFit.cover;
-  }
-
   @override
-  Widget buildSurface(BuildContext context) {
+  Widget buildSurface(BuildContext context, {BoxFit? fit}) {
     return ValueListenableBuilder<Size>(
       valueListenable: _videoSize,
       builder: (context, videoSize, _) => LayoutBuilder(
@@ -691,9 +673,10 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
           key: ObjectKey(_controller),
           controller: _controller,
           controls: NoVideoControls,
-          fit: _fitFor(
+          fit: fitForSurface(
             videoSize,
             Size(constraints.maxWidth, constraints.maxHeight),
+            fit ?? this.fit,
           ),
           fill: Colors.black,
         ),

@@ -168,7 +168,9 @@ class _DanmakuLayerState extends State<DanmakuLayer> {
     // Anti-occlusion keeps lines in the upper band: the bottom is where the
     // title, description, subtitles and controls live. It is a safe-area
     // mask, not face detection.
-    _laneTop = widget.antiOcclusion ? 64 : 40;
+    // Phones paint the status bar/notch over the top of the surface: the
+    // first lane at 40 px sat under it and read poorly, so start lower.
+    _laneTop = (widget.antiOcclusion ? 64 : 40) + (isMobilePlatform ? 18 : 0);
     final safeHeight = height * (widget.antiOcclusion ? 0.30 : 0.35);
     final maxLanes = (safeHeight / _laneStep).floor().clamp(2, 12).toInt();
     _laneCount = widget.rows > 0

@@ -81,6 +81,8 @@ Future<AppServices> bootstrap() async {
     decryptors: decryptorRegistry,
   );
   await controller.init();
+  // Android only: watch Wi-Fi vs cellular for the data saver.
+  controller.watchNetwork();
   // AppLog is installed before settings load; apply the saved switch now.
   AppLog.setDiagnostic(controller.settings.diagnosticLogging);
   // SQLite (Windows built-in) replaces the single JSON file that was

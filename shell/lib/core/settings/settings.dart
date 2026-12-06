@@ -38,6 +38,7 @@ class AppSettings {
     this.danmakuAntiOcclusion = false,
     this.volume = 1.0,
     this.preloadAhead = 4,
+    this.throttleOnMobile = true,
     this.updateDeclinedKey = '',
     this.showRecommendedSources = true,
     this.legacySourcesRemoved = false,
@@ -88,6 +89,10 @@ class AppSettings {
   /// How many upcoming works/episodes are opened paused in spare engines.
   final int preloadAhead;
 
+  /// Data saver: on a cellular connection the player drops to a capped
+  /// quality and skips neighbour preloading. WiFi is untouched.
+  final bool throttleOnMobile;
+
   /// The build the user dismissed ("稍后再说"); the same build is not
   /// prompted again. A repack changes the key and may prompt again.
   final String updateDeclinedKey;
@@ -126,6 +131,7 @@ class AppSettings {
     bool? danmakuAntiOcclusion,
     double? volume,
     int? preloadAhead,
+    bool? throttleOnMobile,
     String? updateDeclinedKey,
     bool? showRecommendedSources,
     bool? legacySourcesRemoved,
@@ -159,6 +165,7 @@ class AppSettings {
           danmakuAntiOcclusion ?? this.danmakuAntiOcclusion,
       volume: volume ?? this.volume,
       preloadAhead: preloadAhead ?? this.preloadAhead,
+      throttleOnMobile: throttleOnMobile ?? this.throttleOnMobile,
       updateDeclinedKey: updateDeclinedKey ?? this.updateDeclinedKey,
       showRecommendedSources:
           showRecommendedSources ?? this.showRecommendedSources,
@@ -192,6 +199,7 @@ class AppSettings {
         'danmaku_anti_occlusion': danmakuAntiOcclusion,
         'volume': volume,
         'preload_ahead': preloadAhead,
+        'throttle_on_mobile': throttleOnMobile,
         'update_declined_key': updateDeclinedKey,
         'show_recommended_sources': showRecommendedSources,
         'legacy_sources_removed': legacySourcesRemoved,
@@ -265,6 +273,8 @@ class AppSettings {
           .clamp(0.0, 1.0),
       preloadAhead:
           intOr(json['preload_ahead'], defaults.preloadAhead).clamp(1, 4),
+      throttleOnMobile:
+          boolOr(json['throttle_on_mobile'], defaults.throttleOnMobile),
       updateDeclinedKey: str(json['update_declined_key']),
       showRecommendedSources: boolOr(
         json['show_recommended_sources'],

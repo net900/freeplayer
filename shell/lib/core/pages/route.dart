@@ -70,3 +70,23 @@ class OpaquePage extends StatelessWidget {
     return transparent ? FilmTheme(child: surface) : surface;
   }
 }
+
+/// A full-window player route on the root navigator: opaque, no shell insets,
+/// so the picture reaches the status bar and the orientation toggle works.
+Route<T> fullWindowRoute<T>(WidgetBuilder builder, {String? name}) {
+  return PageRouteBuilder<T>(
+    settings: RouteSettings(name: name),
+    opaque: true,
+    transitionDuration: const Duration(milliseconds: 220),
+    reverseTransitionDuration: const Duration(milliseconds: 180),
+    pageBuilder: (context, animation, secondaryAnimation) => builder(context),
+    transitionsBuilder: (context, animation, secondaryAnimation, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return FadeTransition(opacity: curved, child: child);
+    },
+  );
+}

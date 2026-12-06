@@ -32,7 +32,7 @@ Future<({Item item, String poster})?> resumeLibraryRecord(
   if (episodeId.isEmpty) {
     throw const SpException(SpErrorCode.badRequest, '这条记录还没有可播放的剧集');
   }
-  final quality = AppScope.controllerOf(context).settings.defaultQuality;
+  final quality = AppScope.controllerOf(context).playbackQuality;
   final plan = await api.play(
     PlayRequest(
       itemId: record.itemId,

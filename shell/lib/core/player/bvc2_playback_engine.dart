@@ -9,6 +9,7 @@ import '../decryptor/decrypt_proxy.dart';
 import '../logging/app_log.dart';
 import '../sp/models.dart';
 import 'playback_engine.dart';
+import 'surface_fit.dart';
 
 /// ByteVC2 (VVC) playback through Media3 and the vendor software decoder.
 /// Only used on Android where [isAvailable] reports true; every other plan
@@ -176,6 +177,7 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
         ? decryption.keyHex
         : '';
     _listen();
+    _queued.clear();
     _textureId.value = -1;
     _videoSize.value = Size.zero;
     _position.value = Duration.zero;
@@ -201,11 +203,47 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
     }
   }
 
-  @override
-  Future<void> queueNext(MediaPlan plan) async {}
+  /// episodeId → URL for the entries appended with [queueNext].
+  final Map<String, String> _queued = {};
 
   @override
-  Future<bool> playQueuedNext(String episodeId) async => false;
+  Future<void> queueNext(MediaPlan plan) async {
+    final stream = plan.bestStream;
+    if (stream == null || stream.url.isEmpty) return;
+    final decryption = stream.decryption ?? plan.decryption;
+    final keyHex = decryption.required &&
+            decryption.location == 'client' &&
+            decryption.keyHex.isNotEmpty
+        ? decryption.keyHex
+        : '';
+    try {
+      final ok = await _channel.invokeMethod<bool>('queue', {
+        'url': stream.url,
+        'keyHex': keyHex,
+        'userAgent': DecryptProxy.videoUserAgent,
+      }) ??
+          false;
+      if (ok) _queued[plan.episodeId] = stream.url;
+    } on Object catch (error) {
+      AppLog.write('bvc2 queue: $error');
+    }
+  }
+
+  @override
+  Future<bool> playQueuedNext(String episodeId) async {
+    final url = _queued[episodeId];
+    if (url == null) return false;
+    try {
+      return await _channel.invokeMethod<bool>(
+            'playQueued',
+            {'url': url},
+          ) ??
+          false;
+    } on Object catch (error) {
+      AppLog.write('bvc2 playQueued: $error');
+      return false;
+    }
+  }
 
   @override
   Future<String> hardwareDecoder() async => 'bytevc2';
@@ -276,23 +314,8 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
     _videoSize.dispose();
   }
 
-  BoxFit _fitFor(Size video, Size view) {
-    if (video.width <= 0 ||
-        video.height <= 0 ||
-        view.width <= 0 ||
-        view.height <= 0) {
-      return fit;
-    }
-    final videoLandscape = video.width / video.height >= 1.2;
-    final viewLandscape = view.width > view.height;
-    if (viewLandscape) {
-      return videoLandscape ? BoxFit.cover : BoxFit.contain;
-    }
-    return videoLandscape ? BoxFit.contain : BoxFit.cover;
-  }
-
   @override
-  Widget buildSurface(BuildContext context) {
+  Widget buildSurface(BuildContext context, {BoxFit? fit}) {
     return ValueListenableBuilder<int>(
       valueListenable: _textureId,
       builder: (context, id, _) {
@@ -304,13 +327,14 @@ class Bvc2PlaybackEngine implements PlaybackEngine {
                 size.width > 0 && size.height > 0 ? size : const Size(16, 9);
             return LayoutBuilder(
               builder: (context, constraints) {
-                final fit = _fitFor(
+                final effective = fitForSurface(
                   video,
                   Size(constraints.maxWidth, constraints.maxHeight),
+                  fit ?? this.fit,
                 );
                 return ClipRect(
                   child: FittedBox(
-                    fit: fit,
+                    fit: effective,
                     child: SizedBox(
                       width: video.width,
                       height: video.height,

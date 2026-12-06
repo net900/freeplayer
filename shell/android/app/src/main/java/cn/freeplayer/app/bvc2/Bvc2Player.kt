@@ -78,6 +78,34 @@ class Bvc2Player(
         return textureId
     }
 
+    /**
+     * Appends the next episode to this player's own playlist. Same decoder and
+     * surface; switching later is a seek inside ExoPlayer, not a rebuild.
+     */
+    fun queue(url: String, keyHex: String = "", userAgent: String = ""): Boolean {
+        if (url.isEmpty()) return false
+        val exo = ensurePlayer()
+        CencKeyStore.put(url, keyHex, userAgent)
+        exo.addMediaItem(MediaItem.fromUri(url))
+        if (exo.playbackState == Player.STATE_IDLE) exo.prepare()
+        return true
+    }
+
+    /** Jumps to an episode queued with [queue]; false when it is unknown. */
+    fun playQueued(url: String): Boolean {
+        val exo = player ?: return false
+        for (index in 0 until exo.mediaItemCount) {
+            val uri = exo.getMediaItemAt(index).localConfiguration?.uri?.toString()
+            if (uri != url) continue
+            error = null
+            exo.seekToDefaultPosition(index)
+            exo.playWhenReady = true
+            emitState()
+            return true
+        }
+        return false
+    }
+
     private fun ensurePlayer(): ExoPlayer {
         player?.let { return it }
         // The decoder writes RGBA into the surface with ANativeWindow_lock;
@@ -106,12 +134,19 @@ class Bvc2Player(
             // to every episode switch.
             .setLoadControl(
                 DefaultLoadControl.Builder()
+                    // Start as soon as the first samples are decodable and
+                    // keep a deep forward buffer: the old 2 s/15 s/300 ms set
+                    // added latency to every switch and still ran dry on a
+                    // slow line.
                     .setBufferDurationsMs(
-                        /* minBufferMs = */ 2_000,
-                        /* maxBufferMs = */ 15_000,
-                        /* bufferForPlaybackMs = */ 300,
-                        /* bufferForPlaybackAfterRebufferMs = */ 500,
+                        /* minBufferMs = */ 1_500,
+                        /* maxBufferMs = */ 40_000,
+                        /* bufferForPlaybackMs = */ 150,
+                        /* bufferForPlaybackAfterRebufferMs = */ 300,
                     )
+                    // Time matters more than bytes on a phone: keep filling
+                    // forward instead of pinning a byte quota per episode.
+                    .setPrioritizeTimeOverSizeThresholds(true)
                     .build(),
             )
             .setAudioAttributes(

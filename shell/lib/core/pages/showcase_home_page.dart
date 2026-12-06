@@ -246,7 +246,7 @@ class _ShowcaseHomePageState extends State<ShowcaseHomePage>
     if (api == null || _playing) return;
     setState(() => _playing = true);
     final started = DateTime.now();
-    final quality = AppScope.controllerOf(context).settings.defaultQuality;
+    final quality = AppScope.controllerOf(context).playbackQuality;
     // `play()` resolves the first episode itself and the player loads the
     // episode list in the background. Asking for `episodes()` here fetched
     // the detail page a second time and sat on the critical path of the

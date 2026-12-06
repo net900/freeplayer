@@ -319,7 +319,7 @@ CREATE TABLE IF NOT EXISTS downloads (
     final rows = _query("SELECT value FROM meta WHERE key = 'playback_rate'");
     if (rows.isEmpty) return 1.0;
     final value = double.tryParse(_str(rows.first['value']));
-    if (value == null || value < 0.25 || value > 4) return 1.0;
+    if (value == null || value < 0.25 || value > 5) return 1.0;
     return value;
   }
 

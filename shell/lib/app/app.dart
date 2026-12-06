@@ -27,7 +27,6 @@ import '../features/update/update_dialog.dart';
 import '../features/welcome/welcome_page.dart';
 import '../l10n/strings.dart';
 import '../core/agent_bridge/agent_bridge.dart';
-import 'app_config.dart';
 import 'app_controller.dart';
 import 'app_scope.dart';
 import 'bootstrap.dart';
@@ -288,6 +287,13 @@ class _FreePlayerAppState extends State<FreePlayerApp>
 
           return MaterialApp(
             title: AppStrings.appName,
+            scaffoldMessengerKey: AppController.messengerKey,
+            // The OS paints this before Flutter's first frame and in any
+            // unpainted strip (status bar, route seam). Leaving it white made
+            // a white bar flash on every pushed page in the dark theme.
+            color: brightness == Brightness.dark
+                ? const Color(0xFF0C0D0F)
+                : const Color(0xFFF4F4F2),
             navigatorKey: _navigatorKey,
             debugShowCheckedModeBanner: false,
             theme: _lightTheme,
@@ -621,9 +627,7 @@ class _HomeSwitchState extends State<_HomeSwitch> {
 
   bool _minimumElapsed = false;
   bool _warmRequested = false;
-  bool _frameTimedOut = false;
   Timer? _minimumTimer;
-  Timer? _frameTimer;
 
   @override
   void initState() {
@@ -642,7 +646,6 @@ class _HomeSwitchState extends State<_HomeSwitch> {
   @override
   void dispose() {
     _minimumTimer?.cancel();
-    _frameTimer?.cancel();
     super.dispose();
   }
 
@@ -699,26 +702,6 @@ class _HomeSwitchState extends State<_HomeSwitch> {
         } else {
           status = '即将进入…';
         }
-        final shellReady = ready && !controller.needsOnboarding;
-        // Only the short-drama feed paints a "first frame". Catalogue sources
-        // have no video on the first screen, so waiting for one held the
-        // welcome until its timeout.
-        final frameReady = controller.firstFrameReady ||
-            _frameTimedOut ||
-            controller.localMode ||
-            controller.activeSourceId != coreSourceId;
-        if (shellReady && !frameReady && _frameTimer == null) {
-          // Android/gateway cold starts can exceed 12 s; entering the feed
-          // before the first video frame paints showed a poster and looked
-          // like a second loading screen. Keep the welcome until the frame is
-          // really ready, with a longer safety net for a broken stream.
-          _frameTimer = Timer(const Duration(seconds: 30), () {
-            if (mounted) setState(() => _frameTimedOut = true);
-          });
-        } else if (frameReady && _frameTimer != null) {
-          _frameTimer?.cancel();
-          _frameTimer = null;
-        }
         final Widget stage;
         if (!ready) {
           stage = WelcomePage(
@@ -730,28 +713,11 @@ class _HomeSwitchState extends State<_HomeSwitch> {
         } else if (controller.needsOnboarding) {
           stage = const SourcePage(key: ValueKey('first-run'));
         } else {
-          stage = Stack(
-            key: const ValueKey('shell-stage'),
-            fit: StackFit.expand,
-            children: [
-              const ShellPage(key: ValueKey('shell')),
-              Positioned.fill(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 320),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  child: frameReady
-                      ? const SizedBox.shrink(key: ValueKey('frame-ready'))
-                      : WelcomePage(
-                          key: const ValueKey('video-wait'),
-                          status: '正在开始放映…',
-                          progress: controller.startupProgress,
-                          failed: controller.error != null,
-                        ),
-                ),
-              ),
-            ],
-          );
+          // Enter as soon as the first page is ready: the feed paints the
+          // card's artwork immediately and swaps in the video when its first
+          // frame lands, so a slow decoder no longer parks the viewer on the
+          // welcome text (Android cold starts could sit there for 10-30 s).
+          stage = const ShellPage(key: ValueKey('shell'));
         }
         return AnimatedSwitcher(
           duration: const Duration(milliseconds: 420),

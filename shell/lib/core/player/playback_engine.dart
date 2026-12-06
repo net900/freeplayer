@@ -118,5 +118,7 @@ abstract class PlaybackEngine {
 
   /// The engine-owned video surface. Stub engines return a plain box so the
   /// surrounding UI does not need to know which kernel is active.
-  Widget buildSurface(BuildContext context);
+  /// Renders the picture. [fit] is per-call because the engine is shared: the
+  /// feed wants full-bleed `cover`, the player must never crop (`contain`).
+  Widget buildSurface(BuildContext context, {BoxFit? fit});
 }
