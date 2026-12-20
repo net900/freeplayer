@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="fp_space_1">4dp</dimen>
+    <dimen name="fp_space_2">8dp</dimen>
+    <dimen name="fp_space_3">12dp</dimen>
+    <dimen name="fp_space_4">16dp</dimen>
+    <dimen name="fp_space_5">20dp</dimen>
+    <dimen name="fp_space_6">24dp</dimen>
+    <dimen name="fp_space_8">32dp</dimen>
+    <dimen name="fp_space_10">40dp</dimen>
+    <dimen name="fp_space_12">48dp</dimen>
+    <dimen name="fp_space_16">64dp</dimen>
+
+    <dimen name="fp_radius_sm">6dp</dimen>
+    <dimen name="fp_radius_md">10dp</dimen>
+    <dimen name="fp_radius_lg">14dp</dimen>
+    <dimen name="fp_radius_xl">20dp</dimen>
+    <dimen name="fp_radius_pill">999dp</dimen>
+
+    <dimen name="fp_text_display">28sp</dimen>
+    <dimen name="fp_text_title">21sp</dimen>
+    <dimen name="fp_text_headline">17sp</dimen>
+    <dimen name="fp_text_body">15sp</dimen>
+    <dimen name="fp_text_caption">13sp</dimen>
+    <dimen name="fp_text_micro">11sp</dimen>
+
+    <dimen name="fp_touch_min">48dp</dimen>
+    <dimen name="fp_control">44dp</dimen>
+    <dimen name="fp_page_pad">16dp</dimen>
+    <dimen name="fp_card_radius">12dp</dimen>
+    <dimen name="fp_tv_pad">48dp</dimen>
+    <dimen name="fp_tv_rail">232dp</dimen>
+    <dimen name="fp_tv_card_w">188dp</dimen>
+    <dimen name="fp_tv_card_h">272dp</dimen>
+</resources>

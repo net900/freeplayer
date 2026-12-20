@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="fp_bg">#0B0F17</color>
+    <color name="fp_bg_light">#F6F8FB</color>
+    <color name="fp_surface">#171D28</color>
+    <color name="fp_surface_2">#202734</color>
+    <color name="fp_surface_3">#2A3240</color>
+    <color name="fp_line">#3C4656</color>
+    <color name="fp_text">#F8F3EA</color>
+    <color name="fp_text_dim">#C5C0B7</color>
+    <color name="fp_text_faint">#AAA9AA</color>
+    <color name="fp_accent">#E9C18E</color>
+    <color name="fp_accent_light">#85552D</color>
+    <color name="fp_accent_pressed">#D6A975</color>
+    <color name="fp_accent_soft">#26E9C18E</color>
+    <color name="fp_gold">#F1D8B5</color>
+    <color name="fp_green">#9FE2BD</color>
+    <color name="fp_danger">#B62333</color>
+    <color name="fp_black">#000000</color>
+    <color name="fp_white">#FFFFFF</color>
+    <color name="fp_scrim">#A6000000</color>
+    <color name="fp_transparent">#00000000</color>
+    <color name="fp_light_surface">#FFFFFF</color>
+    <color name="fp_light_surface_2">#EAF0F5</color>
+    <color name="fp_light_line">#CAD6DF</color>
+    <color name="fp_light_text">#131C25</color>
+    <color name="fp_light_text_dim">#3E4F5C</color>
+    <color name="fp_platform_highlight">#4BE9C18E</color>
+</resources>

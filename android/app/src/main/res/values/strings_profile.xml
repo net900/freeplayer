@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_clear_history">清空历史</string>
+    <string name="profile_logout_confirm">确定退出当前账号？</string>
+    <string name="profile_remove_confirm">从本机移除「%1$s」？</string>
+    <string name="profile_reserved">已预约</string>
+    <string name="cloud_favorites_login">登录后查看收藏</string>
+    <string name="cloud_favorite_remove_confirm">从账号收藏中移除「%1$s」？</string>
+    <string name="cloud_favorite_show">作品详情</string>
+    <string name="cloud_favorite_video">视频 %1$s</string>
+    <plurals name="cloud_favorites_episodes">
+        <item quantity="other">%d 集</item>
+    </plurals>
+    <string name="preferences_player">播放与画面</string>
+    <string name="preferences_automation">跳过片头片尾与预加载</string>
+    <string name="preferences_appearance">外观与字号</string>
+    <string name="preferences_storage">存储与数据</string>
+    <string name="preferences_updates">应用与核心更新</string>
+    <string name="preferences_data_hint">关闭自动播放和预加载，不影响下载</string>
+    <string name="source_choose">选择</string>
+    <string name="profile_login_title">登录 · %1$s</string>
+    <string name="episode_like_add">点赞本集</string>
+    <string name="episode_like_remove">取消点赞本集</string>
+    <string name="episode_comment_title">本集评论</string>
+    <string name="work_review_title">剧评</string>
+    <string name="comment_tab_episode">本集评论</string>
+    <string name="comment_tab_review">剧评</string>
+    <string name="work_review_score">%1$s 分</string>
+    <string name="work_review_score_count">%1$d 人评分</string>
+    <string name="work_review_empty">还没有剧评</string>
+    <string name="episode_context_unavailable">暂未取得本集信息，请稍后重试</string>
+    <string name="discussion_changed">内容源已切换</string>
+    <string name="discussion_reopen">请重新打开评论</string>
+    <string name="discussion_unsupported">当前源不支持评论</string>
+    <string name="discussion_anonymous">匿名用户</string>
+    <string name="discussion_now">刚刚</string>
+    <string name="discussion_minutes">%1$d 分钟前</string>
+    <string name="discussion_hours">%1$d 小时前</string>
+    <string name="discussion_days">%1$d 天前</string>
+</resources>

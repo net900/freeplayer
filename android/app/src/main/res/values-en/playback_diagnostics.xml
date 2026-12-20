@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playback_diagnostics_title">Playback diagnostics</string>
+    <string name="playback_diagnostics_summary">Check startup, buffering and decoder performance</string>
+    <string name="playback_diagnostics_privacy">Shows the latest playback attempt on each screen. Nothing is saved or uploaded. The data clears when the app process ends.</string>
+    <string name="playback_diagnostics_empty">No playback data yet. Play a video, then return here to check.</string>
+    <string name="playback_diagnostics_player">Player</string>
+    <string name="playback_diagnostics_feed">Short-drama feed</string>
+    <string name="playback_diagnostics_ready">Time to ready: %1$d ms</string>
+    <string name="playback_diagnostics_frame">Time to first frame: %1$d ms</string>
+    <string name="playback_diagnostics_rebuffer">Rebuffering: %1$d events, %2$d ms total</string>
+    <string name="playback_diagnostics_dropped">Dropped frames: %1$d</string>
+    <string name="playback_diagnostics_recovery">Retries: %1$d; fallbacks: %2$d</string>
+    <string name="playback_diagnostics_hardware">Decoding: hardware</string>
+    <string name="playback_diagnostics_software">Decoding: software</string>
+    <string name="playback_diagnostics_codec">Decoder: %1$s</string>
+    <string name="playback_diagnostics_resolution">Resolution: %1$d × %2$d</string>
+    <string name="playback_diagnostics_buffered">Buffered ahead: %1$d ms</string>
+    <string name="playback_diagnostics_choices">Supported quality choices: %1$d</string>
+    <string name="playback_diagnostics_error">Last error: %1$s</string>
+    <string name="playback_diagnostics_stall">Last stall: %1$s</string>
+    <string name="playback_diagnostics_network_error">Network or media server error</string>
+    <string name="playback_diagnostics_decoder_error">Decoder error</string>
+    <string name="playback_diagnostics_other_error">Other playback error</string>
+    <string name="playback_diagnostics_low_buffer">Low buffer; possible network stall</string>
+    <string name="playback_diagnostics_possible_freeze">Playback did not advance despite buffered video</string>
+    <string name="playback_diagnostics_buffered_stall">Buffered but not rendering</string>
+    <string name="playback_diagnostics_warm">Prepared before selection</string>
+    <string name="playback_diagnostics_cold">Not prepared at selection</string>
+</resources>

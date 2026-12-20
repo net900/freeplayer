@@ -1,0 +1,19 @@
+[package]
+name = "fp-media"
+description = "Range-aware encrypted media fetching: probe, fetch, decrypt windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fp-cenc = { path = "../fp-cenc" }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync"] }
+thiserror = { workspace = true }
+log = { workspace = true }
+axum = "0.8"
+futures-util = "0.3"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "sync"] }

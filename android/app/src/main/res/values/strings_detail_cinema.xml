@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="detail_synopsis_heading">简介</string>
+    <string name="detail_last_watched">上次观看：%1$s</string>
+    <string name="detail_jump_last_watched">定位到上次观看：%1$s</string>
+    <string name="detail_last_watched_status">上次观看</string>
+</resources>

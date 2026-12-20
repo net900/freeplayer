@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fp_home_details">Details</string>
+    <string name="fp_home_item_details">Details for %1$s</string>
+    <string name="fp_home_toggle">Play or pause</string>
+    <string name="fp_home_like">Like</string>
+    <string name="fp_home_save">Save</string>
+    <string name="fp_home_comments">Comments</string>
+    <string name="fp_home_prepare">Preparing…</string>
+    <string name="fp_home_count_small">%1$.1fK</string>
+    <string name="fp_home_count_large">%1$.1fM</string>
+    <string name="fp_home_core_error">Hongguo is not ready</string>
+    <string name="fp_home_time">%1$s / %2$s</string>
+    <string name="fp_home_rank">Number %1$d, %2$s</string>
+    <string name="showcase_kicker_now">Tonight’s picks</string>
+    <string name="showcase_prev">Previous page</string>
+    <string name="showcase_next">Next page</string>
+    <string name="showcase_page_indicator">Page %1$d of %2$d</string>
+    <string name="showcase_calendar_hint">Daily releases and reminders</string>
+    <string name="showcase_load_more">Load more</string>
+    <string name="showcase_no_more">End of list</string>
+    <string name="showcase_no_home_content">No home content is available from this source</string>
+    <string name="showcase_use_jiguang">Try Jiguang instead</string>
+    <string name="showcase_gateway_checking">Checking Hongguo…</string>
+    <string name="showcase_gateway_downloading">Downloading Hongguo %1$.1f / %2$.1f MB (%3$d%%)</string>
+    <string name="showcase_gateway_starting">Starting Hongguo…</string>
+    <string name="showcase_gateway_installing">Installing Hongguo…</string>
+    <string name="showcase_play_item">Play %1$s</string>
+    <string name="fp_home_watched">%1$d%% watched</string>
+    <string name="fp_home_picks">Recommended for you</string>
+    <string name="fp_home_save_error">Could not update saved titles. Try again.</string>
+</resources>

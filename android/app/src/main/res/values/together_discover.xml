@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="together_join_from_discover">输入好友给你的房间号，即可跟随房主观看。</string>
+    <string name="together_join_waiting">正在查找房间…</string>
+    <string name="together_join_relay_waiting">正在通过跨网络中继查找房间…</string>
+    <string name="together_join_waiting_for_host">已连上房间，正在等待房主的播放信息…</string>
+    <string name="together_join_not_found">未能连接房间。请确认房号、网络，以及房主是否还在播放。</string>
+    <string name="together_join_missing_source">这台设备上没有房主使用的内容源，请在「我的」配置后再加入。</string>
+    <string name="together_join_leave_first">你已在一个房间里。请先在播放页退出当前房间。</string>
+    <string name="together_discover_invite">让好友打开「发现 → 一起看」，输入房间号即可加入。</string>
+    <string name="together_discover_hosted">房间已创建：%1$s。让好友打开「发现 → 一起看」，输入房间号即可加入。</string>
+</resources>

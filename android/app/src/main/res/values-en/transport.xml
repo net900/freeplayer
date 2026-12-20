@@ -1,0 +1,6 @@
+<resources>
+    <string name="transport_playback">Playback controls</string>
+    <string name="transport_audio">Audio tracks</string>
+    <string name="transport_on">On</string>
+    <string name="transport_off">Off</string>
+</resources>

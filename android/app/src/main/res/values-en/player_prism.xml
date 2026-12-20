@@ -1,0 +1,15 @@
+<resources>
+    <string name="prism_volume">Volume</string>
+    <string name="prism_brightness">Brightness</string>
+    <string name="prism_swipe_next">Release for next episode</string>
+    <string name="prism_swipe_previous">Release for previous episode</string>
+    <string name="prism_seek">Playback position</string>
+    <string name="prism_reverse">Last first</string>
+    <string name="prism_forward">First to last</string>
+    <string name="prism_more_episodes">Load more episodes</string>
+    <string name="player_fullscreen">Full screen</string>
+    <string name="player_exit_fullscreen">Exit full screen</string>
+    <string name="detail_resume_short">Resume</string>
+    <string name="prism_picture_sound">Picture and sound</string>
+    <string name="prism_connect">Connections</string>
+</resources>

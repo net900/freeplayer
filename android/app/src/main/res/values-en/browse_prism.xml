@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="prism_dm_content">Display and filtering</string>
+    <string name="st_feed_auto_clean">Auto-hide short drama controls</string>
+    <string name="st_feed_auto_clean_desc">Controls hide after 4 seconds of playback without interaction. Tap to bring them back.</string>
+    <string name="st_feed_clean_progress">Keep the progress line</string>
+    <string name="st_feed_clean_progress_desc">Show a thin progress line at the bottom while controls are hidden.</string>
+    <string name="library_add_hint">Add a show from its details page to see it here.</string>
+</resources>

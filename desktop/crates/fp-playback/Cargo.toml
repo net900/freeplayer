@@ -1,0 +1,40 @@
+[package]
+name = "fp-playback"
+description = "Native Windows playback backend (alhazen-core + Media Foundation)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+headless-test = []
+resolve-headless = ["headless-test", "dep:libloading", "dep:serde", "dep:serde_json", "dep:url"]
+
+[[bin]]
+name = "fp-resolve-headless"
+path = "src/bin/fp-resolve-headless.rs"
+required-features = ["resolve-headless"]
+
+[dependencies]
+fp-protocol = { path = "../fp-protocol" }
+alhazen-core = { version = "0.7.3", default-features = false, features = [
+    "native",
+    "http",
+    "hls",
+    "audio-output",
+    "media-foundation",
+    "native-aac",
+    "native-mp3",
+] }
+glow = "0.17"
+thiserror = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+libloading = { version = "0.8", optional = true }
+
+[dev-dependencies]
+fp-media = { path = "../fp-media" }
+tokio = { workspace = true }

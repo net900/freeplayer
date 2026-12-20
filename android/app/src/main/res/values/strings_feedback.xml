@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="feedback_title">问题反馈</string>
+    <string name="feedback_message_label">反馈内容</string>
+    <string name="feedback_message_hint">描述你遇到的问题，或告诉我们哪里可以改进。</string>
+    <string name="feedback_character_count" translatable="false">%1$d / %2$d</string>
+    <string name="feedback_disclosure">点击「发送反馈」后，反馈内容和以下信息将发往 FreePlayer 反馈服务。</string>
+    <string name="feedback_metadata">平台：%1$s\n设备型号：%2$s\n应用版本：%3$s</string>
+    <string name="feedback_safety">不会附带账号、凭据、设备标识、日志或来源地址。请勿把这些信息写入反馈内容。</string>
+    <string name="feedback_send">发送反馈</string>
+    <string name="feedback_sending">正在发送…</string>
+    <string name="feedback_sent">反馈已收到，感谢你的建议。</string>
+    <string name="feedback_error">未收到发送确认，草稿已保留。你可以稍后再次发送。</string>
+    <item type="id" name="feedback_message" />
+    <item type="id" name="feedback_count" />
+    <item type="id" name="feedback_send" />
+</resources>

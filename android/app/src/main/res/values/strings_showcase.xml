@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 目录首页（剧集源 / Showcase） -->
+    <string name="showcase_brand">FreePlayer</string>
+    <string name="showcase_kicker">私人放映室</string>
+    <string name="showcase_tonight">今夜放映</string>
+    <string name="showcase_kicker_showing">正在热映</string>
+    <string name="showcase_kicker_now">今晚片单</string>
+    <string name="showcase_kicker_rank">本周榜单</string>
+    <string name="showcase_kicker_new">新片入场</string>
+    <string name="showcase_kicker_category">按心情入场</string>
+    <string name="showcase_kicker_calendar">放映日历</string>
+    <string name="tv_home_kicker">私人放映室</string>
+    <string name="tv_all_shows">全部影片</string>
+    <string name="tv_library_kicker">片库</string>
+
+    <string name="showcase_prev">上一页</string>
+    <string name="showcase_next">下一页</string>
+    <string name="showcase_page_indicator">第 %1$d / %2$d 页</string>
+    <string name="showcase_play_item">播放《%1$s》</string>
+
+    <string name="showcase_calendar_hint">每日排播与预约提醒</string>
+    <string name="showcase_load_more">加载更多</string>
+    <string name="showcase_no_more">没有更多了</string>
+    <string name="showcase_no_home_content">当前源没有可展示的首页内容</string>
+
+    <!-- 网关启动期间的占位与回退 -->
+    <string name="showcase_use_jiguang">先用极光影院看看</string>
+    <string name="showcase_gateway_checking">正在检查红果核心…</string>
+    <string name="showcase_gateway_downloading">正在下载红果核心 %1$.1f / %2$.1f MB（%3$d%%）</string>
+    <string name="showcase_gateway_starting">正在启动红果核心…</string>
+    <string name="showcase_gateway_installing">正在安装红果核心…</string>
+</resources>

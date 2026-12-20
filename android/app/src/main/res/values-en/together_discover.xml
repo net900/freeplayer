@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="together_join_from_discover">Enter the room code from your friend to watch with the host.</string>
+    <string name="together_join_waiting">Looking for the room…</string>
+    <string name="together_join_relay_waiting">Looking for the room through the relay…</string>
+    <string name="together_join_waiting_for_host">Connected. Waiting for the host’s playback information…</string>
+    <string name="together_join_not_found">Couldn’t connect. Check the room code and network, and make sure the host is still playing.</string>
+    <string name="together_join_missing_source">The host’s source isn’t installed on this device. Set it up in My Library before joining.</string>
+    <string name="together_join_leave_first">You’re already in a room. Leave it from the player first.</string>
+    <string name="together_discover_invite">Ask your friends to open Discover → Watch together and enter the room code.</string>
+    <string name="together_discover_hosted">Room %1$s is ready. Ask your friends to open Discover → Watch together and enter the room code.</string>
+</resources>

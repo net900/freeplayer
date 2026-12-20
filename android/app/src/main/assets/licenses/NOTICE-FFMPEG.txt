@@ -1,0 +1,19 @@
+FreePlayer Mini bundles a software H.264 decoder for high-bit-depth streams.
+
+Wrapper / JNI:
+  AndroidX Media3 FFmpeg video decoder, PR #1591
+  Copyright The Android Open Source Project
+  Licensed under the Apache License, Version 2.0
+  License text: assets/licenses/APACHE-2.0.txt
+  https://github.com/androidx/media/pull/1591
+
+FFmpeg:
+  FFmpeg 6.0, built without --enable-gpl and without --enable-nonfree.
+  Licensed under the GNU Lesser General Public License, version 2.1 or later.
+  License text: assets/licenses/FFMPEG-LGPL-2.1.txt
+  Source: https://ffmpeg.org/releases/ffmpeg-6.0.tar.xz
+  Build recipe and JNI source: tools/ffmpeg/ in the project repository.
+
+Static linking note: the FFmpeg libraries are linked into libffmpegJNI.so.
+The JNI source and build recipe are provided so the FFmpeg portion can be
+replaced or relinked with a modified FFmpeg build.

@@ -1,191 +1,197 @@
-> **⚠️ 旧版源码归档 / Archived**
->
-> 本仓库（Flutter / Dart 旧版）已停止维护，不再用于构建或发布。
-> 请前往新版原生客户端源码仓库：<https://github.com/net900/freeplayer>
-> （Windows Rust + Android Kotlin，v0.1.7 起）。
->
-> 旧版 Windows 客户端仍可通过新仓库的 Release 正常检查和安装更新。
+<p align="center">
+  <img src="assets/icon.png" width="112" alt="Free Player icon">
+</p>
 
-# Free Player
+<h1 align="center">Free Player</h1>
 
-一个开源的**多源播放器客户端**，支持 Windows 与 Android。它只实现播放器与一套叫 **SourceProtocol v1** 的源协议：片单、菜单、搜索、播放地址、解密方式全部由「源」提供，客户端本身**不包含、不托管任何影视内容，也不内置任何官方内容源**。
+<p align="center">
+轻量、原生、多端的短剧 / 漫剧 / 影视播放器：Windows（Rust + egui）与 Android（Kotlin + Media3）。
+</p>
 
-首次启动会展示一份**网友推荐源**列表（社区推荐、由各源作者自行维护），选中后即可浏览和播放该源提供的内容；也可以添加自己的在线网关，或导入用 JavaScript 写的本地源。
+---
 
-> 多源播放器 · 短剧 / 微短剧 · Flutter · Windows · Android · SourceProtocol
+## ⚠️ 旧版源码已不再使用
+
+本仓库从 **v0.1.7** 起发布的是全新的原生客户端源码：
+
+- **Windows**：Rust + egui + 原生 Media Foundation 播放后端（`desktop/`）
+- **Android**：Kotlin + Android Views + Media3 ExoPlayer（`android/`）
+- **网关脚本**：SourceProtocol V2 红果脚本与协议文档（`gateway/`）
+
+旧的 Flutter / Dart 版本源码已迁移到独立归档仓库，**不再维护、不再合并、也不再用于构建发布包**：
+
+> 旧版归档：<https://github.com/net900/freeplayer_old_flutter>
+
+旧版客户端仍然可以通过本仓库的 Release 正常检查和下载更新；Windows 旧版 Flutter 客户端使用的静默安装参数（`/VERYSILENT`、`/DIR=` 等）已在新的安装包中兼容。
 
 ---
 
 ## 界面预览
 
-| 首页 · 信息流 | 播放（弹幕 / 选集 / 清晰度） |
+| 首页 | 详情页 |
 | :---: | :---: |
-| ![首页](screenshots/home.png) | ![播放页](screenshots/player.png) |
-| **详情页** | **选集（详情页）** |
-| ![详情页](screenshots/detail.png) | ![选集](screenshots/episodes.png) |
-| **搜索** | **排行榜** |
-| ![搜索](screenshots/search.png) | ![排行榜](screenshots/rank.png) |
+| ![首页](screenshots/home.png) | ![详情页](screenshots/detail.png) |
+| **搜索** | |
+| ![搜索](screenshots/search.png) | |
 
 ---
 
-## 项目介绍
+## 下载
 
-Free Player 是一个通用播放器外壳：它负责界面、播放、缓存与解密管线，不负责内容。所有内容来自用户添加的源：
+始终指向最新正式版（推荐使用镜像，GitHub 直连作为兜底）：
 
-- **在线源**：一个实现了 SourceProtocol v1 的 HTTP 服务，返回源清单、菜单、页面定义与播放地址。
-- **本地源**：一个 JavaScript 文件，导出 `__FP_SOURCE`，在客户端内置的 QuickJS 沙箱里运行，不需要编译、不需要重启。
-- **网友推荐源**：客户端会把社区里公开推荐的一批源列出来供一键添加。推荐列表只是入口，**不代表官方运营或背书**；每个源的内容、可用性与合法性由该源自己负责。
+| 平台 | 固定下载地址 |
+| --- | --- |
+| Windows 安装包 | <https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe> |
+| Windows（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe> |
+| Android APK | <https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
+| Android（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
 
-部分源需要自己的本地组件（例如某个源的网关 / 核心二进制）才能工作，这类组件由该源自行分发，客户端只在安装该源时按它声明的地址下载并校验，不会把任何源的服端代码打进客户端。
+更新校验文件同样随 Release 固定发布：
 
-### 主要功能
+- `version.txt`
+- `sha256.txt`（Windows 安装包 SHA-256）
+- `apk-sha256.txt`（Android APK SHA-256）
 
-- **首页信息流**：全屏竖滑，进页面即自动播放，滑动切换下一部
-- **搜索 / 榜单 / 分类**：搜索带联想，榜单支持多维筛选；列表在本次运行内只加载一次，来回切换不重复请求
-- **选集播放**：剧集列表、自动连播、清晰度切换（切换后回到原来的播放进度）
-- **播放器**：进度条缓冲动画、弹幕（列表 / 显示设置 / 发送）、倍速、音量悬浮滑块、右键菜单、截图预览
-- **观看历史**：自动续播，记住每一集看到的位置
-- **下载**：离线缓存，可只保留记录或连同文件一起清理
-- **本地播放**：拖入视频或文件夹直接播放，支持文件夹连播
-- **多源管理**：添加、切换、编辑、删除源；每个源的菜单与页面完全由源自己定义
-- **手机端**：推荐 / 发现 / 我的三个 tab 保活，切 tab 不重建、不重载；播放页单击显隐控制栏
-- **自动更新**：从 GitHub Releases 检测版本（默认走镜像，国内可直连），Windows 用安装包静默升级，Android 下载 APK 后调起系统安装界面
-- **界面**：无边框窗口、深浅色主题、全屏播放
+Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），不需要管理员权限；可从桌面和开始菜单启动。
 
 ---
 
-## 快速开始
+## v0.1.7 更新内容
 
-1. 打开 [Releases](../../releases) 页面
-   - Windows：下载 `FreePlayer-Setup.exe`
-   - Android：下载 `FreePlayer-Android.apk`
-2. 安装 / 安装 APK（Windows 安装到当前用户目录，不需要管理员权限；Android 首次安装需允许「安装未知应用」）
-3. 首次启动进入「选择一个源」：选一个网友推荐源，或添加自己的源
-4. 如果该源声明了自带组件，客户端会下载并校验一次，之后启动只比对哈希
+### 客户端更新与网关更新
 
-卸载不会删除观看历史和设置；想彻底清空时手动删除应用数据目录即可。
+- **应用内在线更新**：Windows 与 Android 都从 GitHub Releases 检查更新，优先走 `v4.gh-proxy.org` 镜像，失败后回退 GitHub 直连。
+- **Windows 自动更新**：显示下载进度并校验 SHA-256；下载完成后自动退出当前程序、静默安装并重新打开。
+- **Android 自动更新**：显示下载进度并校验 SHA-256；下载完成后自动调起系统安装器，替换后自动重启应用。
+- **兼容旧版 Flutter 客户端更新**：继续发布 `version.txt`、`sha256.txt`、`apk-sha256.txt` 与固定文件名资产；NSIS 安装包兼容旧版 Inno Setup 的 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR=...` 参数。
+- **网关更新检测**：启动后在后台检测已安装的本地网关脚本版本；发现更新时提示用户「下载更新并重载网关」，更新后自动重载当前源。
+- **不再内置红果 JS**：Windows 与 Android 安装包都不再打包红果脚本；首次使用时从部署地址下载并缓存，之后按网关更新流程升级：
+  - <https://freeplayer.8a5.cn/sources/hongguo-v2.js>
+- **移除演示源**：播放源列表不再出现「演示本地源 / 演示内容」，首次启动引导也不再推荐演示源。
+
+### 播放修复与体验
+
+- **修复自动下一集跳集**：修复加密流复用播放器切换时旧流 `Ended` 状态被当成本集再次触发自动下一集的问题（例如 101 播完直接跳到 103）；现在按当前剧集列表顺序稳定进入下一集。
+- **播放页更简洁**：PC 播放页顶部不再显示标题与副标题行，画面更干净。
+- **进度条雪碧图预览**：红果 V2 播放计划补充 `big_thumbs` 缩略图雪碧图信息；PC 悬停进度条、Android 拖动进度条可看到对应时间点的画面预览。
+- **新增倍速**：新增 `2.5×`、`3×`、`5×`（Android 同时保留原有全部档位）。
+- **按剧独立倍速**：
+  - 在播放页修改倍速只影响当前这部剧，整部剧后续集数沿用该速度；
+  - 未单独设置过的剧集继续使用设置里的全局默认倍速；
+  - 例如：A 剧设为 3×，切到 B 剧仍使用全局 1×；B 剧设为 5× 后整部 B 剧都是 5×，再切到 C 剧仍回到全局 1×；
+  - 全局默认倍速可在 PC「设置 → 播放」或 Android「设置 → 播放」中修改。
+
+### 红果 V2 功能（PC / Android）
+
+- 推荐 / 真人剧 / 漫剧 / 关注多频道首页，榜单、分类、新剧、追剧日历、搜索与联想。
+- 详情页完整信息：状态、预约、追更、角色、系列、原著小说、相关推荐、相关作品、剧评与评论。
+- 弹幕、评论、点赞、收藏、追更、预约、播放进度上报与云端历史 / 收藏 / 点赞（登录后走云端并支持分页）。
+- 登录使用统一的「验证码登录」（浏览器完成验证码流程），PC 与 Android 共用同一套会话处理。
+- V2 多线路播放、PUGC 1001 回退、加密流解密、DASH 动态流、HEVC 播放与可选的 H.264 转码兜底。
+- 4K/清晰度切换、自动连播、预加载、下载与离线缓存、本机视频播放。
 
 ---
 
-## 使用方法
+## 仓库结构
 
-### 首页
-
-进入首页会自动播放当前推荐，**上滑 / 下滑**切换下一部。鼠标移入会显示剧名、简介和操作栏。
-
-### 播放
-
-- 桌面：点击画面播放 / 暂停，双击进入全屏
-- 手机：单击显隐控制栏，暂停 / 播放用画面中央按钮；横屏视频完整显示，不裁切
-- 底部进度条可拖动，悬停显示雪碧图预览；缓冲时整条进度条有加载动画
-- 清晰度按钮切换到其它码率，进度不会丢
-- 选集面板按分组列出全部剧集，可自动连播下一集
-- 右上角「更多」里可以调清晰度、倍速、选集、下载；音量是竖向悬浮滑块
-
-### 搜索与发现
-
-顶部搜索框支持联想与回车搜索；榜单、分类页由源提供的筛选项自动生成，不用手动配置。手机端「发现」页提供搜索、排行榜、分类、新上四个入口。
-
-### 本地文件
-
-把视频文件或整个文件夹拖进窗口即可播放；文件夹会按文件名顺序连播。也可以在设置里关联文件类型，之后双击视频就能用 Free Player 打开。
-
-### 切换源
-
-侧栏顶部的源名称可以打开源管理页：添加、编辑、删除都在这里。切换源后，程序的菜单、页面、搜索都会换成新源提供的内容。
-
-### 更新
-
-设置 → 关于 → 检查更新，或启动时自动检查（每次启动一次，失败静默）。版本检测与下载走 `v4.gh-proxy.org` 镜像，直连 GitHub 作为兜底；固定地址始终指向最新正式版：
-
-```
-https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe
-https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk
+```text
+.
+├── assets/             应用图标（PNG / ICO）
+├── screenshots/        README 截图
+├── desktop/            Windows 客户端（Rust）
+│   ├── crates/         fp-app、fp-playback、fp-local-js、fp-protocol、fp-store 等
+│   ├── vendor/         alhazen-core 与 re_mp4（含 5× 倍速与切换竞态修复）
+│   └── installer/      NSIS 安装脚本（FreePlayer-Setup.exe）
+├── android/            Android 客户端（Kotlin / Media3）
+├── gateway/            红果 SourceProtocol V2 网关脚本与协议文档
+└── docs/               构建与发布说明
 ```
 
+### Windows 客户端
+
+- 入口：`desktop/crates/fp-app`
+- 播放：`desktop/crates/fp-playback`（原生 Media Foundation + 内置 alhazen-core 解码/渲染）
+- 源协议：`desktop/crates/fp-local-js`（QuickJS 跑 V2 JS）、`fp-protocol`
+- 存储：`desktop/crates/fp-store`（SQLite，本地历史/收藏/按剧倍速等）
+- 安装包脚本：`desktop/installer/FreePlayer.nsi`
+
+### Android 客户端
+
+- 入口：`android/app/src/main/java/cn/freeplayer/mini`
+- 播放：Media3 ExoPlayer + 自研 DirectPlayback / 本地离线缓存
+- 源协议：`LocalJsV2Source`、协议 V2 宿主与 `RemoteV2Script`（从网关地址下载并缓存红果脚本）
+- 更新：`AppUpdater` + `UpdateActivity` + `PackageReplacedReceiver`
+
+### 网关脚本
+
+`gateway/hongguo-v2.js` 是红果短剧的 SourceProtocol V2 脚本。把它部署到：
+
+```text
+https://freeplayer.8a5.cn/sources/hongguo-v2.js
+```
+
+客户端不会再打包该脚本；旧版本缓存的脚本会在启动后的后台更新检测中发现变化并提示「更新并重载」。协议字段、操作列表和宿主限制见 [`gateway/README.md`](gateway/README.md)。
+
 ---
 
-## 自定义开发
+## 构建
 
-Free Player 的所有页面、菜单和播放逻辑都由源驱动，因此**给播放器加一个新站点不需要改客户端代码**。
+详细步骤见 [`docs/BUILDING.md`](docs/BUILDING.md)。
 
-### 写一个本地源
+### Windows（简版）
 
-本地源就是一个 JavaScript 文件，导出 `__FP_SOURCE` 对象，声明站点信息、接口地址和解析函数。程序内置 QuickJS 运行它，Dart 侧负责 HTTP、播放列表校验和本地 HLS 代理。
+需要 Rust（1.92+）、NASM、NSIS。
 
-完整的协议说明、字段定义、示例代码和自检脚本见：
+```powershell
+cd desktop
+cargo test -p fp-app
+cargo build --release -p fp-app
+& "C:\Program Files (x86)\NSIS\makensis.exe" installer\FreePlayer.nsi
+# 产物：desktop\dist\FreePlayer-Setup.exe
+```
 
-- [`docs/SOURCE_DEVELOPMENT.md`](docs/SOURCE_DEVELOPMENT.md) — 源开发指南
-- [`docs/source-dev/`](docs/source-dev/) — 可运行的 Python 网关示例与协议自检工具
+### Android（简版）
 
-导入方式：程序内「添加源」→ 输入脚本地址、粘贴脚本内容，或把 `.js` 文件放进本地源目录。
-
-### 接一个在线网关
-
-在线源是一个实现了 SourceProtocol v1 的 HTTP 服务，返回 `{code, message, data, trace_id}` 信封。把网关地址添加到源管理里，客户端会自动拉取它的源清单、菜单配置和页面定义。
-
----
-
-## 从源码构建
-
-环境要求：Flutter 3.x、Windows 10/11、Visual Studio 2022（C++ 桌面开发）用于 Windows 端；Android SDK / NDK 用于手机端；Go 用于构建应用内更新器；Inno Setup 6 用于生成安装包。
+需要 JDK 17+、Android SDK（compileSdk 36）。
 
 ```bash
-# 1. 客户端（Windows）
-cd shell
-flutter pub get
-flutter build windows --release --dart-define=FP_APP_VERSION=0.1.6
-
-# 2. Android（arm64）
-flutter build apk --release --target-platform android-arm64
-
-# 3. 应用内更新器（Go）
-cd ../native/updater && ./build.ps1
-
-# 4. 组装 Windows 运行目录（复制 ffmpeg/ffprobe 与更新器到构建产物旁）
-cd ../..
-scripts/assemble.ps1 -FfmpegDir <包含 ffmpeg.exe 和 ffprobe.exe 的目录>
-
-# 5. 生成安装包
-#    用 Inno Setup 6 打开 installer/FreePlayer.iss 并编译
+cd android
+./gradlew :app:testDebugUnitTest :app:assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk
 ```
 
-`ffmpeg` / `ffprobe` 只用于生成缩略图雪碧图，不随源码提供，需要自行准备。
-
-### 目录结构
-
-```
-shell/            Flutter 客户端（Windows + Android）
-  lib/app/        启动、依赖装配、全局状态
-  lib/core/       协议、网关、页面、播放内核、本地源运行时、主题、窗口、Agent Bridge
-  lib/features/   首次启动、主框架、设置、源管理
-  test/           单元测试
-  windows/        Windows runner（无边框窗口、窗口激活）
-  android/        Android runner（CENC / VVC 播放、本地网络）
-native/updater/   应用内更新器（Go）
-installer/        Inno Setup 安装脚本
-docs/             源开发文档
-```
-
-> 本仓库**只包含客户端源码**。服务端网关、核心二进制、发布服务、本地数据与日志都不在仓库里；需要时请按 [docs/SOURCE_DEVELOPMENT.md](docs/SOURCE_DEVELOPMENT.md) 自行实现与部署。
+发布签名通过 `android/keystore/keystore.properties` 配置，仓库不包含私钥或密码。
 
 ---
 
-## 常见问题
+## 更新与发布说明
 
-**为什么添加某个源时要下载一次组件？**
-有些源需要自己的本地网关 / 核心才能解析播放地址。该组件由源作者提供并声明，客户端只在安装时下载一次并校验哈希，之后启动只比对，不会重复下载。
+发布新版本时，在 GitHub Release 上传以下固定文件名资产即可被新旧客户端识别：
 
-**更新检查失败？**
-客户端优先走 `v4.gh-proxy.org` 镜像，失败再直连 GitHub。如果你所在网络两者都不通，可以手动到 Releases 下载安装包覆盖安装。
+- `FreePlayer-Setup.exe`
+- `FreePlayer-Android.apk`
+- `version.txt`（仅包含版本号，如 `0.1.7`）
+- `sha256.txt`（Windows 安装包 SHA-256，小写十六进制）
+- `apk-sha256.txt`（Android APK SHA-256，小写十六进制）
 
-**播放黑屏 / 没声音？**
-播放地址通常带有效期，切集或长时间暂停后可能失效，重新进入该集通常即可恢复；也先确认系统音量、静音键与锁屏状态。
+客户端检查逻辑：
+
+1. 读取 `version.txt`（镜像优先，直连兜底），与当前版本比较；
+2. 读取对应的 SHA-256 文件；
+3. 从 `releases/latest/download/` 下载固定文件名安装包并校验；
+4. Windows 静默执行安装器并自动重启；Android 调起系统安装器并在替换后自动拉起。
+
+> 说明：旧版 Flutter Android 客户端使用旧包名与调试签名，新版 Android 客户端使用独立包名 `cn.freeplayer.mini` 与发布签名。旧版 Android 客户端可以检测并下载新版 APK，但系统会将其作为独立新应用安装（旧版 Windows 客户端则可原地覆盖升级）。
 
 ---
 
-## 许可证
+## 协议与合规
 
-[MIT License](LICENSE)
+Free Player 只提供播放器、协议宿主和空壳界面，**不内置、不托管、不分发任何影视内容**。所有内容均由用户自行添加的网关或本地 JS 源提供；请遵守当地法律法规与源站条款。
 
-本项目只提供播放器客户端，**不提供、不存储、不分发任何影视内容**。所有片源、弹幕与评论均来自用户自行添加的第三方源；推荐列表仅为社区入口，与项目不存在隶属或背书关系。使用时请遵守当地法律与各内容平台的用户协议。
+红果 V2 网关脚本仅实现客户端与上游之间的协议适配，不包含媒体内容。
+
+## License
+
+[MIT](LICENSE)

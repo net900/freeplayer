@@ -1,0 +1,12 @@
+<resources>
+    <string name="fp_feed_watch_count">Watch all episodes (%1$d)</string>
+    <string name="fp_feed_watch">Watch all episodes</string>
+    <string name="fp_feed_play_title">Play %1$s</string>
+    <string name="fp_feed_reveal">Show playback controls</string>
+    <string name="fp_feed_recommended">For you</string>
+    <string name="fp_feed_expand">More</string>
+    <string name="fp_feed_collapse">Less</string>
+    <string name="fp_feed_login_required">Sign in to view this channel</string>
+    <string name="fp_feed_local_like">Local like</string>
+    <string name="fp_feed_like_failed">Could not save like. Try again.</string>
+</resources>

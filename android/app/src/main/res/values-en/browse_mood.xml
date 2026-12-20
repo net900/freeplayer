@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="browse_login_unavailable">Sign-in is unavailable. Check your connection and try again.</string>
+    <string name="browse_view_log">View crash log</string>
+    <string name="browse_clear_log_desc">Only deletes the log on this device. Playback and settings are unaffected.</string>
+    <string name="browse_search_short">Search titles</string>
+    <string name="browse_search_exact">Search for “%1$s”</string>
+    <string name="browse_matching_titles">Matching titles</string>
+    <string name="browse_suggest_retry">Could not load suggestions. Try again</string>
+    <string name="browse_history_failed">Could not access search history. Try again.</string>
+    <string name="browse_results_loaded">Results · %1$d loaded</string>
+    <string name="browse_more_results">Show more results</string>
+    <string name="search_clear_input">Clear search</string>
+    <string name="search_delete_history">Remove “%1$s” from history</string>
+    <string name="search_history_empty">Your recent searches will appear here.</string>
+    <string name="search_no_support">Search is unavailable for this source</string>
+    <string name="search_edit_query">Edit search</string>
+    <string name="search_clear_history_confirm">Clear all searches for this source?</string>
+    <string name="search_history_cleared">Search history cleared</string>
+    <string name="search_history_deleted">Search removed</string>
+    <string name="search_result_empty_hint">Try a different title or fewer words.</string>
+</resources>

@@ -1,0 +1,234 @@
+package cn.freeplayer.mini.core.source
+
+import cn.freeplayer.mini.core.model.SourceException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Authenticator
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONObject
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.Proxy
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/** The adapter validates requests before calling this trusted, cancellation-aware host hook. */
+fun interface LocalJsV2Transport {
+    suspend fun execute(request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int): LocalJsV2Response
+}
+
+data class LocalJsV2Request internal constructor(
+    val method: String,
+    val url: HttpUrl,
+    val headers: Map<String, String>,
+    val body: ByteArray?,
+)
+
+data class LocalJsV2Response(val status: Int, val body: String)
+
+internal class LocalJsV2HttpPolicy(
+    allowedOrigins: Set<String>,
+    allowedHeaders: Set<String> = DEFAULT_HEADERS,
+    mediaDomains: Set<String> = emptySet(),
+    requestDomains: Set<String> = emptySet(),
+) {
+    private val origins = allowedOrigins.mapTo(hashSetOf()) { origin ->
+        val url = parseHttps(origin) ?: throw IllegalArgumentException("Invalid V2 HTTPS origin")
+        require(url.encodedPath == "/" && url.encodedQuery == null) { "Expected a V2 HTTPS origin without a path or query" }
+        url.origin()
+    }
+    private val headers = allowedHeaders.mapTo(hashSetOf()) { it.lowercase(Locale.ROOT) }
+    private val mediaSuffixes = mediaDomains.mapNotNull {
+        it.trim().lowercase(Locale.ROOT).trimStart('.').takeIf { value -> value.isNotEmpty() }
+    }
+    private val requestSuffixes = requestDomains.mapNotNull {
+        it.trim().lowercase(Locale.ROOT).trimStart('.').takeIf { value -> value.isNotEmpty() }
+    }
+
+    fun validate(json: JSONObject, remainingBytes: Int): Pair<LocalJsV2Request, Int> {
+        val method = json.opt("method") as? String ?: invalidV2("Missing V2 HTTP method")
+        if (method != "GET" && method != "POST") denied("Only GET and POST are allowed for V2")
+        val rawUrl = json.opt("url") as? String ?: invalidV2("Missing V2 HTTP URL")
+        if (rawUrl.length > remainingBytes) requestTooLarge()
+        val url = parseHttps(rawUrl) ?: denied("V2 requires an HTTPS URL without credentials or fragments")
+        if (url.origin() !in origins && !hostIn(url, requestSuffixes)) {
+            denied("V2 URL origin is not allowed for this plugin")
+        }
+        var bytes = method.length + url.toString().length
+        val headers = linkedMapOf<String, String>()
+        if (json.has("headers")) {
+            val requested = json.optJSONObject("headers") ?: invalidV2("Invalid V2 HTTP headers")
+            val keys = requested.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val key = name.lowercase(Locale.ROOT)
+                if (key !in this.headers || key in headers) denied("Disallowed or duplicate V2 HTTP header")
+                val value = requested.opt(name) as? String ?: invalidV2("V2 HTTP header must be text")
+                if (value.any { it !in ' '..'~' }) denied("Invalid V2 HTTP header value")
+                bytes += key.length + value.length
+                headers[key] = value
+            }
+        }
+        val textBody = if (json.has("body")) {
+            json.opt("body") as? String ?: invalidV2("V2 HTTP body must be text")
+        } else null
+        val encodedBody = if (json.has("body_base64")) {
+            json.opt("body_base64") as? String ?: invalidV2("V2 HTTP base64 body must be text")
+        } else null
+        if (textBody != null && encodedBody != null) invalidV2("V2 HTTP body must use one encoding")
+        if (method == "GET" && (textBody != null || encodedBody != null)) denied("V2 GET may not include a body")
+        val body = when {
+            encodedBody != null -> try {
+                android.util.Base64.decode(encodedBody, android.util.Base64.DEFAULT)
+            } catch (_: IllegalArgumentException) {
+                invalidV2("V2 HTTP base64 body is invalid")
+            }
+            textBody != null -> textBody.toByteArray(Charsets.UTF_8)
+            else -> null
+        }
+        if (bytes > remainingBytes || (body?.size ?: 0) > remainingBytes - bytes) requestTooLarge()
+        bytes += body?.size ?: 0
+        if (bytes > remainingBytes) requestTooLarge()
+        return LocalJsV2Request(method, url, headers.toMap(), body) to bytes
+    }
+
+    fun directMediaUrl(raw: String): HttpUrl {
+        val url = parseHttps(raw)?.takeIf { candidate ->
+            candidate.origin() in origins || mediaSuffixes.any { suffix ->
+                val host = candidate.host.lowercase(Locale.ROOT).trimEnd('.')
+                host == suffix || host.endsWith(".$suffix")
+            }
+        } ?: unsupportedV2Play("V2 media requires an allowlisted HTTPS origin")
+        // The first direct slice is DNS hosts only, never literal addresses or local names.
+        val host = url.host.trimEnd('.')
+        if ('.' !in host || ':' in host || host.all { it.isDigit() || it == '.' } ||
+            host.endsWith(".localhost") || host.endsWith(".local")) {
+            unsupportedV2Play("V2 media requires a non-local hostname")
+        }
+        return url
+    }
+
+    private fun hostIn(url: HttpUrl, suffixes: List<String>): Boolean {
+        val host = url.host.lowercase(Locale.ROOT).trimEnd('.')
+        return suffixes.any { host == it || host.endsWith(".$it") }
+    }
+
+    private fun parseHttps(raw: String): HttpUrl? {
+        if (!raw.startsWith("https://") || raw.any { it <= ' ' || it == '\u007f' || it == '\\' || it == '#' }) return null
+        val authority = raw.substringAfter("://").substringBefore('/').substringBefore('?')
+        if (authority.isEmpty() || '@' in authority) return null
+        return raw.toHttpUrlOrNull()?.takeIf { it.isHttps && it.fragment == null }
+    }
+
+    private fun HttpUrl.origin(): Pair<String, Int> = host to port
+
+    private fun denied(message: String): Nothing = throw SourceException(message, kind = SourceException.Kind.HTTP)
+    private fun requestTooLarge(): Nothing = invalidV2("V2 request byte budget exceeded")
+
+    private companion object {
+        val DEFAULT_HEADERS = setOf("accept", "content-type")
+    }
+}
+
+/** Optional future transport. Explicit injection only; the Hongguo pilot never uses real HTTP. */
+internal class OkHttpLocalJsV2Transport(shared: OkHttpClient) : LocalJsV2Transport {
+    // Do not inherit the shared client's interceptors, TLS/auth settings, proxy, cache or CookieJar.
+    private val client = OkHttpClient.Builder()
+        .dispatcher(shared.dispatcher)
+        .connectionPool(shared.connectionPool)
+        .proxy(Proxy.NO_PROXY)
+        .authenticator(Authenticator.NONE)
+        .proxyAuthenticator(Authenticator.NONE)
+        .cookieJar(CookieJar.NO_COOKIES)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            // OkHttp has status-based follow-ups independent of connection retry settings.
+            val request = chain.request()
+            val attempt = checkNotNull(request.tag(WireAttempt::class.java))
+            if (attempt.sent) throw IOException("V2 HTTP follow-up forbidden")
+            attempt.sent = true
+            val response = chain.proceed(request)
+            // Preserve 503 for the script rather than honoring a Retry-After: 0 follow-up.
+            if (response.code == 503) response.newBuilder().removeHeader("Retry-After").build() else response
+        }
+        .build()
+
+    override suspend fun execute(
+        request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int,
+    ): LocalJsV2Response = suspendCancellableCoroutine { continuation ->
+        if (request.url.host.trimEnd('.').endsWith(".invalid")) {
+            continuation.resumeWithException(SourceException("The V2 pilot requires fixture transport", kind = SourceException.Kind.HTTP))
+            return@suspendCancellableCoroutine
+        }
+        val wire = Request.Builder().url(request.url).tag(WireAttempt::class.java, WireAttempt()).apply {
+            request.headers.forEach { (key, value) ->
+                // OkHttp only adds transparent gzip (and decompresses it) when the
+                // caller did not set Accept-Encoding itself.
+                if (key.lowercase(Locale.ROOT) !in TRANSPORT_HEADERS) header(key, value)
+            }
+            if (request.method == "POST") post((request.body ?: ByteArray(0)).toRequestBody()) else get()
+        }.build()
+        val call = client.newCall(wire)
+        call.timeout().timeout(timeoutNanos, TimeUnit.NANOSECONDS)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                val error = if (e is InterruptedIOException) {
+                    SourceException("V2 HTTP deadline exceeded", kind = SourceException.Kind.TIMEOUT, cause = e)
+                } else {
+                    SourceException("V2 network request failed", kind = SourceException.Kind.NETWORK, cause = e)
+                }
+                continuation.resumeWithException(error)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val result = response.use {
+                        requireV2ResponseStatus(it.code)
+                        val body = it.body
+                        LocalJsV2Response(it.code, if (body == null) "" else {
+                            val source = body.source()
+                            if (body.contentLength() > maxResponseBytes || source.request(maxResponseBytes.toLong() + 1)) {
+                                invalidV2("V2 response byte budget exceeded")
+                            }
+                            try {
+                                Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(source.readByteArray())).toString()
+                            } catch (_: CharacterCodingException) {
+                                invalidV2("V2 HTTP response is not UTF-8")
+                            }
+                        })
+                    }
+                    continuation.resume(result)
+                } catch (e: IOException) {
+                    onFailure(call, e)
+                } catch (e: Exception) {
+                    continuation.resumeWithException(e)
+                }
+            }
+        })
+    }
+
+    private class WireAttempt(var sent: Boolean = false)
+
+    private companion object {
+        val TRANSPORT_HEADERS = setOf("accept-encoding", "content-length", "host", "connection")
+    }
+}
+
+internal fun requireV2ResponseStatus(status: Int) {
+    if (status in 300..399) throw SourceException("V2 redirects are forbidden", kind = SourceException.Kind.HTTP)
+    if (status !in 100..599) invalidV2("Invalid V2 HTTP status")
+}

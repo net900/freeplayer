@@ -1,0 +1,15 @@
+<resources>
+    <string name="prism_volume">音量</string>
+    <string name="prism_brightness">亮度</string>
+    <string name="prism_swipe_next">松开切换下一集</string>
+    <string name="prism_swipe_previous">松开切换上一集</string>
+    <string name="prism_seek">播放进度</string>
+    <string name="prism_reverse">倒序</string>
+    <string name="prism_forward">正序</string>
+    <string name="prism_more_episodes">加载更多剧集</string>
+    <string name="player_fullscreen">全屏</string>
+    <string name="player_exit_fullscreen">退出全屏</string>
+    <string name="detail_resume_short">继续</string>
+    <string name="prism_picture_sound">画面与声音</string>
+    <string name="prism_connect">连接与互动</string>
+</resources>
