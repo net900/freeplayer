@@ -4,6 +4,7 @@
     <string name="player_sheet_resolution" translatable="false">%1$dp</string>
     <string name="player_sheet_detail_separator" translatable="false">" · "</string>
     <string name="player_sheet_auto_quality">自动</string>
+    <string name="player_sheet_need_login">需登录</string>
     <string name="player_sheet_bitrate" translatable="false">%1$d kb/s</string>
     <string name="player_sheet_line">线路 %1$d</string>
     <string name="player_sheet_video_track">视频轨 %1$d</string>

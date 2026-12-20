@@ -2,6 +2,7 @@
 <resources>
     <string name="player_sheet_current_episode">Current episode</string>
     <string name="player_sheet_auto_quality">Auto</string>
+    <string name="player_sheet_need_login">Sign in required</string>
     <string name="player_sheet_line">Source line %1$d</string>
     <string name="player_sheet_video_track">Video track %1$d</string>
     <string name="player_menu_settings">Playback settings</string>

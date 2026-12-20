@@ -26,6 +26,27 @@ internal fun selectablePlayerStreams(
     }.distinctBy { it.url } // Two different URLs can be independently playable at the same resolution.
 }
 
+internal fun Stream.requiresLogin(): Boolean {
+    val extra = extra ?: return false
+    if (!extra.has("need_login") || extra.isNull("need_login")) return false
+    return when (val flag = extra.opt("need_login")) {
+        false -> false
+        true -> true
+        is String -> !flag.equals("false", ignoreCase = true)
+        is Number -> flag.toInt() != 0
+        else -> true
+    }
+}
+
+/** Quality sheet lists every returned rendition, including login-gated ones, so the lock is visible. */
+internal fun qualityPlayerStreams(
+    streams: List<Stream>,
+    current: Stream?,
+    supportsCodec: (String) -> Boolean,
+): List<Stream> = streams.filter { candidate ->
+    candidate.url.isNotBlank() && (candidate.url == current?.url || supportsCodec(candidate.codec))
+}.distinctBy { it.url }.sortedByDescending { it.height }
+
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal data class PlayerVideoTrack(val group: TrackGroup, val index: Int) {
     val format: Format get() = group.getFormat(index)

@@ -2353,7 +2353,7 @@ class PlayerActivity : BaseActivity() {
         failedStreamUrls.add(currentStream.url)
         val currentHeight = currentStream.height
         val candidates = currentPlan.streams
-            .filter { it.url.isNotEmpty() && it.url != currentStream.url && it.url !in failedStreamUrls }
+            .filter { it.url.isNotEmpty() && it.url != currentStream.url && it.url !in failedStreamUrls && !it.requiresLogin() }
             .sortedWith(
                 compareByDescending<Stream> {
                     if (currentHeight > 0 && it.height in 1 until currentHeight) it.height else 0
@@ -2854,10 +2854,10 @@ class PlayerActivity : BaseActivity() {
     }
 
     // QUALITY is a source capability, not a prerequisite for selecting among media we already have.
-    private fun canChooseQuality() = !offlineMode && (supportedStreams().size > 1 || currentVideoTracks().size > 1)
+    private fun canChooseQuality() = !offlineMode && (qualityStreams().size > 1 || currentVideoTracks().size > 1)
 
     private fun updateQualityControl() {
-        diagnosticChoices = if (offlineMode) 0 else maxOf(supportedStreams().size, currentVideoTracks().size)
+        diagnosticChoices = if (offlineMode) 0 else maxOf(qualityStreams().size, currentVideoTracks().size)
         val canChoose = diagnosticChoices > 1
         val resolution = actualActiveResolution()
         val visible = canChoose || resolution != null
@@ -2894,6 +2894,14 @@ class PlayerActivity : BaseActivity() {
     private fun supportedStreams(): List<Stream> {
         val currentCodec = stream?.codec?.lowercase().orEmpty()
         return selectablePlayerStreams(plan?.streams.orEmpty(), stream) { candidate ->
+            candidate.lowercase() == currentCodec || container.playback.isCodecSupported(candidate)
+        }
+    }
+
+    private fun qualityStreams(): List<Stream> {
+        val current = stream
+        val currentCodec = current?.codec?.lowercase().orEmpty()
+        return qualityPlayerStreams(plan?.streams.orEmpty(), current) { candidate ->
             candidate.lowercase() == currentCodec || container.playback.isCodecSupported(candidate)
         }
     }
@@ -2958,7 +2966,7 @@ class PlayerActivity : BaseActivity() {
         val current = stream ?: return
         val player = active ?: return
         val id = episodeId
-        val streams = supportedStreams()
+        val streams = qualityStreams()
         val tracks = currentVideoTracks().takeIf { it.size > 1 }.orEmpty()
         if (streams.size < 2 && tracks.isEmpty()) {
             FpToast.show(this, "当前仅有一个清晰度")
@@ -2981,7 +2989,7 @@ class PlayerActivity : BaseActivity() {
             if (plan !== owner || episodeId != id || stream !== current || active !== player || switching || retryTarget != null) return@rows
             if (index == 0) {
                 val defaultLine = if (tracks.isEmpty()) container.playback.chooseStream(owner, 0)
-                    ?.takeIf { option -> supportedStreams().any { it.url == option.url } } else null
+                    ?.takeIf { option -> qualityStreams().any { it.url == option.url } } else null
                 if (defaultLine != null && defaultLine.url != current.url) switchStream(defaultLine, 0)
                 else {
                     player.applyVideoQualityPreference(0)
@@ -2997,6 +3005,13 @@ class PlayerActivity : BaseActivity() {
                 } else player.applyVideoQualityPreference(track = track)
             } else {
                 val target = lines.getOrNull(index - tracks.size - 1) ?: return@rows
+                if (target.requiresLogin()) {
+                    FpToast.show(this@PlayerActivity, getString(R.string.player_sheet_need_login))
+                    if (source?.supports(Cap.AUTH) == true && source?.account?.loggedIn != true) {
+                        Router.openLogin(this@PlayerActivity)
+                    }
+                    return@rows
+                }
                 if (supportedStreams().any { it.url == target.url }) switchStream(target, target.height.takeIf { it > 0 })
             }
         }.also { sheet -> sheet.setOnDismissListener { if (qualitySheet === sheet) qualitySheet = null } }
