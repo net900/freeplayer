@@ -2863,10 +2863,10 @@ class PlayerActivity : BaseActivity() {
         val visible = canChoose || resolution != null
         val text = if (resolution != null) getString(R.string.player_sheet_resolution, resolution)
             else getString(R.string.player_quality)
-        if (qualityAvailable == visible && qualityButton.isClickable == canChoose && qualityButton.text.contentEquals(text)) return
+        if (qualityAvailable == visible && qualityButton.isClickable == visible && qualityButton.text.contentEquals(text)) return
         qualityAvailable = visible
-        qualityButton.isClickable = canChoose
-        qualityButton.isFocusable = canChoose
+        qualityButton.isClickable = visible
+        qualityButton.isFocusable = visible
         qualityButton.text = text
         qualityButton.contentDescription = if (resolution != null) getString(R.string.player_quality) + ", " + text else text
         controls.requestLayout()
@@ -2891,9 +2891,12 @@ class PlayerActivity : BaseActivity() {
     private fun canCast() = !offlineMode && plan?.directPlayback == null &&
         (!stream?.url.isNullOrBlank() || plan?.streams?.any { it.url.isNotBlank() } == true)
 
-    private fun supportedStreams(): List<Stream> = selectablePlayerStreams(
-        plan?.streams.orEmpty(), stream, container.playback::isCodecSupported,
-    )
+    private fun supportedStreams(): List<Stream> {
+        val currentCodec = stream?.codec?.lowercase().orEmpty()
+        return selectablePlayerStreams(plan?.streams.orEmpty(), stream) { candidate ->
+            candidate.lowercase() == currentCodec || container.playback.isCodecSupported(candidate)
+        }
+    }
 
     private fun currentVideoTracks(): List<PlayerVideoTrack> {
         val player = active ?: return emptyList()
@@ -2957,7 +2960,10 @@ class PlayerActivity : BaseActivity() {
         val id = episodeId
         val streams = supportedStreams()
         val tracks = currentVideoTracks().takeIf { it.size > 1 }.orEmpty()
-        if (streams.size < 2 && tracks.isEmpty()) return
+        if (streams.size < 2 && tracks.isEmpty()) {
+            FpToast.show(this, "当前仅有一个清晰度")
+            return
+        }
         val options = PlayerOptionSheet(this, isTv)
         val lines = if (tracks.isEmpty()) streams else streams.filter { it.url != current.url }
         val choices = buildList {

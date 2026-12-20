@@ -35,6 +35,7 @@ import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.hongguoShowFavorite
 import cn.freeplayer.mini.core.source.isFavoriteAuthError
 import cn.freeplayer.mini.core.source.usesHongguoCloudFavorites
+import cn.freeplayer.mini.core.source.isHongguoSource
 import cn.freeplayer.mini.core.source.otherWorks
 import cn.freeplayer.mini.core.storage.LibraryEntry
 import cn.freeplayer.mini.core.ui.BaseActivity
@@ -899,7 +900,7 @@ class DetailActivity : BaseActivity() {
         reserveAction = null
         val caps = source?.capabilities.orEmpty()
         reviewAction = null
-        val hongguo = source?.let { it.record.builtin && (it.record.id == "hongguo" || it.record.id == "hongguo-v2") } == true
+        val hongguo = source?.isHongguoSource == true
         if (Cap.COMMENTS in caps && (!hongguo || reviewEpisodeId.isNotBlank())) {
             val action = DetailAction(this, FpIcons.comment, getString(R.string.detail_comment), commentCount)
             action.setOnClickListener {

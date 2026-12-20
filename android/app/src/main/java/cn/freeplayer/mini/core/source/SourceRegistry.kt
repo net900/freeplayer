@@ -119,12 +119,8 @@ class SourceRegistry(
 
     suspend fun init() {
         try {
-            store.seedBuiltins()
+            migrateLegacyBuiltins()
             refreshList()
-            if (_builtins.value.any { it.isGateway && !it.enabled }) {
-                // Resume cleanup if the previous process died after persisting removal.
-                runCatching { gateway.removeInstalled() }
-            }
             val prefs = settings.settings.value
             val target = startupSource(prefs.activeSourceId, prefs.sourceChosen, _sources.value)
             needsStartupChoice = target == null
@@ -132,17 +128,32 @@ class SourceRegistry(
             if (target != null) {
                 selectInternal(target, persist = true, chosen = false,
                     startupGateway = prefs.sourceChosen && prefs.activeSourceId == target, expectedGeneration = 0)
-                // Session-only fallback; don't supersede a later selection or an uninstall.
-                if (target == "hongguo" && _status.value is SourceStatus.Error &&
-                    _sources.value.any { it.builtin && it.id == "hongguo-v2" && it.isLocalJs } &&
-                    "hongguo-v2" in localJsV2Plugins
-                ) {
-                    selectInternal("hongguo-v2", persist = false, chosen = false, expectedGeneration = 1)
-                }
             }
         } finally {
             _initialized.value = true
         }
+    }
+
+    /**
+     * Older builds seeded hardcoded rows (Hongguo / Jiguang). Keep only an
+     * explicitly chosen active row as an ordinary installed source; drop the
+     * rest so first launch and the source list come from official recommendations.
+     */
+    private suspend fun migrateLegacyBuiltins() {
+        val legacy = store.all().filter { it.builtin }
+        if (legacy.isEmpty()) return
+        val prefs = settings.settings.value
+        var keepGateway = false
+        for (record in legacy) {
+            if (record.enabled && prefs.sourceChosen && prefs.activeSourceId == record.id) {
+                store.upsert(record.copy(builtin = false))
+                if (record.isGateway) keepGateway = true
+            } else {
+                store.delete(record.id)
+                if (record.isLocalJs) runCatching { removeOwnedScript(record) }
+            }
+        }
+        if (!keepGateway) runCatching { gateway.removeInstalled() }
     }
 
     suspend fun select(id: String, persist: Boolean = true, chosen: Boolean = false) {
@@ -157,14 +168,7 @@ class SourceRegistry(
         val selection = selectMutex.withLock {
             if (expectedGeneration != null && expectedGeneration != generation) return@withContext
             var record = store.find(id) ?: return@withContext
-            if (!record.enabled) {
-                if (!chosen || !record.builtin) return@withContext
-                // A canceled previous removal may still have files to clean. Do not reuse them.
-                if (record.isGateway) gateway.removeInstalled()
-                store.setInstalled(id, true)
-                record = record.copy(enabled = true)
-                refreshList()
-            }
+            if (!record.enabled) return@withContext
             if (record.isGateway) {
                 if (chosen || startupGateway) gateway.authorize()
                 else if (!gateway.isAuthorized()) return@withContext
@@ -292,13 +296,18 @@ class SourceRegistry(
                 clientId = settings.settings.value.clientId,
                 onRecordChanged = { updated -> persistUpdated(updated, ownerGeneration) },
             )
-            SourceKind.LOCAL_JS -> createLocalJsAdapter(
-                record = record,
-                v2 = localJsV2Plugins[record.id],
-                http = http,
-                loadLegacy = { loadScript(record) },
-                onRecordChanged = { updated -> persistUpdated(updated, ownerGeneration) },
-            )
+            SourceKind.LOCAL_JS -> {
+                val script = loadScript(record)
+                val plugin = localJsV2Plugins[record.id]
+                    ?: if (isHongguoV2Script(script)) {
+                        localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
+                    } else null
+                if (plugin != null) {
+                    LocalJsV2Source(record, plugin, loadScript = { script })
+                } else {
+                    LocalJsSource(record, script, http) { updated -> persistUpdated(updated, ownerGeneration) }
+                }
+            }
         }
     }
 
@@ -381,40 +390,13 @@ class SourceRegistry(
     suspend fun addLocalJs(script: String, packageUrl: String = ""): Result<SourceRecord> =
         withContext(Dispatchers.IO) {
             runCatching {
-                if (script.length > 2 * 1024 * 1024) throw SourceException("JS 源过大")
-                // V2 is not a legacy __FP_SOURCE script. Enabling it through the
-                // host-bound built-in record keeps the origin/header policy and
-                // avoids the Rhino "ReferenceError: __FP_SOURCE is not defined".
-                if (isHongguoV2Script(script)) {
-                    return@runCatching store.find("hongguo-v2")
-                        ?: throw SourceException("内置红果 V2 源不存在，请重启应用")
-                }
-                val tempRecord = SourceRecord(
-                    id = "temp_${System.currentTimeMillis()}",
-                    name = "临时源",
-                    kind = SourceKind.LOCAL_JS,
-                )
-                val probe = LocalJsSource(tempRecord, script, http) {}
-                val meta = probe.manifest
-                val metaId = meta?.id?.takeIf { it.isNotEmpty() } ?: throw SourceException("JS 缺少 id")
-                probe.close()
-                val existing = store.find(metaId) != null
-                val recordId = if (existing) "${metaId}_${System.currentTimeMillis() % 10000}" else metaId
-                val file = writeOwnedScript(script)
-                val record = SourceRecord(
-                    id = recordId,
-                    name = meta.name.ifEmpty { metaId },
-                    kind = SourceKind.LOCAL_JS,
-                    jsPath = file.absolutePath,
+                installLocalScript(
+                    sourceName = "",
+                    script = script,
                     packageUrl = packageUrl,
                     packageSha256 = sha256(script.toByteArray()),
-                    packageVersion = meta.version,
-                    builtin = false,
-                    order = (_sources.value.maxOfOrNull { it.order } ?: 1) + 1,
+                    packageVersion = "",
                 )
-                store.upsert(record)
-                refreshList()
-                record
             }
         }
 
@@ -429,7 +411,7 @@ class SourceRegistry(
                 val prefs = settings.settings.value
                 // Commit the tombstone before file cleanup or changing the last selection.
                 if (record.isGateway) gateway.revoke()
-                if (record.builtin) store.setInstalled(id, false) else store.delete(id)
+                store.delete(id)
                 if (selected) {
                     ++generation
                     invalidateLogin()
@@ -442,7 +424,7 @@ class SourceRegistry(
                 refreshList()
                 val fallback = _sources.value.filterNot { it.isGateway }.let { remaining ->
                     remaining.firstOrNull { it.id == retained?.record?.id || it.id == prefs.activeSourceId }
-                        ?: remaining.firstOrNull { it.id == "jiguang" } ?: remaining.firstOrNull()
+                        ?: remaining.firstOrNull()
                 }
                 if (prefs.activeSourceId == id) settings.setChosenSource(retained?.record?.id ?: fallback?.id.orEmpty())
                 val cleanup = runCatching {
@@ -450,18 +432,6 @@ class SourceRegistry(
                     if (record.isLocalJs) removeOwnedScript(record)
                 }
                 runCatching { onSourceRemoved(record.id) }
-                if (record.builtin && record.isLocalJs && cleanup.isSuccess) {
-                    val cleared = if (record.id == "jiguang") {
-                        record.copy(enabled = false, jsPath = "",
-                            packageUrl = SourceStore.JIGUANG_URL, packageSha256 = SourceStore.JIGUANG_SHA,
-                            packageVersion = SourceStore.JIGUANG_VERSION)
-                    } else {
-                        record.copy(enabled = false, jsPath = "", credentialJson = "")
-                    }
-                    store.upsert(cleared)
-                    if (record.isGateway) runCatching { store.updateCredential(id, "") }
-                    refreshList()
-                }
                 Removal(cleanup, fallback?.id?.takeIf { selected && retained == null }, retained != null, generation)
             }
         }
@@ -497,10 +467,6 @@ class SourceRegistry(
     suspend fun installRecommended(source: RecommendedSource, updateOnly: SourceRecord? = null): Result<SourceRecord> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val builtinId = builtinRecommendedId(source)
-                if (builtinId != null && updateOnly == null) {
-                    return@runCatching store.find(builtinId) ?: throw SourceException("源不存在")
-                }
                 when (source.kind) {
                     "local-js" -> {
                         if (source.packageUrl.isEmpty()) throw SourceException("推荐源没有下载地址")
@@ -509,45 +475,16 @@ class SourceRegistry(
                         if (source.packageSha256.isNotEmpty() && !actual.equals(source.packageSha256, ignoreCase = true)) {
                             throw SourceException("源包 SHA-256 校验失败")
                         }
-                        val script = String(bytes, Charsets.UTF_8)
-                        if (isHongguoV2Script(script) || updateOnly?.id == "hongguo-v2") {
-                            val target = updateOnly ?: store.find("hongguo-v2")
-                                ?: throw SourceException("红果 V2 源不存在")
-                            validateLocalScript(target, script)
-                            return@runCatching replaceLocalScript(target.id, script, actual, source.packageUrl)
-                        }
-                        val probeRecord = SourceRecord(id = "probe", name = source.name, kind = SourceKind.LOCAL_JS)
-                        val probe = LocalJsSource(probeRecord, script, http) {}
-                        val meta = try { probe.manifest } finally { probe.close() }
-                            ?: throw SourceException("JS 缺少清单")
-                        val metaId = meta.id.takeIf { it.isNotBlank() } ?: throw SourceException("JS 缺少 id")
-                        selectMutex.withLock {
-                            val existing = if (updateOnly != null) {
-                                store.find(updateOnly.id)?.takeIf { it.enabled && it == updateOnly }
-                                    ?: throw SourceException("该源已被卸载或更新")
-                            } else null
-                            val candidate = source.id.ifBlank { metaId }
-                            val recordId = existing?.id ?: uniqueSourceId(candidate)
-                            val file = writeOwnedScript(script)
-                            val record = (existing ?: SourceRecord(
-                                id = recordId,
-                                name = source.name,
-                                kind = SourceKind.LOCAL_JS,
-                                order = (_sources.value.maxOfOrNull { it.order } ?: 1) + 1,
-                            )).copy(
-                                name = source.name.ifBlank { meta.name.ifBlank { metaId } },
-                                jsPath = file.absolutePath,
-                                packageUrl = source.packageUrl,
-                                packageSha256 = actual,
-                                packageVersion = source.packageVersion.ifBlank { meta.version },
-                            )
-                            store.upsert(record)
-                            if (existing != null) runCatching { removeOwnedScript(existing) }
-                            refreshList()
-                            record
-                        }
+                        installLocalScript(
+                            sourceName = source.name,
+                            script = String(bytes, Charsets.UTF_8),
+                            packageUrl = source.packageUrl,
+                            packageSha256 = actual,
+                            packageVersion = source.packageVersion,
+                            updateOnly = updateOnly,
+                        )
                     }
-                    "online" -> {
+                    "online", "gateway" -> {
                         if (source.url.isEmpty()) throw SourceException("推荐源没有地址")
                         addProtocol(source.url).getOrThrow()
                     }
@@ -555,6 +492,78 @@ class SourceRegistry(
                 }
             }
         }
+
+    private suspend fun installLocalScript(
+        sourceName: String,
+        script: String,
+        packageUrl: String,
+        packageSha256: String,
+        packageVersion: String,
+        updateOnly: SourceRecord? = null,
+    ): SourceRecord {
+        if (script.isEmpty() || script.toByteArray(Charsets.UTF_8).size > 2 * 1024 * 1024) {
+            throw SourceException("JS 源过大")
+        }
+        val probeRecord = SourceRecord(id = "probe", name = sourceName, kind = SourceKind.LOCAL_JS)
+        val metaId: String
+        val metaName: String
+        val metaVersion: String
+        if (isHongguoV2Script(script)) {
+            val plugin = localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
+                ?: throw SourceException("该 V2 源不可用")
+            val v2ProbeRecord = probeRecord.copy(id = "hongguo-v2")
+            val probe = LocalJsV2Source(v2ProbeRecord, plugin, loadScript = { script })
+            try {
+                probe.init().getOrThrow()
+                val manifest = probe.manifest ?: throw SourceException("JS 缺少清单")
+                metaId = manifest.id.ifBlank { "hongguo-v2" }
+                metaName = manifest.name.ifBlank { sourceName.ifBlank { metaId } }
+                metaVersion = manifest.version
+                if (!probe.capabilities.containsAll(LocalJsV2Source.V2_CAPABILITIES) ||
+                    !probe.uiManifest.homeTabs.map { it.channel }.containsAll(listOf("", "live", "comic"))
+                ) throw SourceException("红果 V2 缺少现有功能")
+            } finally {
+                probe.close()
+            }
+        } else {
+            val probe = LocalJsSource(probeRecord, script, http) {}
+            val manifest = try { probe.manifest } finally { probe.close() }
+                ?: throw SourceException("JS 缺少清单")
+            metaId = manifest.id.takeIf { it.isNotBlank() } ?: throw SourceException("JS 缺少 id")
+            metaName = sourceName.ifBlank { manifest.name.ifBlank { metaId } }
+            metaVersion = manifest.version
+        }
+        return selectMutex.withLock {
+            val existing = if (updateOnly != null) {
+                store.find(updateOnly.id)?.takeIf { it.enabled && it == updateOnly }
+                    ?: throw SourceException("该源已被卸载或更新")
+            } else null
+            if (existing == null) {
+                val duplicate = store.find(metaId)?.takeIf { it.enabled && it.kind == SourceKind.LOCAL_JS }
+                if (duplicate != null && (duplicate.packageUrl == packageUrl || duplicate.packageUrl.isBlank() || packageUrl.isBlank())) {
+                    return@withLock duplicate
+                }
+            }
+            val recordId = existing?.id ?: uniqueSourceId(metaId)
+            val file = writeOwnedScript(script)
+            val record = (existing ?: SourceRecord(
+                id = recordId,
+                name = metaName,
+                kind = SourceKind.LOCAL_JS,
+                order = (_sources.value.maxOfOrNull { it.order } ?: 1) + 1,
+            )).copy(
+                name = metaName.ifBlank { sourceName.ifBlank { metaId } },
+                jsPath = file.absolutePath,
+                packageUrl = packageUrl,
+                packageSha256 = packageSha256.ifBlank { sha256(script.toByteArray()) },
+                packageVersion = packageVersion.ifBlank { metaVersion },
+            )
+            store.upsert(record)
+            if (existing != null) runCatching { removeOwnedScript(existing) }
+            refreshList()
+            record
+        }
+    }
 
     private fun currentScriptSha(record: SourceRecord): String {
         val file = ownedSourceScript(File(context.filesDir, "sources"), record.jsPath)
@@ -567,7 +576,7 @@ class SourceRegistry(
     private suspend fun validateLocalScript(record: SourceRecord, script: String) {
         if (isHongguoV2Script(script)) {
             val plugin = localJsV2Plugins[record.id] ?: localJsV2Plugins["hongguo-v2"]
-                ?: throw SourceException("红果 V2 不可用")
+                ?: localJsV2Plugins.values.firstOrNull() ?: throw SourceException("红果 V2 不可用")
             val probe = LocalJsV2Source(record, plugin, loadScript = { script })
             try {
                 probe.init().getOrThrow()
@@ -578,7 +587,8 @@ class SourceRegistry(
                 probe.close()
             }
         } else if (script.contains("__FP_SOURCE_V2")) {
-            val plugin = localJsV2Plugins[record.id] ?: throw SourceException("该 V2 源不可用")
+            val plugin = localJsV2Plugins[record.id] ?: localJsV2Plugins.values.firstOrNull()
+                ?: throw SourceException("该 V2 源不可用")
             val probe = LocalJsV2Source(record, plugin, loadScript = { script })
             try {
                 probe.init().getOrThrow()
@@ -763,7 +773,15 @@ class SourceRegistry(
             if (file.exists()) return@withContext file.readText()
         }
         if (record.jsAsset.isNotEmpty()) {
-            return@withContext context.assets.open(record.jsAsset).bufferedReader().use { it.readText() }
+            runCatching {
+                return@withContext context.assets.open(record.jsAsset).bufferedReader().use { it.readText() }
+            }
+        }
+        if (record.packageUrl.isNotBlank()) {
+            val script = String(download(record.packageUrl), Charsets.UTF_8)
+            val saved = runCatching { writeOwnedScript(script) }.getOrNull()
+            if (saved != null) runCatching { store.updatePath(record.id, saved.absolutePath) }
+            return@withContext script
         }
         throw SourceException("本地 JS 源文件缺失")
     }
@@ -834,32 +852,16 @@ internal fun isHongguoV2Recommendation(source: RecommendedSource): Boolean {
     return source.id in setOf("hongguo-v2", "src_hongguo_v2", "src_hongguov2")
 }
 
-/** Built-in record that a recommended entry should enable, if any. */
-internal fun builtinRecommendedId(source: RecommendedSource): String? = when {
-    isHongguoV2Recommendation(source) -> "hongguo-v2"
-    source.id in setOf("src_hongguo", "hongguo") ||
-        source.url.toHttpUrlOrNull()?.host == "free-hg.8a5.cn" -> "hongguo"
-    source.id in setOf("src_jiguang", "jiguang") ||
-        source.packageUrl.substringBefore('?').substringBefore('#').trimEnd('/')
-            .endsWith("/jiguang.js", ignoreCase = true) -> "jiguang"
-    else -> null
-}
-
 internal fun isHongguoV2Script(script: String): Boolean =
     script.contains("__FP_SOURCE_V2") && script.contains("hongguo-v2")
 
-/** A legacy ID can be a safe restore, but never authorizes a first gateway download. */
+/** Restore the explicitly chosen installed source; never invent a default source. */
 internal fun startupSource(id: String, chosen: Boolean, records: List<SourceRecord>): String? {
-    val installed = records.filter { it.enabled }
-    val saved = installed.firstOrNull { it.id == id }
-    // The V2-only build persisted an implicit default without sourceChosen.
-    // Re-offer the consent picker; never infer permission to download a core.
-    if (!chosen && saved?.id == "hongguo-v2" && saved.builtin && installed.any { it.isGateway }) return null
-    if (saved != null) return saved.id.takeIf { !saved.isGateway || chosen }
     if (!chosen) return null
-    return installed.firstOrNull { it.id == "hongguo-v2" && !it.isGateway }?.id
-        ?: installed.firstOrNull { it.id == "jiguang" && !it.isGateway }?.id
-        ?: installed.firstOrNull { !it.isGateway }?.id
+    val installed = records.filter { it.enabled && !it.builtin }
+    val saved = installed.firstOrNull { it.id == id }
+    if (saved != null) return saved.id
+    return installed.firstOrNull { !it.isGateway }?.id
 }
 
 /** A record path is untrusted; only previously imported direct child scripts may be deleted. */

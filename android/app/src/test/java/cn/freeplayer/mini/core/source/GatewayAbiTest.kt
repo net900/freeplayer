@@ -33,32 +33,31 @@ class GatewayAbiTest {
     private val jiguang = SourceRecord(id = "jiguang", name = "Jiguang", kind = SourceKind.LOCAL_JS)
 
     @Test
-    fun startupNeverTreatsCleanOrLegacyImplicitHongguoAsConsent() {
+    fun firstRunWithoutExplicitChoiceNeverInventsASource() {
         val records = listOf(hongguo, jiguang)
         assertNull(startupSource("", chosen = false, records))
         assertNull(startupSource("hongguo", chosen = false, records))
-        assertEquals("jiguang", startupSource("jiguang", chosen = false, records))
+        assertNull(startupSource("jiguang", chosen = false, records))
         assertEquals("hongguo", startupSource("hongguo", chosen = true, records))
+        assertEquals("jiguang", startupSource("jiguang", chosen = true, records))
     }
 
     @Test
-    fun restorePickerOnlyForImplicitV2AndKeepExplicitChoices() {
-        val v2 = SourceRecord("hongguo-v2", "V2", SourceKind.LOCAL_JS, builtin = true)
-        val records = listOf(hongguo, v2, jiguang)
-        assertNull(startupSource("", false, records))
-        assertNull(startupSource(v2.id, false, records))
-        assertEquals(v2.id, startupSource(v2.id, true, records))
-        assertEquals(jiguang.id, startupSource(jiguang.id, true, records))
-        assertEquals(v2.id, startupSource(v2.id, false, listOf(v2, jiguang)))
-        assertEquals(v2.id, startupSource(hongguo.id, true, listOf(v2, jiguang)))
+    fun explicitChoiceRestoresItsInstalledSource() {
+        val sourceA = SourceRecord("src_a", "A", SourceKind.LOCAL_JS)
+        val sourceB = SourceRecord("src_b", "B", SourceKind.LOCAL_JS)
+        val records = listOf(sourceA, sourceB)
+        assertEquals("src_a", startupSource("src_a", true, records))
+        assertEquals("src_b", startupSource("src_b", true, records))
+        assertEquals("src_a", startupSource("missing", true, records))
     }
 
     @Test
-    fun removedAndMissingSelectionsFallBackWithoutInstallingTheCore() {
+    fun removedAndMissingSelectionsFallBackWithoutInstallingAnything() {
         val removed = hongguo.copy(enabled = false)
         assertEquals("jiguang", startupSource("hongguo", chosen = true, listOf(removed, jiguang)))
         assertNull(startupSource("hongguo", chosen = true, listOf(removed)))
-        assertNull(startupSource("jiguang", chosen = true, listOf(hongguo)))
+        assertNull(startupSource("jiguang", chosen = true, listOf(hongguo.copy(enabled = false))))
     }
 
     @Test
@@ -78,17 +77,10 @@ class GatewayAbiTest {
         val appScript = File(dir, "import.js").apply { writeText("app-owned") }
         val external = temp.newFile("external.js")
         val nested = File(dir, "nested/other.js")
-        assertEquals(appScript, ownedSourceScript(dir, appScript.path))
-        assertNull(ownedSourceScript(dir, external.path))
-        assertNull(ownedSourceScript(dir, nested.path))
-        assertNull(ownedSourceScript(dir, File(dir, "../external.js").path))
-        assertNull(ownedSourceScript(dir, File(dir, "library.db").path))
-    }
-
-    @Test
-    fun unsupportedAbiOrMissingLinkerHasNoTarget() {
-        assertNull(gatewayTarget("x86_64", hasLinker64 = true, hasLinker = true))
-        assertNull(gatewayTarget("arm64-v8a", hasLinker64 = false, hasLinker = true))
-        assertNull(gatewayTarget("armeabi-v7a", hasLinker64 = false, hasLinker = false))
+        assertNull(ownedSourceScript(dir, external.absolutePath))
+        assertNull(ownedSourceScript(dir, nested.absolutePath))
+        assertNull(ownedSourceScript(dir, "import.js"))
+        assertNull(ownedSourceScript(File(dir, "missing"), appScript.absolutePath))
+        assertEquals(appScript.canonicalFile, ownedSourceScript(dir, appScript.absolutePath))
     }
 }

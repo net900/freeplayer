@@ -15,7 +15,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.model.SourceRecord
+import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.source.GatewayState
+import cn.freeplayer.mini.core.source.RecommendedSource
 import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.FpIcons
@@ -42,7 +44,11 @@ class SourcesActivity : BaseActivity() {
 
     private lateinit var installedHost: LinearLayout
     private lateinit var officialHost: LinearLayout
-    private var officialSignature: List<SourceRecord>? = null
+    private var recommended: List<RecommendedSource> = emptyList()
+    private var recommendedLoading = false
+    private var recommendedError = ""
+    private var recommendedSignature = ""
+    private var recommendedInstallingId = ""
     private val rows = LinkedHashMap<String, SourceRow>()
     private var managing = false
     private lateinit var manage: FpButton
@@ -82,6 +88,7 @@ class SourcesActivity : BaseActivity() {
         }
         root.requestApplyInsets()
         observe()
+        loadRecommended()
     }
 
     private fun hpad(): Int = maxOf(if (isTv) 48 else 20, (resources.configuration.screenWidthDp - 680) / 2)
@@ -137,19 +144,146 @@ class SourcesActivity : BaseActivity() {
         marginEnd = marginStart
     }
 
-    private fun renderOfficial(removed: List<SourceRecord>) {
-        if (pickMode || officialSignature == removed) return
-        officialSignature = removed
+    private fun loadRecommended() {
+        if (recommendedLoading) return
+        recommendedLoading = true
+        recommendedError = ""
+        renderRecommended()
+        lifecycleScope.launch {
+            val result = container.sources.fetchRecommended()
+            result.onSuccess {
+                recommended = it
+                recommendedError = ""
+            }.onFailure {
+                recommendedError = it.message ?: getString(R.string.state_error)
+            }
+            recommendedLoading = false
+            renderRecommended()
+        }
+    }
+
+    private fun renderRecommended() {
+        val signature = buildString {
+            append(recommendedLoading).append('|').append(recommendedError).append('|')
+            append(recommendedInstallingId).append('|').append(busySourceId).append('|')
+            recommended.forEach { append(it.id).append(':').append(it.packageUrl).append(':').append(it.name).append(';') }
+        }
+        if (signature == recommendedSignature) return
+        recommendedSignature = signature
         officialHost.removeAllViews()
-        removed.forEach { record ->
-            val supported = !record.isGateway || container.gateway.isSupported()
-            officialHost.addView(smallButton(
-                getString(if (supported) R.string.src_reinstall else R.string.src_reinstall_unsupported, record.name),
-                ButtonStyle.GHOST,
-            ).apply {
-                isEnabled = supported
-                setOnClickListener { switchSource(record) }
-            }, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT))
+        if (recommendedLoading) {
+            officialHost.addView(
+                Ui.text(this, getString(R.string.src_recommended_loading), if (isTv) 16f else 14f,
+                    Tokens.palette(this).textDim).apply {
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                },
+                Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT),
+            )
+            return
+        }
+        if (recommendedError.isNotBlank()) {
+            officialHost.addView(
+                Ui.text(this, getString(R.string.src_recommended_failed, recommendedError),
+                    if (isTv) 16f else 14f, Tokens.palette(this).danger, maxLines = 3).apply {
+                    setPadding(dp(14), dp(12), dp(14), dp(8))
+                },
+                Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT),
+            )
+            officialHost.addView(
+                smallButton(getString(R.string.src_recommended_retry), ButtonStyle.SECONDARY).apply {
+                    setOnClickListener { loadRecommended() }
+                },
+                Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(14); bottomMargin = dp(8) },
+            )
+            return
+        }
+        if (recommended.isEmpty()) {
+            officialHost.addView(
+                Ui.text(this, getString(R.string.src_recommended_empty), if (isTv) 16f else 14f,
+                    Tokens.palette(this).textDim).apply {
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                },
+                Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT),
+            )
+            return
+        }
+        recommended.forEach { source ->
+            officialHost.addView(recommendedRow(source), Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                topMargin = dp(8)
+            })
+        }
+    }
+
+    private fun recommendedRow(source: RecommendedSource): LinearLayout {
+        val palette = Tokens.palette(this)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = Ui.controlSurface(this@SourcesActivity, 0, colors = palette)
+        }
+        row.addView(
+            Ui.text(this, source.name.ifBlank { source.id }, if (isTv) 19f else 16f, palette.text, bold = true, maxLines = 2),
+            Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        val meta = listOfNotNull(
+            SourceUi.kindLabel(this, source.kind),
+            source.packageVersion.takeIf { it.isNotBlank() }?.let { getString(R.string.src_version, it) },
+        ).joinToString(" · ")
+        if (meta.isNotBlank()) {
+            row.addView(
+                Ui.text(this, meta, if (isTv) 14f else 12f, palette.textDim, maxLines = 1),
+                Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { topMargin = dp(2) },
+            )
+        }
+        val summary = source.summary.ifBlank { source.description }
+        if (summary.isNotBlank()) {
+            row.addView(
+                Ui.text(this, summary, if (isTv) 15f else 13f, palette.textDim, maxLines = 3),
+                Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { topMargin = dp(4) },
+            )
+        }
+        val identity = source.id.ifBlank { source.packageUrl.ifBlank { source.name } }
+        row.addView(
+            smallButton(getString(R.string.src_install_and_use), ButtonStyle.PRIMARY).apply {
+                if (identity == recommendedInstallingId) setLoading(true)
+                isEnabled = busySourceId.isEmpty() && recommendedInstallingId.isEmpty()
+                setOnClickListener { installRecommended(source) }
+            },
+            Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
+        )
+        return row
+    }
+
+    private fun installRecommended(source: RecommendedSource) {
+        if (busySourceId.isNotEmpty() || recommendedInstallingId.isNotEmpty()) return
+        recommendedInstallingId = source.id.ifBlank { source.packageUrl.ifBlank { source.name } }
+        renderRecommended()
+        lifecycleScope.launch {
+            try {
+                val record = container.sources.installRecommended(source).getOrThrow()
+                container.sources.select(record.id, chosen = true)
+                val status = container.sources.status.value
+                val switchError = container.sources.switchError.value
+                if (status is SourceStatus.Error || switchError != null) {
+                    val message = (status as? SourceStatus.Error)?.message ?: switchError.orEmpty()
+                    FpToast.show(this@SourcesActivity, getString(R.string.src_switch_failed, message))
+                } else if (status is SourceStatus.Ready && container.sources.active.value?.record?.id == record.id) {
+                    FpToast.show(this@SourcesActivity, getString(R.string.src_install_done, record.name))
+                    Router.openHome(this@SourcesActivity)
+                    finish()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FpToast.show(
+                    this@SourcesActivity,
+                    getString(R.string.src_install_failed, e.message ?: getString(R.string.error_unknown)),
+                )
+            } finally {
+                recommendedInstallingId = ""
+                renderRecommended()
+                updateDynamic()
+            }
         }
     }
 
@@ -157,13 +291,7 @@ class SourcesActivity : BaseActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    combine(container.sources.sources, container.sources.builtins) { list, builtins ->
-                        val removed = builtins.filterNot { it.enabled }
-                        (if (pickMode) (list + removed).sortedBy { it.order } else list) to removed
-                    }.collect { (list, removed) ->
-                        renderInstalled(list)
-                        renderOfficial(removed)
-                    }
+                    container.sources.sources.collect { list -> renderInstalled(list) }
                 }
                 launch { container.sources.active.collect { updateDynamic() } }
                 launch { container.sources.activeRecord.collect { updateDynamic() } }
@@ -209,6 +337,11 @@ class SourcesActivity : BaseActivity() {
         installedHost.removeAllViews()
         rows.clear()
         if (list.isEmpty()) {
+            if (pickMode) {
+                installedHost.visibility = View.GONE
+                return
+            }
+            installedHost.visibility = View.VISIBLE
             installedHost.addView(
                 Ui.text(
                     this,
@@ -223,6 +356,7 @@ class SourcesActivity : BaseActivity() {
             )
             return
         }
+        installedHost.visibility = View.VISIBLE
         list.forEachIndexed { index, record ->
             val row = SourceRow(record)
             rows[record.id] = row
@@ -245,6 +379,7 @@ class SourcesActivity : BaseActivity() {
             row.bindGateway(container.sources.gatewayState.value)
             row.bindBusy()
         }
+        renderRecommended()
     }
 
     private fun updateGatewayRows() {

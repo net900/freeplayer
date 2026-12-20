@@ -182,23 +182,12 @@ class LibraryStoreTest {
     }
 
     @Test
-    fun sourceSeedingIsIdempotent() = runBlocking {
-        sources.seedBuiltins()
-        sources.seedBuiltins()
-        val all = sources.all()
-        assertEquals(3, all.size)
-        val gateway = all.single { it.id == "hongguo" && it.isGateway }
-        val removed = gateway.copy(enabled = false, credentialJson = "fixture", manifestJson = "{}")
-        sources.upsert(removed)
-        sources.seedBuiltins()
-        assertEquals(removed, sources.find(gateway.id))
-        assertTrue(all.any { it.id == "hongguo-v2" && it.kind == SourceKind.LOCAL_JS })
-        assertTrue(all.any { it.id == "jiguang" && it.kind == SourceKind.LOCAL_JS })
-        sources.upsert(
-            SourceRecord(id = "custom", name = "自定义", kind = SourceKind.PROTOCOL, baseUrl = "https://x.test")
-        )
-        assertEquals(4, sources.all().size)
+    fun sourceStoreStartsEmptyAndPersistsInstalledSources() = runBlocking {
+        assertTrue(sources.all().isEmpty())
+        val record = SourceRecord(id = "custom", name = "自定义", kind = SourceKind.PROTOCOL, baseUrl = "https://x.test")
+        sources.upsert(record)
+        assertEquals(listOf("custom"), sources.all().map { it.id })
         sources.delete("custom")
-        assertEquals(3, sources.all().size)
+        assertTrue(sources.all().isEmpty())
     }
 }

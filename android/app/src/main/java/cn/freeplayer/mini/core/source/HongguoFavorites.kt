@@ -8,9 +8,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 
 /** Hongguo favorites belong to the account even on a gateway without this capability. */
-internal fun SourceAdapter.usesHongguoCloudFavorites(): Boolean =
-    record.builtin && ((record.isGateway && record.id == "hongguo") ||
-        (record.isLocalJs && record.id == "hongguo-v2"))
+internal fun SourceAdapter.usesHongguoCloudFavorites(): Boolean = isHongguoSource
 
 internal data class FavoriteEpisode(val vid: String, val index: Int)
 
