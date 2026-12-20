@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="prism_dm_content">显示与过滤</string>
+    <string name="st_feed_auto_clean">短剧自动净屏</string>
+    <string name="st_feed_auto_clean_desc">播放时 4 秒无操作，自动隐藏控件。轻触画面可恢复。</string>
+    <string name="st_feed_clean_progress">净屏时显示进度线</string>
+    <string name="st_feed_clean_progress_desc">在画面底部保留一条细线，显示播放进度。</string>
+    <string name="library_add_hint">在详情页添加后会显示在这里</string>
+</resources>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_sheet_current_episode">当前集</string>
+    <string name="player_sheet_resolution" translatable="false">%1$dp</string>
+    <string name="player_sheet_detail_separator" translatable="false">" · "</string>
+    <string name="player_sheet_auto_quality">自动</string>
+    <string name="player_sheet_bitrate" translatable="false">%1$d kb/s</string>
+    <string name="player_sheet_line">线路 %1$d</string>
+    <string name="player_sheet_video_track">视频轨 %1$d</string>
+    <string name="player_menu_settings">播放设置</string>
+    <string name="player_menu_connections">投屏、下载与一起看</string>
+    <string name="player_menu_back">返回更多</string>
+</resources>

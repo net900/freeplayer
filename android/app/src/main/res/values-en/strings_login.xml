@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lg_method_sms">Text message login</string>
+    <string name="lg_qr_save">Save to gallery</string>
+    <string name="lg_qr_saved">QR code saved to your gallery (Pictures/FreePlayer)</string>
+    <string name="lg_qr_save_failed">Could not save the QR code. Try again.</string>
+    <string name="lg_qr_save_permission">This Android version requires storage permission to save the QR code to your gallery.</string>
+    <string name="lg_browser_description">Enter your phone number, text message code and security challenge only in your browser. When done, return from that page or switch back to the app.</string>
+    <string name="lg_browser_idle">After browser verification, the app checks the result with the gateway.</string>
+    <string name="lg_browser_open">Verify in browser</string>
+    <string name="lg_browser_reopen">Reopen verification page</string>
+    <string name="lg_browser_restart">Start a new login session</string>
+    <string name="lg_browser_cancel">Cancel login</string>
+    <string name="lg_browser_loading">Starting login session…</string>
+    <string name="lg_browser_ready">The verification page is ready.</string>
+    <string name="lg_browser_waiting">Waiting for browser verification…</string>
+    <string name="lg_browser_reconnecting">Unable to check the status. Retrying…</string>
+    <string name="lg_browser_confirming">Verification confirmed. Syncing account…</string>
+    <string name="lg_browser_retry_account">Retry account sync</string>
+    <string name="lg_browser_account_pending">Browser verification was confirmed, but your account has not synced yet. Try again shortly.</string>
+    <string name="lg_browser_update">This gateway does not support browser verification. Update the gateway or scan a QR code if available.</string>
+    <string name="lg_browser_create_failed">Could not start a login session. Try again.</string>
+    <string name="lg_browser_invalid_url">The gateway did not return a safe HTTPS verification address.</string>
+    <string name="lg_browser_missing">Could not open a browser. Install or enable a browser and try again.</string>
+    <string name="lg_browser_expired">The login session expired. Start a new one.</string>
+    <string name="lg_browser_failed">Browser verification failed. Try again.</string>
+    <string name="lg_browser_cancelled">Login cancelled.</string>
+</resources>

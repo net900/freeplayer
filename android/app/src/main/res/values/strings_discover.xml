@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 发现/榜单/新上/分类/日历/搜索：页面级补充文案 -->
+
+    <!-- 通用筛选 -->
+    <string name="discover_filter_title">筛选</string>
+    <string name="discover_filter_button">筛选</string>
+    <string name="discover_filter_clear">清空筛选</string>
+    <string name="discover_filter_meta_failed">筛选项加载失败，点击重试</string>
+    <string name="discover_filter_no_options">没有可用的筛选项</string>
+    <string name="discover_active_filter_chip">%1$s · %2$s ×</string>
+    <string name="discover_active_filter_single">%1$s ×</string>
+    <string name="discover_load_more_failed">加载更多失败，点击重试</string>
+
+    <!-- 榜单 / 新上 / 分类空态 -->
+    <string name="discover_empty_rank">这个榜单还没有内容</string>
+    <string name="discover_empty_new">还没有新上内容</string>
+    <string name="discover_empty_category">当前筛选组合可能过窄，减少一个条件再试试。</string>
+    <string name="discover_unsupported">当前源不支持此功能</string>
+
+    <!-- 短剧片库 -->
+    <string name="catalog_title">短剧片库</string>
+    <string name="catalog_browse">浏览</string>
+    <string name="catalog_rank">热榜</string>
+    <string name="catalog_rank_failed">热榜加载失败</string>
+    <string name="catalog_more">加载更多</string>
+    <string name="catalog_more_failed">更多短剧加载失败</string>
+    <string name="catalog_empty">这里暂时没有短剧</string>
+
+    <!-- 日历日期条 -->
+    <string name="discover_date_short">%1$d.%2$d</string>
+    <string name="discover_weekday_mon">周一</string>
+    <string name="discover_weekday_tue">周二</string>
+    <string name="discover_weekday_wed">周三</string>
+    <string name="discover_weekday_thu">周四</string>
+    <string name="discover_weekday_fri">周五</string>
+    <string name="discover_weekday_sat">周六</string>
+    <string name="discover_weekday_sun">周日</string>
+
+    <!-- 日历页 -->
+    <string name="calendar_empty">这一天还没有内容</string>
+    <string name="calendar_empty_hint">换一天看看，或稍后再来</string>
+    <string name="calendar_no_support">当前源不支持追剧日历</string>
+    <string name="calendar_reserve">预约</string>
+    <string name="calendar_reserved">已预约</string>
+    <string name="calendar_reserve_done">预约成功，开播时会提醒你</string>
+    <string name="calendar_reserve_cancelled">已取消预约</string>
+    <string name="calendar_reserve_failed">预约失败：%1$s</string>
+    <string name="calendar_reserve_focus_hint">请先选中一部剧，或长按海报预约</string>
+    <string name="calendar_login_required">登录后才能预约，登录成功后会自动继续</string>
+
+    <!-- 搜索页 -->
+    <string name="search_clear_input">清空输入</string>
+    <string name="search_delete_history">删除搜索记录 %1$s</string>
+    <string name="search_history_empty">搜索记录会出现在这里</string>
+    <string name="search_initial_hint">输入片名、演员或关键词开始搜索</string>
+    <string name="search_suggest_empty">按搜索键搜索…</string>
+    <string name="search_suggest_failed">联想加载失败，继续输入可重试</string>
+    <string name="search_no_support">当前源不支持搜索</string>
+    <string name="search_edit_query">换个关键词</string>
+    <string name="search_clear_history_confirm">清空全部搜索历史？</string>
+    <string name="search_history_cleared">搜索历史已清空</string>
+    <string name="search_history_deleted">已删除这条搜索记录</string>
+    <string name="search_result_empty_hint">换个关键词，或减少限定条件</string>
+</resources>

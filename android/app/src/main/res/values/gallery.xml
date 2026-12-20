@@ -1,0 +1,11 @@
+<resources>
+    <string name="gallery_calendar">日历</string>
+    <string name="gallery_search_only">可以按片名搜索这个源</string>
+    <string name="gallery_episode_error">选集加载失败</string>
+    <string name="gallery_episodes_empty">暂时没有可播放的剧集</string>
+    <string name="gallery_unfavorited">已取消收藏</string>
+    <string name="gallery_unfollowed">已取消追更</string>
+    <string name="gallery_unreserved">已取消预约</string>
+    <string name="gallery_count_large">%1$.1f亿</string>
+    <string name="gallery_count_medium">%1$.1f万</string>
+</resources>

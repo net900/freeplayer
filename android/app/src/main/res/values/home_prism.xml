@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fp_home_details">查看详情</string>
+    <string name="fp_home_item_details">查看《%1$s》详情</string>
+    <string name="fp_home_toggle">播放或暂停</string>
+    <string name="fp_home_like">点赞</string>
+    <string name="fp_home_save">收藏</string>
+    <string name="fp_home_comments">评论</string>
+    <string name="fp_home_prepare">正在准备…</string>
+    <string name="fp_home_count_small">%1$.1f万</string>
+    <string name="fp_home_count_large">%1$.1f亿</string>
+    <string name="fp_home_core_error">红果核心未就绪</string>
+    <string name="fp_home_time">%1$s / %2$s</string>
+    <string name="fp_home_rank">第 %1$d 名，%2$s</string>
+    <string name="fp_home_watched">已看 %1$d%%</string>
+    <string name="fp_home_picks">为你推荐</string>
+    <string name="fp_home_save_error">收藏未更新，请重试</string>
+</resources>

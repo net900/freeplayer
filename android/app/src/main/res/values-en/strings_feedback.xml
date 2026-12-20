@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="feedback_title">Feedback</string>
+    <string name="feedback_message_label">Your feedback</string>
+    <string name="feedback_message_hint">Describe what happened or tell us what we could improve.</string>
+    <string name="feedback_disclosure">When you tap Send feedback, your message and the details below go to the FreePlayer feedback service.</string>
+    <string name="feedback_metadata">Platform: %1$s\nDevice model: %2$s\nApp version: %3$s</string>
+    <string name="feedback_safety">Do not include account details, credentials, identifiers, logs, or source URLs. The app does not attach them.</string>
+    <string name="feedback_send">Send feedback</string>
+    <string name="feedback_sending">Sending…</string>
+    <string name="feedback_sent">Feedback received. Thank you.</string>
+    <string name="feedback_error">We couldn’t confirm delivery. Your draft is still here, so you can try again later.</string>
+</resources>

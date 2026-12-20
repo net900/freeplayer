@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fp-protocol",
+    "crates/fp-cenc",
+    "crates/fp-media",
+    "crates/fp-hls",
+    "crates/fp-local-js",
+    "crates/fp-playback",
+    "crates/fp-store",
+    "crates/fp-app",
+    "crates/fp-cli",
+    "crates/fp-demo",
+    "crates/fp-bench",
+    "crates/fp-real",
+]
+
+[workspace.package]
+version = "0.1.7"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "gzip",
+    "deflate",
+    "default-tls",
+] }
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive", "env"] }
+url = "2"
+percent-encoding = "2"
+
+# 0.5.1 underflows when the last sample's DTS is past `mdhd.duration` (real
+# Hongguo files do this in fragmented MP4). 0.6.0 fixes only that line with
+# `saturating_sub`, so vendor the same one-line fix until alhazen-core moves
+# to the new API.
+[patch.crates-io]
+re_mp4 = { path = "vendor/re_mp4" }
+# alhazen-core 0.7.3 reads NV12 as three deinterleaved planes with a per-pixel
+# loop. The Windows build needs two planes (NV12) and row copies for the shader
+# path; patch the decoder only, keeping the public API/version unchanged.
+alhazen-core = { path = "vendor/alhazen-core" }
+
+
+# alhazen's first-frame GPU/CPU validation is unoptimized in debug builds and
+# effectively stalls a 640×360 fixture; keep the engine fast in `cargo test`.
+[profile.dev.package.alhazen-core]
+opt-level = 3
+
+# Distribution size: strip symbols/LTO keep the single-file client near the
+# footprint of the reference Go build without changing runtime behaviour.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

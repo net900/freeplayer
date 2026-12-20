@@ -1,0 +1,25 @@
+[package]
+name = "fp-local-js"
+description = "QuickJS local sources: __FP_SOURCE contract, HTTP bridge and HLS proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fp-protocol = { path = "../fp-protocol" }
+fp-hls = { path = "../fp-hls" }
+rquickjs = "0.15"
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+regex = "1"
+base64 = "0.22"
+
+[dev-dependencies]
+axum = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "time", "rt-multi-thread", "macros"] }

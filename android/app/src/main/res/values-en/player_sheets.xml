@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_sheet_current_episode">Current episode</string>
+    <string name="player_sheet_auto_quality">Auto</string>
+    <string name="player_sheet_line">Source line %1$d</string>
+    <string name="player_sheet_video_track">Video track %1$d</string>
+    <string name="player_menu_settings">Playback settings</string>
+    <string name="player_menu_connections">Cast, download &amp; watch together</string>
+    <string name="player_menu_back">Back to More</string>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="detail_synopsis_heading">Synopsis</string>
+    <string name="detail_last_watched">Last watched: %1$s</string>
+    <string name="detail_jump_last_watched">Jump to last watched: %1$s</string>
+    <string name="detail_last_watched_status">Last watched</string>
+</resources>

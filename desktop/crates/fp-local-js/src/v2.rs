@@ -1,0 +1,1519 @@
+//! SourceProtocol V2 catalog and clear direct playback. QuickJS describes HTTP, but never performs it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use base64::Engine;
+use std::fmt;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fp_protocol::{
+    CalendarResult, CommentPage, DanmakuPage, Episode, EpisodePage, FilterGroup, Item, ItemPage,
+    PlayRequest, RankMeta, SourceManifest, SuggestResult, UIManifest,
+};
+
+mod config;
+mod network;
+mod play;
+pub use play::V2DirectPlan;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use url::{Origin, Url};
+
+use super::{LocalJsWorker, WorkerSource, DEFAULT_TIMEOUT};
+
+const GLOBAL: &str = "__FP_SOURCE_V2";
+const OPERATIONS: &[&str] = &[
+    "search", "detail", "episodes", "play",
+    "feed", "hero", "suggest", "rank", "rank_meta", "new", "calendar",
+    "category", "category_meta", "album", "related", "comments", "comments_reply", "danmaku",
+    "hot_search", "person", "person_works", "search_filter", "auth", "related_works",
+    "favorites", "history", "likes", "follows", "reservations",
+    "like", "favorite", "follow", "reserve", "reserve_delete", "progress", "stats", "share",
+    "comments_like", "comments_delete", "danmaku_send", "emoticons", "emojis", "report", "upload_picture",
+    "comment_add", "comment_reply", "comment_delete", "comment_like", "report_comment", "download",
+    "account",
+];
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REQUESTS: usize = 24;
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STEP_BYTES: usize = 16 * 1024 * 1024;
+
+pub const HONGGUO_FIXTURE_ORIGIN: &str = "https://hongguo-fixture.invalid";
+pub const HONGGUO_FIXTURE_PLUGIN: &str = "hongguo-v2-pilot";
+pub const DIRECT_FIXTURE_ORIGIN: &str = "https://direct-fixture.invalid";
+pub const DIRECT_FIXTURE_PLUGIN: &str = "direct-v2-pilot";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum V2Error {
+    Plugin { code: String, message: String },
+    Host(String),
+}
+
+impl V2Error {
+    fn host(message: impl Into<String>) -> Self {
+        Self::Host(message.into())
+    }
+}
+
+impl fmt::Display for V2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plugin { code, message } => write!(f, "{code}: {message}"),
+            Self::Host(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for V2Error {}
+
+/// Host configuration, not part of the plugin manifest. Exact HTTPS origins
+/// are tied to one plugin id; no wildcards, subdomain inheritance or implicit hosts.
+pub struct V2HttpPolicy {
+    plugin_id: String,
+    origins: HashSet<Origin>,
+    media_origins: HashSet<Origin>,
+    media_domains: HashSet<String>,
+    metadata_domains: HashSet<String>,
+    headers: HashSet<HeaderName>,
+}
+
+impl V2HttpPolicy {
+    pub fn new(plugin_id: impl Into<String>, origins: &[&str]) -> Result<Self, V2Error> {
+        Ok(Self {
+            plugin_id: plugin_id.into(),
+            origins: exact_origins(origins)?,
+            media_origins: HashSet::new(),
+            media_domains: HashSet::new(),
+            metadata_domains: HashSet::new(),
+            headers: HashSet::from([ACCEPT, CONTENT_TYPE]),
+        })
+    }
+
+    pub fn with_media_origins(mut self, origins: &[&str]) -> Result<Self, V2Error> {
+        self.media_origins = exact_origins(origins)?;
+        Ok(self)
+    }
+
+    /// Grants extra request headers. Names are canonicalized so the plugin
+    /// cannot smuggle a second spelling of a forbidden header.
+    pub fn with_headers(mut self, headers: &[&str]) -> Result<Self, V2Error> {
+        for name in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| V2Error::host("invalid V2 header allowlist entry"))?;
+            self.headers.insert(name);
+        }
+        Ok(self)
+    }
+
+    /// Grants a media CDN by registrable suffix (for example `qznovelvod.com`).
+    pub fn with_media_domains(mut self, domains: &[&str]) -> Result<Self, V2Error> {
+        for domain in domains {
+            self.media_domains.insert(valid_domain(domain, "media")?);
+        }
+        Ok(self)
+    }
+
+    /// Grants extra metadata hosts by registrable suffix (for example the VOD
+    /// `fallback_api` under `snssdk.com`). The exact-origin list still applies.
+    pub fn with_metadata_domains(mut self, domains: &[&str]) -> Result<Self, V2Error> {
+        for domain in domains {
+            self.metadata_domains.insert(valid_domain(domain, "metadata")?);
+        }
+        Ok(self)
+    }
+
+    fn metadata_allowed(&self, url: &Url) -> bool {
+        let Some(host) = url.host_str() else { return false };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.metadata_domains.iter().any(|suffix| {
+            host == *suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    pub(super) fn media_allowed(&self, url: &Url) -> bool {
+        if self.media_origins.contains(&url.origin()) {
+            return true;
+        }
+        let Some(host) = url.host_str() else { return false };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.media_domains.iter().any(|suffix| {
+            host == *suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    fn validate(&self, wire: RequestWire) -> Result<V2HttpRequest, V2Error> {
+        let method = match wire.method.as_str() {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            _ => return Err(V2Error::host("V2 HTTP method must be GET or POST")),
+        };
+        if wire.body.is_some() && wire.body_base64.is_some() {
+            return Err(V2Error::host("V2 HTTP body must use one encoding"));
+        }
+        if method == reqwest::Method::GET && (wire.body.is_some() || wire.body_base64.is_some()) {
+            return Err(V2Error::host("V2 HTTP GET must not have a body"));
+        }
+        let body = match (wire.body, wire.body_base64) {
+            (Some(text), None) => Some(text.into_bytes()),
+            (None, Some(encoded)) => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded.as_bytes())
+                    .map_err(|_| V2Error::host("invalid V2 HTTP base64 body"))?,
+            ),
+            (None, None) => None,
+            _ => unreachable!(),
+        };
+        let bytes = wire.url.len()
+            + body.as_ref().map_or(0, Vec::len)
+            + wire
+                .headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>();
+        if bytes > MAX_REQUEST_BYTES {
+            return Err(V2Error::host("V2 HTTP request exceeds size limit"));
+        }
+        let url = https_url(&wire.url)?;
+        if !self.origins.contains(&url.origin()) && !self.metadata_allowed(&url) {
+            return Err(V2Error::host("V2 HTTP origin is not allowlisted"));
+        }
+        let mut headers = HeaderMap::new();
+        for (name, value) in wire.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| V2Error::host("invalid V2 HTTP header name"))?;
+            if !self.headers.contains(&name) {
+                return Err(V2Error::host("forbidden V2 HTTP header"));
+            }
+            let value = HeaderValue::from_str(&value)
+                .map_err(|_| V2Error::host("invalid V2 HTTP header value"))?;
+            if headers.insert(name, value).is_some() {
+                return Err(V2Error::host("duplicate V2 HTTP header"));
+            }
+        }
+        Ok(V2HttpRequest {
+            method,
+            url,
+            raw_url: wire.url,
+            headers,
+            body,
+        })
+    }
+}
+
+fn valid_domain(domain: &str, kind: &str) -> Result<String, V2Error> {
+    let value = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if value.is_empty()
+        || value.len() > 253
+        || !value.contains('.')
+        || value.starts_with('-')
+        || value.ends_with('-')
+        || !value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+    {
+        return Err(V2Error::host(format!("invalid V2 {kind} domain")));
+    }
+    Ok(value)
+}
+
+fn exact_origins(origins: &[&str]) -> Result<HashSet<Origin>, V2Error> {
+    let mut allowed = HashSet::new();
+    for origin in origins {
+        let url = https_url(origin)?;
+        if url.path() != "/" || url.query().is_some() {
+            return Err(V2Error::host("V2 allowlist entries must be HTTPS origins"));
+        }
+        allowed.insert(url.origin());
+    }
+    Ok(allowed)
+}
+
+fn https_url(raw: &str) -> Result<Url, V2Error> {
+    // Reject raw userinfo, including empty credentials (which Url normalizes away).
+    let authority = raw
+        .strip_prefix("https://")
+        .unwrap_or_default()
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or_default();
+    let url = Url::parse(raw).map_err(|_| V2Error::host("invalid V2 HTTP URL"))?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || raw.contains('\\')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(V2Error::host(
+            "V2 HTTP requires HTTPS without credentials or fragments",
+        ));
+    }
+    Ok(url)
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestWire {
+    method: String,
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+    #[serde(default)]
+    body_base64: Option<String>,
+}
+
+/// A request that passed the host's V2 policy. Only the adapter constructs it.
+pub struct V2HttpRequest {
+    method: reqwest::Method,
+    url: Url,
+    raw_url: String,
+    headers: HeaderMap,
+    body: Option<Vec<u8>>,
+}
+
+impl V2HttpRequest {
+    pub fn method(&self) -> &reqwest::Method {
+        &self.method
+    }
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+    pub fn body(&self) -> Option<&[u8]> {
+        self.body.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct V2HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub type V2HttpFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<V2HttpResponse, V2Error>> + Send + 'a>>;
+
+/// Trusted host transport. `index` is zero based within the given call and
+/// lets replay transports remain stateless across repeat/concurrent operations.
+pub trait V2HttpTransport: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        operation: &'a str,
+        args: &'a Value,
+        index: usize,
+        request: V2HttpRequest,
+        timeout: Duration,
+    ) -> V2HttpFuture<'a>;
+
+    fn finish(&self, _operation: &str, _args: &Value, _count: usize) -> Result<(), V2Error> {
+        Ok(())
+    }
+}
+
+/// Explicit live metadata transport. No platform proxy, cookie jar,
+/// authentication, redirects or retries.
+pub struct V2ReqwestTransport(reqwest::Client);
+
+impl V2ReqwestTransport {
+    pub fn new() -> Result<Self, V2Error> {
+        Self::build(Self::client_builder())
+    }
+
+    fn client_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(REQUEST_TIMEOUT)
+            .dns_resolver(Arc::new(network::PublicResolver))
+    }
+
+    fn build(builder: reqwest::ClientBuilder) -> Result<Self, V2Error> {
+        builder
+            .build()
+            .map(Self)
+            .map_err(|_| V2Error::host("could not build V2 HTTP client"))
+    }
+}
+
+impl V2HttpTransport for V2ReqwestTransport {
+    fn send<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        _: usize,
+        request: V2HttpRequest,
+        timeout: Duration,
+    ) -> V2HttpFuture<'a> {
+        Box::pin(async move {
+            // The synthetic pilot destination must never reach DNS or a socket.
+            if request
+                .url
+                .host_str()
+                .is_some_and(|host| host.trim_end_matches('.') == "invalid" || host.trim_end_matches('.').ends_with(".invalid"))
+            {
+                return Err(V2Error::host("V2 pilot host requires fixture transport"));
+            }
+            // Numeric hosts can bypass reqwest's DNS resolver, so validate
+            // the request host here too, even for manually built policies.
+            network::public_url_host(&request.url)?;
+            let log_method = request.method.as_str().to_string();
+            let log_url = request.raw_url.clone();
+            let mut builder = self
+                .0
+                .request(request.method, request.url)
+                .headers(request.headers)
+                .timeout(timeout);
+            if let Some(body) = request.body {
+                builder = builder.body(body);
+            }
+            let mut response = builder
+                .send()
+                .await
+                .map_err(|_| V2Error::host("V2 HTTP request failed"))?;
+            let status = response.status().as_u16();
+            validate_status(status)?;
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+            {
+                return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| V2Error::host("could not read V2 HTTP response"))?
+            {
+                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                    return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8(bytes)
+                .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
+            if std::env::var_os("FP_V2_LOG").is_some() {
+                eprintln!("v2 {} {} -> {} {} bytes", log_method, log_url, status, body.len());
+            }
+            Ok(V2HttpResponse { status, body })
+        })
+    }
+}
+
+fn validate_status(status: u16) -> Result<(), V2Error> {
+    if (300..400).contains(&status) {
+        return Err(V2Error::host("V2 HTTP redirects are forbidden"));
+    }
+    if !(100..=599).contains(&status) {
+        return Err(V2Error::host("invalid V2 HTTP response status"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct V2FixtureTransport {
+    cases: Vec<FixtureCase>,
+}
+
+#[derive(Deserialize)]
+struct FixtureCase {
+    name: String,
+    operation: String,
+    args: Value,
+    exchanges: Vec<FixtureExchange>,
+    #[cfg(test)]
+    expected: Value,
+}
+
+#[derive(Deserialize)]
+struct FixtureExchange {
+    request: RequestWire,
+    response: V2HttpResponse,
+}
+
+impl V2FixtureTransport {
+    pub fn load_file(path: impl AsRef<Path>) -> Result<Self, V2Error> {
+        let text = std::fs::read_to_string(path).map_err(|e| V2Error::host(e.to_string()))?;
+        Self::from_json(&text)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, V2Error> {
+        let fixtures: Self = serde_json::from_str(text)
+            .map_err(|e| V2Error::host(format!("invalid V2 fixtures: {e}")))?;
+        for (index, case) in fixtures.cases.iter().enumerate() {
+            if !OPERATIONS.contains(&case.operation.as_str())
+                || !case.args.is_object()
+                || fixtures.cases[..index]
+                    .iter()
+                    .any(|other| other.operation == case.operation && other.args == case.args)
+            {
+                return Err(V2Error::host(format!(
+                    "invalid or duplicate V2 fixture case: {}",
+                    case.name
+                )));
+            }
+        }
+        Ok(fixtures)
+    }
+
+    fn case(&self, operation: &str, args: &Value) -> Option<&FixtureCase> {
+        self.cases
+            .iter()
+            .find(|case| case.operation == operation && &case.args == args)
+    }
+}
+
+impl V2HttpTransport for V2FixtureTransport {
+    fn send<'a>(
+        &'a self,
+        operation: &'a str,
+        args: &'a Value,
+        index: usize,
+        request: V2HttpRequest,
+        _: Duration,
+    ) -> V2HttpFuture<'a> {
+        Box::pin(async move {
+            let case = self.case(operation, args).ok_or_else(|| {
+                V2Error::host(format!("no fixture case for V2 {operation} arguments"))
+            })?;
+            let exchange = case.exchanges.get(index).ok_or_else(|| {
+                V2Error::host(format!(
+                    "V2 fixture {} has no exchange {}",
+                    case.name,
+                    index + 1
+                ))
+            })?;
+            if request.method.as_str() != exchange.request.method
+                || request.raw_url != exchange.request.url
+                || request.body() != exchange.request.body.as_deref().map(str::as_bytes)
+            {
+                return Err(V2Error::host(format!(
+                    "V2 fixture {} request mismatch at exchange {}",
+                    case.name,
+                    index + 1
+                )));
+            }
+            Ok(exchange.response.clone())
+        })
+    }
+
+    fn finish(&self, operation: &str, args: &Value, count: usize) -> Result<(), V2Error> {
+        if let Some(case) = self.case(operation, args) {
+            if case.exchanges.len() != count {
+                return Err(V2Error::host(format!(
+                    "V2 fixture {} has unconsumed exchanges",
+                    case.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    id: String,
+    name: String,
+    protocol: String,
+    capabilities: Vec<String>,
+    #[serde(default)]
+    ui: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Step {
+    Http {
+        request: RequestWire,
+        state: Map<String, Value>,
+    },
+    Result {
+        data: Map<String, Value>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+struct Limits {
+    js: Duration,
+    request: Duration,
+    total: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            js: DEFAULT_TIMEOUT,
+            request: REQUEST_TIMEOUT,
+            total: TOTAL_TIMEOUT,
+        }
+    }
+}
+
+/// V2 is deliberately separate from LocalSource: it starts no HLS proxy and
+/// implements no login or UI scripting.
+pub struct LocalV2Source {
+    worker: Arc<LocalJsWorker>,
+    manifest: SourceManifest,
+    ui: UIManifest,
+    policy: V2HttpPolicy,
+    transport: Arc<dyn V2HttpTransport>,
+    // Persisted anonymous guest so consecutive operations and launches do not
+    // register a brand new device every time.
+    device: std::sync::Mutex<Option<Value>>,
+    device_init: tokio::sync::Mutex<()>,
+    device_file: std::sync::Mutex<Option<PathBuf>>,
+    session_auth: std::sync::Mutex<Option<Value>>,
+    emoji_map: std::sync::Mutex<Option<HashMap<String, String>>>,
+    limits: Limits,
+}
+
+impl LocalV2Source {
+    pub async fn load_file(
+        path: impl AsRef<Path>,
+        policy: V2HttpPolicy,
+        transport: Arc<dyn V2HttpTransport>,
+    ) -> Result<Self, V2Error> {
+        let source = config::bounded_file(path.as_ref(), config::MAX_SCRIPT_BYTES, "script")?;
+        Self::load_source(&source, policy, transport).await
+    }
+
+    pub async fn load_source(
+        source: &str,
+        policy: V2HttpPolicy,
+        transport: Arc<dyn V2HttpTransport>,
+    ) -> Result<Self, V2Error> {
+        Self::load(source, policy, transport, Limits::default()).await
+    }
+
+    async fn load(
+        source: &str,
+        policy: V2HttpPolicy,
+        transport: Arc<dyn V2HttpTransport>,
+        limits: Limits,
+    ) -> Result<Self, V2Error> {
+        Self::load_with_policies(source, vec![policy], transport, limits).await
+    }
+
+    /// The fixture identities and origins are fixed in host code.
+    pub async fn load_fixture(path: impl AsRef<Path>, transport: V2FixtureTransport) -> Result<Self, V2Error> {
+        let source = std::fs::read_to_string(path).map_err(|e| V2Error::host(e.to_string()))?;
+        let policies = vec![
+            V2HttpPolicy::new(HONGGUO_FIXTURE_PLUGIN, &[HONGGUO_FIXTURE_ORIGIN])?,
+            V2HttpPolicy::new(DIRECT_FIXTURE_PLUGIN, &[DIRECT_FIXTURE_ORIGIN])?
+                .with_media_origins(&[DIRECT_FIXTURE_ORIGIN])?,
+        ];
+        Self::load_with_policies(&source, policies, Arc::new(transport), Limits::default()).await
+    }
+
+    async fn load_with_policies(
+        source: &str,
+        policies: Vec<V2HttpPolicy>,
+        transport: Arc<dyn V2HttpTransport>,
+        limits: Limits,
+    ) -> Result<Self, V2Error> {
+        let expires_at = Instant::now() + limits.total;
+        let source = source.to_owned();
+        let js = limits.js;
+        let (worker, ready) = tokio::time::timeout_at(
+            expires_at.into(),
+            tokio::task::spawn_blocking(move || {
+                LocalJsWorker::start_for(&source, js, WorkerSource::V2(expires_at))
+            }),
+        )
+        .await
+        .map_err(|_| V2Error::host("V2 script startup deadline expired"))?
+        .map_err(|e| V2Error::host(e.to_string()))?
+        .map_err(|e| V2Error::host(e.message))?;
+        if ready.meta.len() > MAX_STEP_BYTES {
+            return Err(V2Error::host("V2 manifest exceeds size limit"));
+        }
+        let m: Manifest = serde_json::from_str(&ready.meta).map_err(|e| {
+            V2Error::host(format!(
+                "invalid {GLOBAL} manifest or missing start/resume: {e}"
+            ))
+        })?;
+        let capabilities: HashSet<_> = m.capabilities.iter().map(String::as_str).collect();
+        if m.id.trim().is_empty()
+            || m.name.trim().is_empty()
+            || m.protocol != "2"
+            || capabilities.is_empty()
+            || m.capabilities.len() != capabilities.len()
+            || !capabilities
+                .iter()
+                .all(|operation| OPERATIONS.contains(operation))
+        {
+            return Err(V2Error::host("invalid V2 manifest"));
+        }
+        let policy = policies.into_iter().find(|policy| policy.plugin_id == m.id)
+            .ok_or_else(|| V2Error::host("V2 HTTP policy is not configured for this plugin id"))?;
+        if capabilities.contains("play")
+            && policy.media_origins.is_empty()
+            && policy.media_domains.is_empty()
+        {
+            return Err(V2Error::host("V2 play capability requires a host media allowlist"));
+        }
+        Ok(Self {
+            worker,
+            ui: m.ui.as_ref().map(UIManifest::from_json).unwrap_or_default(),
+            policy,
+            transport,
+            manifest: SourceManifest {
+                id: m.id,
+                name: m.name,
+                protocol: m.protocol,
+                capabilities: m.capabilities,
+                ..Default::default()
+            },
+            device: std::sync::Mutex::new(None),
+            device_init: tokio::sync::Mutex::new(()),
+            device_file: std::sync::Mutex::new(None),
+            session_auth: std::sync::Mutex::new(None),
+            emoji_map: std::sync::Mutex::new(None),
+            limits,
+        })
+    }
+
+    pub fn manifest(&self) -> &SourceManifest {
+        &self.manifest
+    }
+    pub fn ui(&self) -> &UIManifest {
+        &self.ui
+    }
+
+    /// Reuse the anonymous device across app launches instead of registering
+    /// a fresh one before the first request.
+    pub fn use_device_file(&self, path: PathBuf) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let valid = value.get("DeviceID").and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty() && v != "0")
+                    && value.get("InstallID").and_then(Value::as_str)
+                        .is_some_and(|v| !v.is_empty() && v != "0");
+                if valid {
+                    if let Ok(mut slot) = self.device.lock() {
+                        *slot = Some(value);
+                    }
+                }
+            }
+        }
+        if let Ok(mut slot) = self.device_file.lock() {
+            *slot = Some(path);
+        }
+    }
+
+    /// Host-owned account session injected into signed read operations (never play).
+    pub fn set_auth(&self, auth: Option<Value>) {
+        if let Ok(mut slot) = self.session_auth.lock() {
+            *slot = auth;
+        }
+    }
+
+    /// Verify a candidate session against the signed profile endpoint.
+    pub async fn account_with_auth(&self, cookie: &str, token: &str) -> Result<Value, V2Error> {
+        let mut args = Map::new();
+        args.insert("__auth".to_string(), json!({"cookie": cookie, "token": token}));
+        let expires_at = Instant::now() + self.limits.total;
+        let needs_device = self.device.lock().map(|slot| slot.is_none()).unwrap_or(false);
+        if needs_device {
+            let _guard = self.device_init.lock().await;
+            self.inject_device_map(&mut args);
+            tokio::time::timeout_at(expires_at.into(), async {
+                self.run_until("account", &Value::Object(args), expires_at).await
+            })
+            .await
+            .map_err(|_| V2Error::host("V2 operation deadline expired"))?
+        } else {
+            self.inject_device_map(&mut args);
+            tokio::time::timeout_at(expires_at.into(), async {
+                self.run_until("account", &Value::Object(args), expires_at).await
+            })
+            .await
+            .map_err(|_| V2Error::host("V2 operation deadline expired"))?
+        }
+    }
+
+    fn inject_device_map(&self, args: &mut Map<String, Value>) {
+        if let Ok(device) = self.device.lock() {
+            if let Some(device) = device.clone() {
+                args.insert("__device".to_string(), device);
+            }
+        }
+    }
+
+    fn inject_device(&self, args: &mut Value) {
+        if let Ok(device) = self.device.lock() {
+            if let (Some(device), Some(map)) = (device.clone(), args.as_object_mut()) {
+                map.insert("__device".to_string(), device);
+            }
+        }
+    }
+
+    pub async fn related_works(&self, item: &Item) -> Result<Value, V2Error> {
+        let mut args = Map::new();
+        args.insert("item_id".to_string(), json!(item.id));
+        args.insert("title".to_string(), json!(item.title));
+        args.insert("cover".to_string(), json!(item.cover));
+        args.insert("description".to_string(), json!(item.description));
+        args.insert("episode_count".to_string(), json!(item.episode_count));
+        args.insert("tags".to_string(), json!(item.tags));
+        if let Some(value) = item.extra.get("content_type") {
+            args.insert("content_type".to_string(), value.clone());
+        }
+        if let Some(value) = item.extra.get("category") {
+            args.insert("category".to_string(), value.clone());
+        }
+        if let Some(value) = item.extra.get("related_novel") {
+            args.insert("related_novel".to_string(), value.clone());
+        }
+        self.run("related_works", Value::Object(args)).await
+    }
+
+    pub async fn search(&self, q: &str, cursor: &str, limit: i64) -> Result<ItemPage, V2Error> {
+        self.search_filtered(q, cursor, limit, "").await
+    }
+
+    pub async fn search_filtered(
+        &self,
+        q: &str,
+        cursor: &str,
+        limit: i64,
+        filter: &str,
+    ) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("search", json!({
+                "q": q, "cursor": cursor, "limit": limit, "filter": filter,
+            }))
+            .await?;
+        let (rows, next) = page(&data)?;
+        let items = rows.iter().map(item).collect::<Result<_, _>>()?;
+        Ok(ItemPage {
+            items,
+            next,
+            total: data.get("total").and_then(Value::as_i64).unwrap_or(0),
+        })
+    }
+
+    pub async fn hot_search(&self) -> Result<Value, V2Error> {
+        self.run("hot_search", json!({})).await
+    }
+
+    pub async fn person(&self, user_id: &str) -> Result<Value, V2Error> {
+        self.run("person", json!({"user_id": user_id})).await
+    }
+
+    pub async fn person_works(
+        &self,
+        user_id: &str,
+        cursor: &str,
+        limit: i64,
+    ) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("person_works", json!({
+                "user_id": user_id, "cursor": cursor, "limit": limit,
+            }))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn detail(&self, item_id: &str) -> Result<Item, V2Error> {
+        item(&self.run("detail", json!({"item_id": item_id})).await?)
+    }
+
+    pub async fn episodes(&self, item_id: &str, cursor: &str) -> Result<EpisodePage, V2Error> {
+        let data = self
+            .run("episodes", json!({"item_id": item_id, "cursor": cursor}))
+            .await?;
+        let (rows, next) = page(&data)?;
+        let episodes = rows
+            .iter()
+            .map(|row| {
+                let mut episode = Episode::from_json(row);
+                if episode.id.is_empty() {
+                    episode.id = row
+                        .get("episode_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+                if episode.id.is_empty() {
+                    return Err(V2Error::host("invalid V2 episode id"));
+                }
+                Ok(episode)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(EpisodePage { episodes, next })
+    }
+
+    fn page_from(data: &Value) -> Result<ItemPage, V2Error> {
+        let (rows, next) = page(data)?;
+        let items = rows.iter().map(item).collect::<Result<_, _>>()?;
+        Ok(ItemPage {
+            items,
+            next,
+            total: data.get("total").and_then(Value::as_i64).unwrap_or(0),
+        })
+    }
+
+    pub async fn feed(&self, channel: &str, cursor: &str, limit: i64) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("feed", json!({"channel": channel, "cursor": cursor, "limit": limit, "refresh": false}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn hero(&self) -> Result<Vec<Item>, V2Error> {
+        let data = self.run("hero", json!({})).await?;
+        fp_protocol::list_or(data.get("items"))
+            .iter()
+            .map(item)
+            .collect()
+    }
+
+    pub async fn suggest(&self, query: &str) -> Result<SuggestResult, V2Error> {
+        let data = self.run("suggest", json!({"q": query})).await?;
+        Ok(SuggestResult::from_json(&data))
+    }
+
+    pub async fn rank(
+        &self,
+        kind: &str,
+        sub: &str,
+        panel: &str,
+        time: &str,
+        filter: &str,
+        cursor: &str,
+        limit: i64,
+    ) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("rank", json!({
+                "type": kind, "sub": sub, "panel": panel, "time": time,
+                "filter": filter, "cursor": cursor, "limit": limit,
+            }))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn rank_meta(&self, kind: &str, sub: &str) -> Result<RankMeta, V2Error> {
+        let data = self.run("rank_meta", json!({"type": kind, "sub": sub})).await?;
+        Ok(RankMeta::from_json(&data))
+    }
+
+    pub async fn new_items(&self, gender: &str, cursor: &str, limit: i64) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("new", json!({"gender": gender, "cursor": cursor, "limit": limit}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn calendar(&self, date: &str, cursor: &str, limit: i64) -> Result<CalendarResult, V2Error> {
+        let data = self
+            .run("calendar", json!({"date": date, "cursor": cursor, "limit": limit}))
+            .await?;
+        Ok(CalendarResult::from_json(&data))
+    }
+
+    pub async fn category(
+        &self,
+        tag: &str,
+        genre: &str,
+        theme: &str,
+        role: &str,
+        epoch: &str,
+        sort: &str,
+        gender: &str,
+        online_time: &str,
+        cursor: &str,
+        limit: i64,
+    ) -> Result<ItemPage, V2Error> {
+        let mut params = Map::new();
+        for (k, v) in [
+            ("genre", genre), ("category_dim_theme", theme), ("category_dim_role", role),
+            ("category_dim_epoch", epoch), ("sort", sort), ("gender", gender),
+            ("online_time", online_time),
+        ] {
+            if !v.is_empty() {
+                params.insert(k.to_string(), Value::String(v.to_string()));
+            }
+        }
+        let data = self
+            .run("category", json!({
+                "tag": tag, "params": Value::Object(params), "cursor": cursor, "limit": limit,
+            }))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn category_meta(&self, tag: &str) -> Result<Vec<FilterGroup>, V2Error> {
+        let data = self.run("category_meta", json!({"tag": tag})).await?;
+        Ok(fp_protocol::list_or(data.get("groups"))
+            .iter()
+            .map(FilterGroup::from_json)
+            .collect())
+    }
+
+    pub async fn album(&self, item_id: &str, album_id: &str) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("album", json!({"item_id": item_id, "album_id": album_id}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn related(&self, item_id: &str) -> Result<ItemPage, V2Error> {
+        let data = self.run("related", json!({"item_id": item_id})).await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn comments(
+        &self,
+        item_id: &str,
+        episode_id: &str,
+        kind: &str,
+        cursor: &str,
+        limit: i64,
+    ) -> Result<CommentPage, V2Error> {
+        let data = self
+            .run("comments", json!({
+                "item_id": item_id, "episode_id": episode_id, "kind": kind,
+                "cursor": cursor, "limit": limit,
+            }))
+            .await?;
+        Ok(CommentPage::from_json(&data))
+    }
+
+    pub async fn replies(
+        &self,
+        item_id: &str,
+        episode_id: &str,
+        kind: &str,
+        comment_id: &str,
+        cursor: &str,
+        limit: i64,
+    ) -> Result<CommentPage, V2Error> {
+        let data = self
+            .run("comments_reply", json!({
+                "item_id": item_id, "episode_id": episode_id, "kind": kind,
+                "comment_id": comment_id, "cursor": cursor, "limit": limit,
+            }))
+            .await?;
+        Ok(CommentPage::from_json(&data))
+    }
+
+    pub async fn danmaku(
+        &self,
+        item_id: &str,
+        episode_id: &str,
+        duration_sec: i64,
+        offset_sec: i64,
+    ) -> Result<DanmakuPage, V2Error> {
+        let data = self
+            .run("danmaku", json!({
+                "item_id": item_id, "episode_id": episode_id,
+                "duration_sec": duration_sec, "offset_sec": offset_sec,
+            }))
+            .await?;
+        Ok(DanmakuPage::from_json(&data))
+    }
+
+    pub async fn add_comment(
+        &self,
+        item_id: &str,
+        episode_id: Option<&str>,
+        kind: &str,
+        text: &str,
+        offset_sec: i64,
+    ) -> Result<String, V2Error> {
+        let mut args = json!({
+            "item_id": item_id, "kind": kind, "text": text, "offset_sec": offset_sec,
+        });
+        if let Some(ep) = episode_id.filter(|v| !v.is_empty()) {
+            if let Some(map) = args.as_object_mut() {
+                map.insert("episode_id".into(), Value::String(ep.to_string()));
+            }
+        }
+        let data = self.run("comment_add", args).await?;
+        Ok(data.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+
+    pub async fn reply_comment(
+        &self,
+        item_id: &str,
+        episode_id: Option<&str>,
+        comment_id: &str,
+        kind: &str,
+        text: &str,
+    ) -> Result<String, V2Error> {
+        let mut args = json!({
+            "item_id": item_id, "comment_id": comment_id, "kind": kind, "text": text,
+        });
+        if let Some(ep) = episode_id.filter(|v| !v.is_empty()) {
+            if let Some(map) = args.as_object_mut() {
+                map.insert("episode_id".into(), Value::String(ep.to_string()));
+            }
+        }
+        let data = self.run("comment_reply", args).await?;
+        Ok(data.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+
+    pub async fn send_danmaku(
+        &self,
+        item_id: &str,
+        episode_id: &str,
+        text: &str,
+        offset_sec: i64,
+    ) -> Result<String, V2Error> {
+        let data = self
+            .run("danmaku_send", json!({
+                "item_id": item_id, "episode_id": episode_id,
+                "text": text, "offset_sec": offset_sec.max(0),
+            }))
+            .await?;
+        Ok(data.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+
+    pub async fn delete_comment(&self, comment_id: &str, kind: &str) -> Result<(), V2Error> {
+        let _ = self
+            .run("comment_delete", json!({"comment_id": comment_id, "kind": kind}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn like_comment(
+        &self,
+        comment_id: &str,
+        kind: &str,
+        liked: bool,
+        item_id: &str,
+        episode_id: Option<&str>,
+    ) -> Result<(), V2Error> {
+        let mut args = json!({
+            "comment_id": comment_id, "kind": kind, "liked": liked, "item_id": item_id,
+        });
+        if let Some(ep) = episode_id.filter(|v| !v.is_empty()) {
+            if let Some(map) = args.as_object_mut() {
+                map.insert("episode_id".into(), Value::String(ep.to_string()));
+            }
+        }
+        let _ = self.run("comment_like", args).await?;
+        Ok(())
+    }
+
+    pub async fn report_comment(
+        &self,
+        comment_id: &str,
+        kind: &str,
+        reason_id: &str,
+        reason: &str,
+    ) -> Result<(), V2Error> {
+        let _ = self
+            .run("report_comment", json!({
+                "comment_id": comment_id, "kind": kind,
+                "reason_id": reason_id, "reason": reason,
+            }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn emoticons(&self) -> Result<Value, V2Error> {
+        self.run("emoticons", json!({"search_type": 2, "count": 50, "offset": 0}))
+            .await
+    }
+
+    pub async fn emoji_map(&self) -> Result<HashMap<String, String>, V2Error> {
+        if let Ok(cache) = self.emoji_map.lock() {
+            if let Some(map) = cache.as_ref() {
+                return Ok(map.clone());
+            }
+        }
+        let data = self.run("emojis", json!({})).await?;
+        let mut out = HashMap::new();
+        if let Some(map) = data.get("map").and_then(Value::as_object) {
+            for (token, url) in map {
+                let Some(url) = url.as_str().map(str::trim).filter(|url| !url.is_empty()) else {
+                    continue;
+                };
+                if token.starts_with('[') && token.ends_with(']') && token.chars().count() <= 14 {
+                    out.insert(token.clone(), url.to_string());
+                }
+            }
+        }
+        if let Ok(mut cache) = self.emoji_map.lock() {
+            *cache = Some(out.clone());
+        }
+        Ok(out)
+    }
+
+    pub async fn upload_picture(&self, filename: &str, data_base64: &str) -> Result<String, V2Error> {
+        let data = self
+            .run("upload_picture", json!({"filename": filename, "data_base64": data_base64}))
+            .await?;
+        Ok(data.get("url").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+
+    pub async fn favorites(&self, cursor: &str) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("favorites", json!({"cursor": cursor, "limit": 50}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn history(&self, cursor: &str) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("history", json!({"cursor": cursor, "limit": 50}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn likes(&self, cursor: &str) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("likes", json!({"cursor": cursor, "limit": 50}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn follows(&self, cursor: &str) -> Result<ItemPage, V2Error> {
+        let data = self
+            .run("follows", json!({"cursor": cursor, "limit": 50}))
+            .await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn reservations(
+        &self,
+        online: Option<bool>,
+        cursor: &str,
+    ) -> Result<ItemPage, V2Error> {
+        let mut args = json!({"cursor": cursor, "limit": 50});
+        if let Some(online) = online {
+            if let Some(map) = args.as_object_mut() {
+                map.insert("online".into(), Value::Bool(online));
+            }
+        }
+        let data = self.run("reservations", args).await?;
+        Self::page_from(&data)
+    }
+
+    pub async fn set_like(
+        &self,
+        item_id: &str,
+        liked: bool,
+        episode_id: Option<&str>,
+    ) -> Result<(), V2Error> {
+        let mut args = json!({"item_id": item_id, "liked": liked});
+        if let Some(episode) = episode_id.filter(|value| !value.is_empty()) {
+            if let Some(map) = args.as_object_mut() {
+                map.insert("episode_id".into(), Value::String(episode.to_string()));
+            }
+        }
+        let _ = self.run("like", args).await?;
+        Ok(())
+    }
+
+    pub async fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<(), V2Error> {
+        let _ = self
+            .run("favorite", json!({"item_id": item_id, "favorite": favorite}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_follow(&self, item_id: &str, followed: bool) -> Result<(), V2Error> {
+        let _ = self
+            .run("follow", json!({"item_id": item_id, "followed": followed}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_reservation(&self, item_id: &str, reserve: bool) -> Result<(), V2Error> {
+        let _ = self
+            .run("reserve", json!({"item_id": item_id, "reserve": reserve}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_reservations(
+        &self,
+        ids: &[String],
+        online: bool,
+    ) -> Result<(), V2Error> {
+        let _ = self
+            .run(
+                "reserve_delete",
+                json!({"item_ids": ids, "online": online}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_progress(
+        &self,
+        item_id: &str,
+        episode_id: &str,
+        index: i64,
+        position_sec: i64,
+        duration_sec: i64,
+    ) -> Result<(), V2Error> {
+        let _ = self
+            .run(
+                "progress",
+                json!({
+                    "item_id": item_id,
+                    "episode_id": episode_id,
+                    "episode_index": index.max(0),
+                    "position_sec": position_sec.max(0),
+                    "duration_sec": duration_sec.max(0),
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn stats(&self, ids: &[String], vid: &str) -> Result<Value, V2Error> {
+        self.run("stats", json!({"ids": ids, "vid": vid})).await
+    }
+
+    pub async fn share_link(&self, item_id: &str, episode_id: &str) -> Result<String, V2Error> {
+        let data = self
+            .run("share", json!({"item_id": item_id, "episode_id": episode_id}))
+            .await?;
+        data.get("link")
+            .and_then(Value::as_str)
+            .filter(|link| !link.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| V2Error::host("V2 share response is missing link"))
+    }
+
+    pub async fn play(&self, request: &PlayRequest) -> Result<V2DirectPlan, V2Error> {
+        let mut args = json!({
+            "item_id": request.item_id,
+            "episode_id": request.episode_id,
+            "quality": request.quality,
+            "max_height": request.max_height,
+            "prewarm": request.prewarm,
+            "skip_warm": request.skip_warm,
+            "preview": request.preview,
+        });
+        if !request.content_type.is_empty() {
+            if let Some(map) = args.as_object_mut() {
+                map.insert("content_type".into(), Value::String(request.content_type.clone()));
+            }
+        }
+        let data = self.run("play", args).await?;
+        play::direct_plan(data, request, &self.policy)
+    }
+
+    async fn run(&self, operation: &str, mut args: Value) -> Result<Value, V2Error> {
+        let capability = match operation {
+            "favorites" => "favorite",
+            "likes" => "like",
+            "follows" => "follow",
+            "reservations" | "reserve_delete" => "reserve",
+            "comment_add" => "comments",
+            "comment_reply" => "comments_reply",
+            "comment_delete" => "comments_delete",
+            "comment_like" => "comments_like",
+            "report_comment" => "report",
+            "danmaku_send" => "danmaku_send",
+            "emoticons" => "emoticons",
+            "emojis" => "emojis",
+            "upload_picture" => "upload_picture",
+            "account" => "auth",
+            other => other,
+        };
+        if !self.manifest.supports(capability) {
+            return Err(V2Error::host(format!(
+                "V2 source does not support {operation}"
+            )));
+        }
+        if operation != "play" {
+            if let Ok(auth) = self.session_auth.lock() {
+                if let (Some(auth), Some(map)) = (auth.clone(), args.as_object_mut()) {
+                    map.insert("__auth".to_string(), auth);
+                }
+            }
+        }
+        let expires_at = Instant::now() + self.limits.total;
+        let needs_device = self.device.lock().map(|slot| slot.is_none()).unwrap_or(false);
+        if needs_device {
+            let guard = self.device_init.lock().await;
+            let have = self.device.lock().map(|slot| slot.is_some()).unwrap_or(false);
+            if have {
+                drop(guard);
+                self.inject_device(&mut args);
+                tokio::time::timeout_at(expires_at.into(), async {
+                    self.run_until(operation, &args, expires_at).await
+                })
+                .await
+                .map_err(|_| V2Error::host("V2 operation deadline expired"))?
+            } else {
+                self.inject_device(&mut args);
+                tokio::time::timeout_at(expires_at.into(), async {
+                    self.run_until(operation, &args, expires_at).await
+                })
+                .await
+                .map_err(|_| V2Error::host("V2 operation deadline expired"))?
+            }
+        } else {
+            self.inject_device(&mut args);
+            tokio::time::timeout_at(expires_at.into(), async {
+                self.run_until(operation, &args, expires_at).await
+            })
+            .await
+            .map_err(|_| V2Error::host("V2 operation deadline expired"))?
+        }
+    }
+
+    async fn run_until(
+        &self,
+        operation: &str,
+        args: &Value,
+        expires_at: Instant,
+    ) -> Result<Value, V2Error> {
+        let encoded_args = args.to_string();
+        if encoded_args.len() > MAX_REQUEST_BYTES {
+            return Err(V2Error::host("V2 operation arguments exceed size limit"));
+        }
+        let mut call = format!(
+            "{GLOBAL}.start({}, {})",
+            json!(operation),
+            json_argument(&encoded_args)
+        );
+        let mut count = 0;
+        loop {
+            let worker = self.worker.clone();
+            let at = expires_at.min(Instant::now() + self.limits.js);
+            let raw = tokio::task::spawn_blocking(move || worker.eval_until(&call, Some(at)))
+                .await
+                .map_err(|e| V2Error::host(e.to_string()))?
+                .map_err(V2Error::host)?;
+            if raw.len() > MAX_STEP_BYTES {
+                return Err(V2Error::host("V2 step exceeds size limit"));
+            }
+            let step = serde_json::from_str(&raw)
+                .map_err(|e| V2Error::host(format!("invalid V2 step: {e}")))?;
+            match step {
+                Step::Result { data } => {
+                    self.transport.finish(operation, args, count)?;
+                    return Ok(Value::Object(data));
+                }
+                Step::Error { code, message } => {
+                    self.transport.finish(operation, args, count)?;
+                    return Err(V2Error::Plugin { code, message });
+                }
+                Step::Http { request, state } => {
+                    if let Some(device) = state.get("d").filter(|d| {
+                        d.get("DeviceID").and_then(Value::as_str).is_some_and(|v| !v.is_empty() && v != "0")
+                            && d.get("InstallID").and_then(Value::as_str).is_some_and(|v| !v.is_empty() && v != "0")
+                    }) {
+                        let mut changed = false;
+                        if let Ok(mut slot) = self.device.lock() {
+                            changed = slot.as_ref().and_then(|d| d.get("DeviceID")).map(Value::as_str)
+                                != device.get("DeviceID").map(Value::as_str)
+                                || slot.as_ref().and_then(|d| d.get("InstallID")).map(Value::as_str)
+                                    != device.get("InstallID").map(Value::as_str);
+                            *slot = Some(device.clone());
+                        }
+                        if changed {
+                            if let Ok(path) = self.device_file.lock() {
+                                if let Some(path) = path.as_ref() {
+                                    if let Some(parent) = path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let temp = path.with_extension("json.tmp");
+                                    if std::fs::write(&temp, device.to_string()).is_ok() {
+                                        let _ = std::fs::rename(&temp, path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if count >= MAX_REQUESTS {
+                        return Err(V2Error::host("V2 HTTP request count limit exceeded"));
+                    }
+                    let request = self.policy.validate(request)?;
+                    let now = Instant::now();
+                    let at = expires_at.min(now + self.limits.request);
+                    if at <= now {
+                        return Err(V2Error::host("V2 operation deadline expired"));
+                    }
+                    let response = tokio::time::timeout_at(
+                        at.into(),
+                        self.transport
+                            .send(operation, args, count, request, at - now),
+                    )
+                    .await
+                    .map_err(|_| V2Error::host("V2 HTTP request timed out"))??;
+                    count += 1;
+                    validate_status(response.status)?;
+                    if response.body.len() > MAX_RESPONSE_BYTES {
+                        return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+                    }
+                    call = format!(
+                        "{GLOBAL}.resume({}, {})",
+                        json_argument(&Value::Object(state).to_string()),
+                        json_argument(
+                            &serde_json::to_string(&response)
+                                .expect("HTTP response is serializable")
+                        )
+                    );
+                }
+            }
+        }
+    }
+}
+
+// Passing parsed JSON rather than an object literal preserves keys such as
+// `__proto__` and prevents text received from HTTP being evaluated as code.
+fn json_argument(raw: &str) -> String {
+    format!("JSON.parse({})", json!(raw))
+}
+
+fn item(data: &Value) -> Result<Item, V2Error> {
+    let item = Item::from_json(data);
+    if item.id.is_empty() {
+        return Err(V2Error::host("invalid V2 item id"));
+    }
+    Ok(item)
+}
+
+fn page(data: &Value) -> Result<(&[Value], String), V2Error> {
+    let invalid = || V2Error::host("invalid V2 page");
+    let rows = data
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let more = data
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    let cursor = match data.get("next_cursor") {
+        Some(Value::String(cursor)) => cursor.as_str(),
+        None => "",
+        _ => return Err(invalid()),
+    };
+    if more && cursor.is_empty() {
+        return Err(invalid());
+    }
+    Ok((
+        rows,
+        if more {
+            cursor.to_owned()
+        } else {
+            String::new()
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests;

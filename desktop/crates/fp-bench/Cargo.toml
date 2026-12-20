@@ -1,0 +1,23 @@
+[package]
+name = "fp-bench"
+description = "Benchmarks: Rust core against the legacy C++ CENC DLL and Dart DTOs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fp-bench"
+path = "src/main.rs"
+
+[dependencies]
+fp-cenc = { path = "../fp-cenc" }
+fp-media = { path = "../fp-media" }
+fp-protocol = { path = "../fp-protocol" }
+fp-store = { path = "../fp-store" }
+tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "macros"] }
+axum = "0.8"
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+libloading = "0.8"
+tempfile = "3"

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Scope framework EditText action mode, cursor and handles to the search palette on all supported APIs. -->
+    <style name="SearchEditorTheme">
+        <item name="android:colorAccent">@color/fp_accent</item>
+        <item name="android:colorControlActivated">?android:attr/colorAccent</item>
+        <item name="android:textColorLink">?android:attr/colorAccent</item>
+        <item name="android:editTextStyle">@style/SearchEditorWidget</item>
+    </style>
+
+    <style name="SearchEditorTheme.Light">
+        <item name="android:colorAccent">@color/fp_accent_light</item>
+    </style>
+
+    <style name="SearchEditorWidget" parent="android:style/Widget.Material.EditText">
+        <item name="android:textCursorDrawable">@drawable/search_caret</item>
+        <item name="android:textSelectHandle">@drawable/search_handle_insert</item>
+        <item name="android:textSelectHandleLeft">@drawable/search_handle_left</item>
+        <item name="android:textSelectHandleRight">@drawable/search_handle_right</item>
+    </style>
+
+    <string name="search_source_label">内容源：%1$s</string>
+    <string name="search_results_count">已加载 %1$d 部</string>
+</resources>

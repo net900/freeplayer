@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="src_check_update">Check for updates</string>
+    <string name="src_check_started">Checking for updates in background</string>
+    <string name="src_check_done">Source information refreshed</string>
+    <string name="src_gateway_unsupported">Local core unsupported (arm64-v8a or armeabi-v7a required)</string>
+    <string name="src_official">Official recommendations</string>
+    <string name="src_official_open">Browse more official recommendations</string>
+    <string name="src_pick_explanation">Choose a source to get started. The Hongguo core is downloaded and started only if you choose Hongguo.</string>
+    <string name="src_reinstall">Reinstall %1$s</string>
+    <string name="src_reinstall_unsupported">%1$s is not supported on this device</string>
+    <string name="src_gateway_uninstall_confirm">Uninstall %1$s? The core and any downloads of it will stop. Core files, temporary files, and runtime logs will be removed. Watch history, favorites, offline downloads, and other sources are kept. Reinstall from Official recommendations.</string>
+    <string name="src_builtin_uninstall_confirm">Uninstall %1$s? This removes the source and any updated local script. Watch history, favorites, offline downloads, and other sources are kept. Reinstall from Official recommendations.</string>
+    <string name="src_gateway_manage">Manage in Sources</string>
+    <string name="src_gateway_manage_hint">There is no enabled Hongguo core to update. Choose Hongguo in Sources first.</string>
+</resources>

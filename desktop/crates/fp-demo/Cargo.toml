@@ -1,0 +1,22 @@
+[package]
+name = "fp-demo"
+description = "End-to-end demo: mock gateway, encrypted CDN, decrypt proxy and SQLite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fp-demo"
+path = "src/main.rs"
+
+[dependencies]
+fp-protocol = { path = "../fp-protocol" }
+fp-media = { path = "../fp-media" }
+fp-store = { path = "../fp-store" }
+tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "macros"] }
+axum = "0.8"
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tempfile = "3"

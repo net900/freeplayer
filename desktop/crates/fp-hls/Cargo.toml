@@ -1,0 +1,16 @@
+[package]
+name = "fp-hls"
+description = "Loopback HLS proxy: rewrite playlists, forward segments, cache and prefetch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+tokio = { workspace = true, features = ["net", "sync"] }
+reqwest = { workspace = true }
+url = { workspace = true }
+thiserror = { workspace = true }
+rand = "0.9"
+regex = "1"

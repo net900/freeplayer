@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playback_diagnostics_title">播放诊断</string>
+    <string name="playback_diagnostics_summary">查看本次运行的起播、缓冲与解码情况</string>
+    <string name="playback_diagnostics_privacy">仅显示各播放页面最近一次播放的诊断数据。数据不保存、不上传，应用进程结束后即清除。</string>
+    <string name="playback_diagnostics_empty">暂无播放数据。播放一段视频后再回来查看。</string>
+    <string name="playback_diagnostics_player">播放器</string>
+    <string name="playback_diagnostics_feed">短剧流</string>
+    <string name="playback_diagnostics_ready">就绪耗时：%1$d 毫秒</string>
+    <string name="playback_diagnostics_frame">首帧耗时：%1$d 毫秒</string>
+    <string name="playback_diagnostics_rebuffer">起播后缓冲：%1$d 次，共 %2$d 毫秒</string>
+    <string name="playback_diagnostics_dropped">丢帧：%1$d</string>
+    <string name="playback_diagnostics_recovery">重试：%1$d 次；降级：%2$d 次</string>
+    <string name="playback_diagnostics_hardware">解码方式：硬件</string>
+    <string name="playback_diagnostics_software">解码方式：软件</string>
+    <string name="playback_diagnostics_codec">解码器：%1$s</string>
+    <string name="playback_diagnostics_resolution">分辨率：%1$d × %2$d</string>
+    <string name="playback_diagnostics_buffered">已缓冲时长：%1$d 毫秒</string>
+    <string name="playback_diagnostics_choices">支持的画质选项：%1$d</string>
+    <string name="playback_diagnostics_error">最近错误：%1$s</string>
+    <string name="playback_diagnostics_stall">最近异常：%1$s</string>
+    <string name="playback_diagnostics_network_error">网络或媒体服务器错误</string>
+    <string name="playback_diagnostics_decoder_error">解码错误</string>
+    <string name="playback_diagnostics_other_error">其他播放错误</string>
+    <string name="playback_diagnostics_low_buffer">缓冲不足，可能是网络卡顿</string>
+    <string name="playback_diagnostics_possible_freeze">已有缓冲，但播放进度未前进</string>
+    <string name="playback_diagnostics_buffered_stall">已有缓冲但未出画</string>
+    <string name="playback_diagnostics_warm">切入时已预热</string>
+    <string name="playback_diagnostics_cold">切入时未预热完成</string>
+</resources>

@@ -1,0 +1,1876 @@
+//! Visual language ported from FreePlayer 0.1.6 (`core/theme/tokens.dart`,
+//! `app_theme.dart`). Dark cinema palette, adaptive sidebar, Material
+//! icon font, red brand accent. Used by both home presentations.
+
+use std::sync::Arc;
+
+use egui::epaint::RectShape;
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Painter, Rect, Response, Sense, Shape, Stroke, StrokeKind, TextureId, Ui, Vec2,
+};
+
+// ------------------------------------------------------------------ palette
+
+pub const BG: Color32 = Color32::from_rgb(0x0C, 0x0D, 0x0F);
+pub const SURFACE: Color32 = Color32::from_rgb(0x13, 0x15, 0x19);
+pub const SURFACE2: Color32 = Color32::from_rgb(0x17, 0x1A, 0x1F);
+pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x36);
+pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF7);
+pub const TEXT2: Color32 = Color32::from_rgb(0xB3, 0xB8, 0xC1);
+pub const TEXT3: Color32 = Color32::from_rgb(0x94, 0x9B, 0xA6);
+pub const ACCENT: Color32 = Color32::from_rgb(0xE2, 0x54, 0x3C);
+pub const LIKE: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x7A);
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color32,
+    pub surface: Color32,
+    pub surface2: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub text2: Color32,
+    pub text3: Color32,
+    pub accent: Color32,
+}
+
+pub const DARK: Palette = Palette {
+    bg: BG,
+    surface: SURFACE,
+    surface2: SURFACE2,
+    border: BORDER,
+    text: TEXT,
+    text2: TEXT2,
+    text3: TEXT3,
+    accent: ACCENT,
+};
+
+pub const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(0xF5, 0xF6, 0xF8),
+    surface: Color32::WHITE,
+    surface2: Color32::from_rgb(0xEB, 0xEE, 0xF2),
+    border: Color32::from_rgb(0xDB, 0xDF, 0xE5),
+    text: Color32::from_rgb(0x15, 0x16, 0x1A),
+    text2: Color32::from_rgb(0x54, 0x56, 0x5C),
+    text3: Color32::from_rgb(0x66, 0x68, 0x6E),
+    accent: Color32::from_rgb(0xC3, 0x3A, 0x26),
+};
+
+pub const SIDEBAR: f32 = 208.0;
+pub const SIDEBAR_COMPACT: f32 = 68.0;
+pub const COMPACT_WIDTH: f32 = 1100.0;
+pub const TITLE_BAR: f32 = 36.0;
+
+// ------------------------------------------------------------------- layout
+// One documented scale for every browsing page, so headers, controls and
+// panels share the same rhythm instead of one-off values.
+
+/// Browsing-page frame: content starts 24 pt below the title bar with a 32 pt
+/// side gutter (identical on search, lists, library, settings and feedback).
+pub const PAGE_TOP: f32 = 24.0;
+pub const PAGE_SIDE: f32 = 32.0;
+pub const PAGE_BOTTOM: f32 = 20.0;
+/// Title above the first control: more air above the heading than below it.
+pub const PAGE_TITLE: f32 = 24.0;
+pub const PAGE_HEADER_GAP: f32 = 20.0;
+/// Dense collection pages put their filter tabs closer to the title.
+pub const COLLECTION_GAP: f32 = 12.0;
+pub const SECTION_TITLE: f32 = 18.0;
+
+/// Control scale: primary and secondary buttons share one height; compact
+/// choice chips are one step smaller.
+pub const CONTROL_H: f32 = 36.0;
+pub const CHOICE_H: f32 = 30.0;
+pub const CARD_RADIUS: u8 = 12;
+
+/// Page heading with one measure everywhere (search, library, lists,
+/// settings, feedback, and the media/info headings on dark video).
+pub fn page_title(text: impl Into<String>, color: Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(display_font(PAGE_TITLE))
+        .color(color)
+}
+
+/// Browsing pages collapse the sidebar before the content column gets too
+/// narrow for two-line cards and the search field.
+pub fn sidebar_width(viewport_width: f32) -> f32 {
+    if viewport_width < COMPACT_WIDTH {
+        SIDEBAR_COMPACT
+    } else {
+        SIDEBAR
+    }
+}
+
+/// The source page in 0.1.6 is drawn as a machine room, not as cards: square
+/// steel plates, one lit channel, monospaced labels and a single warm lamp.
+pub mod console {
+    use egui::{Color32, FontId};
+
+    pub const INK: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0B);
+    pub const RAISED: Color32 = Color32::from_rgb(0x13, 0x15, 0x15);
+    pub const BONE: Color32 = Color32::from_rgb(0xE9, 0xE4, 0xD7);
+    pub const FOG: Color32 = Color32::from_rgb(0x8E, 0x93, 0x8C);
+    pub const FAINT: Color32 = Color32::from_rgb(0x7E, 0x83, 0x7C);
+    pub const LINE: Color32 = Color32::from_rgba_unmultiplied_const(0xE9, 0xE4, 0xD7, 0x24);
+    pub const SIGNAL: Color32 = Color32::from_rgb(0xFF, 0x4B, 0x2C);
+
+    pub fn mono(size: f32) -> FontId {
+        FontId::monospace(size)
+    }
+}
+
+/// A soft radial lamp used by the machine-room background. egui has no
+/// gradient brush, so a triangle fan with vertex alpha is the cheapest way to
+/// get the reference's single warm glow.
+pub fn paint_lamp(painter: &Painter, center: egui::Pos2, radius: f32) {
+    use egui::epaint::Vertex;
+    let mut mesh = egui::Mesh::default();
+    let center_color = Color32::from_rgba_unmultiplied(0xFF, 0x4B, 0x2C, 0x18);
+    let edge_color = Color32::from_rgba_unmultiplied(0xFF, 0x4B, 0x2C, 0x00);
+    mesh.vertices.push(Vertex {
+        pos: center,
+        uv: egui::Pos2::ZERO,
+        color: center_color,
+    });
+    let segments = 48;
+    for i in 0..=segments {
+        let angle = i as f32 / segments as f32 * std::f32::consts::TAU;
+        mesh.vertices.push(Vertex {
+            pos: center + vec2(angle.cos(), angle.sin()) * radius,
+            uv: egui::Pos2::ZERO,
+            color: edge_color,
+        });
+    }
+    for i in 1..=segments {
+        mesh.add_triangle(0, i as u32, i as u32 + 1);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+// Material Icons glyphs from the reference client's tree-shaken subset.
+pub mod icon {
+    pub const HOME: &str = "\u{f107}";
+    pub const SEARCH: &str = "\u{f013d}";
+    pub const LEADERBOARD: &str = "\u{f848}";
+    pub const FIBER_NEW: &str = "\u{f055}";
+    pub const CATEGORY: &str = "\u{ef37}";
+    pub const HISTORY: &str = "\u{e314}";
+    pub const FAVORITE: &str = "\u{f738}";
+    pub const FAVORITE_BORDER: &str = "\u{f737}";
+    pub const NOTIFICATIONS: &str = "\u{f0027}";
+    pub const DOWNLOAD: &str = "\u{eff2}";
+    pub const SETTINGS: &str = "\u{f36e}";
+    pub const PERSON: &str = "\u{f006c}";
+    pub const REFRESH: &str = "\u{f00e9}";
+    pub const PLAY: &str = "\u{f00a0}";
+    pub const PAUSE: &str = "\u{f0056}";
+    pub const VOLUME: &str = "\u{e6c5}";
+    pub const VOLUME_OFF: &str = "\u{e6c4}";
+    pub const FULLSCREEN: &str = "\u{e2cb}";
+    pub const COMMENT: &str = "\u{e155}";
+    pub const CLOSE: &str = "\u{f647}";
+    pub const REMOVE: &str = "\u{e516}";
+    pub const MAXIMIZE: &str = "\u{e1ae}";
+    pub const EXPAND: &str = "\u{e246}";
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    )
+}
+
+/// The reference rail's bookmark glyph is not part of the tree-shaken icon
+/// subset, so draw it: a ribbon with a notch at the bottom.
+pub fn paint_bookmark(painter: &Painter, center: egui::Pos2, color: Color32, filled: bool) {
+    let w = 8.5;
+    let h = 12.0;
+    let points = vec![
+        pos2(center.x - w, center.y - h),
+        pos2(center.x + w, center.y - h),
+        pos2(center.x + w, center.y + h),
+        pos2(center.x, center.y + h * 0.45),
+        pos2(center.x - w, center.y + h),
+    ];
+    if filled {
+        let mut mesh = egui::Mesh::default();
+        for point in points {
+            mesh.colored_vertex(point, color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        mesh.add_triangle(0, 3, 4);
+        painter.add(Shape::mesh(mesh));
+    } else {
+        let mut outline = points;
+        outline.push(pos2(center.x - w, center.y - h));
+        painter.add(Shape::line(outline, Stroke::new(1.8, color)));
+    }
+}
+
+/// Share glyph drawn to match the Material icon weight; the tree-shaken icon
+/// subset does not ship a `share` codepoint.
+pub fn paint_share(painter: &Painter, center: egui::Pos2, color: Color32, size: f32) {
+    let s = size * 0.5;
+    let stroke = Stroke::new((size * 0.085).max(1.4), color);
+    painter.add(Shape::line(
+        vec![
+            pos2(center.x - s * 0.72, center.y),
+            pos2(center.x - s * 0.72, center.y + s * 0.72),
+            pos2(center.x + s * 0.72, center.y + s * 0.72),
+            pos2(center.x + s * 0.72, center.y),
+        ],
+        stroke,
+    ));
+    painter.add(Shape::line(
+        vec![
+            pos2(center.x, center.y + s * 0.35),
+            pos2(center.x, center.y - s * 0.82),
+        ],
+        stroke,
+    ));
+    painter.add(Shape::line(
+        vec![
+            pos2(center.x - s * 0.42, center.y - s * 0.4),
+            pos2(center.x, center.y - s * 0.82),
+            pos2(center.x + s * 0.42, center.y - s * 0.4),
+        ],
+        stroke,
+    ));
+}
+
+/// Skip / previous transport glyph.
+pub fn paint_skip(painter: &Painter, center: egui::Pos2, color: Color32, forward: bool, size: f32) {
+    let h = size * 0.34;
+    let tri = size * 0.32;
+    let bar = (size * 0.09).max(1.8);
+    let direction = if forward { 1.0 } else { -1.0 };
+    let tip = center.x + direction * (tri + bar * 0.7);
+    let base = center.x - direction * (tri * 0.7);
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(base, center.y - h),
+            pos2(base, center.y + h),
+            pos2(tip, center.y),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    let bar_x = center.x + direction * (tri + bar * 1.1);
+    painter.rect_filled(
+        Rect::from_center_size(pos2(bar_x, center.y), vec2(bar, h * 2.0)),
+        0.0,
+        color,
+    );
+}
+
+/// Replay / forward 10 seconds glyph, drawn as a circular arrow plus "10".
+pub fn paint_seek(painter: &Painter, center: egui::Pos2, color: Color32, forward: bool, size: f32) {
+    let radius = size * 0.34;
+    let stroke = Stroke::new((size * 0.085).max(1.4), color);
+    let start = if forward { -0.72 } else { 0.72 };
+    let sweep = if forward { 4.9 } else { -4.9 };
+    let mut points = Vec::new();
+    let steps = 22;
+    for i in 0..=steps {
+        let angle = start + sweep * (i as f32 / steps as f32);
+        points.push(center + vec2(angle.cos(), angle.sin()) * radius);
+    }
+    painter.add(Shape::line(points.clone(), stroke));
+    let last = *points.last().unwrap();
+    let prev = points[points.len() - 2];
+    let tangent = (last - prev).normalized();
+    let normal = vec2(-tangent.y, tangent.x);
+    let head = size * 0.13;
+    painter.add(Shape::line(
+        vec![
+            last - tangent * head + normal * head,
+            last,
+            last - tangent * head - normal * head,
+        ],
+        stroke,
+    ));
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        "10",
+        FontId::proportional((size * 0.42).max(7.0)),
+        color,
+    );
+}
+
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+// -------------------------------------------------------------------- fonts
+
+fn system_font(path: &str) -> Option<FontData> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct FontView {
+            map: memmap2::Mmap,
+            _file: std::fs::File,
+        }
+        impl AsRef<[u8]> for FontView {
+            fn as_ref(&self) -> &[u8] {
+                &self.map
+            }
+        }
+        // Only built-in Windows font paths are used. Keep the handle open for the
+        // lifetime of the mapping and deny write/delete sharing (FILE_SHARE_READ).
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+        {
+            // SAFETY: the handle above prevents concurrent edits to the font file.
+            if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
+                return Some(FontData::from_blob(
+                    Arc::new(FontView { map, _file: file }),
+                    0,
+                ));
+            }
+        }
+    }
+    std::fs::read(path).ok().map(FontData::from_owned)
+}
+
+pub fn install_fonts(ctx: &egui::Context, family: &str) {
+    let mut fonts = FontDefinitions::default();
+    let candidates: &[(&str, &str)] = match family {
+        "noto" => &[
+            ("cjk", r"C:\Windows\Fonts\NotoSansSC-VF.ttf"),
+            ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
+            ("simhei", r"C:\Windows\Fonts\simhei.ttf"),
+        ],
+        "simhei" => &[
+            ("cjk", r"C:\Windows\Fonts\simhei.ttf"),
+            ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
+            ("noto", r"C:\Windows\Fonts\NotoSansSC-VF.ttf"),
+        ],
+        _ => &[
+            ("cjk", r"C:\Windows\Fonts\msyh.ttc"),
+            ("noto", r"C:\Windows\Fonts\NotoSansSC-VF.ttf"),
+            ("simhei", r"C:\Windows\Fonts\simhei.ttf"),
+        ],
+    };
+    let mut loaded = Vec::new();
+    for (key, path) in candidates {
+        if let Some(font) = system_font(path) {
+            fonts
+                .font_data
+                .insert((*key).to_owned(), Arc::new(font));
+            loaded.push((*key).to_owned());
+        }
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let list = fonts.families.entry(family).or_default();
+        for (index, key) in loaded.iter().enumerate() {
+            list.insert(index.min(list.len()), key.clone());
+        }
+    }
+    if let Some(font) = system_font(r"C:\Windows\Fonts\msyhbd.ttc") {
+        fonts
+            .font_data
+            .insert("display".to_owned(), Arc::new(font));
+        let mut families = vec!["display".to_owned()];
+        families.extend(loaded.iter().cloned());
+        fonts
+            .families
+            .insert(FontFamily::Name("display".into()), families);
+    } else {
+        let fallback = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("display".into()), fallback);
+    }
+    fonts.font_data.insert(
+        "icons".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/MaterialIcons-Regular.otf"
+        ))),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), vec!["icons".to_owned()]);
+    ctx.set_fonts(fonts);
+}
+
+/// Heavy display face (Microsoft YaHei Bold) for page and hero titles.
+pub fn display_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
+}
+
+// -------------------------------------------------------------------- style
+
+pub fn apply_style(ctx: &egui::Context, font_scale: f32, light: bool) {
+    ctx.set_theme(if light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
+    let p = if light { LIGHT } else { DARK };
+    let mut style = (*ctx.global_style()).clone();
+    // Reset to egui's base sizes before applying the user's scale so repeated
+    // settings changes do not compound.
+    style.text_styles = egui::Style::default().text_styles;
+    let scale = font_scale.clamp(0.85, 1.35);
+    for font in style.text_styles.values_mut() {
+        font.size = (font.size * scale).clamp(8.0, 42.0);
+    }
+    let mut visuals = if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.surface;
+    visuals.faint_bg_color = p.surface;
+    visuals.extreme_bg_color = p.surface;
+    visuals.override_text_color = Some(p.text);
+    visuals.hyperlink_color = p.accent;
+    visuals.selection.bg_fill = with_alpha(p.accent, 0.35);
+    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.window_stroke = Stroke::new(1.0, p.border);
+    visuals.window_corner_radius = CornerRadius::same(14);
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = CornerRadius::same(8);
+    }
+    visuals.widgets.noninteractive.bg_fill = p.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.bg_fill = p.surface2;
+    visuals.widgets.inactive.weak_bg_fill = p.surface2;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.hovered.bg_fill = mix(p.surface2, p.text, 0.08);
+    visuals.widgets.hovered.weak_bg_fill = mix(p.surface2, p.text, 0.08);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(p.border, p.text, 0.18));
+    visuals.widgets.active.bg_fill = mix(p.surface2, p.text, 0.12);
+    visuals.widgets.active.weak_bg_fill = mix(p.surface2, p.text, 0.12);
+    style.visuals = visuals;
+    style.spacing.item_spacing = vec2(8.0, 8.0);
+    style.spacing.button_padding = vec2(14.0, 8.0);
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    ctx.set_global_style(style);
+}
+
+// ------------------------------------------------------------------ drawing
+
+pub fn paint_cover(
+    painter: &Painter,
+    texture: TextureId,
+    rect: Rect,
+    uv: Rect,
+    radius: f32,
+    tint: Color32,
+) {
+    painter.add(Shape::Rect(
+        RectShape::filled(rect, CornerRadius::same(radius.round() as u8), tint)
+            .with_texture(texture, uv),
+    ));
+}
+
+/// Small circular activity spinner; egui has no built-in spinner shape we
+/// can colour for the dark player overlay.
+/// White poster-style primary action used on the full-bleed showcase banner.
+pub fn showcase_solid(ui: &mut Ui, label: &str) -> Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::BLACK);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 58.0, 38.0), Sense::click());
+    let hover = hover_amount(ui, &response);
+    let ink = Color32::from_rgb(0x0B, 0x0B, 0x0B);
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(2),
+        mix(Color32::WHITE, Color32::from_rgb(0xE4, 0xE4, 0xE4), hover),
+    );
+    let icon_center = egui::pos2(rect.left() + 20.0, rect.center().y);
+    ui.painter().text(
+        icon_center,
+        Align2::CENTER_CENTER,
+        icon::PLAY,
+        icon_font(15.0),
+        ink,
+    );
+    ui.painter().galley_with_override_text_color(
+        egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        ink,
+    );
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), rect, 2.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Hairline ghost action that sits next to `showcase_solid`.
+pub fn showcase_ghost(ui: &mut Ui, label: &str) -> Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 36.0, 38.0), Sense::click());
+    let hover = hover_amount(ui, &response);
+    if hover > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(2),
+            Color32::from_white_alpha((22.0 * hover) as u8),
+        );
+    }
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        egui::Stroke::new(1.0, Color32::from_white_alpha((150.0 + 80.0 * hover) as u8)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley_with_override_text_color(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        mix(Color32::from_white_alpha(215), Color32::WHITE, hover),
+    );
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), rect, 2.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn paint_spinner(painter: &Painter, center: egui::Pos2, radius: f32, time: f64) {
+    let phase = (time * 7.0) as f32;
+    for index in 0..12 {
+        let angle = phase + index as f32 * std::f32::consts::TAU / 12.0;
+        let position = center + vec2(angle.cos(), angle.sin()) * radius;
+        let strength = 1.0 - index as f32 / 12.0;
+        painter.circle_filled(
+            position,
+            (radius * 0.09).max(1.2),
+            Color32::from_white_alpha((40.0 + 190.0 * strength) as u8),
+        );
+    }
+}
+
+pub fn paint_focus_ring(painter: &Painter, rect: Rect, radius: f32) {
+    painter.add(Shape::rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same((radius.max(0.0) + 2.0) as u8),
+        Stroke::new(2.0, with_alpha(ACCENT, 0.9)),
+        StrokeKind::Outside,
+    ));
+}
+
+pub fn paint_skeleton(painter: &Painter, rect: Rect, radius: f32, time: f64, palette: Palette) {
+    let pulse = ((time * 2.2).sin() * 0.5 + 0.5) as f32;
+    let color = mix(palette.surface2, palette.surface, 0.2 + 0.45 * pulse);
+    painter.add(Shape::rect_filled(
+        rect,
+        CornerRadius::same(radius.round() as u8),
+        color,
+    ));
+}
+
+pub fn paint_shadow(painter: &Painter, rect: Rect, radius: f32, color: Color32, blur: f32) {
+    painter.add(Shape::Rect(
+        RectShape::filled(rect, CornerRadius::same(radius.round() as u8), color)
+            .with_blur_width(blur.max(0.0)),
+    ));
+}
+
+pub fn cover_uv(image_size: Vec2, target: Rect) -> Rect {
+    if image_size.x <= 0.0 || image_size.y <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let image_aspect = image_size.x / image_size.y;
+    let target_aspect = target.width() / target.height().max(1.0);
+    if image_aspect > target_aspect {
+        let width = target_aspect / image_aspect;
+        let x = (1.0 - width) / 2.0;
+        Rect::from_min_max(pos2(x, 0.0), pos2(x + width, 1.0))
+    } else {
+        let height = image_aspect / target_aspect;
+        let y = (1.0 - height) / 2.0;
+        Rect::from_min_max(pos2(0.0, y), pos2(1.0, y + height))
+    }
+}
+
+/// Top→bottom mask used by the reference slides:
+/// 0x8C000000 → 0x14000000 at 22% → 0x66000000 at 55% → 0xF2000000.
+pub fn paint_portal_mask(painter: &Painter, rect: Rect) {
+    let stops = [
+        (0.0, Color32::from_rgba_premultiplied(0, 0, 0, 0x8C)),
+        (0.22, Color32::from_rgba_premultiplied(0, 0, 0, 0x14)),
+        (0.55, Color32::from_rgba_premultiplied(0, 0, 0, 0x66)),
+        (1.0, Color32::from_rgba_premultiplied(0, 0, 0, 0xF2)),
+    ];
+    let mut mesh = egui::Mesh::default();
+    for (index, (t, color)) in stops.iter().enumerate() {
+        let y = rect.top() + rect.height() * t;
+        mesh.colored_vertex(pos2(rect.left(), y), *color);
+        mesh.colored_vertex(pos2(rect.right(), y), *color);
+        if index > 0 {
+            let base = ((index - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 2, base + 3);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+pub fn paint_vertical_scrim(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Three-stop horizontal wash, used by the detail backdrop.
+pub fn paint_horizontal_gradient(
+    painter: &Painter,
+    rect: Rect,
+    left: Color32,
+    middle: Color32,
+    right: Color32,
+) {
+    let mid_x = rect.center().x;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(pos2(mid_x, rect.top()), middle);
+    mesh.colored_vertex(pos2(mid_x, rect.bottom()), middle);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    let mut mesh2 = egui::Mesh::default();
+    mesh2.colored_vertex(pos2(mid_x, rect.top()), middle);
+    mesh2.colored_vertex(rect.right_top(), right);
+    mesh2.colored_vertex(rect.right_bottom(), right);
+    mesh2.colored_vertex(pos2(mid_x, rect.bottom()), middle);
+    mesh2.add_triangle(0, 1, 2);
+    mesh2.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::mesh(mesh2));
+}
+
+/// Draw the playback texture into `rect`.
+///
+/// Draws the video texture with explicit UVs, so the player can show only the
+/// picture area of a letterboxed output texture.
+pub fn paint_video_texture_uv(painter: &Painter, texture: TextureId, rect: Rect, uv: Rect) {
+    let mut mesh = egui::Mesh::with_texture(texture);
+    let white = Color32::WHITE;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_top(),
+        uv: pos2(uv.left(), uv.top()),
+        color: white,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_top(),
+        uv: pos2(uv.right(), uv.top()),
+        color: white,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_bottom(),
+        uv: pos2(uv.right(), uv.bottom()),
+        color: white,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_bottom(),
+        uv: pos2(uv.left(), uv.bottom()),
+        color: white,
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+pub fn paint_horizontal_scrim(painter: &Painter, rect: Rect, from: Color32, to: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), from);
+    mesh.colored_vertex(rect.right_top(), to);
+    mesh.colored_vertex(rect.right_bottom(), to);
+    mesh.colored_vertex(rect.left_bottom(), from);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+pub fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(size), TEXT)
+        .size()
+        .x
+}
+
+pub fn ellipsize(ui: &Ui, text: &str, size: f32, max_width: f32) -> String {
+    let font = FontId::proportional(size);
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), TEXT);
+    if full.size().x <= max_width {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        let width = ui
+            .painter()
+            .layout_no_wrap(candidate, font.clone(), TEXT)
+            .size()
+            .x;
+        if width <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    chars[..low].iter().collect::<String>() + "…"
+}
+
+// ------------------------------------------------------------------ widgets
+
+/// Top tab with the reference underline.
+pub fn feed_tab(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(14.0), TEXT);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 26.0, 38.0), Sense::click());
+    let hover = hover_amount(ui, &response);
+    let painter = ui.painter();
+    let color = if active {
+        TEXT
+    } else {
+        mix(with_alpha(Color32::WHITE, 0.78), Color32::WHITE, hover)
+    };
+    painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
+    if active {
+        painter.add(Shape::rect_filled(
+            Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 3.0), vec2(18.0, 2.0)),
+            CornerRadius::same(1),
+            ACCENT,
+        ));
+    }
+    if response.has_focus() {
+        paint_focus_ring(painter, rect, 6.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn primary_pill(ui: &mut Ui, label: &str) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), display_font(14.0), Color32::WHITE);
+    let size = vec2(galley.size().x + 42.0, CONTROL_H);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hover = hover_amount(ui, &response);
+    let painter = ui.painter();
+    let pressed = response.is_pointer_button_down_on();
+    let fill = mix(ACCENT, Color32::WHITE, 0.08 * hover);
+    let fill = if pressed {
+        mix(fill, Color32::BLACK, 0.12)
+    } else {
+        fill
+    };
+    painter.add(Shape::rect_filled(rect, CornerRadius::same(9), fill));
+    // Press ripple: a short expanding circle from the pointer, clipped to the
+    // pill. Only drawn while held, so it never reverses into a "shrink".
+    let ripple = ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("ripple"),
+        pressed,
+        0.32,
+        egui::emath::easing::cubic_out,
+    );
+    if pressed && ripple > 0.01 {
+        let pos = ui
+            .input(|input| input.pointer.interact_pos())
+            .unwrap_or(rect.center());
+        let center = pos2(
+            pos.x.clamp(rect.left(), rect.right()),
+            pos.y.clamp(rect.top(), rect.bottom()),
+        );
+        painter.with_clip_rect(rect).circle_filled(
+            center,
+            rect.size().max_elem() * 0.85 * ripple,
+            Color32::from_white_alpha(((1.0 - ripple) * 40.0) as u8),
+        );
+    }
+    painter.galley_with_override_text_color(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        // The accent fill is dark enough that black text disappears; keep it
+        // white for AA contrast.
+        Color32::WHITE,
+    );
+    if response.has_focus() {
+        paint_focus_ring(painter, rect, 9.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn page_rect(body: Rect, max_width: f32) -> Rect {
+    content_rect(body, max_width, sidebar_width(body.width()))
+}
+
+pub fn local_page_rect(body: Rect) -> Rect {
+    content_rect(body, 1180.0, 0.0)
+}
+
+fn content_rect(body: Rect, max_width: f32, rail: f32) -> Rect {
+    let gap = if body.width() < COMPACT_WIDTH {
+        20.0
+    } else {
+        PAGE_SIDE
+    };
+    let x = body.left() + rail + gap;
+    let available = (body.right() - gap - x).max(0.0);
+    let width = available.min(if rail == 0.0 { max_width } else { 1280.0 });
+    let left = x + (available - width) * 0.5;
+    let top = body.top()
+        + if body.height() < 600.0 {
+            16.0
+        } else {
+            PAGE_TOP
+        };
+    Rect::from_min_size(
+        pos2(left, top),
+        vec2(
+            width.min(max_width),
+            (body.bottom() - top - PAGE_BOTTOM).max(0.0),
+        ),
+    )
+}
+
+pub fn nav_bounds(rect: Rect, compact: bool) -> Rect {
+    let gap = if compact { 8.0 } else { 12.0 };
+    let footer = if compact { 142.0 } else { 106.0 };
+    Rect::from_min_max(
+        pos2(rect.left() + gap, rect.top() + 8.0),
+        pos2(
+            rect.right() - gap,
+            (rect.bottom() - footer).max(rect.top() + 8.0),
+        ),
+    )
+}
+
+pub fn navigation(
+    ui: &mut Ui,
+    rect: Rect,
+    compact: bool,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let bounds = nav_bounds(rect, compact);
+    let mut pane = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("browse-navigation")
+            .max_rect(bounds)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    pane.set_clip_rect(ui.clip_rect().intersect(bounds));
+    pane.spacing_mut().item_spacing = vec2(0.0, 2.0);
+    egui::ScrollArea::vertical()
+        .id_salt("navigation-list")
+        .auto_shrink([false, false])
+        .show(&mut pane, contents);
+}
+
+pub fn hover_amount(ui: &Ui, response: &Response) -> f32 {
+    ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("hover"),
+        response.hovered(),
+        0.105_f32.min(ui.style().animation_time),
+        egui::emath::easing::cubic_out,
+    )
+}
+
+pub fn nav_tile(
+    ui: &mut Ui,
+    glyph: &str,
+    label: &str,
+    active: bool,
+    compact: bool,
+    p: Palette,
+) -> Response {
+    let h = if compact { 40.0 } else { CONTROL_H };
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
+    });
+    let hover = hover_amount(ui, &response);
+    let down = response.is_pointer_button_down_on();
+    let painter = ui.painter();
+    let rect = row.shrink2(vec2(2.0, 1.0));
+    // Leave the artwork exposed, including behind the selected label.
+    if down || hover > 0.001 {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            with_alpha(p.text, if down { 0.10 } else { 0.055 * hover }),
+        );
+    }
+    if active {
+        painter.rect_filled(
+            Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 16.0)),
+            2.0,
+            p.accent,
+        );
+    }
+    let color = if active {
+        p.text
+    } else {
+        mix(p.text2, p.text, hover)
+    };
+    if !glyph.is_empty() {
+        let x = if compact {
+            rect.center().x
+        } else {
+            rect.left() + 19.0
+        };
+        painter.text(
+            pos2(x, rect.center().y),
+            Align2::CENTER_CENTER,
+            glyph,
+            icon_font(18.0),
+            if active { p.accent } else { color },
+        );
+    }
+    if !compact {
+        let offset = if glyph.is_empty() { 14.0 } else { 38.0 };
+        painter.text(
+            pos2(rect.left() + offset, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.5),
+            color,
+        );
+    }
+    if response.has_focus() {
+        paint_focus_ring(painter, rect.shrink(3.0), 5.0);
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if compact {
+        response.on_hover_text(label)
+    } else {
+        response
+    }
+}
+
+/// Palette-aware underline tab.
+pub fn feed_tab_p(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), p.text);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 24.0, 36.0), Sense::click());
+    let hover = hover_amount(ui, &response);
+    let painter = ui.painter();
+    let color = if active {
+        p.text
+    } else {
+        mix(p.text2, p.text, hover)
+    };
+    painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
+    let on = ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("selected"),
+        active,
+        0.15_f32.min(ui.style().animation_time),
+        egui::emath::easing::cubic_out,
+    );
+    if on > 0.01 {
+        painter.add(Shape::rect_filled(
+            Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 3.0),
+                vec2(16.0 * on, 2.0),
+            ),
+            CornerRadius::same(1),
+            p.accent,
+        ));
+    }
+    if response.has_focus() {
+        paint_focus_ring(painter, rect, 5.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Reference filter option: plain text, accent + underline when selected.
+pub fn filter_text(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), p.text);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 10.0, 28.0), Sense::click());
+    let hover = hover_amount(ui, &response);
+    let painter = ui.painter();
+    let color = if active {
+        p.accent
+    } else {
+        mix(p.text2, p.text, hover)
+    };
+    painter.galley_with_override_text_color(
+        pos2(rect.left() + 5.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    let on = ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("selected"),
+        active,
+        0.15_f32.min(ui.style().animation_time),
+        egui::emath::easing::cubic_out,
+    );
+    if on > 0.01 {
+        painter.add(Shape::rect_filled(
+            Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 2.0),
+                vec2((rect.width() - 8.0) * on, 1.5),
+            ),
+            0.0,
+            p.accent,
+        ));
+    }
+    if response.has_focus() {
+        paint_focus_ring(painter, rect, 4.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn choice_pill(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), p.text);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 24.0, CHOICE_H), Sense::click());
+    let hover = hover_amount(ui, &response);
+    let painter = ui.painter();
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if active {
+        if pressed {
+            mix(p.accent, Color32::BLACK, 0.12)
+        } else {
+            p.accent
+        }
+    } else {
+        mix(
+            with_alpha(p.text, 0.06),
+            with_alpha(p.text, if pressed { 0.18 } else { 0.14 }),
+            hover.max(if pressed { 0.5 } else { 0.0 }),
+        )
+    };
+    painter.add(Shape::rect_filled(rect, CornerRadius::same(7), fill));
+    painter.galley_with_override_text_color(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        if active {
+            Color32::WHITE
+        } else {
+            mix(p.text2, p.text, hover)
+        },
+    );
+    if response.has_focus() {
+        paint_focus_ring(painter, rect, 7.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub const PRIMARY_WIDTH: f32 = 84.0;
+
+/// Align the label with the first button, even when the names wrap.
+pub fn credit_row(ui: &mut Ui, label: &str, names: &[String], p: Palette) -> Option<String> {
+    let mut picked = None;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (heading, _) = ui.allocate_exact_size(vec2(32.0, CONTROL_H), Sense::hover());
+        ui.painter().text(
+            heading.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            p.text3,
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().interact_size.y = CONTROL_H;
+            ui.horizontal_wrapped(|ui| {
+                for name in names {
+                    if ghost_pill_p(ui, name, p).clicked() {
+                        picked = Some(name.clone());
+                    }
+                }
+            });
+        });
+    });
+    picked
+}
+
+pub fn ghost_pill_p(ui: &mut Ui, label: &str, p: Palette) -> Response {
+    action_button(ui, label, p, false)
+}
+
+pub fn action_button(ui: &mut Ui, label: &str, p: Palette, primary: bool) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), p.text);
+    let size = vec2(
+        (galley.size().x + 28.0).max(if primary { PRIMARY_WIDTH } else { 0.0 }),
+        CONTROL_H,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hover = hover_amount(ui, &response);
+    let painter = ui.painter();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    let pressed = response.is_pointer_button_down_on();
+    let radius = CornerRadius::same(8);
+    let base = if primary {
+        mix(p.accent, Color32::BLACK, 0.14)
+    } else {
+        p.surface
+    };
+    let fill = if pressed {
+        mix(base, Color32::BLACK, 0.12)
+    } else {
+        mix(
+            base,
+            if primary { Color32::WHITE } else { p.text },
+            hover * 0.065,
+        )
+    };
+    painter.rect_filled(rect, radius, fill);
+    if !primary {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, mix(p.border, p.text, hover * 0.18)),
+            StrokeKind::Inside,
+        );
+    }
+    painter.galley_with_override_text_color(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        if primary { Color32::WHITE } else { p.text },
+    );
+    if response.has_focus() {
+        paint_focus_ring(painter, rect, 8.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Reserve the clear button's space even before the first keystroke.
+pub fn search_field(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    p: Palette,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(96.0), CONTROL_H), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, CornerRadius::same(8), p.surface);
+    painter.text(
+        pos2(rect.left() + 18.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        icon::SEARCH,
+        icon_font(16.0),
+        p.text3,
+    );
+    let inner = rect.shrink2(vec2(36.0, 4.0));
+    let mut response = ui.place(
+        inner,
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .font(FontId::proportional(14.0))
+            .text_color(p.text)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(inner.width()),
+    );
+    if !value.is_empty() {
+        let clear =
+            Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(28.0, 28.0));
+        let button = ui
+            .interact(clear, response.id.with("clear"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("清除");
+        button
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "清除"));
+        if button.hovered() || button.has_focus() {
+            painter.circle_filled(clear.center(), 12.0, p.surface2);
+        }
+        painter.text(
+            clear.center(),
+            Align2::CENTER_CENTER,
+            icon::CLOSE,
+            icon_font(14.0),
+            p.text2,
+        );
+        if button.clicked() {
+            value.clear();
+            response.mark_changed();
+            response.request_focus();
+        }
+    }
+    let focused = response.has_focus();
+    let edge = if focused {
+        p.accent
+    } else if ui.rect_contains_pointer(rect) {
+        mix(p.border, p.text, 0.25)
+    } else {
+        p.border
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(if focused { 1.5 } else { 1.0 }, edge),
+        StrokeKind::Inside,
+    );
+    response
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn rail_and_content_do_not_overlap_at_breakpoints() {
+        for (width, height) in [
+            (960.0, 540.0),
+            (1099.0, 640.0),
+            (1100.0, 540.0),
+            (1440.0, 900.0),
+            (2560.0, 1440.0),
+        ] {
+            let body = Rect::from_min_max(pos2(0.0, TITLE_BAR), pos2(width, height));
+            let compact = width < COMPACT_WIDTH;
+            let rail = Rect::from_min_size(body.min, vec2(sidebar_width(width), body.height()));
+            let nav = nav_bounds(rail, compact);
+            let first_footer_y = height - if compact { 131.0 } else { 94.0 };
+            assert!(nav.bottom() < first_footer_y && nav.height() > 250.0);
+            let local = local_page_rect(body);
+            assert_eq!(local.center().x, body.center().x);
+            assert!(local.width() <= 1180.0 && local.left() > body.left());
+            let full = page_rect(body, 1280.0);
+            for limit in [860.0, 980.0, 1180.0] {
+                let page = page_rect(body, limit);
+                assert_eq!(page.min, full.min);
+                assert!(page.left() > rail.right() && page.right() < width);
+                assert!(page.width() <= limit && page.height() > 400.0);
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_a_filter_keeps_focus_and_does_not_move_the_action() {
+        let ctx = egui::Context::default();
+        for light in [false, true] {
+            apply_style(&ctx, 1.0, light);
+            let palette = if light { LIGHT } else { DARK };
+            let mut text = String::from("first");
+            let mut button = None;
+            let mut clear = egui::Pos2::ZERO;
+            for step in 0..5 {
+                let events = match step {
+                    1 | 2 => vec![
+                        egui::Event::PointerMoved(clear),
+                        egui::Event::PointerButton {
+                            pos: clear,
+                            button: egui::PointerButton::Primary,
+                            pressed: step == 1,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    4 => vec![egui::Event::Text("next".to_owned())],
+                    _ => Vec::new(),
+                };
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(960.0, 540.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let min = ui.next_widget_position();
+                            let field = search_field(ui, &mut text, "Search", 360.0, palette);
+                            let action = action_button(ui, "Go", palette, true);
+                            clear = pos2(min.x + 342.0, action.rect.center().y);
+                            assert!(action.rect.left() >= min.x + 360.0);
+                            if let Some(rect) = button {
+                                assert_eq!(rect, action.rect);
+                            } else {
+                                button = Some(action.rect);
+                            }
+                            if step == 3 {
+                                assert!(field.has_focus());
+                            }
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+                if step == 2 {
+                    assert!(text.is_empty());
+                }
+            }
+            assert_eq!(text, "next");
+        }
+    }
+}
+
+pub const WIN_W: f32 = 46.;
+pub struct TitleTools {
+    pub source: Rect,
+    pub account: Option<Rect>,
+    pub theme: Rect,
+}
+pub fn title_tools(bar: Rect, source: f32, account: Option<f32>) -> TitleTools {
+    let mut x = bar.right() - 3. * WIN_W;
+    let mut take = |w: f32| {
+        x -= w;
+        Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height()))
+    };
+    let theme = take(40.);
+    let account = account.map(|w| take((w + 40.).clamp(68., 136.)));
+    let source = take((source + 44.).clamp(84., 188.));
+    TitleTools {
+        source,
+        account,
+        theme,
+    }
+}
+pub fn title_action(ui: &Ui, r: Rect, id: &'static str, name: &str, p: Palette) -> Response {
+    let b = ui
+        .interact(r, egui::Id::unique(id), Sense::click())
+        .on_hover_text(name)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let inset = r.shrink2(vec2(2., 4.));
+    let a = hover_amount(ui, &b);
+    if a > 0.001 || b.is_pointer_button_down_on() {
+        ui.painter().rect_filled(
+            inset,
+            6.,
+            with_alpha(
+                p.text,
+                if b.is_pointer_button_down_on() {
+                    0.16
+                } else {
+                    0.09 * a
+                },
+            ),
+        );
+    }
+    if b.has_focus() {
+        paint_focus_ring(ui.painter(), inset.shrink(2.), 4.);
+    }
+    b
+}
+pub fn theme_mark(p: &Painter, c: egui::Pos2, light: bool, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    if light {
+        let mut pts = Vec::with_capacity(32);
+        for i in 0..=18 {
+            pts.push(c + Vec2::angled(-1.32 - 3.64 * i as f32 / 18.) * 7.2);
+        }
+        for i in 1..14 {
+            pts.push(c + vec2(5., 0.) + Vec2::angled(2.00 + 2.28 * i as f32 / 14.) * 7.6);
+        }
+        p.add(Shape::closed_line(pts, stroke));
+    } else {
+        p.circle_stroke(c, 4., stroke);
+        for i in 0..8 {
+            let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+            p.line_segment([c + v * 6.2, c + v * 8.3], stroke);
+        }
+    }
+}
+#[test]
+fn title_targets_leave_drag_space() {
+    for width in [960., 1100., 1920.] {
+        for account in [None, Some(24.), Some(900.)] {
+            let bar = Rect::from_min_size(pos2(9., 7.), vec2(width, TITLE_BAR));
+            let t = title_tools(bar, 900., account);
+            assert_eq!(t.theme.right(), bar.right() - 3. * WIN_W);
+            assert!(t.source.left() - bar.left() > 400.);
+            assert_eq!(t.source.right(), t.account.unwrap_or(t.theme).left());
+            if let Some(a) = t.account {
+                assert_eq!(a.right(), t.theme.left());
+            }
+        }
+    }
+}
+
+/// Keep the subtitle and action rail clear of the seek target at all window sizes.
+pub fn seek_target(body: Rect, local: bool) -> Rect {
+    let h = if local { 26. } else { 24. };
+    Rect::from_center_size(
+        pos2(body.center().x, body.bottom() - 78.),
+        vec2((body.width() - 136.).max(80.), h),
+    )
+}
+pub fn caption_bottom(body: Rect) -> f32 {
+    seek_target(body, true).top() - 16.
+}
+pub fn rail_start(body: Rect) -> f32 {
+    (body.center().y + 45.).min(seek_target(body, true).top() - 204.)
+}
+#[cfg(test)]
+mod player_layout_checks {
+    use super::*;
+    #[test]
+    fn two_line_subtitles_and_rail_clear_seek_target() {
+        for (w, h) in [(960., 540.), (1100., 619.), (1440., 810.), (1920., 1080.)] {
+            let body = Rect::from_min_max(pos2(0., TITLE_BAR), pos2(w, h));
+            let track = seek_target(body, true);
+            let captions = Rect::from_min_size(
+                pos2(body.center().x - 380., caption_bottom(body) - 86.),
+                vec2(760., 86.),
+            );
+            assert!(!captions.intersects(track));
+            assert!(captions.top() > body.top() + 75.);
+            assert!(rail_start(body) + 2. * 76. + 30. < track.top());
+            assert!(rail_start(body) - 30. > body.top() + 70.);
+            assert!(track.bottom() < body.bottom() - 52.);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShelfTool {
+    Refresh,
+    Select,
+    Done,
+}
+
+/// Unframed at rest. The full square remains a mouse and keyboard target.
+pub fn shelf_tool(ui: &mut Ui, tool: ShelfTool, p: Palette, busy: bool) -> Response {
+    let (label, icon) = match tool {
+        ShelfTool::Refresh => ("刷新", 0),
+        ShelfTool::Select => ("批量选择", 1),
+        ShelfTool::Done => ("退出批量选择", 2),
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(CONTROL_H, CONTROL_H),
+        if busy { Sense::hover() } else { Sense::click() },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !busy, label));
+    let painter = ui.painter();
+    let center = rect.center();
+    let hot = hover_amount(ui, &response);
+    if !busy && (hot > 0.001 || response.is_pointer_button_down_on()) {
+        painter.rect_filled(
+            rect.shrink(2.),
+            7.,
+            with_alpha(
+                p.text,
+                if response.is_pointer_button_down_on() {
+                    0.13
+                } else {
+                    0.075 * hot
+                },
+            ),
+        );
+    }
+    let ink = if response.has_focus() || tool == ShelfTool::Done {
+        p.accent
+    } else {
+        mix(p.text2, p.text, hot)
+    };
+    let pen = Stroke::new(1.65, ink);
+    match icon {
+        0 => {
+            let angle = if busy {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+                (ui.input(|i| i.time) * 5.) as f32
+            } else {
+                0.
+            };
+            let end = angle + 5.70;
+            let pts = (0..=28)
+                .map(|i| center + Vec2::angled(angle + 0.28 + i as f32 * (5.70 - 0.28) / 28.) * 7.)
+                .collect();
+            painter.add(Shape::line(pts, pen));
+            let tip = center + Vec2::angled(end) * 7.;
+            painter.add(Shape::line(
+                vec![
+                    tip - Vec2::angled(angle) * 4.7,
+                    tip,
+                    tip - Vec2::angled(angle + std::f32::consts::FRAC_PI_2) * 4.7,
+                ],
+                pen,
+            ));
+        }
+        1 => {
+            for y in [-5., 5.] {
+                let c = center + vec2(0., y);
+                painter.add(Shape::line(
+                    vec![c + vec2(-9., 0.), c + vec2(-6.5, 2.5), c + vec2(-2.5, -2.5)],
+                    pen,
+                ));
+                painter.line_segment([c + vec2(1., 0.), c + vec2(9., 0.)], pen);
+            }
+        }
+        _ => {
+            for y in [-5.5, 5.5] {
+                let v = vec2(5.5, y);
+                painter.line_segment([center - v, center + v], pen);
+            }
+        }
+    }
+    if response.has_focus() {
+        paint_focus_ring(painter, rect.shrink(4.), 6.);
+    }
+    response
+        .on_hover_text(if busy { "正在刷新" } else { label })
+        .on_hover_cursor(if busy {
+            egui::CursorIcon::Progress
+        } else {
+            egui::CursorIcon::PointingHand
+        })
+}
+
+#[test]
+fn shelf_tool_clicks_are_separate_and_busy_refresh_is_inert() {
+    for palette in [DARK, LIGHT] {
+        for busy in [false, true] {
+            let ctx = egui::Context::default();
+            let mut hits = [0, 0];
+            let mut target = egui::Pos2::ZERO;
+            for step in 0..5 {
+                let events = if step == 0 {
+                    vec![]
+                } else {
+                    vec![
+                        egui::Event::PointerMoved(target),
+                        egui::Event::PointerButton {
+                            pos: target,
+                            button: egui::PointerButton::Primary,
+                            pressed: step % 2 == 1,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]
+                };
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let a = shelf_tool(ui, ShelfTool::Select, palette, false);
+                            let b = shelf_tool(ui, ShelfTool::Refresh, palette, busy);
+                            assert!(a.rect.right() <= b.rect.left());
+                            assert_eq!(a.rect.height(), b.rect.height());
+                            hits[0] += usize::from(a.clicked());
+                            hits[1] += usize::from(b.clicked());
+                            target = if step < 2 {
+                                a.rect.center()
+                            } else {
+                                b.rect.center()
+                            };
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert_eq!(hits, [1, usize::from(!busy)]);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailAction {
+    None,
+    Retry,
+    Cancel,
+}
+
+/// A nonmodal status strip. Leave the page and its navigation usable.
+pub fn detail_status(ui: &Ui, loading: bool, p: Palette) -> DetailAction {
+    let body = ui.max_rect();
+    let mut action = DetailAction::None;
+    let at = pos2(body.center().x, body.top() + TITLE_BAR + 12.);
+    egui::Area::new(egui::Id::unique("detail-status"))
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(at)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1., p.border))
+                .corner_radius(10.)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if loading {
+                            ui.add(egui::Spinner::new().size(16.).color(p.accent));
+                        }
+                        ui.label(
+                            egui::RichText::new(if loading {
+                                "正在加载详情…"
+                            } else {
+                                "详情加载失败"
+                            })
+                            .size(13.)
+                            .color(p.text),
+                        );
+                        if !loading
+                            && ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("重试").color(p.accent))
+                                        .frame(false),
+                                )
+                                .clicked()
+                        {
+                            action = DetailAction::Retry;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if loading { "取消" } else { "关闭" })
+                                        .color(p.text2),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            action = DetailAction::Cancel;
+                        }
+                    });
+                });
+        });
+    action
+}
+
+#[test]
+fn detail_status_actions_are_reachable_and_never_click_through() {
+    for (width, height, palette) in [(960., 540., LIGHT), (1440., 810., DARK)] {
+        for (loading, target, want) in [
+            (true, "取消", DetailAction::Cancel),
+            (false, "重试", DetailAction::Retry),
+            (false, "关闭", DetailAction::Cancel),
+        ] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx, "yahei");
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+            let mut pos = egui::Pos2::ZERO;
+            let mut actions = Vec::new();
+            for step in 0..5 {
+                let mut events = Vec::new();
+                if step >= 2 {
+                    events.push(egui::Event::PointerMoved(pos));
+                }
+                if step >= 3 {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: step == 3,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        time: Some(step as f64 * 0.2),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let under =
+                            ui.interact(screen, egui::Id::unique("below-status"), Sense::click());
+                        let action = detail_status(ui, loading, palette);
+                        assert!(!under.clicked());
+                        if action != DetailAction::None {
+                            actions.push(action);
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                if step == 1 {
+                    let rect = out
+                        .shapes
+                        .iter()
+                        .find_map(|item| match &item.shape {
+                            Shape::Text(t) if t.galley.text() == target => {
+                                Some(Rect::from_min_size(t.pos, t.galley.size()))
+                            }
+                            _ => None,
+                        })
+                        .expect("missing action");
+                    assert!(screen.contains_rect(rect) && rect.top() >= TITLE_BAR);
+                    pos = rect.center();
+                }
+            }
+            assert_eq!(actions, vec![want], "{width} / {target}");
+        }
+    }
+}
+
+/// In selection mode, the cover, title and indicator share one hit target.
+pub fn history_choice(
+    ui: &Ui,
+    row: &Response,
+    key: &str,
+    selected: &mut std::collections::HashSet<String>,
+    p: Palette,
+) -> bool {
+    let changed = row.clicked();
+    if changed && !selected.remove(key) {
+        selected.insert(key.to_owned());
+    }
+    let on = selected.contains(key);
+    row.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, "选择观看记录")
+    });
+    let c = row.rect.right_center() - vec2(26., 0.);
+    let paint = ui.painter();
+    if on {
+        paint.rect_filled(row.rect.shrink(1.), 8., with_alpha(p.accent, 0.08));
+        paint.circle_filled(c, 10., p.accent);
+        paint.add(Shape::line(
+            vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(5., -3.)],
+            Stroke::new(1.8, Color32::WHITE),
+        ));
+    } else {
+        paint.circle_stroke(c, 9., Stroke::new(1.5, p.text3));
+    }
+    changed
+}
+
+#[test]
+fn history_batch_cover_text_and_indicator_toggle_the_same_record() {
+    let ctx = egui::Context::default();
+    let mut selected = std::collections::HashSet::new();
+    let mut clicks = 0;
+    for x in [32., 210., 574., 210.] {
+        for step in 0..3 {
+            let pos = pos2(x, 48.);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if step > 0 {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: step == 1,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, response) = ui.allocate_exact_size(vec2(600., 112.), Sense::click());
+                    if history_choice(ui, &response, "series-a", &mut selected, DARK) {
+                        clicks += 1;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(selected.contains("series-a"), clicks % 2 == 1);
+    }
+    assert_eq!(clicks, 4);
+    assert!(selected.is_empty());
+}
+
+pub fn back_button(ui: &Ui, bar: Rect, palette: Palette) -> Response {
+    let hit = Rect::from_min_size(bar.min, vec2(86., TITLE_BAR));
+    let response = title_action(ui, hit, "title-back", "返回", palette);
+    let center = pos2(hit.left() + 18., hit.center().y);
+    ui.painter().add(Shape::line(
+        vec![
+            center + vec2(3., -5.),
+            center + vec2(-2., 0.),
+            center + vec2(3., 5.),
+        ],
+        Stroke::new(1.7, palette.text),
+    ));
+    ui.painter().text(
+        pos2(hit.left() + 30., center.y),
+        Align2::LEFT_CENTER,
+        "返回",
+        FontId::proportional(12.),
+        palette.text,
+    );
+    response
+}
+#[test]
+fn title_back_mouse_target_is_stable_at_every_window_size() {
+    for (w, h, p) in [
+        (960., 540., LIGHT),
+        (1100., 620., DARK),
+        (1440., 810., LIGHT),
+        (1920., 1080., DARK),
+    ] {
+        let ctx = egui::Context::default();
+        let mut hits = 0;
+        for step in 0..5 {
+            let pos = pos2(if step < 3 { 36. } else { 120. }, 18.);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if step != 0 {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: step % 2 == 1,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(w, h))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let bar = Rect::from_min_size(ui.max_rect().min, vec2(w, TITLE_BAR));
+                    let button = back_button(ui, bar, p);
+                    assert_eq!(
+                        button.rect,
+                        Rect::from_min_size(pos2(0., 0.), vec2(86., 36.))
+                    );
+                    hits += usize::from(button.clicked());
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(hits, 1);
+    }
+}

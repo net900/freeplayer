@@ -1,0 +1,21 @@
+[package]
+name = "fp-real"
+description = "Live end-to-end probe: real SourceProtocol gateway (Hongguo) through the Rust media core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fp-real"
+path = "src/main.rs"
+
+[dependencies]
+fp-protocol = { path = "../fp-protocol" }
+fp-media = { path = "../fp-media" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+url = { workspace = true }
+sha2 = "0.10"

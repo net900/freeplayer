@@ -1,0 +1,19 @@
+[package]
+name = "fp-cli"
+description = "Command-line probe for a SourceProtocol v1 gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fp-cli"
+path = "src/main.rs"
+
+[dependencies]
+fp-protocol = { path = "../fp-protocol" }
+clap = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+env_logger = { workspace = true }

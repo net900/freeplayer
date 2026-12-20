@@ -1,0 +1,12 @@
+<resources>
+    <string name="fp_feed_watch_count">全 %1$d 集\u0020\u0020点击观看全集</string>
+    <string name="fp_feed_watch">点击观看全集</string>
+    <string name="fp_feed_play_title">播放《%1$s》</string>
+    <string name="fp_feed_reveal">显示播放控件</string>
+    <string name="fp_feed_recommended">推荐</string>
+    <string name="fp_feed_expand">展开</string>
+    <string name="fp_feed_collapse">收起</string>
+    <string name="fp_feed_login_required">该频道需要登录</string>
+    <string name="fp_feed_local_like">本机点赞</string>
+    <string name="fp_feed_like_failed">未能保存点赞，请重试</string>
+</resources>

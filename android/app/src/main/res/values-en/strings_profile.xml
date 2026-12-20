@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_clear_history">Clear watch history</string>
+    <string name="profile_logout_confirm">Sign out of this account?</string>
+    <string name="profile_remove_confirm">Remove “%1$s” from this device?</string>
+    <string name="profile_reserved">Reserved</string>
+    <string name="cloud_favorites_login">Sign in to see your Collection</string>
+    <string name="cloud_favorite_remove_confirm">Remove “%1$s” from your account’s Collection?</string>
+    <string name="cloud_favorite_show">Show details</string>
+    <string name="cloud_favorite_video">Video %1$s</string>
+    <plurals name="cloud_favorites_episodes">
+        <item quantity="one">%d episode</item>
+        <item quantity="other">%d episodes</item>
+    </plurals>
+    <string name="preferences_player">Playback and video</string>
+    <string name="preferences_automation">Intro, credits and preloading</string>
+    <string name="preferences_appearance">Appearance and text size</string>
+    <string name="preferences_storage">Storage and data</string>
+    <string name="preferences_updates">App and gateway updates</string>
+    <string name="preferences_data_hint">Stops autoplay and preloading. Downloads still work.</string>
+    <string name="source_choose">Choose</string>
+    <string name="profile_login_title">Sign in · %1$s</string>
+    <string name="episode_like_add">Like episode</string>
+    <string name="episode_like_remove">Unlike episode</string>
+    <string name="episode_comment_title">Episode comments</string>
+    <string name="work_review_title">Reviews</string>
+    <string name="comment_tab_episode">Episode comments</string>
+    <string name="comment_tab_review">Reviews</string>
+    <string name="work_review_score">%1$s pts</string>
+    <string name="work_review_score_count">%1$d ratings</string>
+    <string name="work_review_empty">No reviews yet</string>
+    <string name="episode_context_unavailable">Episode information is unavailable. Try again shortly.</string>
+    <string name="discussion_changed">Source changed</string>
+    <string name="discussion_reopen">Reopen comments to continue.</string>
+    <string name="discussion_unsupported">This source does not support comments.</string>
+    <string name="discussion_anonymous">Anonymous</string>
+    <string name="discussion_now">Just now</string>
+    <string name="discussion_minutes">%1$d min ago</string>
+    <string name="discussion_hours">%1$d hr ago</string>
+    <string name="discussion_days">%1$d d ago</string>
+</resources>
