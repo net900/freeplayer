@@ -2547,6 +2547,7 @@ struct PlayerView {
     speed: f64,
     subtitles: bool,
     quality: String,
+    streams: Vec<Stream>,
     episodes_open: bool,
     thumbs: Option<ThumbStrip>,
 }
@@ -4589,8 +4590,9 @@ impl App {
                                 && plan.decryption.required
                                 && !plan.decryption.key_hex.is_empty()
                             {
+                                let stream = playback_stream(&plan, &self.quality);
                                 if let (Some(server), Some(stream)) =
-                                    (self.decrypt.clone(), plan.best_stream().cloned())
+                                    (self.decrypt.clone(), stream)
                                 {
                                     let key = plan.decryption.key_hex.clone();
                                     let tx = self.tx.clone();
@@ -5636,7 +5638,7 @@ impl App {
 
     fn start_playback(&mut self, plan: PlaybackPlan, loopback: Option<String>) {
         let direct = plan.direct_input();
-        let Some(stream) = playback_stream(&plan) else {
+        let Some(stream) = playback_stream(&plan, &self.quality) else {
             if plan.streams.is_empty() {
                 self.error = Some("播放计划没有可用流".to_string());
             } else if self.ffmpeg_path.is_none() {
@@ -5787,6 +5789,7 @@ impl App {
             speed: saved_rate,
             subtitles: false,
             quality: stream.quality.clone(),
+            streams: plan.streams.clone(),
             episodes_open: false,
             thumbs,
         });
@@ -5889,6 +5892,7 @@ impl App {
             speed: saved_rate,
             subtitles: true,
             quality: "本地".to_string(),
+            streams: Vec::new(),
             episodes_open: false,
             thumbs: None,
         });
@@ -6687,9 +6691,9 @@ impl App {
                 && plan.episode_id == episode.id
                 && (self.quality == "auto"
                     || self.quality.is_empty()
-                    || plan
-                        .best_stream()
-                        .is_some_and(|stream| stream.quality == self.quality));
+                    || plan.streams.iter().any(|stream| {
+                        stream.quality.trim().eq_ignore_ascii_case(self.quality.trim())
+                    }));
             let needs_proxy = plan.direct_input().is_none()
                 && plan.decryption.required
                 && !plan.decryption.key_hex.is_empty();
@@ -6720,7 +6724,7 @@ impl App {
         self.rt.spawn(async move {
             let result = catalog.play(&request).await;
             let loopback = match &result {
-                Ok(plan) => playback_loopback(plan, decrypt.as_ref()).await,
+                Ok(plan) => playback_loopback(plan, &request.quality, decrypt.as_ref()).await,
                 Err(_) => None,
             };
             let _ = tx.send(Msg::CatalogReply(
@@ -10195,6 +10199,7 @@ impl App {
             speed: saved_rate,
             subtitles: false,
             quality: "local".to_string(),
+            streams: Vec::new(),
             episodes_open: false,
             thumbs: None,
         });
@@ -11486,7 +11491,7 @@ impl App {
             }
             .await;
             let loopback = match &plan {
-                Ok(plan) => playback_loopback(plan, decrypt.as_ref()).await,
+                Ok(plan) => playback_loopback(plan, &key.quality, decrypt.as_ref()).await,
                 Err(_) => None,
             };
             let _ = tx.send(Msg::PreviewPlan { id, key, plan, loopback });
@@ -11548,7 +11553,7 @@ impl App {
             return;
         };
         let direct = plan.direct_input();
-        let Some(stream) = playback_stream(&plan) else {
+        let Some(stream) = playback_stream(&plan, &key.quality) else {
             if self.ffmpeg_path.is_some() && retries < 2 && !plan.episode_id.is_empty() {
                 self.request_preview(key, plan.episode_id.clone(), standby, retries + 1);
             } else {
@@ -16562,6 +16567,7 @@ impl App {
         let speed = player.speed;
         let subtitles = player.subtitles;
         let quality = player.quality.clone();
+        let streams = player.streams.clone();
         let episodes_open = player.episodes_open;
         let thumbs = player.thumbs.clone();
         let sprite_url = thumbs.as_ref().map(|strip| strip.url.clone());
@@ -17970,6 +17976,13 @@ impl App {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 child.set_opacity(sheet_t);
+                let options = quality_choices(&streams);
+                let option_count = options.len().saturating_sub(1);
+                let quality_count = if option_count == 0 {
+                    "由当前播放流提供".to_string()
+                } else {
+                    format!("源提供 {option_count} 档")
+                };
                 child.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("清晰度")
@@ -17978,7 +17991,7 @@ impl App {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("6 档画质")
+                        egui::RichText::new(quality_count)
                             .size(11.0)
                             .color(design::TEXT3),
                     );
@@ -17989,9 +18002,10 @@ impl App {
                     });
                 });
                 child.add_space(6.0);
-                let options = ["auto", "1080p", "720p", "540p", "480p", "360p"];
+                let auto_active = self.quality.trim().is_empty()
+                    || self.quality.trim().eq_ignore_ascii_case("auto");
                 let mut chosen: Option<String> = None;
-                for option in options {
+                for option in &options {
                     let (row_rect, response) = child.allocate_exact_size(
                         egui::vec2(child.available_width(), 44.0),
                         egui::Sense::click(),
@@ -18002,7 +18016,11 @@ impl App {
                         0.14,
                         egui::emath::easing::cubic_out,
                     );
-                    let active = option == quality;
+                    let active = if option.value == "auto" {
+                        auto_active
+                    } else {
+                        !auto_active && option.label.eq_ignore_ascii_case(quality.trim())
+                    };
                     if active || row_hover > 0.01 {
                         child.painter().rect_filled(
                             row_rect,
@@ -18014,25 +18032,22 @@ impl App {
                             },
                         );
                     }
-                    let label = if option == "auto" { "自动" } else { option };
                     child.painter().text(
                         egui::pos2(row_rect.left() + 4.0, row_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        label,
+                        &option.label,
                         egui::FontId::proportional(14.0),
                         if active { design::ACCENT } else { design::TEXT },
                     );
-                    child.painter().text(
-                        egui::pos2(row_rect.left() + 90.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        if option == "auto" {
-                            "由播放器选择"
-                        } else {
-                            "HEVC · 线路"
-                        },
-                        egui::FontId::proportional(10.5),
-                        design::TEXT3,
-                    );
+                    if !option.detail.is_empty() {
+                        child.painter().text(
+                            egui::pos2(row_rect.left() + 90.0, row_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &option.detail,
+                            egui::FontId::proportional(10.5),
+                            design::TEXT3,
+                        );
+                    }
                     if active {
                         child.painter().text(
                             egui::pos2(row_rect.right() - 6.0, row_rect.center().y),
@@ -18047,7 +18062,7 @@ impl App {
                         egui::Stroke::new(1.0, design::with_alpha(design::TEXT, 0.08)),
                     );
                     if response.clicked() {
-                        chosen = Some(option.to_string());
+                        chosen = Some(option.value.clone());
                     }
                 }
                 if let Some(option) = chosen {
@@ -25935,14 +25950,71 @@ fn codec_is_vvc(codec: &str) -> bool {
 /// a VVC entry must not shadow a usable HEVC/H.264 one. The core marks a
 /// rebuilt copy with `rebuild=h264`, which is playable even if the codec field
 /// still carries the source label.
-fn playback_stream(plan: &PlaybackPlan) -> Option<Stream> {
+fn stream_playable(stream: &Stream) -> bool {
+    !codec_is_vvc(&stream.codec)
+        || stream.extra.get("rebuild").and_then(|value| value.as_str()) == Some("h264")
+}
+
+fn playback_stream(plan: &PlaybackPlan, preferred_quality: &str) -> Option<Stream> {
+    let preferred = preferred_quality.trim();
+    if !preferred.is_empty() && !preferred.eq_ignore_ascii_case("auto") {
+        if let Some(stream) = plan
+            .streams
+            .iter()
+            .filter(|stream| stream_playable(stream))
+            .find(|stream| stream.quality.trim().eq_ignore_ascii_case(preferred))
+        {
+            return Some(stream.clone());
+        }
+    }
     plan.streams
         .iter()
-        .find(|stream| {
-            !codec_is_vvc(&stream.codec)
-                || stream.extra.get("rebuild").and_then(|value| value.as_str()) == Some("h264")
-        })
+        .find(|stream| stream_playable(stream))
         .cloned()
+}
+
+struct QualityChoice {
+    value: String,
+    label: String,
+    detail: String,
+}
+
+/// The quality sheet mirrors the source plan; no fixed resolution list is invented.
+fn quality_choices(streams: &[Stream]) -> Vec<QualityChoice> {
+    let mut choices = vec![QualityChoice {
+        value: "auto".to_string(),
+        label: "自动".to_string(),
+        detail: "由播放器选择".to_string(),
+    }];
+    let mut seen = HashSet::new();
+    for (index, stream) in streams.iter().enumerate() {
+        let label = if !stream.quality.trim().is_empty() {
+            stream.quality.trim().to_string()
+        } else if stream.height > 0 {
+            format!("{}P", stream.height)
+        } else {
+            format!("线路 {}", index + 1)
+        };
+        if !seen.insert(label.to_ascii_lowercase()) {
+            continue;
+        }
+        let mut details = Vec::new();
+        if stream.height > 0 {
+            details.push(format!("{}P", stream.height));
+        }
+        if !stream.codec.trim().is_empty() {
+            details.push(stream.codec.trim().to_ascii_uppercase());
+        }
+        if stream.bandwidth > 0 {
+            details.push(format!("{} kb/s", stream.bandwidth / 1000));
+        }
+        choices.push(QualityChoice {
+            value: label.clone(),
+            label,
+            detail: details.join(" · "),
+        });
+    }
+    choices
 }
 
 static FALLBACK_DECRYPT: tokio::sync::OnceCell<DecryptServer> = tokio::sync::OnceCell::const_new();
@@ -25952,6 +26024,7 @@ static FALLBACK_DECRYPT: tokio::sync::OnceCell<DecryptServer> = tokio::sync::Onc
 /// network, so it must finish before the plan is handed to the player.
 async fn playback_loopback(
     plan: &PlaybackPlan,
+    preferred_quality: &str,
     server: Option<&DecryptServer>,
 ) -> Option<String> {
     if plan.direct_input().is_some()
@@ -25960,7 +26033,7 @@ async fn playback_loopback(
     {
         return None;
     }
-    let stream = playback_stream(plan)?;
+    let stream = playback_stream(plan, preferred_quality)?;
     if let Some(server) = server {
         return server
             .register(&stream.url, &plan.decryption.key_hex)
@@ -28065,6 +28138,48 @@ mod heic_tests {
         assert_eq!(start, 6);
         let (start, visible, max_start) = filmstrip_window(5, 1000.0, 4, 0, true);
         assert_eq!((start, visible, max_start), (0, 5, 0));
+    }
+}
+
+#[cfg(test)]
+mod stream_quality_tests {
+    use super::*;
+
+    fn stream(quality: &str, height: i64) -> Stream {
+        Stream::from_json(&serde_json::json!({
+            "id": format!("id-{height}"),
+            "quality": quality,
+            "height": height,
+            "codec": "hevc",
+            "url": format!("https://cdn.test/{height}.m3u8"),
+            "extra": {"need_login": true}
+        }))
+    }
+
+    #[test]
+    fn selects_requested_source_quality_regardless_of_source_flags() {
+        let plan = PlaybackPlan::Legacy(MediaPlan {
+            streams: vec![stream("1080P", 1080), stream("720P", 720), stream("480P", 480)],
+            ..MediaPlan::default()
+        });
+        assert_eq!(playback_stream(&plan, "auto").unwrap().height, 1080);
+        assert_eq!(playback_stream(&plan, "").unwrap().height, 1080);
+        assert_eq!(playback_stream(&plan, "1080p").unwrap().height, 1080);
+        assert_eq!(playback_stream(&plan, "720P").unwrap().height, 720);
+        assert_eq!(playback_stream(&plan, "480P").unwrap().height, 480);
+    }
+
+    #[test]
+    fn quality_choices_are_derived_from_returned_streams() {
+        let choices = quality_choices(&[
+            stream("蓝光", 1080),
+            stream("高清", 720),
+            stream("蓝光", 1080),
+        ]);
+        let labels: Vec<_> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["自动", "蓝光", "高清"]);
+        assert_eq!(choices[1].detail, "1080P · HEVC");
+        assert_eq!(choices[2].detail, "720P · HEVC");
     }
 }
 

@@ -130,13 +130,9 @@ class PlaybackEnvironment(private val context: Context) {
     }
 
     /** Highest decodable stream, preferring the quality budget; VVC previews fall back to HEVC. */
-    fun chooseStream(plan: MediaPlan, maxHeight: Int, publicOnly: Boolean = false): Stream? {
-        val candidates = if (publicOnly) plan.streams.filter(Stream::isExplicitlyPublic) else plan.streams
-        val allUsable = candidates.filter { it.url.isNotEmpty() }
-        if (allUsable.isEmpty()) return null
-        // Never auto-pick a stream that the source marked as login-gated while a
-        // public/unmarked stream exists; explicit quality selection handles those.
-        val usable = allUsable.filter { it.extra?.opt("need_login") != true }.ifEmpty { allUsable }
+    fun chooseStream(plan: MediaPlan, maxHeight: Int): Stream? {
+        val usable = plan.streams.filter { it.url.isNotEmpty() }
+        if (usable.isEmpty()) return null
         val within = if (maxHeight > 0) usable.filter { it.height == 0 || it.height <= maxHeight } else usable
         val heightKey = { stream: Stream -> if (stream.height == 0) Int.MAX_VALUE else stream.height }
         within.filter { isCodecSupported(it.codec) }.maxByOrNull(heightKey)?.let { return it }
@@ -246,16 +242,14 @@ internal class PlaybackRefreshBudget {
         return true
     }
 
-    /** A watchdog passes no error; local JS media still needs an explicitly public stream. */
-    fun tryAcquireForMedia(stream: Stream?, publicOnly: Boolean, error: PlaybackException? = null): Boolean {
-        if (stream == null || (publicOnly && !stream.isExplicitlyPublic())) return false
+    /** A watchdog passes no error; signed media URLs may refresh once after expiry. */
+    fun tryAcquireForMedia(stream: Stream?, error: PlaybackException? = null): Boolean {
+        if (stream == null) return false
         if (error != null && !error.isRetryablePlaybackFailure() &&
-            !(publicOnly && error.hasExpiredMediaSignature())) return false
+            !error.hasExpiredMediaSignature()) return false
         return tryAcquire()
     }
 }
-
-internal fun Stream.isExplicitlyPublic(): Boolean = extra?.opt("need_login") == false
 
 private fun Throwable.causes() = generateSequence(this) { it.cause }.take(16)
 

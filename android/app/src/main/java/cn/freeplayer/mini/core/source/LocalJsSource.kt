@@ -89,18 +89,7 @@ class LocalJsSource(
         )
     }
 
-    private fun capabilitiesOf(meta: JsMeta): Set<String> = buildSet {
-        addAll(meta.capabilities)
-        // The online Jiguang package predates client-side downloads; a source
-        // update must not remove an on-device feature. The actual media URL is
-        // still resolved on this device by /play. Its parsePlay returns one
-        // stream per resolution, so the quality picker is a real capability
-        // even though the legacy package does not declare the token.
-        if (meta.id == "jiguang") {
-            add(Cap.DOWNLOAD)
-            add(Cap.QUALITY)
-        }
-    }
+    private fun capabilitiesOf(meta: JsMeta): Set<String> = meta.capabilities
 
     private fun buildManifest(): SourceManifest {
         val theme = meta.brandJson?.obj("theme")?.let { SourceTheme.from(it) }
@@ -182,48 +171,29 @@ class LocalJsSource(
             put("preview", request.preview)
         }
         val text = fetch("play", ctx)
-        // Check the response before parsePlay can discard an error envelope or a locked row without a URL.
+        // Only explicit protocol error codes gate playback. Source row flags are
+        // informational and never hide or block returned stream URLs.
         val upstream = runCatching { JSONObject(text) }.getOrNull()
         upstream?.checkPlayAccess()
         val upstreamData = upstream?.obj("data")
         upstreamData?.checkPlayAccess()
-        val jiguangRows = if (meta.id == "jiguang") upstreamData?.arr("list")?.objects() else null
-        val jiguangByUrl = jiguangRows?.groupBy { directMediaKey(it.str("url")) }
+        val upstreamByUrl = upstreamData?.arr("list")?.objects().orEmpty()
+            .groupBy { directMediaKey(it.str("url")) }
         val raw = parseJson("parsePlay", text, ctx)
         raw?.checkPlayAccess()
-        if (raw == null) {
-            if (jiguangRows.orEmpty().let { rows -> rows.isNotEmpty() && rows.all { it.playAccess() == PlayAccess.LOCKED } }) {
-                playAccessDenied(40100)
-            }
-            throw SourceException(message = "源没有返回播放地址", kind = SourceException.Kind.BUSINESS)
-        }
+        if (raw == null) throw SourceException(message = "源没有返回播放地址", kind = SourceException.Kind.BUSINESS)
         val entries = raw.arr("streams")?.objects().orEmpty().ifEmpty { listOf(raw) }
-        val parsedAccess = entries.groupBy { directMediaKey(it.str("url").ifEmpty { it.str("play_url") }) }
-            .mapValues { (_, rows) -> rows.playAccess() }
-        val upstreamAccess = jiguangByUrl?.mapValues { (_, rows) -> rows.playAccess() }
         val seen = HashSet<HttpUrl>()
         val streams = entries.mapIndexedNotNull { index, entry ->
             val url = entry.str("url").ifEmpty { entry.str("play_url") }
             val key = directMediaKey(url) ?: return@mapIndexedNotNull null
-            val parsed = parsedAccess.getValue(key)
-            if (parsed == PlayAccess.MALFORMED) return@mapIndexedNotNull null
-            // Match original URLs and classify every alias. Locked streams stay in the
-            // plan with need_login=true so the quality sheet can explain why they need
-            // an account, while playback/cast/download still prefer public streams.
-            val access = if (upstreamAccess != null) upstreamAccess[key] ?: return@mapIndexedNotNull null else parsed
-            if (access == PlayAccess.MALFORMED || !seen.add(key)) return@mapIndexedNotNull null
-            val upstreamRow = jiguangByUrl?.get(key)?.firstOrNull { it.str("url") == url }
+            if (!seen.add(key)) return@mapIndexedNotNull null
+            val upstreamRow = upstreamByUrl[key]?.firstOrNull { it.str("url") == url }
             val container = entry.str("container").ifEmpty { upstreamRow?.str("container").orEmpty() }
             val mime = entry.str("mime_type").ifEmpty { upstreamRow?.str("mime_type").orEmpty() }
             val height = entry.int("height").takeIf { it > 0 }
                 ?: entry.str("name").filter { it.isDigit() }.toIntOrNull()
                 ?: 0
-            val extra = entry.obj("extra") ?: JSONObject()
-            when (access) {
-                PlayAccess.PUBLIC -> extra.put("need_login", false)
-                PlayAccess.LOCKED -> extra.put("need_login", true)
-                else -> extra.remove("need_login")
-            }
             Stream(
                 id = index.toString(),
                 quality = entry.str("name").ifEmpty { if (height > 0) "${height}P" else "自动" },
@@ -234,17 +204,10 @@ class LocalJsSource(
                 container = container,
                 url = url,
                 mimeType = directMediaMime(mime, container, key),
-                extra = extra,
+                extra = entry.obj("extra"),
             )
-        }.sortedWith(compareBy<Stream> { it.extra?.opt("need_login") == true }.thenByDescending { it.height })
-        if (streams.isNotEmpty() && streams.all { it.extra?.opt("need_login") == true }) {
-            playAccessDenied(40100)
-        }
+        }.sortedByDescending { it.height }
         if (streams.isEmpty()) {
-            val allLocked = (jiguangRows ?: entries).let { rows ->
-                rows.isNotEmpty() && rows.all { it.playAccess() == PlayAccess.LOCKED }
-            }
-            if (allLocked) playAccessDenied(40100)
             throw SourceException(message = "源没有返回可用清晰度", kind = SourceException.Kind.BUSINESS)
         }
         val next = cached?.episodes?.let { list ->
@@ -265,33 +228,6 @@ class LocalJsSource(
         )
     }
 
-    private enum class PlayAccess {
-        PUBLIC, UNMARKED, LOCKED, MALFORMED;
-
-        val blocked get() = this == LOCKED || this == MALFORMED
-    }
-
-    private fun JSONObject.playAccess(): PlayAccess {
-        val flags = listOfNotNull(opt("need_login"), opt("needLogin"), obj("extra")?.opt("need_login"))
-            .filterNot { it === JSONObject.NULL }
-        return when {
-            flags.any { it == true } -> PlayAccess.LOCKED
-            flags.any { it !is Boolean } -> PlayAccess.MALFORMED
-            flags.any { it == false } -> PlayAccess.PUBLIC
-            else -> PlayAccess.UNMARKED
-        }
-    }
-
-    private fun List<JSONObject>.playAccess(): PlayAccess {
-        val flags = map { it.playAccess() }
-        return when {
-            PlayAccess.LOCKED in flags -> PlayAccess.LOCKED
-            PlayAccess.MALFORMED in flags -> PlayAccess.MALFORMED
-            flags.all { it == PlayAccess.PUBLIC } -> PlayAccess.PUBLIC
-            else -> PlayAccess.UNMARKED
-        }
-    }
-
     // Keep the exact playback URL (including its query) while merging aliases of the same request.
     private fun directMediaKey(url: String): HttpUrl? = url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()
 
@@ -308,9 +244,6 @@ class LocalJsSource(
     private fun JSONObject.checkPlayAccess() {
         when (val code = int("code")) {
             401, 403, 40100, 40300 -> playAccessDenied(code)
-        }
-        if (opt("need_login") == true || opt("needLogin") == true || obj("extra")?.opt("need_login") == true) {
-            playAccessDenied(40100)
         }
     }
 

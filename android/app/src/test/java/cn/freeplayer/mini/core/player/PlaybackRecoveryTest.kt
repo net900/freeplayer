@@ -12,7 +12,6 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -75,27 +74,26 @@ class PlaybackRecoveryTest {
         assertFalse(SourceException("cancel", kind = SourceException.Kind.NETWORK, cause = CancellationException()).isRetryablePlaybackFailure())
     }
 
-    private fun stream(height: Int, flag: Any? = null): Stream = Stream.from(JSONObject().apply {
+    private fun stream(height: Int): Stream = Stream.from(JSONObject().apply {
         put("height", height)
         put("url", "https://cdn.test/$height")
-        if (flag != null) put("extra", JSONObject().put("need_login", flag))
     })
 
-    @Test fun signedExpiryCanRefreshAPublicPlanExactlyOnce() {
-        val public = stream(480, false)
+    @Test fun signedExpiryCanRefreshAPlanExactlyOnce() {
+        val source = stream(480)
         val expired = http(403, "<Error><Code>RequestExpired</Code></Error>")
         val budget = PlaybackRefreshBudget()
         assertFalse(expired.isRetryablePlaybackFailure()) // No unconditional retry for other callers.
         assertTrue(expired.friendlyMessage().contains("过期"))
-        assertTrue(budget.tryAcquireForMedia(public, publicOnly = true, expired))
-        assertFalse(budget.tryAcquireForMedia(public, publicOnly = true, http(503)))
-        assertFalse(budget.tryAcquireForMedia(public, publicOnly = true)) // Watchdog shares the budget.
+        assertTrue(budget.tryAcquireForMedia(source, expired))
+        assertFalse(budget.tryAcquireForMedia(source, http(503)))
+        assertFalse(budget.tryAcquireForMedia(source)) // Watchdog shares the budget.
         assertFalse(budget.tryAcquire()) // Neither does failed play-plan resolution.
-        assertTrue(PlaybackRefreshBudget().tryAcquireForMedia(public, true, http(400, """{"code":"SignatureExpired"}""")))
+        assertTrue(PlaybackRefreshBudget().tryAcquireForMedia(source, http(400, """{"code":"SignatureExpired"}""")))
     }
 
     @Test fun authAndAmbiguousForbiddenNeverRefreshOrConsumeTheBudget() {
-        val public = stream(480, false)
+        val source = stream(480)
         val budget = PlaybackRefreshBudget()
         listOf(
             http(401, """{"code":"RequestExpired"}"""),
@@ -103,27 +101,25 @@ class PlaybackRecoveryTest {
             http(403, "<Error><Code>AccessDenied</Code><Message>ExpiredToken</Message></Error>"),
             http(403, """{"code":"Forbidden","message":"SignatureExpired"}"""),
             http(451),
-        ).forEach { assertFalse(budget.tryAcquireForMedia(public, true, it)) }
-        listOf(null, true, "false").forEach { flag ->
-            assertFalse(budget.tryAcquireForMedia(stream(720, flag), true, http(410)))
-        }
-        assertTrue(budget.tryAcquireForMedia(public, true, http(410)))
+        ).forEach { assertFalse(budget.tryAcquireForMedia(source, it)) }
+        assertTrue(budget.tryAcquireForMedia(source, http(410)))
     }
 
-    @Test fun publicSelectionFiltersBeforeQualityFallback() {
+    @Test fun sourceFlagsDoNotFilterQualitySelection() {
         val playback = PlaybackEnvironment(org.robolectric.RuntimeEnvironment.getApplication())
         val plan = MediaPlan.from(JSONObject("""{"streams":[
-            {"url":"https://cdn.test/locked","height":1080,"extra":{"need_login":true}},
-            {"url":"https://cdn.test/unknown","height":720},
-            {"url":"https://cdn.test/public","height":480,"extra":{"need_login":false}},
+            {"url":"https://cdn.test/high","height":1080,"extra":{"need_login":true}},
+            {"url":"https://cdn.test/mid","height":720},
+            {"url":"https://cdn.test/low","height":480,"extra":{"need_login":false}},
             {"url":"https://cdn.test/smaller","height":360,"extra":{"need_login":false}}
         ]}"""))
-        assertEquals(480, playback.chooseStream(plan, 1080, publicOnly = true)?.height)
-        assertEquals(360, playback.chooseStream(plan, 400, publicOnly = true)?.height)
-        assertEquals(480, playback.chooseStream(plan, 240, publicOnly = true)?.height)
-        assertNull(playback.chooseStream(MediaPlan.from(JSONObject("""{"streams":[
+        assertEquals(1080, playback.chooseStream(plan, 1080)?.height)
+        assertEquals(720, playback.chooseStream(plan, 720)?.height)
+        assertEquals(360, playback.chooseStream(plan, 400)?.height)
+        assertEquals(1080, playback.chooseStream(plan, 240)?.height)
+        assertEquals(720, playback.chooseStream(MediaPlan.from(JSONObject("""{"streams":[
             {"url":"https://cdn.test/unknown","height":720}
-        ]}""")), 720, publicOnly = true))
+        ]}""")), 720)?.height)
     }
 
     @Test fun vvcPreviewFallsBackToDecodableHevc() {

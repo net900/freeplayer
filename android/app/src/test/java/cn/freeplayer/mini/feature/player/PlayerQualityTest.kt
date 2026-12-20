@@ -28,23 +28,23 @@ class PlayerQualityTest {
         extra = locked?.let { JSONObject().put("need_login", it) },
     )
 
-    @Test fun sourceChoicesKeepIndependentSameResolutionLinesButNeverLockedAliases() {
+    @Test fun sourceChoicesKeepIndependentLinesAndIgnoreSourceFlags() {
         val current = line("https://example.invalid/a", locked = false)
         val independent = line("https://example.invalid/b") // Missing flag is eligible for ordinary playback.
-        val locked = line("https://example.invalid/locked", locked = true)
-        val candidates = listOf(current, independent, line(current.url), locked,
-            line(locked.url, locked = false), line(""), line("https://example.invalid/unsupported", "vvc"))
+        val flagged = line("https://example.invalid/flagged", locked = true)
+        val candidates = listOf(current, independent, line(current.url), flagged,
+            line(flagged.url, locked = false), line(""), line("https://example.invalid/unsupported", "vvc"))
         val supports: (String) -> Boolean = { it != "vvc" }
-        assertEquals(listOf(current, independent), selectablePlayerStreams(candidates, current, supports))
-        assertEquals(listOf(current), selectablePlayerStreams(candidates - independent, current, supports))
-        assertTrue(selectablePlayerStreams(listOf(locked, line(locked.url)), locked, supports).isEmpty())
+        assertEquals(listOf(current, independent, flagged), selectablePlayerStreams(candidates, current, supports))
+        assertEquals(listOf(current, flagged), selectablePlayerStreams(candidates - independent, current, supports))
+        assertEquals(listOf(flagged), selectablePlayerStreams(listOf(flagged, line(flagged.url)), flagged, supports))
     }
 
-    @Test fun malformedAuthDoesNotBecomeAChoiceEvenWhenAnAliasClaimsPublic() {
-        val locked = Stream("a", "720p", 720, 1280, 0, "avc1", "", "https://example.invalid/a", "",
+    @Test fun duplicateUrlKeepsTheFirstSourceEntry() {
+        val first = Stream("a", "720p", 720, 1280, 0, "avc1", "", "https://example.invalid/a", "",
             JSONObject().put("need_login", "false"))
-        val public = line(locked.url, locked = false)
-        assertTrue(selectablePlayerStreams(listOf(public, locked), public) { true }.isEmpty())
+        val second = line(first.url, locked = false)
+        assertEquals(listOf(first), selectablePlayerStreams(listOf(first, second), first) { true })
     }
 
     private fun rendition(id: String, bitrate: Int, role: Int = 0) = Format.Builder()

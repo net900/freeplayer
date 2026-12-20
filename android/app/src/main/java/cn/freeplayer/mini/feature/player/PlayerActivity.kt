@@ -1237,16 +1237,15 @@ class PlayerActivity : BaseActivity() {
                 } else if (player === standby && standbyPlan != null) {
                     val target = handoff.consume(player.currentMediaItem?.mediaId)
                     val failedStream = standbyStream
-                    val publicOnly = standbyPlan?.directPlayback == null && source?.record?.kind == SourceKind.LOCAL_JS
                     clearStandbyState()
                     if (target == null) return // A speculative preload failed; the active picture is unaffected.
                     handler.removeCallbacks(switchTimeout)
                     if (target.quality && canKeepActive()) {
                         hideLoading()
                         FpToast.show(this@PlayerActivity, getString(R.string.player_switch_quality_failed))
-                    } else if (refreshBudget.tryAcquireForMedia(failedStream, publicOnly, error)) {
+                    } else if (refreshBudget.tryAcquireForMedia(failedStream, error)) {
                         startEpisode(target.id, target.index, target.position, startPaused = target.paused,
-                            refresh = true, publicOnly = publicOnly)
+                            refresh = true)
                     } else {
                         failRequest(target, error.friendlyMessage())
                     }
@@ -1389,7 +1388,6 @@ class PlayerActivity : BaseActivity() {
         initial: Boolean = false,
         startPaused: Boolean = false,
         refresh: Boolean = false,
-        publicOnly: Boolean = false,
     ) {
         if (source == null || isFinishing || isDestroyed) return
         if (!initial && !refresh && handoff.pending?.id == targetEpisodeId && handoff.pending?.quality == false) return
@@ -1424,7 +1422,7 @@ class PlayerActivity : BaseActivity() {
         else showLoadingDelayed(getString(R.string.state_loading))
         playJob = lifecycleScope.launch {
             val resolved = try {
-                resolvePlan(target.id, refresh, publicOnly)
+                resolvePlan(target.id, refresh)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1434,7 +1432,7 @@ class PlayerActivity : BaseActivity() {
                 if (transient && refreshBudget.tryAcquire()) {
                     delay(250)
                     startEpisode(target.id, index, target.position, initial, startPaused,
-                        refresh = true, publicOnly = publicOnly)
+                        refresh = true)
                     return@launch
                 }
                 val sourceError = e as? SourceException
@@ -1504,7 +1502,6 @@ class PlayerActivity : BaseActivity() {
     private suspend fun resolvePlan(
         targetEpisodeId: String,
         refresh: Boolean = false,
-        publicOnly: Boolean = false,
     ): Pair<MediaPlan, Stream>? {
         val adapter = source ?: return null
         val request = PlayRequest(
@@ -1518,7 +1515,7 @@ class PlayerActivity : BaseActivity() {
         )
         var plan = adapter.play(request)
         kotlin.coroutines.coroutineContext.ensureActive()
-        var chosen = container.playback.chooseStream(plan, qualityMaxHeight, publicOnly) ?: return null
+        var chosen = container.playback.chooseStream(plan, qualityMaxHeight) ?: return null
         // Local JS has no transcode operation; sending the same play request again is not a codec fallback.
         if (adapter.record.kind != SourceKind.LOCAL_JS && !container.playback.isCodecSupported(chosen.codec)) {
             val remux = try {
@@ -1531,7 +1528,7 @@ class PlayerActivity : BaseActivity() {
             } catch (e: Exception) {
                 null
             }
-            val remuxStream = remux?.let { container.playback.chooseStream(it, qualityMaxHeight, publicOnly) }
+            val remuxStream = remux?.let { container.playback.chooseStream(it, qualityMaxHeight) }
             if (remuxStream != null) {
                 kotlin.coroutines.coroutineContext.ensureActive()
                 plan = remux
@@ -1716,11 +1713,10 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun refreshActivePlan(player: ExoPlayer, error: PlaybackException? = null): Boolean {
-        val publicOnly = plan?.directPlayback == null && source?.record?.kind == SourceKind.LOCAL_JS
-        if (!refreshBudget.tryAcquireForMedia(stream, publicOnly, error)) return false
+        if (!refreshBudget.tryAcquireForMedia(stream, error)) return false
         playbackDiagnostics.onRetry()
         startEpisode(episodeId, episodeIndex, player.currentPosition.coerceAtLeast(0),
-            initial = true, startPaused = userPaused, refresh = true, publicOnly = publicOnly)
+            initial = true, startPaused = userPaused, refresh = true)
         return true
     }
 
@@ -2353,7 +2349,7 @@ class PlayerActivity : BaseActivity() {
         failedStreamUrls.add(currentStream.url)
         val currentHeight = currentStream.height
         val candidates = currentPlan.streams
-            .filter { it.url.isNotEmpty() && it.url != currentStream.url && it.url !in failedStreamUrls && !it.requiresLogin() }
+            .filter { it.url.isNotEmpty() && it.url != currentStream.url && it.url !in failedStreamUrls }
             .sortedWith(
                 compareByDescending<Stream> {
                     if (currentHeight > 0 && it.height in 1 until currentHeight) it.height else 0
@@ -3005,13 +3001,6 @@ class PlayerActivity : BaseActivity() {
                 } else player.applyVideoQualityPreference(track = track)
             } else {
                 val target = lines.getOrNull(index - tracks.size - 1) ?: return@rows
-                if (target.requiresLogin()) {
-                    FpToast.show(this@PlayerActivity, getString(R.string.player_sheet_need_login))
-                    if (source?.supports(Cap.AUTH) == true && source?.account?.loggedIn != true) {
-                        Router.openLogin(this@PlayerActivity)
-                    }
-                    return@rows
-                }
                 if (supportedStreams().any { it.url == target.url }) switchStream(target, target.height.takeIf { it > 0 })
             }
         }.also { sheet -> sheet.setOnDismissListener { if (qualitySheet === sheet) qualitySheet = null } }
