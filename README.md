@@ -1,3 +1,11 @@
+> **⚠️ 旧版源码归档 / Archived**
+>
+> 本仓库（Flutter / Dart 旧版）已停止维护，不再用于构建或发布。
+> 请前往新版原生客户端源码仓库：<https://github.com/net900/freeplayer>
+> （Windows Rust + Android Kotlin，v0.1.7 起）。
+>
+> 旧版 Windows 客户端仍可通过新仓库的 Release 正常检查和安装更新。
+
 # Free Player
 
 一个开源的**多源播放器客户端**，支持 Windows 与 Android。它只实现播放器与一套叫 **SourceProtocol v1** 的源协议：片单、菜单、搜索、播放地址、解密方式全部由「源」提供，客户端本身**不包含、不托管任何影视内容，也不内置任何官方内容源**。
