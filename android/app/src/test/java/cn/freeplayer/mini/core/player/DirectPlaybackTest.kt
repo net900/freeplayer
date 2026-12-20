@@ -98,7 +98,7 @@ class DirectPlaybackTest {
             }
             assertEquals(status, error.responseCode)
             val playbackError = PlaybackException(null, error, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
-            assertFalse(PlaybackRefreshBudget().tryAcquireForMedia(plan.streams.first(), false, playbackError))
+            assertFalse(PlaybackRefreshBudget().tryAcquireForMedia(plan.streams.first(), playbackError))
             assertEquals(1, calls.size)
             data.close()
         }
@@ -130,8 +130,8 @@ class DirectPlaybackTest {
         assertTrue(calls.isEmpty())
         val error = PlaybackException(null, expired, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
         val budget = PlaybackRefreshBudget()
-        assertTrue(budget.tryAcquireForMedia(stream, false, error))
-        assertFalse(budget.tryAcquireForMedia(stream, false, error))
+        assertTrue(budget.tryAcquireForMedia(stream, error))
+        assertFalse(budget.tryAcquireForMedia(stream, error))
         assertFalse(FeedPlan(plan, stream).reusable(now))
     }
 

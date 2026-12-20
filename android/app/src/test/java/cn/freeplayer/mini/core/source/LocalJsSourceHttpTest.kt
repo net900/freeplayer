@@ -102,11 +102,9 @@ class LocalJsSourceHttpTest {
         assertTrue(episode.id.isNotEmpty())
 
         val plan = adapter.play(PlayRequest(item.id, episode.id, preview = true, maxHeight = 720))
-        // Locked streams stay in the plan visibly marked, while the best/default
-        // stream is still the highest public one.
-        assertEquals(listOf(480, 1080, 720), plan.streams.map { it.height })
-        assertEquals(listOf(false, true, true), plan.streams.map { it.extra?.opt("need_login") })
-        assertEquals(false, plan.bestStream?.extra?.opt("need_login"))
+        // Every rendition returned by the source stays selectable, highest first.
+        assertEquals(listOf(1080, 720, 480), plan.streams.map { it.height })
+        assertEquals("1080P", plan.bestStream?.quality)
         assertEquals(MimeTypes.APPLICATION_M3U8, plan.bestStream?.mimeType)
         assertTrue(plan.bestStream?.url?.startsWith("http") == true)
         assertEquals(episode.id, plan.episodeId)
@@ -125,7 +123,7 @@ class LocalJsSourceHttpTest {
     }
 
     @Test
-    fun jiguangKeepsUnmarkedStreamsWithoutMistakingThemForPublic() = runBlocking {
+    fun sourceFlagsDoNotDropOrReorderReturnedStreams() = runBlocking {
         server.enqueue(MockResponse().setBody(resource("fixtures/jiguang_detail.json")))
         server.enqueue(MockResponse().setBody("""{"data":{"list":[
             {"url":"https://cdn.test/unknown", "flag":true,"resolution":1080},
@@ -136,17 +134,17 @@ class LocalJsSourceHttpTest {
         ]}}"""))
         val request = PlayRequest("item", "episode")
         val plan = adapter.play(request)
-        assertEquals(listOf("https://cdn.test/unknown", "https://cdn.test/public", "https://cdn.test/conflict"),
-            plan.streams.map { it.url })
-        assertEquals(listOf(null, false, true), plan.streams.map { it.extra?.opt("need_login") })
+        assertEquals(listOf("https://cdn.test/unknown", "https://cdn.test/ambiguous",
+            "https://cdn.test/conflict", "https://cdn.test/public"), plan.streams.map { it.url })
+        assertEquals(listOf(1080, 720, 540, 480), plan.streams.map { it.height })
 
         server.enqueue(MockResponse().setBody("""{"data":{"list":[
-            {"url":"https://cdn.test/locked","needLogin":true,"resolution":1080},
+            {"url":"https://cdn.test/high","needLogin":true,"resolution":1080},
             {"url":"https://cdn.test/unmarked","resolution":720}
         ]}}"""))
-        val onlyUnmarked = adapter.play(request).bestStream
-        assertEquals("https://cdn.test/unmarked", onlyUnmarked?.url)
-        assertEquals(null, onlyUnmarked?.extra?.opt("need_login"))
+        val second = adapter.play(request)
+        assertEquals(listOf("https://cdn.test/high", "https://cdn.test/unmarked"), second.streams.map { it.url })
+        assertEquals("https://cdn.test/high", second.bestStream?.url)
     }
 
     @Test
@@ -163,13 +161,12 @@ class LocalJsSourceHttpTest {
             {"url":"file:///not-a-media-url","needLogin":false,"resolution":1080}
         ]}}"""))
         val streams = adapter.play(PlayRequest("item", "episode")).streams
-        assertEquals(listOf("https://cdn.test/opaque?quality=1", "https://cdn.test/opaque?quality=2",
-            "https://cdn.test/video.M3U8?v=1", "https://cdn.test/progressive?name=file.m3u8",
-            "https://cdn.test/locked#open"), streams.map { it.url })
-        assertEquals(listOf(720, 720, 720, 480, 1080), streams.map { it.height })
-        assertEquals(listOf(MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_M3U8, "", ""),
+        assertEquals(listOf("https://cdn.test/locked#open", "https://cdn.test/opaque?quality=1",
+            "https://cdn.test/opaque?quality=2", "https://cdn.test/video.M3U8?v=1",
+            "https://cdn.test/progressive?name=file.m3u8"), streams.map { it.url })
+        assertEquals(listOf(1080, 720, 720, 720, 480), streams.map { it.height })
+        assertEquals(listOf("", MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_M3U8, ""),
             streams.map { it.mimeType })
-        assertEquals(listOf(false, false, null, false, true), streams.map { it.extra?.opt("need_login") })
         assertEquals(2, server.requestCount) // No probe or alternate request for a direct-media choice.
     }
 
@@ -178,7 +175,7 @@ class LocalJsSourceHttpTest {
         server.enqueue(MockResponse().setBody(resource("fixtures/jiguang_detail.json")))
         val request = PlayRequest("item", "episode")
         val responses = listOf(
-            Triple(MockResponse().setBody("""{"data":{"list":[{"needLogin":true}]}}"""), 401, SourceException.Kind.BUSINESS),
+            Triple(MockResponse().setBody("""{"data":{"list":[{"needLogin":true}]}}"""), null, SourceException.Kind.BUSINESS),
             Triple(MockResponse().setBody("""{"code":40100,"data":{"list":[]}}"""), 401, SourceException.Kind.BUSINESS),
             Triple(MockResponse().setResponseCode(401), 401, SourceException.Kind.HTTP),
             Triple(MockResponse().setResponseCode(403), 403, SourceException.Kind.HTTP),
@@ -210,7 +207,7 @@ class LocalJsSourceHttpTest {
     }
 
     @Test
-    fun localJsDuplicateAuthAliasesAreConservative() = runBlocking {
+    fun localJsDuplicateUrlsKeepTheFirstEntryRegardlessOfAuthFlags() = runBlocking {
         val script = """var __FP_SOURCE = {api:1,id:'demo',name:'Demo',upstream:'${server.url("/").toString().trimEnd('/')}',
             capabilities:['play'],urls:{play:function(){return '/play';}},parsePlay:function(body){return JSON.parse(body);}};"""
         LocalJsSource(adapter.record, script, OkHttpClient()) {}.use { source ->
@@ -219,11 +216,11 @@ class LocalJsSourceHttpTest {
                 {"play_url":"https://cdn.test/ambiguous","extra":{"need_login":"false"}},
                 {"url":"https://cdn.test/unmarked","extra":{"need_login":false}},
                 {"url":"https://cdn.test/unmarked"},
-                {"url":"https://cdn.test/locked","extra":{"need_login":false},"need_login":true}
+                {"url":"https://cdn.test/flagged","extra":{"need_login":false},"need_login":true}
             ]}"""))
             val streams = source.play(PlayRequest("item", "episode")).streams
-            assertEquals(listOf("https://cdn.test/unmarked", "https://cdn.test/locked"), streams.map { it.url })
-            assertEquals(listOf(null, true), streams.map { it.extra?.opt("need_login") })
+            assertEquals(listOf("https://cdn.test/ambiguous", "https://cdn.test/unmarked", "https://cdn.test/flagged"),
+                streams.map { it.url })
         }
     }
 

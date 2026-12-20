@@ -9,43 +9,22 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import cn.freeplayer.mini.core.model.Stream
 
-/** Menu candidates come from the resolved plan only, never from the raw source response. */
+/** Menu candidates come from the resolved plan only; source row flags never hide a stream. */
 internal fun selectablePlayerStreams(
     streams: List<Stream>,
     current: Stream?,
     supportsCodec: (String) -> Boolean,
-): List<Stream> {
-    val blocked = streams.filter { stream ->
-        val extra = stream.extra
-        extra != null && extra.has("need_login") && !extra.isNull("need_login") &&
-            extra.opt("need_login") != false
-    }.mapTo(HashSet()) { it.url }
-    return streams.filter { candidate ->
-        candidate.url.isNotBlank() && candidate.url !in blocked &&
-            (candidate.url == current?.url || supportsCodec(candidate.codec))
-    }.distinctBy { it.url } // Two different URLs can be independently playable at the same resolution.
-}
+): List<Stream> = streams.filter { candidate ->
+    candidate.url.isNotBlank() &&
+        (candidate.url == current?.url || supportsCodec(candidate.codec))
+}.distinctBy { it.url } // Two different URLs can be independently playable at the same resolution.
 
-internal fun Stream.requiresLogin(): Boolean {
-    val extra = extra ?: return false
-    if (!extra.has("need_login") || extra.isNull("need_login")) return false
-    return when (val flag = extra.opt("need_login")) {
-        false -> false
-        true -> true
-        is String -> !flag.equals("false", ignoreCase = true)
-        is Number -> flag.toInt() != 0
-        else -> true
-    }
-}
-
-/** Quality sheet lists every returned rendition, including login-gated ones, so the lock is visible. */
+/** Quality sheet lists every returned rendition in the source-provided plan. */
 internal fun qualityPlayerStreams(
     streams: List<Stream>,
     current: Stream?,
     supportsCodec: (String) -> Boolean,
-): List<Stream> = streams.filter { candidate ->
-    candidate.url.isNotBlank() && (candidate.url == current?.url || supportsCodec(candidate.codec))
-}.distinctBy { it.url }.sortedByDescending { it.height }
+): List<Stream> = selectablePlayerStreams(streams, current, supportsCodec).sortedByDescending { it.height }
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal data class PlayerVideoTrack(val group: TrackGroup, val index: Int) {
