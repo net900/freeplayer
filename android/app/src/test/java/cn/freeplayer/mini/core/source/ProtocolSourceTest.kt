@@ -241,7 +241,8 @@ class ProtocolSourceTest {
         val unsupportedSources = listOf(
             adapter.record.copy(manifestJson = partial),
             adapter.record.copy(manifestJson = blank),
-            adapter.record.copy(builtin = false, manifestJson = explicit.replace("9.0.0", "1.0.3")),
+            adapter.record.copy(kind = SourceKind.PROTOCOL, builtin = false,
+                manifestJson = explicit.replace("9.0.0", "1.0.3")),
         )
         for (record in unsupportedSources) {
             val source = ProtocolSource(record, http, "test") {}

@@ -7,17 +7,16 @@ import cn.freeplayer.mini.core.model.ItemPage
 import cn.freeplayer.mini.core.model.RankMeta
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.source.SourceAdapter
+import cn.freeplayer.mini.core.source.isHongguoSource
+import cn.freeplayer.mini.core.source.isJiguangSource
 
 internal val SourceAdapter.usesHongguoRank: Boolean
-    get() = record.builtin && (
-        (record.id == "hongguo" && record.kind == SourceKind.GATEWAY) ||
-            (record.id == "hongguo-v2" && record.kind == SourceKind.LOCAL_JS)
-        )
+    get() = isHongguoSource
 
 internal val SourceAdapter.hasRankMeta: Boolean
     get() = supports(Cap.RANK) && (supports(Cap.RANK_META) ||
-        // This packaged JS implements rankMeta without declaring the optional token.
-        (record.builtin && record.id == "jiguang" && record.kind == SourceKind.LOCAL_JS))
+        // This script implements rankMeta without declaring the optional token.
+        (isJiguangSource && record.kind == SourceKind.LOCAL_JS))
 
 internal data class RankQuery(
     val type: String = "",

@@ -114,6 +114,10 @@ class LibraryFragment : Fragment() {
         accountRow = null
         downloadsRow = null
         shortcuts = Ui.row(context)
+        shortcuts.addView(shortcut(FpIcons.forum, getString(R.string.feedback_title)).apply {
+            contentDescription = getString(R.string.feedback_title)
+            setOnClickListener { Router.openFeedback(context) }
+        }, Ui.lp(0, WRAP_CONTENT, 1f))
         header.addView(shortcuts, inset(8))
         val shelves = Ui.row(context)
         chipRow = Ui.row(context)

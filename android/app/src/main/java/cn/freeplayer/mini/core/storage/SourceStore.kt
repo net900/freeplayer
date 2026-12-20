@@ -95,53 +95,7 @@ class SourceStore(private val db: Db) {
         put("credential_json", record.credentialJson)
     }
 
-    suspend fun seedBuiltins() {
-        val existing = all().associateBy { it.id }
-        // Restore the gateway removed by the V2-only build. Never replace an existing
-        // record: its enabled flag, credential and cached UI belong to the user.
-        if (existing["hongguo"] == null) {
-            upsert(SourceRecord("hongguo", "红果短剧（完整版）", SourceKind.GATEWAY, builtin = true, order = -1))
-        }
-        val v2 = existing["hongguo-v2"]
-        if (v2 == null) {
-            upsert(
-                SourceRecord(
-                    id = "hongguo-v2",
-                    name = "红果 V2（免核心）",
-                    kind = SourceKind.LOCAL_JS,
-                    packageUrl = HONGGUO_V2_URL,
-                    builtin = true,
-                )
-            )
-        } else if (v2.builtin && v2.isLocalJs &&
-            (v2.name != "红果 V2（免核心）" || v2.packageUrl != HONGGUO_V2_URL)
-        ) {
-            // Preserve jsPath/packageSha256/login state so a downloaded update
-            // survives upgrades and no Hongguo JavaScript is embedded in the APK.
-            upsert(v2.copy(name = "红果 V2（免核心）", packageUrl = HONGGUO_V2_URL))
-        }
-        if (existing["jiguang"] == null) {
-            upsert(
-                SourceRecord(
-                    id = "jiguang",
-                    name = "极光影院",
-                    kind = SourceKind.LOCAL_JS,
-                    jsAsset = JIGUANG_ASSET,
-                    packageUrl = JIGUANG_URL,
-                    packageSha256 = JIGUANG_SHA,
-                    packageVersion = JIGUANG_VERSION,
-                    builtin = true,
-                    order = 1,
-                )
-            )
-        }
-    }
-
     companion object {
         const val HONGGUO_V2_URL = "https://freeplayer.8a5.cn/sources/hongguo-v2.js"
-        const val JIGUANG_ASSET = "sources_jiguang.js"
-        const val JIGUANG_URL = "https://freeplayer.8a5.cn/sources/jiguang.js"
-        const val JIGUANG_SHA = "880fb9b6d6b07c2b7a601346ba16c3a585088f111daec5b50ce192cf2d7b78a8"
-        const val JIGUANG_VERSION = "1.0.0"
     }
 }

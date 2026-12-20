@@ -14,6 +14,8 @@ import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.hongguoFavoriteGroups
 import cn.freeplayer.mini.core.source.hongguoShowFavorite
+import cn.freeplayer.mini.core.source.isHongguoGatewaySource
+import cn.freeplayer.mini.core.source.isHongguoSource
 import cn.freeplayer.mini.core.source.usesHongguoCloudFavorites
 import cn.freeplayer.mini.core.source.favoriteIdsAcrossPages
 import cn.freeplayer.mini.core.source.SourceStatus
@@ -66,8 +68,7 @@ data class FeedCounts(val likes: Long? = null, val favorites: Long? = null, val 
     }
 }
 
-internal fun SourceAdapter.hasEpisodeContext(): Boolean =
-    record.builtin && (record.isGateway && record.id == "hongguo" || record.id == "hongguo-v2")
+internal fun SourceAdapter.hasEpisodeContext(): Boolean = isHongguoSource
 
 data class FeedSocial(val itemId: String, val episodeId: String, val counts: FeedCounts, val liked: Boolean? = null)
 
@@ -301,8 +302,8 @@ open class FeedViewModel @JvmOverloads constructor(app: Application, private val
             }
             try {
                 val cursor = if (reset) "" else _state.value.next
-                val single = videoFeed && reset && !tab.categoryOnly && source.record.builtin &&
-                    source.record.id == "hongguo" && source.record.isGateway && source.supports(Cap.PLAY) &&
+                val single = videoFeed && reset && !tab.categoryOnly && source.isHongguoGatewaySource &&
+                    source.record.isGateway && source.supports(Cap.PLAY) &&
                     !container.settings.dataSaverActive()
                 val page = source.channelPage(tab, cursor, if (single) 1 else PAGE_SIZE, reset)
                 ensureActive()

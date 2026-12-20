@@ -12,6 +12,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import cn.freeplayer.mini.MiniApp
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.source.SourceAdapter
+import cn.freeplayer.mini.core.source.isHongguoGatewaySource
+import cn.freeplayer.mini.core.source.isHongguoV2Source
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.MainActivity
@@ -27,8 +29,8 @@ import kotlinx.coroutines.launch
  * downloading" progress on the feed instead of flashing an empty showcase.
  */
 internal fun SourceAdapter.isShortDramaHome(): Boolean {
-    if (record.id == "hongguo-v2") return manifest == null || supports(Cap.FEED) && supports(Cap.PLAY)
-    if (record.id == "hongguo") return true
+    if (record.id == "hongguo-v2" || isHongguoV2Source) return manifest == null || supports(Cap.FEED) && supports(Cap.PLAY)
+    if (record.id == "hongguo" || isHongguoGatewaySource) return true
     // SourceManifest exposes the raw manifest; its `extra` object is the
     // machine-readable place for source-specific UI hints.
     val raw = manifest?.raw

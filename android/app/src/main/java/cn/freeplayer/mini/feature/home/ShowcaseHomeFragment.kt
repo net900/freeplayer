@@ -27,6 +27,7 @@ import cn.freeplayer.mini.core.model.PageTypes
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.source.GatewayState
 import cn.freeplayer.mini.core.source.SourceAdapter
+import cn.freeplayer.mini.core.source.isHongguoV2Source
 import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.source.hongguoFavoriteGroups
 import cn.freeplayer.mini.core.source.hongguoShowFavorite
@@ -52,7 +53,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-internal fun SourceAdapter.hasCatalogHero(): Boolean = supports(Cap.HERO) && (!isShortDramaHome() || record.id == "hongguo-v2")
+internal fun SourceAdapter.hasCatalogHero(): Boolean = supports(Cap.HERO) && (!isShortDramaHome() || isHongguoV2Source)
 
 /** The feed owns all recommendations; the stage, rank and releases have separate endpoints. */
 open class ShowcaseHomeFragment : Fragment() {

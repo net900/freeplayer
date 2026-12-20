@@ -66,7 +66,7 @@ class ProtocolSource(
     override var account: AccountUser = AccountUser.GUEST
         private set
 
-    private val builtinHongguo = record.builtin && record.isGateway && record.id == "hongguo"
+    private val builtinHongguo = record.isGateway && (record.id == "hongguo" || record.id.startsWith("hongguo_"))
     private val builtinHongguoAuth: Boolean get() = builtinHongguo && manifest?.id == "hongguo"
     private val rankProbe = Mutex()
     @Volatile private var rankEvidence = emptySet<String>()

@@ -53,7 +53,7 @@ class RemoteV2Script(
             name = "红果 V2（免核心）",
             kind = SourceKind.LOCAL_JS,
             packageUrl = SourceStore.HONGGUO_V2_URL,
-            builtin = true,
+            builtin = false,
         )
         val updated = base.copy(
             jsPath = file.absolutePath,
