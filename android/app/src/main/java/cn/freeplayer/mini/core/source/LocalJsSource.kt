@@ -206,18 +206,24 @@ class LocalJsSource(
             val url = entry.str("url").ifEmpty { entry.str("play_url") }
             val key = directMediaKey(url) ?: return@mapIndexedNotNull null
             val parsed = parsedAccess.getValue(key)
-            if (parsed.blocked) return@mapIndexedNotNull null
-            // Bundled JS drops duplicate URLs and defaults missing needLogin to false.
-            // Match original URLs and check every alias; missing is not explicitly public.
+            if (parsed == PlayAccess.MALFORMED) return@mapIndexedNotNull null
+            // Match original URLs and classify every alias. Locked streams stay in the
+            // plan with need_login=true so the quality sheet can explain why they need
+            // an account, while playback/cast/download still prefer public streams.
             val access = if (upstreamAccess != null) upstreamAccess[key] ?: return@mapIndexedNotNull null else parsed
-            if (access.blocked || !seen.add(key)) return@mapIndexedNotNull null
+            if (access == PlayAccess.MALFORMED || !seen.add(key)) return@mapIndexedNotNull null
             val upstreamRow = jiguangByUrl?.get(key)?.firstOrNull { it.str("url") == url }
             val container = entry.str("container").ifEmpty { upstreamRow?.str("container").orEmpty() }
             val mime = entry.str("mime_type").ifEmpty { upstreamRow?.str("mime_type").orEmpty() }
             val height = entry.int("height").takeIf { it > 0 }
                 ?: entry.str("name").filter { it.isDigit() }.toIntOrNull()
                 ?: 0
-            val extra = entry.obj("extra")
+            val extra = entry.obj("extra") ?: JSONObject()
+            when (access) {
+                PlayAccess.PUBLIC -> extra.put("need_login", false)
+                PlayAccess.LOCKED -> extra.put("need_login", true)
+                else -> extra.remove("need_login")
+            }
             Stream(
                 id = index.toString(),
                 quality = entry.str("name").ifEmpty { if (height > 0) "${height}P" else "自动" },
@@ -228,10 +234,12 @@ class LocalJsSource(
                 container = container,
                 url = url,
                 mimeType = directMediaMime(mime, container, key),
-                extra = if (access == PlayAccess.PUBLIC) (extra ?: JSONObject()).put("need_login", false)
-                    else extra?.apply { remove("need_login") },
+                extra = extra,
             )
-        }.sortedByDescending { it.height }
+        }.sortedWith(compareBy<Stream> { it.extra?.opt("need_login") == true }.thenByDescending { it.height })
+        if (streams.isNotEmpty() && streams.all { it.extra?.opt("need_login") == true }) {
+            playAccessDenied(40100)
+        }
         if (streams.isEmpty()) {
             val allLocked = (jiguangRows ?: entries).let { rows ->
                 rows.isNotEmpty() && rows.all { it.playAccess() == PlayAccess.LOCKED }

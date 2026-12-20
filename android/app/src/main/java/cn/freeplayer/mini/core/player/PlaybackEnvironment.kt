@@ -132,8 +132,11 @@ class PlaybackEnvironment(private val context: Context) {
     /** Highest decodable stream, preferring the quality budget; VVC previews fall back to HEVC. */
     fun chooseStream(plan: MediaPlan, maxHeight: Int, publicOnly: Boolean = false): Stream? {
         val candidates = if (publicOnly) plan.streams.filter(Stream::isExplicitlyPublic) else plan.streams
-        val usable = candidates.filter { it.url.isNotEmpty() }
-        if (usable.isEmpty()) return null
+        val allUsable = candidates.filter { it.url.isNotEmpty() }
+        if (allUsable.isEmpty()) return null
+        // Never auto-pick a stream that the source marked as login-gated while a
+        // public/unmarked stream exists; explicit quality selection handles those.
+        val usable = allUsable.filter { it.extra?.opt("need_login") != true }.ifEmpty { allUsable }
         val within = if (maxHeight > 0) usable.filter { it.height == 0 || it.height <= maxHeight } else usable
         val heightKey = { stream: Stream -> if (stream.height == 0) Int.MAX_VALUE else stream.height }
         within.filter { isCodecSupported(it.codec) }.maxByOrNull(heightKey)?.let { return it }

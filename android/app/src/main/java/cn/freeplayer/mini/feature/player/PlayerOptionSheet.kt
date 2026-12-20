@@ -225,7 +225,8 @@ internal class PlayerOptionSheet(private val context: Context, private val tv: B
 
     fun streamChoices(streams: List<Stream>): List<Choice> = distinguish(streams.map { stream ->
         val primary = if (stream.height > 0) context.getString(R.string.player_sheet_resolution, stream.height) else stream.label
-        Choice(primary, details(primary, stream.quality, bitrateLabel(stream.bandwidth), stream.codec), prominent = true)
+        val lock = if (stream.requiresLogin()) context.getString(R.string.player_sheet_need_login) else ""
+        Choice(primary, details(primary, stream.quality, lock, bitrateLabel(stream.bandwidth), stream.codec), prominent = true)
     }, R.string.player_sheet_line)
 
     @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
