@@ -250,7 +250,12 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
                             response.header("x-tt-token")?.takeIf(::validHeaderToken)?.let { xToken = it }
                             val code = response.code
                             if (code in 300..399) {
-                                location = response.header("Location")
+                                val next = response.header("Location")
+                                if (next.isNullOrBlank()) {
+                                    redirectError = "登录确认跳转无效"
+                                } else {
+                                    location = next
+                                }
                             } else if (code != 200) {
                                 redirectError = "登录确认失败（HTTP $code）"
                             }
