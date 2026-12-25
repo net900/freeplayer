@@ -60,7 +60,7 @@ Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），
 
 ---
 
-## v0.2.4 更新内容
+## v0.1.8 更新内容
 
 ### 三端播放体验
 
@@ -86,7 +86,7 @@ Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），
 ### 构建与发布
 
 - 新增 `ios/` 源码与 `.github/workflows/ios.yml`：推送到 `v*` 标签或手动触发时，在 macOS runner 上构建未签名 IPA，并上传到 Release 资产 `FreePlayer-iOS-unsigned.ipa`（以及 `ios-sha256.txt`）。未签名 IPA 需使用自己的证书或侧载工具重签后安装。
-- Windows、Android、iOS 版本统一为 **0.2.4**（Android versionCode 16，iOS build 16）。
+- Windows、Android、iOS 版本统一为 **0.1.8**（Android versionCode 17，iOS build 17）。
 
 ---
 
