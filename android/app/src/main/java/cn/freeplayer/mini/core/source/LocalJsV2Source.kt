@@ -16,6 +16,8 @@ import cn.freeplayer.mini.core.model.ItemStats
 import cn.freeplayer.mini.core.model.LoginQr
 import cn.freeplayer.mini.core.model.LoginStatus
 import cn.freeplayer.mini.core.model.MediaPlan
+import cn.freeplayer.mini.core.model.NavGroup
+import cn.freeplayer.mini.core.model.NavItem
 import cn.freeplayer.mini.core.model.PersonProfile
 import cn.freeplayer.mini.core.model.PlayRequest
 import cn.freeplayer.mini.core.model.RankMeta
@@ -121,6 +123,8 @@ internal class LocalJsV2Source(
     @Volatile
     private var echDomains: Set<String> = emptySet()
     @Volatile
+    private var uiJsonText: String = ""
+    @Volatile
     private var cachedDevice: JSONObject? = null
     @Volatile
     private var cachedDeviceText: String = ""
@@ -197,6 +201,7 @@ internal class LocalJsV2Source(
                 .put("v2_cache", 1)
                 .put("script_sha", scriptSha)
                 .put("manifest", JSONObject(raw.toString()))
+                .put("ui", uiManifest.toJson())
                 .put("tabs", tabs)
                 .toString()
         }.getOrNull()
@@ -232,7 +237,8 @@ internal class LocalJsV2Source(
 
     private fun restoreManifestCache(root: JSONObject): Boolean = runCatching {
         val raw = root.optJSONObject("manifest") ?: return@runCatching false
-        val ui = JSONObject().put("home_tabs", root.optJSONArray("tabs") ?: JSONArray())
+        val ui = root.optJSONObject("ui")
+            ?: JSONObject().put("home_tabs", root.optJSONArray("tabs") ?: JSONArray())
         val cached = readManifest(JSONObject(raw.toString()).put("ui", ui))
         if (cached.version.isNotBlank() && root.optString("script_sha").isNotBlank()) {
             manifest = cached
@@ -858,6 +864,9 @@ internal class LocalJsV2Source(
         ) { }
     }
 
+    override suspend fun uiPage(args: JSONObject): JSONObject =
+        operate("ui_page", args) { it }
+
     override suspend fun play(request: PlayRequest): MediaPlan {
         if (request.transcode) unsupportedV2Play("V2 does not support transcoding")
         if (request.itemId.isBlank() || request.episodeId.isBlank() || request.maxHeight < 0) {
@@ -1228,12 +1237,33 @@ internal class LocalJsV2Source(
             invalidV2("V2 ECH transport is not configured for this plugin")
         }
         echDomains = declaredEch
-        // Only feed routes are part of the V2 UI contract. No account or navigation overrides.
-        if (Cap.FEED in capabilities) {
-            val tabs = json.optJSONObject("ui")?.let { UIManifest.from(it).homeTabs }.orEmpty()
-            uiManifest = UIManifest(emptyList(), tabs.filter {
-                !it.requiresAuth && it.categoryTag.isBlank() && it.channel.length <= 64 && it.title.length in 1..32
-            }.take(8), "", emptyMap(), true)
+        val uiRoot = json.optJSONObject("ui")
+        uiJsonText = uiRoot?.toString().orEmpty()
+        if (uiRoot != null) {
+            val parsed = UIManifest.from(uiRoot)
+            val navigation = parsed.navigation.mapNotNull { group ->
+                val items = group.items.filter { item ->
+                    item.title.length in 1..32 && item.page.length in 1..64 &&
+                        item.params.size <= 12 &&
+                        item.params.all { (key, value) -> key.length <= 64 && value.length <= 1024 }
+                }.map { item ->
+                    NavItem(item.title, item.icon.take(32), item.page, item.params, emptyList())
+                }.take(16)
+                if (items.isEmpty()) null else NavGroup(group.title.take(32), group.icon.take(32), items)
+            }.take(12)
+            val tabs = if (Cap.FEED in capabilities) {
+                parsed.homeTabs.filter {
+                    !it.requiresAuth && it.categoryTag.isBlank() && it.channel.length <= 64 && it.title.length in 1..32
+                }.take(8)
+            } else emptyList()
+            uiManifest = UIManifest(
+                navigation = navigation,
+                homeTabs = tabs,
+                defaultPage = parsed.defaultPage.take(64),
+                labels = parsed.labels.filterKeys { it.length <= 64 },
+                newGenderTabs = parsed.newGenderTabs,
+                display = parsed.display,
+            )
         }
         val raw = JSONObject().put("id", id).put("name", name)
             .put("version", json.optString("version"))
@@ -1311,6 +1341,7 @@ internal class LocalJsV2Source(
         private val SOURCE_ID = Regex("[A-Za-z0-9._-]{1,64}")
         private val ECH_DOMAIN = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
         val V2_CAPABILITIES = setOf(
+            Cap.UI_PAGE,
             Cap.SEARCH, Cap.DETAIL, Cap.EPISODES, Cap.PLAY,
             Cap.FEED, Cap.HERO, Cap.SUGGEST, Cap.RANK, Cap.RANK_META, Cap.NEW,
             Cap.CATEGORY, Cap.CATEGORY_META, Cap.CALENDAR, Cap.ALBUM, Cap.RELATED,

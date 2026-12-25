@@ -108,6 +108,12 @@
             android:exported="false" />
 
         <activity
+            android:resizeableActivity="true"
+            android:name=".feature.page.V2PageActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="false" />
+
+        <activity
             android:name=".feature.together.TogetherJoinActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode"
             android:exported="false"

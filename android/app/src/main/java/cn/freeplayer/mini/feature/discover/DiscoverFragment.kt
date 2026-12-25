@@ -319,6 +319,15 @@ class DiscoverFragment : Fragment() {
             showCatalog(source, tabs, CatalogColors.forTheme(Tokens.palette(context).isLight), restoreTvFocus, keepCatalog)
             return
         }
+        // JS-defined pages declared in the manifest navigation open as generic pages.
+        source.uiManifest.navigation.flatMap { it.items }
+            .filter { it.page == "page" || it.page == "list" }
+            .filter { it.title.isNotBlank() }
+            .forEach { entry ->
+                channel(entry.title) {
+                    if (isCurrentSource(source)) Router.openV2PageFromNav(context, entry)
+                }
+            }
         // Only real, tagged channels scroll. Collection titles open the full lists.
         if (source.supports(Cap.CATEGORY)) {
             source.uiManifest.navigation.flatMap { it.items }
@@ -366,6 +375,7 @@ class DiscoverFragment : Fragment() {
                 retry = { if (isCurrentSource(source)) load(source, kind, section) },
                 open = { if (isCurrentSource(source)) Router.openDetail(context, it, source.record.id) },
             )
+            section.display = source.uiManifest.display
             section
         }
         firstCollection = sections.first()

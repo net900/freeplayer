@@ -578,4 +578,10 @@
     <string name="login_required_action">登录后才能操作</string>
     <string name="action_failed">操作失败</string>
     <string name="player_decode_failed_refreshing">当前清晰度解码失败，正在重新获取播放地址…</string>
+    <string name="preferences_browsing">浏览</string>
+    <string name="st_paging_mode">列表翻页方式</string>
+    <string name="st_paging_source">跟随源默认</string>
+    <string name="st_paging_pages">分页（页码）</string>
+    <string name="st_paging_lazy">懒加载（加载更多）</string>
+    <string name="st_paging_summary">ThisAv2 默认分页；可改为懒加载，滚动到底自动加载更多</string>
 </resources>

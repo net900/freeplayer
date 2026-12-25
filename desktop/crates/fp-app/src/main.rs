@@ -33,7 +33,7 @@ use fp_media::DecryptServer;
 use fp_playback::{DirectPlayback, NativePlayer as RenderPlayer};
 use fp_protocol::{
     AccountUser, CalendarResult, Episode, FilterGroup, Item, ItemPage, LoginQr, LoginStatus,
-    MediaPlan, PlayRequest, RankMeta, SmsLoginSession, SourceLoginFlow, SourceManifest, Stream,
+    MediaPlan, NavItem, PlayRequest, RankMeta, SmsLoginSession, SourceLoginFlow, SourceManifest, Stream,
     SuggestResult, ThumbStrip, UIManifest,
 };
 use fp_store::{DownloadRecord, LibraryDb, SeriesRecord};
@@ -701,6 +701,25 @@ impl Catalog {
             Self::Local(_) => "本地 JS 源".to_string(),
             Self::LocalV2(_, V2Mode::Fixture, _) => "本地 JS V2（离线测试）".to_string(),
             Self::LocalV2(_, V2Mode::Live, _) => "本地 JS V2（HTTPS）".to_string(),
+        }
+    }
+
+    fn media_headers_for_url(&self, url: &str) -> Vec<(String, String)> {
+        match self {
+            Self::LocalV2(source, _, _) => {
+                source.media_headers_for_url(url).into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    async fn ui_page(&self, args: Value) -> Result<Value, String> {
+        match self {
+            Self::LocalV2(source, _, _) => source
+                .ui_page(args)
+                .await
+                .map_err(|error| error.to_string()),
+            _ => Err("当前源不支持自定义页面".to_string()),
         }
     }
 
@@ -2645,6 +2664,7 @@ enum Screen {
     Sources,
     Local,
     List,
+    V2Page,
     Settings,
     Feedback,
 }
@@ -2774,6 +2794,93 @@ impl Default for ListPageState {
     }
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct UiPageRequest {
+    page: String,
+    title: String,
+    tab: String,
+    href: String,
+    sort: String,
+    filter: String,
+    query: String,
+    params: BTreeMap<String, String>,
+}
+
+impl UiPageRequest {
+    fn args(&self, cursor: &str) -> Value {
+        let mut params = serde_json::Map::new();
+        for (key, value) in &self.params {
+            params.insert(key.clone(), Value::String(value.clone()));
+        }
+        let mut args = serde_json::Map::new();
+        args.insert("page".to_string(), Value::String(self.page.clone()));
+        args.insert("tab".to_string(), Value::String(self.tab.clone()));
+        args.insert("cursor".to_string(), Value::String(cursor.to_string()));
+        args.insert("href".to_string(), Value::String(self.href.clone()));
+        args.insert("title".to_string(), Value::String(self.title.clone()));
+        args.insert("sort".to_string(), Value::String(self.sort.clone()));
+        args.insert("filter".to_string(), Value::String(self.filter.clone()));
+        args.insert("q".to_string(), Value::String(self.query.clone()));
+        args.insert("params".to_string(), Value::Object(params));
+        Value::Object(args)
+    }
+}
+
+#[derive(Clone, Default)]
+struct UiFilterOption {
+    id: String,
+    title: String,
+}
+
+#[derive(Clone, Default)]
+struct UiFilterGroup {
+    key: String,
+    title: String,
+    active: String,
+    options: Vec<UiFilterOption>,
+}
+
+#[derive(Clone, Default)]
+struct UiDataItem {
+    id: String,
+    title: String,
+    image: String,
+    subtitle: String,
+    badge: String,
+    badge_color: String,
+    target: Value,
+}
+
+#[derive(Clone, Default)]
+struct UiPageState {
+    req: UiPageRequest,
+    title: String,
+    tabs: Vec<(String, String)>,
+    active_tab: String,
+    layout: String,
+    items: Vec<Item>,
+    data: Vec<UiDataItem>,
+    next: String,
+    has_more: bool,
+    loaded: bool,
+    loading: bool,
+    loading_more: bool,
+    error: Option<String>,
+    empty_text: String,
+    epoch: u64,
+    parent_detail: String,
+    sorts: Vec<(String, String)>,
+    filters: Vec<(String, String)>,
+    active_sort: String,
+    active_filter: String,
+    page: i64,
+    total_pages: i64,
+    jump_input: String,
+    filter_groups: Vec<UiFilterGroup>,
+    filters_expanded: bool,
+    scroll_to_top: bool,
+}
+
 struct FeedSnapshot {
     feed: Vec<Item>,
     next: String,
@@ -2839,6 +2946,15 @@ struct DownloadJob {
     series_key: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct DownloadLive {
+    done: u64,
+    total: u64,
+    /// Known completion ratio (0..=1). HLS downloads report this from the
+    /// segment count because their final byte size is not known up front.
+    percent: Option<f32>,
+}
+
 #[derive(Clone)]
 struct RecommendedSource {
     name: String,
@@ -2881,6 +2997,7 @@ struct AppSettings {
     auto_play_next: bool,
     remember_progress: bool,
     aggregate_search: bool,
+    v2_paging: String,
     preload_ahead: i64,
     player_kernel: String,
     volume: f64,
@@ -2913,6 +3030,7 @@ impl Default for AppSettings {
             auto_play_next: true,
             remember_progress: true,
             aggregate_search: true,
+            v2_paging: "source".to_string(),
             preload_ahead: 4,
             player_kernel: "auto".to_string(),
             volume: 1.0,
@@ -2965,6 +3083,15 @@ impl AppSettings {
             auto_play_next: flag("auto_play_next", defaults.auto_play_next),
             remember_progress: flag("remember_progress", defaults.remember_progress),
             aggregate_search: flag("aggregate_search", defaults.aggregate_search),
+            v2_paging: match text("v2_paging", &defaults.v2_paging)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "pages" => "pages".to_string(),
+                "load_more" | "lazy" => "load_more".to_string(),
+                _ => "source".to_string(),
+            },
             preload_ahead: int("preload_ahead", defaults.preload_ahead).clamp(1, 4),
             player_kernel: text("player_kernel", &defaults.player_kernel),
             volume: num("volume", defaults.volume).clamp(0.0, 1.0),
@@ -3005,6 +3132,7 @@ impl AppSettings {
             "auto_play_next": self.auto_play_next,
             "remember_progress": self.remember_progress,
             "aggregate_search": self.aggregate_search,
+            "v2_paging": self.v2_paging,
             "preload_ahead": self.preload_ahead,
             "player_kernel": self.player_kernel,
             "volume": self.volume,
@@ -3156,6 +3284,16 @@ enum Msg {
         epoch: u64,
         page: Result<ItemPage, String>,
     },
+    UiPage {
+        epoch: u64,
+        more: bool,
+        result: Result<Value, String>,
+    },
+    CardPreviewPlan {
+        id: u64,
+        item_id: String,
+        plan: Result<PlaybackPlan, String>,
+    },
     RankMeta {
         epoch: u64,
         result: Result<RankMeta, String>,
@@ -3231,6 +3369,7 @@ enum Msg {
         asset_id: String,
         done: u64,
         total: u64,
+        percent: Option<f32>,
     },
     DownloadDone(DownloadRecord),
     DownloadCancelled(String),
@@ -4088,6 +4227,13 @@ struct App {
     gl: Option<Arc<glow::Context>>,
     preview: feed_preview::Slot,
     preview_next: feed_preview::Slot,
+    card_preview: feed_preview::Slot,
+    card_preview_item: String,
+    card_preview_serial: u64,
+    v2_page: UiPageState,
+    v2_page_history: Vec<UiPageRequest>,
+    v2_page_cache: BTreeMap<String, UiPageState>,
+    v2_search_input: String,
     player_wheel: player_controls::Wheel,
     feed_wheel_at: std::time::Instant,
     preview_paused: bool,
@@ -4186,7 +4332,7 @@ struct App {
     download_episodes: Vec<Episode>,
     download_selected: HashSet<String>,
     download_quality: String,
-    download_progress: HashMap<String, (u64, u64)>,
+    download_progress: HashMap<String, DownloadLive>,
     download_cancels: HashMap<String, Arc<AtomicU8>>,
     download_jobs: HashMap<String, DownloadJob>,
     download_queue: VecDeque<String>,
@@ -4245,6 +4391,7 @@ impl App {
         let v2_fixture = matches!(&catalog, Catalog::LocalV2(_, V2Mode::Fixture, _));
         let initial_screen = Screen::Home;
         let source_url_input = catalog.base_url();
+        let initial_preview_muted = catalog.ui().display.preview_muted;
 
         let channels = home_channels(catalog.ui());
         let channel = channels[0].channel.clone();
@@ -4743,10 +4890,17 @@ impl App {
             gl,
             preview: feed_preview::Slot::default(),
             preview_next: feed_preview::Slot::default(),
+            card_preview: feed_preview::Slot::default(),
+            card_preview_item: String::new(),
+            card_preview_serial: 0,
+            v2_page: UiPageState::default(),
+            v2_page_history: Vec::new(),
+            v2_page_cache: BTreeMap::new(),
+            v2_search_input: String::new(),
             player_wheel: Default::default(),
             feed_wheel_at: std::time::Instant::now(),
             preview_paused: false,
-            preview_muted: false,
+            preview_muted: initial_preview_muted,
             resume_card_until: show_resume
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5)),
             render_player: None,
@@ -5822,6 +5976,18 @@ impl App {
                     plan,
                     loopback,
                 } => self.accept_preview_plan(id, key, plan, loopback),
+                Msg::CardPreviewPlan { id, item_id, plan } => {
+                    self.accept_card_preview_plan(id, item_id, plan)
+                }
+                Msg::UiPage {
+                    epoch,
+                    more,
+                    result,
+                } => {
+                    if epoch == self.v2_page.epoch {
+                        self.apply_ui_page_result(more, result);
+                    }
+                }
                 Msg::List { epoch, page } => {
                     if epoch == self.list.epoch {
                         self.list.loading = false;
@@ -6471,9 +6637,16 @@ impl App {
                     asset_id,
                     done,
                     total,
+                    percent,
                 } => {
-                    self.download_progress
-                        .insert(asset_id.clone(), (done, total));
+                    self.download_progress.insert(
+                        asset_id.clone(),
+                        DownloadLive {
+                            done,
+                            total,
+                            percent,
+                        },
+                    );
                     // Keep the in-memory bytes current for exit checkpoints and
                     // for rows that become paused before the next report.
                     for row in &mut self.downloads {
@@ -7757,13 +7930,13 @@ impl App {
         if let Ok(mut store) = self.store.lock() {
             let _ = store.toggle_favorite(&record);
         }
-        self.detail_favorite = self.is_favorite(item);
         self.favorites = self
             .store
             .lock()
             .ok()
             .and_then(|store| store.favorites().ok())
             .unwrap_or_default();
+        self.detail_favorite = self.is_favorite(item);
         let favorite = self.detail_favorite;
         let remote_ok = self.catalog.manifest().supports("favorite")
             && (!self.catalog.is_v2() || self.account.is_some());
@@ -11337,6 +11510,7 @@ impl App {
             "诊断",
             "关于",
             "解密器",
+            "浏览",
         ];
         let content = design::page_rect(body, 980.0);
         let mut index = ui.new_child(
@@ -12158,6 +12332,57 @@ impl App {
                                 }
                             });
                     }
+                    8 => {
+                        ui.label(egui::RichText::new("浏览").size(design::SECTION_TITLE).color(palette.text));
+                        ui.label(
+                            egui::RichText::new("列表分页与加载方式")
+                                .size(11.0)
+                                .color(palette.text3),
+                        );
+                        ui.add_space(12.0);
+                        egui::Frame::new()
+                            .fill(palette.surface)
+                            .stroke(egui::Stroke::new(1.0, palette.border))
+                            .corner_radius(egui::CornerRadius::same(design::CARD_RADIUS))
+                            .inner_margin(egui::Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                row(
+                                    ui,
+                                    "列表翻页方式",
+                                    "分页显示页码；懒加载为滚动到底自动加载更多。ThisAv2 默认分页。",
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for (id, label) in [
+                                        ("source", "跟随源默认"),
+                                        ("pages", "分页（页码）"),
+                                        ("load_more", "懒加载（加载更多）"),
+                                    ] {
+                                        if design::choice_pill(
+                                            ui,
+                                            label,
+                                            self.settings.v2_paging == id,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.settings.v2_paging = id.to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                let source_default = if self.catalog.ui().display.pages_by_default() {
+                                    "分页（页码）"
+                                } else {
+                                    "懒加载（加载更多）"
+                                };
+                                row(
+                                    ui,
+                                    "当前源默认",
+                                    &format!("{} · {}", self.catalog.manifest().name, source_default),
+                                );
+                            });
+                    }
                     _ => {
                         ui.label(egui::RichText::new("解密器").size(design::SECTION_TITLE).color(palette.text));
                         ui.label(
@@ -12450,6 +12675,7 @@ impl App {
                 }
             }
             Screen::Detail => self.navigate(self.detail_return, false),
+            Screen::V2Page => self.v2_page_back(),
             _ => {
                 let target = self.back_stack.pop().unwrap_or(Screen::Home);
                 self.navigate(target, false);
@@ -12501,6 +12727,9 @@ impl App {
         }
         if screen != Screen::Home {
             self.drop_preview();
+        }
+        if screen != Screen::V2Page {
+            self.clear_card_preview();
         }
         self.screen = screen;
         if screen != Screen::Detail {
@@ -12667,6 +12896,13 @@ impl App {
         // resolved URL cache when the source changes.
         self.cover_keys.clear();
         self.catalog = next;
+        self.preview_muted = self.catalog.ui().display.preview_muted;
+        self.card_preview.clear();
+        self.card_preview_item.clear();
+        self.v2_page = UiPageState::default();
+        self.v2_page_history.clear();
+        self.v2_page_cache.clear();
+        self.v2_search_input.clear();
         self.accent = parse_accent(
             self.catalog
                 .ui()
@@ -13006,6 +13242,893 @@ impl App {
             .await;
             let _ = tx.send(Msg::Recommended(result));
         });
+    }
+
+    fn ui_request_from_value(page: &str, args: Option<&Value>, fallback_title: &str) -> UiPageRequest {
+        let mut params = BTreeMap::new();
+        let mut title = fallback_title.to_string();
+        let mut tab = String::new();
+        let mut href = String::new();
+        let mut sort = String::new();
+        let mut filter = String::new();
+        let mut query = String::new();
+        if let Some(obj) = args.and_then(Value::as_object) {
+            for (key, value) in obj {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    Value::Bool(flag) => flag.to_string(),
+                    _ => continue,
+                };
+                match key.as_str() {
+                    "title" | "name" => {
+                        if !text.trim().is_empty() {
+                            title = text;
+                        }
+                    }
+                    "tab" => tab = text,
+                    "href" | "path" => href = text,
+                    "sort" => sort = text,
+                    "filter" | "filters" => filter = text,
+                    "q" | "query" => query = text,
+                    _ => {
+                        params.insert(key.clone(), text);
+                    }
+                }
+            }
+        }
+        UiPageRequest {
+            page: page.to_string(),
+            title,
+            tab,
+            href,
+            sort,
+            filter,
+            query,
+            params,
+        }
+    }
+
+    fn nav_item_request(item: &NavItem) -> UiPageRequest {
+        let page = if item.page == "page" || item.page == "list" {
+            item.params
+                .get("page")
+                .cloned()
+                .unwrap_or_else(|| item.page.clone())
+        } else {
+            item.page.clone()
+        };
+        let tab = item.params.get("tab").cloned().unwrap_or_default();
+        let href = item.params.get("href").cloned().unwrap_or_default();
+        let mut params = BTreeMap::new();
+        for (key, value) in &item.params {
+            if key != "page" && key != "tab" && key != "href" && key != "title"
+                && key != "sort" && key != "filter" && key != "filters"
+                && key != "q" && key != "query"
+            {
+                params.insert(key.clone(), value.clone());
+            }
+        }
+        UiPageRequest {
+            page,
+            title: item.title.clone(),
+            tab,
+            href,
+            sort: item.params.get("sort").cloned().unwrap_or_default(),
+            filter: item
+                .params
+                .get("filter")
+                .or_else(|| item.params.get("filters"))
+                .cloned()
+                .unwrap_or_default(),
+            query: item
+                .params
+                .get("q")
+                .or_else(|| item.params.get("query"))
+                .cloned()
+                .unwrap_or_default(),
+            params,
+        }
+    }
+
+    fn nav_item_supported(&self, item: &NavItem) -> bool {
+        let manifest = self.catalog.manifest();
+        match item.page.as_str() {
+            "library.follows" | "library.follow" | "library.reservations" => {
+                manifest.supports("follow") || manifest.supports("reserve")
+            }
+            "library.downloads" => manifest.supports("download"),
+            "search" => manifest.supports("search"),
+            "page" => {
+                let target = item.params.get("page").map(String::as_str).unwrap_or("");
+                target != "search" || manifest.supports("search")
+            }
+            _ => true,
+        }
+    }
+
+    fn nav_item_active(&self, item: &NavItem) -> bool {
+        match item.page.as_str() {
+            "home.feed" | "home" => matches!(self.screen, Screen::Home | Screen::Detail),
+            "search" => self.screen == Screen::Search,
+            "library.history" => self.screen == Screen::Library && self.library_tab == 0,
+            "library.favorites" => self.screen == Screen::Library && self.library_tab == 1,
+            "library.follows" => self.screen == Screen::Library && self.library_tab == 2,
+            "library.downloads" => self.screen == Screen::Library && self.library_tab == 3,
+            "page" | "list" => {
+                if self.screen != Screen::V2Page {
+                    return false;
+                }
+                let req = Self::nav_item_request(item);
+                let current = &self.v2_page.req;
+                if req.page != current.page {
+                    return false;
+                }
+                if !req.href.is_empty() || !current.href.is_empty() {
+                    return req.href == current.href;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn activate_nav_item(&mut self, item: &NavItem) {
+        match item.page.as_str() {
+            "home.feed" | "home" => {
+                self.go(Screen::Home);
+            }
+            "search" => {
+                self.go(Screen::Search);
+            }
+            "library.history" => {
+                if self.library_tab != 0 {
+                    self.library_sub = 0;
+                }
+                self.library_tab = 0;
+                self.go(Screen::Library);
+            }
+            "library.favorites" => {
+                if self.library_tab != 1 {
+                    self.library_sub = 0;
+                }
+                self.library_tab = 1;
+                self.go(Screen::Library);
+            }
+            "library.follows" => {
+                if self.library_tab != 2 {
+                    self.library_sub = 0;
+                }
+                self.library_tab = 2;
+                self.go(Screen::Library);
+            }
+            "library.downloads" => {
+                if self.library_tab != 3 {
+                    self.library_sub = 0;
+                }
+                self.library_tab = 3;
+                self.go(Screen::Library);
+            }
+            _ => {
+                let req = Self::nav_item_request(item);
+                if !req.page.is_empty() {
+                    self.open_v2_page(req);
+                }
+            }
+        }
+    }
+
+    /// Scale the whole egui surface with the native window size so fullscreen
+    /// and large monitors fill the screen proportionally instead of leaving
+    /// the app at a fixed 1440x810 logical canvas surrounded by blank space.
+    fn sync_dynamic_zoom(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        let screen = ctx.input(|input| input.viewport_rect());
+        if screen.width() < 120.0 || screen.height() < 120.0 {
+            return;
+        }
+        let native_width = screen.width() * zoom;
+        let native_height = screen.height() * zoom;
+        let target = (native_width / 1440.0)
+            .min(native_height / 810.0)
+            .clamp(0.8, 2.5);
+        if (target - zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(target);
+            ctx.request_repaint();
+        }
+    }
+
+    fn v2_paging_pages(&self) -> bool {
+        match self.settings.v2_paging.as_str() {
+            "pages" => true,
+            "load_more" => false,
+            _ => self.catalog.ui().display.pages_by_default(),
+        }
+    }
+
+    fn v2_page_cache_key(req: &UiPageRequest) -> String {
+        let mut key = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            req.page, req.tab, req.href, req.title, req.sort, req.filter, req.query
+        );
+        for (name, value) in &req.params {
+            key.push('\u{1f}');
+            key.push_str(name);
+            key.push('=');
+            key.push_str(value);
+        }
+        key
+    }
+
+    fn cache_v2_page(&mut self) {
+        if !self.v2_page.loaded || self.v2_page.error.is_some() {
+            return;
+        }
+        let key = Self::v2_page_cache_key(&self.v2_page.req);
+        let snapshot = self.v2_page.clone();
+        self.v2_page_cache.insert(key.clone(), snapshot);
+        while self.v2_page_cache.len() > 24 {
+            if let Some(oldest) = self.v2_page_cache.keys().next().cloned() {
+                self.v2_page_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn v2_page_back(&mut self) {
+        if let Some(prev) = self.v2_page_history.pop() {
+            let parent = self.v2_page.parent_detail.clone();
+            let key = Self::v2_page_cache_key(&prev);
+            if let Some(mut state) = self.v2_page_cache.get(&key).cloned() {
+                state.epoch = self.v2_page.epoch.wrapping_add(1);
+                state.parent_detail = parent;
+                state.loading = false;
+                state.loading_more = false;
+                state.error = None;
+                state.req = prev.clone();
+                state.scroll_to_top = true;
+                self.v2_page = state;
+                if prev.page == "search" {
+                    self.v2_search_input = prev.query.clone();
+                }
+                return;
+            }
+            let epoch = self.v2_page.epoch.wrapping_add(1);
+            self.v2_page = UiPageState {
+                req: prev.clone(),
+                epoch,
+                parent_detail: parent,
+                ..Default::default()
+            };
+            self.v2_page.title = self.v2_page.req.title.clone();
+            if prev.page == "search" {
+                self.v2_search_input = prev.query.clone();
+            }
+            self.reload_v2_page();
+        } else if !self.v2_page.parent_detail.is_empty() {
+            let id = std::mem::take(&mut self.v2_page.parent_detail);
+            self.open_detail(id);
+        } else {
+            let target = self.back_stack.pop().unwrap_or(Screen::Home);
+            self.navigate(target, false);
+        }
+    }
+
+    fn open_v2_page(&mut self, req: UiPageRequest) {
+        self.switch_v2_page_request(req, true);
+    }
+
+    fn switch_v2_page_request(&mut self, req: UiPageRequest, record_history: bool) {
+        let parent_detail = match self.screen {
+            Screen::Detail => self
+                .detail
+                .as_ref()
+                .map(|detail| detail.item.id.clone())
+                .unwrap_or_default(),
+            Screen::V2Page => self.v2_page.parent_detail.clone(),
+            _ => String::new(),
+        };
+        let previous = if self.screen == Screen::V2Page {
+            if self.v2_page.req == req {
+                if self.v2_page.error.is_some() && !self.v2_page.loading {
+                    self.reload_v2_page();
+                }
+                return;
+            }
+            if record_history {
+                self.v2_page_history.push(self.v2_page.req.clone());
+                if self.v2_page_history.len() > 32 {
+                    self.v2_page_history.remove(0);
+                }
+            }
+            Some(self.v2_page.clone())
+        } else {
+            None
+        };
+        let key = Self::v2_page_cache_key(&req);
+        if let Some(mut state) = self.v2_page_cache.get(&key).cloned() {
+            state.epoch = self.v2_page.epoch.wrapping_add(1);
+            state.parent_detail = parent_detail;
+            state.loading = false;
+            state.loading_more = false;
+            state.error = None;
+            state.req = req.clone();
+            state.scroll_to_top = true;
+            self.v2_page = state;
+            if self.screen != Screen::V2Page {
+                self.navigate(Screen::V2Page, true);
+            }
+            if req.page == "search" {
+                self.v2_search_input = req.query.clone();
+            }
+            return;
+        }
+        let epoch = self.v2_page.epoch.wrapping_add(1);
+        let mut state = UiPageState {
+            req: req.clone(),
+            epoch,
+            parent_detail,
+            ..Default::default()
+        };
+        if let Some(prev) = previous {
+            let same_page = prev.req.page == req.page
+                && prev.req.href == req.href
+                && prev.req.query == req.query
+                && prev.req.title == req.title;
+            if same_page {
+                let tab_changed = !req.tab.is_empty() && req.tab != prev.req.tab;
+                state.tabs = prev.tabs.clone();
+                state.layout = prev.layout.clone();
+                state.active_tab = if !req.tab.is_empty() {
+                    req.tab.clone()
+                } else {
+                    prev.active_tab.clone()
+                };
+                if !tab_changed {
+                    state.sorts = prev.sorts.clone();
+                    state.filters = prev.filters.clone();
+                    state.active_sort = if req.sort.is_empty() {
+                        prev.active_sort.clone()
+                    } else {
+                        req.sort.clone()
+                    };
+                    state.active_filter = if req.filter == prev.req.filter {
+                        prev.active_filter.clone()
+                    } else {
+                        req.filter.clone()
+                    };
+                    state.filter_groups = prev.filter_groups.clone();
+                    state.filters_expanded = prev.filters_expanded;
+                    state.total_pages = prev.total_pages;
+                }
+                if state.title.is_empty() {
+                    state.title = prev.title.clone();
+                }
+            }
+        }
+        state.scroll_to_top = true;
+        self.v2_page = state;
+        self.v2_page.title = if self.v2_page.req.title.is_empty() {
+            self.v2_page.title.clone()
+        } else {
+            self.v2_page.req.title.clone()
+        };
+        if req.page == "search" {
+            self.v2_search_input = req.query.clone();
+        }
+        if self.screen != Screen::V2Page {
+            self.navigate(Screen::V2Page, true);
+        }
+        self.reload_v2_page();
+    }
+
+    fn reload_v2_page(&mut self) {
+        if self.v2_page.req.page.is_empty() {
+            self.v2_page.error = Some("页面定义缺少 page".to_string());
+            return;
+        }
+        self.v2_page.epoch = self.v2_page.epoch.wrapping_add(1);
+        let epoch = self.v2_page.epoch;
+        self.v2_page.items.clear();
+        self.v2_page.data.clear();
+        self.v2_page.next.clear();
+        self.v2_page.has_more = false;
+        self.v2_page.loaded = false;
+        self.v2_page.loading = true;
+        self.v2_page.loading_more = false;
+        self.v2_page.error = None;
+        self.v2_page.empty_text.clear();
+        self.v2_page.scroll_to_top = true;
+        let catalog = self.catalog.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let reply_epoch = self.catalog_epoch;
+        let args = self.v2_page.req.args("");
+        self.rt.spawn(async move {
+            let result = catalog.ui_page(args).await;
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::UiPage {
+                    epoch,
+                    more: false,
+                    result,
+                }),
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    fn load_v2_page_more(&mut self) {
+        if self.v2_page.loading || self.v2_page.loading_more {
+            return;
+        }
+        if !self.v2_page.has_more || self.v2_page.next.is_empty() {
+            return;
+        }
+        self.v2_page.loading_more = true;
+        let epoch = self.v2_page.epoch;
+        let catalog = self.catalog.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let reply_epoch = self.catalog_epoch;
+        let args = self.v2_page.req.args(&self.v2_page.next.clone());
+        self.rt.spawn(async move {
+            let result = catalog.ui_page(args).await;
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::UiPage {
+                    epoch,
+                    more: true,
+                    result,
+                }),
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    fn goto_v2_page(&mut self, page: i64) {
+        if self.v2_page.loading {
+            return;
+        }
+        let page = page.max(1);
+        self.v2_page.epoch = self.v2_page.epoch.wrapping_add(1);
+        let epoch = self.v2_page.epoch;
+        self.v2_page.items.clear();
+        self.v2_page.data.clear();
+        self.v2_page.next.clear();
+        self.v2_page.has_more = false;
+        self.v2_page.loaded = false;
+        self.v2_page.loading = true;
+        self.v2_page.loading_more = false;
+        self.v2_page.error = None;
+        self.v2_page.empty_text.clear();
+        self.v2_page.scroll_to_top = true;
+        let catalog = self.catalog.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let reply_epoch = self.catalog_epoch;
+        let args = self.v2_page.req.args(&page.to_string());
+        self.rt.spawn(async move {
+            let result = catalog.ui_page(args).await;
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::UiPage {
+                    epoch,
+                    more: false,
+                    result,
+                }),
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_ui_page_result(&mut self, more: bool, result: Result<Value, String>) {
+        if more {
+            self.v2_page.loading_more = false;
+        } else {
+            self.v2_page.loading = false;
+        }
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.v2_page.error = Some(error);
+                return;
+            }
+        };
+        self.v2_page.error = None;
+        self.v2_page.loaded = true;
+        if let Some(title) = value
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            self.v2_page.title = title.to_string();
+        }
+        if let Some(layout) = value.get("layout").and_then(Value::as_str) {
+            if !layout.is_empty() {
+                self.v2_page.layout = layout.to_string();
+            }
+        }
+        if let Some(active) = value.get("active_tab").and_then(Value::as_str) {
+            self.v2_page.active_tab = active.to_string();
+        }
+        if let Some(tabs) = value.get("tabs").and_then(Value::as_array) {
+            let parsed: Vec<(String, String)> = tabs
+                .iter()
+                .filter_map(|tab| {
+                    let id = tab.get("id").and_then(Value::as_str)?.trim().to_string();
+                    let title = tab
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    (!id.is_empty()).then_some((id, title))
+                })
+                .collect();
+            self.v2_page.tabs = parsed;
+        }
+        if let Some(empty) = value.get("empty_text").and_then(Value::as_str) {
+            self.v2_page.empty_text = empty.to_string();
+        }
+        let has_more = value.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+        let next = value
+            .get("next_cursor")
+            .and_then(|cursor| match cursor {
+                Value::String(text) => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.v2_page.has_more = has_more && !next.is_empty();
+        self.v2_page.next = next;
+        let parse_options = |key: &str| -> Vec<(String, String)> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|options| {
+                    options
+                        .iter()
+                        .filter_map(|option| {
+                            let id = option
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let title = option
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            (!title.is_empty()).then_some((id, title))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.v2_page.sorts = parse_options("sorts");
+        self.v2_page.filters = parse_options("filters");
+        let mut parsed_groups: Vec<UiFilterGroup> = Vec::new();
+        if let Some(groups) = value.get("filter_groups").and_then(Value::as_array) {
+            for group in groups {
+                let key = group
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let title = group
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if key.is_empty() || title.is_empty() {
+                    continue;
+                }
+                let options: Vec<UiFilterOption> = group
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|options| {
+                        options
+                            .iter()
+                            .filter_map(|option| {
+                                let id = option
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let title = option
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                (!title.is_empty()).then_some(UiFilterOption { id, title })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if options.is_empty() {
+                    continue;
+                }
+                parsed_groups.push(UiFilterGroup {
+                    key,
+                    title,
+                    active: group
+                        .get("active")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    options,
+                });
+            }
+        }
+        self.v2_page.filter_groups = parsed_groups;
+        self.v2_page.active_sort = value
+            .get("active_sort")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.v2_page.active_filter = value
+            .get("active_filter")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let page = value
+            .get("page")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1);
+        let total_pages = value
+            .get("total_pages")
+            .and_then(Value::as_i64)
+            .unwrap_or(page)
+            .max(page)
+            .max(1);
+        self.v2_page.page = page;
+        self.v2_page.total_pages = total_pages;
+        let layout = self.v2_page.layout.clone();
+        if layout == "data" {
+            let parsed: Vec<UiDataItem> = value
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|entry| UiDataItem {
+                            id: entry
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            title: entry
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            image: entry
+                                .get("image")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            subtitle: entry
+                                .get("subtitle")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            badge: entry
+                                .get("badge")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            badge_color: entry
+                                .get("badge_color")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            target: entry.get("target").cloned().unwrap_or(Value::Null),
+                        })
+                        .filter(|entry| !entry.title.is_empty() || !entry.id.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if more {
+                self.v2_page.data.extend(parsed);
+            } else {
+                self.v2_page.data = parsed;
+            }
+        } else {
+            let parsed: Vec<Item> = value
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(Item::from_json)
+                        .filter(|item| !item.id.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if more {
+                let seen: HashSet<String> =
+                    self.v2_page.items.iter().map(|item| item.id.clone()).collect();
+                self.v2_page
+                    .items
+                    .extend(parsed.into_iter().filter(|item| !seen.contains(&item.id)));
+            } else {
+                self.v2_page.items = parsed;
+            }
+        }
+        self.cache_v2_page();
+    }
+
+    fn open_target(&mut self, target: &Value) {
+        if !target.is_object() {
+            return;
+        }
+        let kind = target
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match kind.as_str() {
+            "item" => {
+                let id = target
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !id.is_empty() {
+                    self.open_detail(id.to_string());
+                }
+            }
+            "page" => {
+                let page = target
+                    .get("page")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if page.is_empty() {
+                    return;
+                }
+                let fallback = target
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let req = Self::ui_request_from_value(&page, target.get("args"), fallback);
+                self.open_v2_page(req);
+            }
+            "search" => {
+                let query = target
+                    .get("q")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !query.is_empty() {
+                    self.search_query = query;
+                    self.go(Screen::Search);
+                    self.run_search();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_card_preview(&mut self) {
+        self.card_preview.clear();
+        self.card_preview_item.clear();
+    }
+
+    fn ensure_card_preview(&mut self, item: &Item) {
+        if !self.catalog.ui().display.hover_preview || !self.catalog.manifest().supports("play")
+        {
+            return;
+        }
+        if self.card_preview_item == item.id && self.card_preview.load.is_some() {
+            return;
+        }
+        if self.card_preview.player.is_none() {
+            let Some(gl) = self.gl.clone() else {
+                return;
+            };
+            let Ok(player) = RenderPlayer::new(gl, 640, 360, true) else {
+                return;
+            };
+            self.card_preview.player = Some(Arc::new(Mutex::new(player)));
+        }
+        self.card_preview.clear();
+        self.card_preview_item = item.id.clone();
+        self.card_preview_serial = self.card_preview_serial.wrapping_add(1);
+        let id = self.card_preview_serial;
+        let key = feed_preview::Key {
+            source: self.source_key.clone(),
+            channel: "card-preview".to_string(),
+            item: item.id.clone(),
+            quality: "preview".to_string(),
+        };
+        let mut load = feed_preview::Load::new(id, key);
+        let catalog = self.catalog.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let item_id = item.id.clone();
+        let vid = extra_str(item, "vid");
+        let episode_id = if vid.is_empty() {
+            item.id.clone()
+        } else {
+            vid
+        };
+        let task = self.rt.spawn(async move {
+            let mut request = PlayRequest::new(item_id.clone(), episode_id);
+            request.preview = true;
+            request.prewarm = true;
+            request.quality = "preview".to_string();
+            let plan = catalog.play(&request).await;
+            let _ = tx.send(Msg::CardPreviewPlan {
+                id,
+                item_id,
+                plan,
+            });
+            ctx.request_repaint();
+        });
+        load.task = Some(task);
+        self.card_preview.load = Some(load);
+    }
+
+    fn accept_card_preview_plan(
+        &mut self,
+        id: u64,
+        item_id: String,
+        plan: Result<PlaybackPlan, String>,
+    ) {
+        if self.card_preview_item != item_id {
+            return;
+        }
+        let Some(load) = self.card_preview.load.as_mut() else {
+            return;
+        };
+        if load.id != id {
+            return;
+        }
+        load.task = None;
+        let Ok(plan) = plan else {
+            load.fail();
+            return;
+        };
+        let direct = plan.direct_input().cloned();
+        let fallback_url = plan
+            .streams
+            .first()
+            .map(|stream| stream.url.clone())
+            .unwrap_or_default();
+        let opened = self.card_preview.player.as_ref().is_some_and(|player| {
+            player.lock().is_ok_and(|player| {
+                let _ = player.set_volume(0.0);
+                let _ = player.set_mute(true);
+                let _ = player.pause(false);
+                if let Some(input) = direct {
+                    player.load_direct(input).is_ok()
+                } else if !fallback_url.is_empty() {
+                    player.load(&fallback_url).is_ok()
+                } else {
+                    false
+                }
+            })
+        });
+        if opened {
+            if let Some(load) = self.card_preview.load.as_mut() {
+                load.phase = feed_preview::Phase::Opening;
+                load.proof.clear_upload();
+            }
+            self.egui_ctx.request_repaint();
+        } else if let Some(load) = self.card_preview.load.as_mut() {
+            load.fail();
+        }
     }
 
     fn start_list(&mut self, kind: ListKind) {
@@ -13576,7 +14699,31 @@ impl App {
         let nav = |ui: &mut egui::Ui, glyph: &str, label: &str, active: bool| {
             design::nav_tile(ui, glyph, label, active, compact, palette)
         };
+        let nav_groups = self.catalog.ui().navigation.clone();
         design::navigation(ui, rect, compact, |child| {
+            if !nav_groups.is_empty() {
+                for (group_index, group) in nav_groups.iter().enumerate() {
+                    let items: Vec<&NavItem> = group
+                        .items
+                        .iter()
+                        .filter(|item| self.nav_item_supported(item))
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    if !group.title.trim().is_empty() || group_index > 0 {
+                        section(child, &group.title);
+                    }
+                    for item in items {
+                        let glyph = nav_icon(&item.icon, &item.page);
+                        let active = self.nav_item_active(item);
+                        if nav(child, glyph, &item.title, active).clicked() {
+                            self.activate_nav_item(item);
+                        }
+                    }
+                }
+                return;
+            }
             section(child, "发现");
             if nav(
                 child,
@@ -13653,13 +14800,15 @@ impl App {
                 self.library_tab = 1;
                 self.go(Screen::Library);
             }
-            if nav(
-                child,
-                design::icon::NOTIFICATIONS,
-                "追更 / 预约",
-                self.screen == Screen::Library && self.library_tab == 2,
-            )
-            .clicked()
+            if (self.catalog.manifest().supports("follow")
+                || self.catalog.manifest().supports("reserve"))
+                && nav(
+                    child,
+                    design::icon::NOTIFICATIONS,
+                    "追更 / 预约",
+                    self.screen == Screen::Library && self.library_tab == 2,
+                )
+                .clicked()
             {
                 if self.library_tab != 2 {
                     self.library_sub = 0;
@@ -13667,13 +14816,14 @@ impl App {
                 self.library_tab = 2;
                 self.go(Screen::Library);
             }
-            if nav(
-                child,
-                design::icon::DOWNLOAD,
-                "下载",
-                self.screen == Screen::Library && self.library_tab == 3,
-            )
-            .clicked()
+            if self.catalog.manifest().supports("download")
+                && nav(
+                    child,
+                    design::icon::DOWNLOAD,
+                    "下载",
+                    self.screen == Screen::Library && self.library_tab == 3,
+                )
+                .clicked()
             {
                 if self.library_tab != 3 {
                     self.library_sub = 0;
@@ -14539,7 +15689,7 @@ impl App {
     }
 
     fn register_textures(&mut self, frame: &mut eframe::Frame) {
-        for slot in [&mut self.preview, &mut self.preview_next] {
+        for slot in [&mut self.preview, &mut self.preview_next, &mut self.card_preview] {
             if slot.texture.is_none() {
                 if let Some(player) = &slot.player {
                     let texture = player.lock().unwrap().texture();
@@ -17400,6 +18550,944 @@ impl App {
         }
     }
 
+    fn v2_page_ui(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette();
+        let body = Self::body_rect(ui);
+        self.paint_page_backdrop(ui, body, palette);
+        let content = design::page_rect(body, 1320.0);
+        let mut area = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let title = if self.v2_page.title.trim().is_empty() {
+            "页面".to_string()
+        } else {
+            self.v2_page.title.clone()
+        };
+        let total_pages = self.v2_page.total_pages.max(1);
+        let show_pages = self.v2_paging_pages() && total_pages > 1;
+        let header_page = self.v2_page.page.max(1);
+        let header_label = if show_pages {
+            format!("第 {header_page} / {total_pages} 页")
+        } else if !self.v2_page.next.is_empty() || self.v2_page.has_more {
+            format!(
+                "{} 项",
+                self.v2_page.items.len().max(self.v2_page.data.len())
+            )
+        } else {
+            String::new()
+        };
+        area.horizontal(|ui| {
+            if design::ghost_pill_p(ui, "返回", palette).clicked() {
+                self.go_back();
+            }
+            ui.add_space(4.0);
+            ui.label(design::page_title(&title, palette.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.v2_page.loading {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = design::choice_pill(ui, "刷新中…", false, palette);
+                    });
+                } else if design::ghost_pill_p(ui, "刷新", palette).clicked() {
+                    self.reload_v2_page();
+                }
+                if !header_label.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&header_label)
+                            .size(11.0)
+                            .color(palette.text3),
+                    );
+                }
+            });
+        });
+        if self.v2_page.req.page == "search" {
+            let mut query_edit = self.v2_search_input.clone();
+            let mut submit_search = false;
+            area.add_space(10.0);
+            area.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let edit = ui.add_sized(
+                    [360.0, design::CHOICE_H],
+                    egui::TextEdit::singleline(&mut query_edit).hint_text("输入关键词搜索"),
+                );
+                if edit.has_focus() {
+                    design::paint_focus_ring(ui.painter(), edit.rect, 7.0);
+                }
+                if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    submit_search = true;
+                }
+                if query_edit.trim().is_empty() {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = design::choice_pill(ui, "搜索", false, palette);
+                    });
+                } else if design::choice_pill(ui, "搜索", false, palette).clicked() {
+                    submit_search = true;
+                }
+            });
+            self.v2_search_input = query_edit.clone();
+            if submit_search {
+                let query = query_edit.trim().to_string();
+                if !query.is_empty() {
+                    let mut req = self.v2_page.req.clone();
+                    req.query = query;
+                    self.v2_search_input = req.query.clone();
+                    self.switch_v2_page_request(req, false);
+                    return;
+                }
+            }
+        }
+        let tabs = self.v2_page.tabs.clone();
+        if !tabs.is_empty() {
+            area.add_space(10.0);
+            area.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                for (id, label) in &tabs {
+                    let active = *id == self.v2_page.active_tab;
+                    if design::choice_pill(ui, label, active, palette).clicked() && !active {
+                        let mut req = self.v2_page.req.clone();
+                        req.tab = id.clone();
+                        req.sort.clear();
+                        req.filter.clear();
+                        req.params.clear();
+                        self.open_v2_page(req);
+                    }
+                }
+            });
+        }
+        let sorts = self.v2_page.sorts.clone();
+        let filters = self.v2_page.filters.clone();
+        let active_sort = self.v2_page.active_sort.clone();
+        let active_filter = self.v2_page.active_filter.clone();
+        let mut next_sort: Option<String> = None;
+        let mut next_filter: Option<String> = None;
+        if sorts.len() > 1 || filters.len() > 1 {
+            area.add_space(8.0);
+            if sorts.len() > 1 {
+                area.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    let (label_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(42.0, design::CHOICE_H),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().text(
+                        label_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        "排序",
+                        egui::FontId::proportional(11.5),
+                        palette.text3,
+                    );
+                    for (id, label) in &sorts {
+                        let active = *id == active_sort;
+                        if design::choice_pill(ui, label, active, palette).clicked() && !active {
+                            next_sort = Some(id.clone());
+                        }
+                    }
+                });
+            }
+            if filters.len() > 1 {
+                area.add_space(4.0);
+                area.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    let (label_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(42.0, design::CHOICE_H),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().text(
+                        label_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        "筛选",
+                        egui::FontId::proportional(11.5),
+                        palette.text3,
+                    );
+                    for (id, label) in &filters {
+                        let active = *id == active_filter;
+                        if design::choice_pill(ui, label, active, palette).clicked() && !active {
+                            next_filter = Some(id.clone());
+                        }
+                    }
+                });
+            }
+        }
+        let groups = self.v2_page.filter_groups.clone();
+        let mut next_group_filter: Option<(String, String)> = None;
+        let mut clear_group_filters = false;
+        if !groups.is_empty() {
+            area.add_space(6.0);
+            let active_count = groups.iter().filter(|group| !group.active.is_empty()).count();
+            area.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                let (label_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(42.0, design::CHOICE_H),
+                    egui::Sense::hover(),
+                );
+                ui.painter().text(
+                    label_rect.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    "属性",
+                    egui::FontId::proportional(11.5),
+                    palette.text3,
+                );
+                let toggle_label = if self.v2_page.filters_expanded {
+                    if active_count > 0 {
+                        format!("收起筛选 · {active_count}")
+                    } else {
+                        "收起筛选".to_string()
+                    }
+                } else if active_count > 0 {
+                    format!("更多筛选 · {active_count}")
+                } else {
+                    "更多筛选".to_string()
+                };
+                if design::choice_pill(
+                    ui,
+                    &toggle_label,
+                    self.v2_page.filters_expanded,
+                    palette,
+                )
+                .clicked()
+                {
+                    self.v2_page.filters_expanded = !self.v2_page.filters_expanded;
+                }
+                if active_count > 0 && design::choice_pill(ui, "清除筛选", false, palette).clicked()
+                {
+                    clear_group_filters = true;
+                }
+            });
+            if self.v2_page.filters_expanded {
+                area.add_space(4.0);
+                egui::Frame::new()
+                    .fill(palette.surface)
+                    .stroke(egui::Stroke::new(1.0, palette.border))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(&mut area, |ui| {
+                        for group in &groups {
+                            ui.horizontal_top(|ui| {
+                                ui.add_sized(
+                                    [64.0, 22.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(&group.title)
+                                            .size(11.5)
+                                            .color(palette.text3),
+                                    ),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                                    for option in &group.options {
+                                        let active = option.id == group.active;
+                                        if design::choice_pill(
+                                            ui,
+                                            &option.title,
+                                            active,
+                                            palette,
+                                        )
+                                        .clicked()
+                                            && !active
+                                        {
+                                            next_group_filter = Some((
+                                                group.key.clone(),
+                                                option.id.clone(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(5.0);
+                        }
+                    });
+            }
+        }
+        if clear_group_filters {
+            let mut req = self.v2_page.req.clone();
+            for group in &groups {
+                req.params.remove(&group.key);
+            }
+            for group in &mut self.v2_page.filter_groups {
+                group.active.clear();
+            }
+            self.switch_v2_page_request(req, false);
+            return;
+        }
+        if let Some((key, value)) = next_group_filter {
+            let mut req = self.v2_page.req.clone();
+            if value.is_empty() {
+                req.params.remove(&key);
+            } else {
+                req.params.insert(key.clone(), value.clone());
+            }
+            for group in &mut self.v2_page.filter_groups {
+                if group.key == key {
+                    group.active = value.clone();
+                }
+            }
+            self.switch_v2_page_request(req, false);
+            return;
+        }
+        if next_sort.is_some() || next_filter.is_some() {
+            let mut req = self.v2_page.req.clone();
+            if let Some(sort) = next_sort {
+                req.sort = sort;
+            }
+            if let Some(filter) = next_filter {
+                req.filter = filter;
+            }
+            self.switch_v2_page_request(req, false);
+            return;
+        }
+        area.add_space(14.0);
+        if self.v2_page.loading {
+            area.horizontal(|ui| {
+                inline_loading(ui, palette, "正在加载…");
+            });
+            return;
+        }
+        if let Some(error) = self.v2_page.error.clone() {
+            egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(&mut area, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("加载失败：{error}"))
+                                .size(12.0)
+                                .color(palette.text2),
+                        );
+                        if design::choice_pill(ui, "重试", false, palette).clicked() {
+                            self.reload_v2_page();
+                        }
+                    });
+                });
+            return;
+        }
+        if self.v2_page.layout == "data" {
+            let entries = self.v2_page.data.clone();
+            if entries.is_empty() {
+                area.label(
+                    egui::RichText::new(if self.v2_page.empty_text.is_empty() {
+                        "暂无数据"
+                    } else {
+                        self.v2_page.empty_text.as_str()
+                    })
+                    .size(12.0)
+                    .color(palette.text3),
+                );
+                if show_pages {
+                    if let Some(target) = self.v2_page_pager(&mut area, palette) {
+                        self.goto_v2_page(target);
+                    }
+                }
+                return;
+            }
+            let has_more = self.v2_page.has_more && !self.v2_page.next.is_empty();
+            let loading_more = self.v2_page.loading_more;
+            let mut goto_page: Option<i64> = None;
+            let mut load_more = false;
+            let reset_scroll = self.v2_page.scroll_to_top;
+            if reset_scroll {
+                self.v2_page.scroll_to_top = false;
+            }
+            let mut data_scroll = egui::ScrollArea::vertical()
+                .id_salt("v2-page-data")
+                .auto_shrink([false, false]);
+            if reset_scroll {
+                data_scroll = data_scroll.vertical_scroll_offset(0.0);
+            }
+            data_scroll.show(&mut area, |ui| {
+                    let gap = 14.0;
+                    let width = ui.available_width().min(1320.0);
+                    let columns = ((width + gap) / (150.0 + gap)).floor().max(2.0) as usize;
+                    let tile_w = ((width - gap * (columns - 1) as f32) / columns as f32).floor();
+                    for row in entries.chunks(columns) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for entry in row {
+                                self.v2_data_card(ui, entry, tile_w);
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
+                    if show_pages {
+                        if let Some(target) = self.v2_page_pager(ui, palette) {
+                            goto_page = Some(target);
+                        }
+                    } else if has_more {
+                        if !loading_more && ui.min_rect().bottom() - ui.clip_rect().bottom() < 280.0 {
+                            load_more = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space((width - 160.0).max(0.0) / 2.0);
+                            if loading_more {
+                                inline_loading(ui, palette, "正在加载更多…");
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("继续下滑自动加载更多")
+                                        .size(11.5)
+                                        .color(palette.text3),
+                                );
+                            }
+                        });
+                        ui.add_space(24.0);
+                    } else {
+                        ui.add_space(24.0);
+                    }
+                });
+            if let Some(target) = goto_page {
+                self.goto_v2_page(target);
+            } else if load_more {
+                self.load_v2_page_more();
+            }
+            return;
+        }
+        let items = self.v2_page.items.clone();
+        if items.is_empty() {
+            area.label(
+                egui::RichText::new(if self.v2_page.empty_text.is_empty() {
+                    "暂无内容"
+                } else {
+                    self.v2_page.empty_text.as_str()
+                })
+                .size(12.0)
+                .color(palette.text3),
+            );
+            if show_pages {
+                if let Some(target) = self.v2_page_pager(&mut area, palette) {
+                    self.goto_v2_page(target);
+                }
+            }
+            return;
+        }
+        let has_more = self.v2_page.has_more && !self.v2_page.next.is_empty();
+        let loading_more = self.v2_page.loading_more;
+        let landscape = self.catalog.ui().display.landscape();
+        let mut load_more = false;
+        let mut goto_page: Option<i64> = None;
+        let reset_scroll = self.v2_page.scroll_to_top;
+        if reset_scroll {
+            self.v2_page.scroll_to_top = false;
+        }
+        let mut grid_scroll = egui::ScrollArea::vertical()
+            .id_salt("v2-page-grid")
+            .auto_shrink([false, false]);
+        if reset_scroll {
+            grid_scroll = grid_scroll.vertical_scroll_offset(0.0);
+        }
+        grid_scroll.show(&mut area, |ui| {
+                let gap = 16.0;
+                let width = ui.available_width().min(1320.0);
+                let card_min = if landscape { 250.0 } else { 176.0 };
+                let columns = ((width + gap) / (card_min + gap)).floor().max(2.0) as usize;
+                let card_w = ((width - gap * (columns - 1) as f32) / columns as f32).floor();
+                for row in items.chunks(columns) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for item in row {
+                            self.v2_video_card(ui, item, card_w);
+                        }
+                    });
+                    ui.add_space(18.0);
+                }
+                if show_pages {
+                    if let Some(target) = self.v2_page_pager(ui, palette) {
+                        goto_page = Some(target);
+                    }
+                } else if has_more {
+                    if !loading_more && ui.min_rect().bottom() - ui.clip_rect().bottom() < 300.0 {
+                        load_more = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space((width - 160.0).max(0.0) / 2.0);
+                        if loading_more {
+                            inline_loading(ui, palette, "正在加载更多…");
+                        } else {
+                            ui.label(
+                                egui::RichText::new("继续下滑自动加载更多")
+                                    .size(11.5)
+                                    .color(palette.text3),
+                            );
+                        }
+                    });
+                    ui.add_space(28.0);
+                } else {
+                    ui.add_space(28.0);
+                }
+            });
+        if let Some(target) = goto_page {
+            self.goto_v2_page(target);
+        } else if load_more {
+            self.load_v2_page_more();
+        }
+    }
+
+    fn v2_page_pager(&mut self, ui: &mut egui::Ui, palette: design::Palette) -> Option<i64> {
+        let page = self.v2_page.page.max(1);
+        let total = self.v2_page.total_pages.max(1);
+        if total <= 1 {
+            return None;
+        }
+        let mut target: Option<i64> = None;
+        let mut jump_text = self.v2_page.jump_input.clone();
+        let mut jump_go = false;
+        let mut numbers: Vec<i64> = Vec::new();
+        numbers.push(1);
+        let lo = (page - 2).max(2);
+        let hi = (page + 2).min(total - 1);
+        if lo <= hi {
+            for value in lo..=hi {
+                numbers.push(value);
+            }
+        }
+        numbers.push(total);
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut tokens: Vec<Option<i64>> = Vec::new();
+        let mut last = 0i64;
+        for value in numbers {
+            if last > 0 && value > last + 1 {
+                tokens.push(None);
+            }
+            tokens.push(Some(value));
+            last = value;
+        }
+        let mut widths: Vec<f32> = Vec::new();
+        widths.push(measure_text_width(ui, "‹ 上一页", 12.0) + 24.0);
+        for token in &tokens {
+            match token {
+                Some(value) => widths.push(measure_text_width(ui, &value.to_string(), 12.0) + 24.0),
+                None => widths.push(measure_text_width(ui, "…", 12.0)),
+            }
+        }
+        widths.push(measure_text_width(ui, "下一页 ›", 12.0) + 24.0);
+        let page_info = format!("第 {page} / {total} 页");
+        widths.push(measure_text_width(ui, &page_info, 11.5));
+        widths.push(measure_text_width(ui, "跳至", 11.5));
+        widths.push(46.0);
+        widths.push(measure_text_width(ui, "页", 11.5));
+        widths.push(measure_text_width(ui, "跳转", 12.0) + 24.0);
+        let content_w: f32 = widths.iter().sum();
+        let total_w = content_w + 6.0 * widths.len().saturating_sub(1) as f32 + 28.0;
+        let start_x = ((ui.available_width() - total_w) * 0.5).max(0.0);
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add_space(start_x);
+            egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(18))
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if page > 1 {
+                            if design::choice_pill(ui, "‹ 上一页", false, palette).clicked() {
+                                target = Some(page - 1);
+                            }
+                        } else {
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = design::choice_pill(ui, "‹ 上一页", false, palette);
+                            });
+                        }
+                        for token in &tokens {
+                            match token {
+                                None => {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(measure_text_width(ui, "…", 12.0), design::CHOICE_H),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "…",
+                                        egui::FontId::proportional(12.0),
+                                        palette.text3,
+                                    );
+                                }
+                                Some(value) => {
+                                    if *value == page {
+                                        let _ = design::choice_pill(
+                                            ui,
+                                            &value.to_string(),
+                                            true,
+                                            palette,
+                                        );
+                                    } else if design::choice_pill(
+                                        ui,
+                                        &value.to_string(),
+                                        false,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        target = Some(*value);
+                                    }
+                                }
+                            }
+                        }
+                        if page < total {
+                            if design::choice_pill(ui, "下一页 ›", false, palette).clicked() {
+                                target = Some(page + 1);
+                            }
+                        } else {
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = design::choice_pill(ui, "下一页 ›", false, palette);
+                            });
+                        }
+                        let (info_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(measure_text_width(ui, &page_info, 11.5), design::CHOICE_H),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            info_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &page_info,
+                            egui::FontId::proportional(11.5),
+                            palette.text3,
+                        );
+                        let (jump_label_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(measure_text_width(ui, "跳至", 11.5), design::CHOICE_H),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            jump_label_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "跳至",
+                            egui::FontId::proportional(11.5),
+                            palette.text2,
+                        );
+                        let response = ui.add_sized(
+                            [46.0, design::CHOICE_H],
+                            egui::TextEdit::singleline(&mut jump_text)
+                                .char_limit(7)
+                                .font(egui::FontId::proportional(12.5))
+                                .text_color(palette.text)
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(palette.surface2)
+                                        .stroke(egui::Stroke::new(1.0, palette.border))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                                ),
+                        );
+                        if response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), response.rect, 8.0);
+                        }
+                        if response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            jump_go = true;
+                        }
+                        let (page_label_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(measure_text_width(ui, "页", 11.5), design::CHOICE_H),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            page_label_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "页",
+                            egui::FontId::proportional(11.5),
+                            palette.text2,
+                        );
+                        if design::choice_pill(ui, "跳转", false, palette).clicked() {
+                            jump_go = true;
+                        }
+                    });
+                });
+        });
+        if jump_go {
+            if let Ok(number) = jump_text.trim().parse::<i64>() {
+                let clamped = number.clamp(1, total);
+                if clamped != page {
+                    target = Some(clamped);
+                }
+            }
+            jump_text.clear();
+        }
+        self.v2_page.jump_input = jump_text;
+        ui.add_space(22.0);
+        target
+    }
+
+    fn v2_video_card(&mut self, ui: &mut egui::Ui, item: &Item, width: f32) {
+        let palette = self.palette();
+        let display = self.catalog.ui().display.clone();
+        let landscape = display.landscape();
+        let cover_h = if landscape {
+            width * 9.0 / 16.0
+        } else {
+            width * 4.0 / 3.0
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, cover_h + 32.0), egui::Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !ui.is_rect_visible(rect.expand(4.0)) && !response.has_focus() && !response.clicked() {
+            return;
+        }
+        if response.hovered() {
+            self.ensure_card_preview(item);
+        } else if self.card_preview_item == item.id {
+            self.clear_card_preview();
+        }
+        let hover = design::hover_amount(ui, &response);
+        let cover = egui::Rect::from_min_size(rect.min, egui::vec2(width, cover_h));
+        let skeleton_time = ui.input(|input| input.time);
+        let tex_width = if landscape { 640 } else { 320 };
+        let preview_attached =
+            self.card_preview_item == item.id && self.card_preview.load.is_some();
+        let preview_failed = self
+            .card_preview
+            .load
+            .as_ref()
+            .is_some_and(|load| load.phase == feed_preview::Phase::Failed);
+        if preview_attached {
+            let scale = ui.ctx().pixels_per_point();
+            let output_size = (
+                (cover.width() * scale).round() as i32,
+                (cover.height() * scale).round() as i32,
+            );
+            if output_size.0 > 0 && output_size.1 > 0 {
+                feed_preview::queue_upload(ui, cover, &self.card_preview, output_size, true);
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let has_preview_texture = preview_attached && self.card_preview.uploaded();
+        if has_preview_texture {
+            if let Some(texture) = self.card_preview.texture {
+                let painter = ui.painter().with_clip_rect(cover);
+                design::paint_video_texture_uv(
+                    &painter,
+                    texture,
+                    cover,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                );
+            }
+        } else if let Some((texture, size, alpha)) = self.cover_texture_at(&item.cover, tex_width) {
+            design::paint_cover(
+                ui.painter(),
+                texture,
+                cover,
+                design::cover_uv(size, cover),
+                10.0,
+                image_tint(alpha),
+            );
+        } else {
+            design::paint_skeleton(ui.painter(), cover, 10.0, skeleton_time, palette);
+        }
+        if preview_attached && !has_preview_texture {
+            paint_preview_loading(ui, cover, preview_failed);
+        }
+        if response.is_pointer_button_down_on() {
+            ui.painter().rect_filled(
+                cover,
+                egui::CornerRadius::same(10),
+                egui::Color32::from_black_alpha(36),
+            );
+        }
+        ui.painter().add(egui::Shape::rect_stroke(
+            cover,
+            egui::CornerRadius::same(10),
+            egui::Stroke::new(
+                1.0 + hover,
+                design::mix(design::with_alpha(palette.text, 0.10), palette.text, hover),
+            ),
+            egui::StrokeKind::Inside,
+        ));
+        if response.has_focus() {
+            design::paint_focus_ring(ui.painter(), cover, 10.0);
+        }
+        if display.show_badges && !item.badges.is_empty() {
+            let painter = ui.painter();
+            let mut x = cover.left() + 8.0;
+            for badge in item.badges.iter().take(3) {
+                let bg = display
+                    .badge_styles
+                    .get(badge)
+                    .and_then(|style| parse_hex_color(&style.bg))
+                    .unwrap_or_else(|| default_badge_color(badge));
+                let fg = display
+                    .badge_styles
+                    .get(badge)
+                    .and_then(|style| parse_hex_color(&style.fg))
+                    .unwrap_or(egui::Color32::WHITE);
+                let galley = painter.layout_no_wrap(
+                    badge.clone(),
+                    egui::FontId::proportional(10.0),
+                    fg,
+                );
+                let badge_w = galley.size().x + 12.0;
+                if x + badge_w > cover.right() - 60.0 {
+                    break;
+                }
+                let badge_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, cover.bottom() - 8.0 - galley.size().y - 6.0),
+                    egui::vec2(badge_w, galley.size().y + 6.0),
+                );
+                painter.rect_filled(badge_rect, 4.0, bg);
+                painter.galley(
+                    egui::pos2(badge_rect.left() + 6.0, badge_rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    fg,
+                );
+                x = badge_rect.right() + 4.0;
+            }
+        }
+        let duration_sec = extra_int(item, "duration_sec");
+        if display.show_duration && duration_sec > 0 {
+            let label = format_duration_sec(duration_sec);
+            let painter = ui.painter();
+            let galley = painter.layout_no_wrap(
+                label,
+                egui::FontId::proportional(10.5),
+                egui::Color32::WHITE,
+            );
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    cover.right() - 8.0 - galley.size().x - 12.0,
+                    cover.bottom() - 8.0 - galley.size().y - 6.0,
+                ),
+                egui::vec2(galley.size().x + 12.0, galley.size().y + 6.0),
+            );
+            painter.rect_filled(
+                badge_rect,
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 0xB8),
+            );
+            painter.galley(
+                egui::pos2(badge_rect.left() + 6.0, badge_rect.center().y - galley.size().y * 0.5),
+                galley,
+                egui::Color32::WHITE,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left(), cover.bottom() + 7.0),
+            egui::Align2::LEFT_TOP,
+            design::ellipsize(ui, &item.title, 12.0, width),
+            egui::FontId::proportional(12.0),
+            if self.light {
+                design::mix(palette.text, palette.accent, 0.7 * hover)
+            } else {
+                design::mix(palette.text, egui::Color32::WHITE, hover)
+            },
+        );
+        if response.clicked() {
+            self.open_item(item);
+        }
+    }
+
+    fn v2_data_card(&mut self, ui: &mut egui::Ui, entry: &UiDataItem, width: f32) {
+        let palette = self.palette();
+        let skeleton_time = ui.input(|input| input.time);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 150.0), egui::Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !ui.is_rect_visible(rect.expand(4.0)) && !response.has_focus() && !response.clicked() {
+            return;
+        }
+        let hover = design::hover_amount(ui, &response);
+        let painter = ui.painter();
+        if hover > 0.01 || response.is_pointer_button_down_on() {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(8),
+                design::with_alpha(
+                    palette.text,
+                    if response.is_pointer_button_down_on() {
+                        0.11
+                    } else {
+                        0.06 * hover
+                    },
+                ),
+            );
+        }
+        let avatar_size = 64.0;
+        let avatar = egui::Rect::from_min_size(
+            egui::pos2(rect.center().x - avatar_size * 0.5, rect.top() + 6.0),
+            egui::vec2(avatar_size, avatar_size),
+        );
+        if !entry.image.is_empty() {
+            if let Some((texture, size, alpha)) = self.cover_texture_at(&entry.image, 160) {
+                design::paint_cover(
+                    ui.painter(),
+                    texture,
+                    avatar,
+                    design::cover_uv(size, avatar),
+                    avatar_size * 0.5,
+                    image_tint(alpha),
+                );
+            } else {
+                design::paint_skeleton(ui.painter(), avatar, 32.0, skeleton_time, palette);
+            }
+        } else {
+            ui.painter()
+                .circle_filled(avatar.center(), avatar_size * 0.5, palette.surface2);
+            ui.painter().text(
+                avatar.center(),
+                egui::Align2::CENTER_CENTER,
+                entry
+                    .title
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                egui::FontId::proportional(20.0),
+                palette.text2,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.center().x, avatar.bottom() + 6.0),
+            egui::Align2::CENTER_TOP,
+            design::ellipsize(ui, &entry.title, 12.5, width - 8.0),
+            egui::FontId::proportional(12.5),
+            design::mix(palette.text, palette.accent, 0.75 * hover),
+        );
+        let subtitle = if entry.subtitle.is_empty() {
+            entry.badge.clone()
+        } else if entry.badge.is_empty() {
+            entry.subtitle.clone()
+        } else {
+            format!("{} · {}", entry.subtitle, entry.badge)
+        };
+        if !subtitle.is_empty() {
+            ui.painter().text(
+                egui::pos2(rect.center().x, avatar.bottom() + 25.0),
+                egui::Align2::CENTER_TOP,
+                design::ellipsize(ui, &subtitle, 10.5, width - 8.0),
+                egui::FontId::proportional(10.5),
+                palette.text3,
+            );
+        }
+        if !entry.badge.is_empty() {
+            let bg = parse_hex_color(&entry.badge_color)
+                .unwrap_or_else(|| design::with_alpha(palette.accent, 0.85));
+            let galley = ui.painter().layout_no_wrap(
+                entry.badge.clone(),
+                egui::FontId::proportional(10.5),
+                egui::Color32::WHITE,
+            );
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    rect.center().x - (galley.size().x + 14.0) * 0.5,
+                    avatar.bottom() + 43.0,
+                ),
+                egui::vec2(galley.size().x + 14.0, galley.size().y + 6.0),
+            );
+            ui.painter().rect_filled(badge_rect, 4.0, bg);
+            ui.painter().galley(
+                egui::pos2(badge_rect.left() + 7.0, badge_rect.center().y - galley.size().y * 0.5),
+                galley,
+                egui::Color32::WHITE,
+            );
+        }
+        if response.has_focus() {
+            design::paint_focus_ring(ui.painter(), rect, 8.0);
+        }
+        if response.clicked() {
+            self.open_target(&entry.target);
+        }
+    }
+
     fn list_ui(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
         let body = Self::body_rect(ui);
@@ -18417,8 +20505,19 @@ impl App {
         let Some(detail) = self.detail.clone() else {
             ui.painter()
                 .add(egui::Shape::rect_filled(full, 0.0, egui::Color32::BLACK));
+            if self.detail_loading {
+                let time = ui.input(|input| input.time);
+                design::paint_spinner(
+                    ui.painter(),
+                    body.center() - egui::vec2(0.0, 14.0),
+                    13.0,
+                    time,
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+            }
             ui.painter().text(
-                body.center(),
+                body.center() + egui::vec2(0.0, 12.0),
                 egui::Align2::CENTER_CENTER,
                 if self.detail_loading {
                     "正在加载…"
@@ -18449,6 +20548,91 @@ impl App {
         } = detail;
         let album = std::mem::take(&mut self.album_items);
         let related = std::mem::take(&mut self.related_items);
+        let extra_related: Vec<Item> = item
+            .extra
+            .get("related")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(Item::from_json)
+                    .filter(|entry| !entry.id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra_related_groups: Vec<(String, Vec<Item>)> = item
+            .extra
+            .get("related_groups")
+            .and_then(Value::as_array)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|group| {
+                        let title = group
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("相关推荐")
+                            .trim()
+                            .to_string();
+                        let entries: Vec<Item> = group
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .map(Item::from_json)
+                                    .filter(|entry| !entry.id.is_empty() && entry.id != item.id)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (!entries.is_empty()).then_some((title, entries))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let landscape_cards = self.catalog.ui().display.landscape();
+        let display = self.catalog.ui().display.clone();
+        let meta_fields: Vec<(String, Vec<(String, Option<Value>)>)> = item
+            .extra
+            .get("meta_fields")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let label = row
+                            .get("label")
+                            .and_then(Value::as_str)?
+                            .trim()
+                            .to_string();
+                        let values: Vec<(String, Option<Value>)> = row
+                            .get("values")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|value| {
+                                        let text = value
+                                            .get("text")
+                                            .and_then(Value::as_str)?
+                                            .trim()
+                                            .to_string();
+                                        if text.is_empty() {
+                                            return None;
+                                        }
+                                        let target = value
+                                            .get("target")
+                                            .filter(|target| target.is_object())
+                                            .cloned();
+                                        Some((text, target))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (!values.is_empty()).then_some((label, values))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let related_groups = self.related_groups.clone();
         let reviews = std::mem::take(&mut self.detail_reviews);
         let detail_review_score = std::mem::take(&mut self.detail_review_score);
@@ -18554,6 +20738,7 @@ impl App {
 
         let mut play_index: Option<usize> = None;
         let mut open_item: Option<String> = None;
+        let mut meta_target: Option<Value> = None;
         let mut toggle_favorite = false;
         let mut toggle_like = false;
         let mut toggle_follow = false;
@@ -18576,43 +20761,97 @@ impl App {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll.show(&mut area, |ui| {
-            ui.add_space(16.0);
+            ui.add_space(24.0);
             let width = ui.available_width();
             ui.horizontal_top(|ui| {
                 ui.add_space(48.0);
-                let (poster_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(216.0, 300.0), egui::Sense::hover());
+                let poster_size = if landscape_cards {
+                    egui::vec2(440.0, 295.0)
+                } else {
+                    egui::vec2(240.0, 336.0)
+                };
+                let (poster_rect, poster_response) =
+                    ui.allocate_exact_size(poster_size, egui::Sense::click());
+                let poster_response = if has_episodes {
+                    poster_response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    poster_response
+                };
+                poster_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, has_episodes, &play_label)
+                });
                 {
                     let painter = ui.painter();
-                    if let Some((texture, size, alpha)) = self.cover_texture(&item.cover) {
+                    let shadow = poster_rect.expand(5.0);
+                    painter.rect_filled(
+                        shadow,
+                        egui::CornerRadius::same(20),
+                        egui::Color32::from_black_alpha(if self.light { 24 } else { 70 }),
+                    );
+                    if let Some((texture, size, alpha)) =
+                        self.cover_texture_at(&item.cover, 800)
+                    {
                         design::paint_cover(
                             painter,
                             texture,
                             poster_rect,
                             design::cover_uv(size, poster_rect),
-                            0.0,
+                            16.0,
                             image_tint(alpha),
                         );
                     } else {
-                        painter.rect_filled(poster_rect, 0.0, palette.surface2);
+                        painter.rect_filled(
+                            poster_rect,
+                            egui::CornerRadius::same(16),
+                            palette.surface2,
+                        );
                     }
-                    painter.rect_stroke(
-                        poster_rect,
-                        0.0,
-                        egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.30)),
-                        egui::StrokeKind::Inside,
-                    );
                     design::paint_vertical_scrim(
                         painter,
                         egui::Rect::from_min_max(
-                            egui::pos2(poster_rect.left(), poster_rect.bottom() - 90.0),
+                            egui::pos2(poster_rect.left(), poster_rect.bottom() - 74.0),
                             poster_rect.max,
                         ),
                         egui::Color32::from_black_alpha(0),
-                        egui::Color32::from_black_alpha(190),
+                        egui::Color32::from_black_alpha(150),
                     );
-                    if listed > 0 {
-                        let label = format!("可选 {listed} 集");
+                    painter.rect_stroke(
+                        poster_rect,
+                        egui::CornerRadius::same(16),
+                        egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.18)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let duration_sec = extra_int(&item, "duration_sec");
+                    if duration_sec > 0 {
+                        let label = format_duration_sec(duration_sec);
+                        let galley = painter.layout_no_wrap(
+                            label,
+                            egui::FontId::proportional(11.5),
+                            egui::Color32::WHITE,
+                        );
+                        let badge = egui::Rect::from_min_size(
+                            egui::pos2(
+                                poster_rect.right() - 14.0 - galley.size().x - 16.0,
+                                poster_rect.bottom() - 14.0 - galley.size().y - 8.0,
+                            ),
+                            egui::vec2(galley.size().x + 16.0, galley.size().y + 8.0),
+                        );
+                        painter.rect_filled(
+                            badge,
+                            egui::CornerRadius::same(6),
+                            egui::Color32::from_rgba_unmultiplied(7, 8, 9, 0xB8),
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                badge.left() + 8.0,
+                                badge.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    if listed > 1 {
+                        let label = format!("共 {listed} 集");
                         let galley = painter.layout_no_wrap(
                             label,
                             egui::FontId::proportional(11.0),
@@ -18620,15 +20859,15 @@ impl App {
                         );
                         let badge = egui::Rect::from_min_size(
                             egui::pos2(
-                                poster_rect.right() - 10.0 - galley.size().x - 14.0,
-                                poster_rect.top() + 10.0,
+                                poster_rect.right() - 14.0 - galley.size().x - 14.0,
+                                poster_rect.top() + 12.0,
                             ),
-                            egui::vec2(galley.size().x + 14.0, 24.0),
+                            egui::vec2(galley.size().x + 14.0, galley.size().y + 8.0),
                         );
                         painter.rect_filled(
                             badge,
-                            0.0,
-                            egui::Color32::from_rgba_unmultiplied(7, 8, 9, 0x99),
+                            egui::CornerRadius::same(6),
+                            egui::Color32::from_rgba_unmultiplied(7, 8, 9, 0xA6),
                         );
                         painter.galley(
                             egui::pos2(
@@ -18639,112 +20878,136 @@ impl App {
                             egui::Color32::WHITE,
                         );
                     }
-                    let score = item_score(&item);
-                    if !score.is_empty() {
-                        painter.text(
-                            egui::pos2(poster_rect.left() + 16.0, poster_rect.bottom() - 15.0),
-                            egui::Align2::LEFT_BOTTOM,
-                            &score,
-                            egui::FontId::proportional(26.0),
-                            // The poster bottom is always dark-scrimmed, even in
-                            // the light theme; palette text would be unreadable.
-                            design::ACCENT,
-                        );
-                        painter.text(
-                            egui::pos2(poster_rect.left() + 16.0, poster_rect.bottom() - 13.0),
-                            egui::Align2::LEFT_TOP,
-                            "分",
-                            egui::FontId::proportional(10.0),
-                            egui::Color32::from_white_alpha(190),
-                        );
-                    }
                 }
-                ui.add_space(38.0);
+                if has_episodes && poster_response.hovered() {
+                    ui.painter().rect_filled(
+                        poster_rect,
+                        egui::CornerRadius::same(16),
+                        egui::Color32::from_black_alpha(64),
+                    );
+                    let center = poster_rect.center();
+                    ui.painter().circle_filled(
+                        center,
+                        30.0,
+                        egui::Color32::from_rgba_unmultiplied(7, 8, 9, 190),
+                    );
+                    ui.painter().text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        design::icon::PLAY,
+                        design::icon_font(26.0),
+                        egui::Color32::WHITE,
+                    );
+                    ui.painter().text(
+                        egui::pos2(center.x, center.y + 46.0),
+                        egui::Align2::CENTER_CENTER,
+                        "点击播放",
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if poster_response.is_pointer_button_down_on() {
+                    ui.painter().rect_filled(
+                        poster_rect,
+                        egui::CornerRadius::same(16),
+                        egui::Color32::from_black_alpha(34),
+                    );
+                }
+                if poster_response.has_focus() {
+                    design::paint_focus_ring(ui.painter(), poster_rect, 16.0);
+                }
+                if poster_response.clicked() && has_episodes && !self.plan_loading {
+                    self.plan_loading = true;
+                    ui.ctx().request_repaint();
+                    play_index = resume
+                        .as_ref()
+                        .and_then(|(id, _)| episodes.iter().position(|episode| &episode.id == id))
+                        .or(selected_index)
+                        .or(Some(0));
+                }
+                ui.add_space(40.0);
                 ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - 48.0).max(320.0));
+                    ui.set_max_width((ui.available_width() - 24.0).clamp(360.0, 780.0));
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let status = if has_episodes || extra_bool(&item, "is_online") {
-                        if extra_bool(&item, "finished") {
-                            "已完结"
-                        } else {
-                            "连载中"
-                        }
-                    } else {
-                        "待上线"
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(status).size(12.5).color(palette.accent));
-                        let categories = item
-                            .tags
-                            .iter()
-                            .take(3)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(" / ");
-                        if !categories.is_empty() {
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(categories)
-                                    .size(12.5)
-                                    .color(palette.text2),
-                            );
-                        }
-                    });
-                    let actors = extra_strings(&item, "actors");
-                    let roles = extra_strings(&item, "roles");
-                    if !actors.is_empty() || !roles.is_empty() {
-                        ui.add_space(6.0);
-                        let mut actor_pick = None;
-                        for (label, names) in [("主演", &actors), ("角色", &roles)] {
-                            if names.is_empty() {
-                                continue;
+                    if !item.badges.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                            for badge in &item.badges {
+                                let fill = display
+                                    .badge_styles
+                                    .get(badge)
+                                    .and_then(|style| parse_hex_color(&style.bg))
+                                    .unwrap_or_else(|| default_badge_color(badge));
+                                let _ = chip_pill(ui, badge, palette, Some(fill), false);
                             }
-                            if let Some(name) = design::credit_row(ui, label, names, palette) {
-                                actor_pick = Some(name);
+                        });
+                        ui.add_space(12.0);
+                    } else if !item.tags.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                            for tag in item.tags.iter().take(4) {
+                                let _ = chip_pill(ui, tag, palette, None, false);
                             }
-                        }
-                        if let Some(name) = actor_pick {
-                            self.open_person(String::new(), name, String::new());
-                        }
+                        });
+                        ui.add_space(12.0);
                     }
-                    ui.add_space(4.0);
+                    if listed > 1 || declared > 1 {
+                        let status = if has_episodes || extra_bool(&item, "is_online") {
+                            if extra_bool(&item, "finished") { "已完结" } else { "连载中" }
+                        } else {
+                            "待上线"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(status).size(12.0).color(palette.accent));
+                            if !summary.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(&summary)
+                                        .size(12.0)
+                                        .color(palette.text3),
+                                );
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
                     ui.label(
                         egui::RichText::new(&item.title)
-                            .font(design::display_font(30.0))
+                            .font(design::display_font(28.0))
                             .color(palette.text),
                     );
-                    let mut facts = Vec::new();
-                    if !summary.is_empty() {
-                        facts.push(summary.clone());
-                    }
-                    let score = item_score(&item);
-                    if !score.is_empty() {
-                        facts.push(format!("{score} 分"));
-                    }
-                    if !item.updated_at.is_empty() {
-                        facts.push(format!("更新 {}", item.updated_at));
-                    }
-                    if !facts.is_empty() {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(facts.join("   ·   "))
-                                .size(12.5)
-                                .color(palette.text3),
-                        );
-                    }
                     if !item.description.is_empty() {
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
                         ui.allocate_ui_with_layout(
-                            egui::vec2(820.0, 0.0),
+                            egui::vec2(720.0, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.label(
                                     egui::RichText::new(&item.description)
-                                        .size(13.5)
+                                        .size(14.0)
                                         .color(palette.text2),
                                 );
                             },
                         );
+                    }
+                    if meta_fields.is_empty() {
+                        let actors = extra_strings(&item, "actors");
+                        let roles = extra_strings(&item, "roles");
+                        if !actors.is_empty() || !roles.is_empty() {
+                            ui.add_space(10.0);
+                            let mut actor_pick = None;
+                            for (label, names) in [("主演", &actors), ("角色", &roles)] {
+                                if names.is_empty() {
+                                    continue;
+                                }
+                                if let Some(name) = design::credit_row(ui, label, names, palette) {
+                                    actor_pick = Some(name);
+                                }
+                            }
+                            if let Some(name) = actor_pick {
+                                self.open_person(String::new(), name, String::new());
+                            }
+                        }
                     }
                     if let Some(novel) = item
                         .extra
@@ -18799,10 +21062,39 @@ impl App {
                             });
                         }
                     }
-                    ui.add_space(22.0);
+                    let mut key_chips: Vec<(String, Option<Value>)> = Vec::new();
+                    for label in ["发行日期", "番号"] {
+                        if let Some((_, values)) = meta_fields.iter().find(|(name, _)| name == label)
+                        {
+                            for (text, target) in values {
+                                key_chips.push((format!("{label}  {text}"), target.clone()));
+                            }
+                        }
+                    }
+                    let duration_sec = extra_int(&item, "duration_sec");
+                    if duration_sec > 0 {
+                        key_chips.push((
+                            format!("时长  {}", format_duration_sec(duration_sec)),
+                            None,
+                        ));
+                    }
+                    if !key_chips.is_empty() {
+                        ui.add_space(16.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            for (label, target) in key_chips {
+                                let interactive = target.is_some();
+                                let response = chip_pill(ui, &label, palette, None, interactive);
+                                if interactive && response.clicked() {
+                                    meta_target = target;
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(20.0);
                     ui.horizontal(|ui| {
                         let (button, response) =
-                            ui.allocate_exact_size(egui::vec2(236.0, 48.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(248.0, 50.0), egui::Sense::click());
                         let response = if has_episodes {
                             response.on_hover_cursor(egui::CursorIcon::PointingHand)
                         } else {
@@ -18827,7 +21119,7 @@ impl App {
                         } else {
                             palette.accent_fill
                         };
-                        ui.painter().rect_filled(button, 24.0, fill);
+                        ui.painter().rect_filled(button, 25.0, fill);
                         let ink = if enabled {
                             egui::Color32::WHITE
                         } else {
@@ -18835,7 +21127,7 @@ impl App {
                         };
                         let galley = ui.painter().layout_no_wrap(
                             play_label.clone(),
-                            design::display_font(14.5),
+                            design::display_font(15.0),
                             ink,
                         );
                         let icon_width = 18.0;
@@ -18866,7 +21158,7 @@ impl App {
                             ink,
                         );
                         if enabled && response.has_focus() {
-                            design::paint_focus_ring(ui.painter(), button, 24.0);
+                            design::paint_focus_ring(ui.painter(), button, 25.0);
                         }
                         if response.clicked() && enabled && !self.plan_loading {
                             self.plan_loading = true;
@@ -18879,11 +21171,9 @@ impl App {
                                 .or(selected_index)
                                 .or(Some(0));
                         }
-                        ui.add_space(30.0);
+                        ui.add_space(18.0);
                         let caps = self.catalog.manifest();
                         let mut actions: Vec<(&str, &str, bool)> = Vec::new();
-                        // Favorites are always available locally; remote
-                        // sources may additionally sync the cloud shelf.
                         actions.push(("favorite", "收藏", favorite));
                         if caps.supports("like") {
                             actions.push(("like", "点赞", liked));
@@ -18902,7 +21192,7 @@ impl App {
                         }
                         for (id, label, active) in actions {
                             let (cell, response) = ui
-                                .allocate_exact_size(egui::vec2(46.0, 58.0), egui::Sense::click());
+                                .allocate_exact_size(egui::vec2(52.0, 56.0), egui::Sense::click());
                             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let hover = design::animate_bool(
                                 ui.ctx(),
@@ -18910,35 +21200,45 @@ impl App {
                                 response.hovered(),
                                 0.14,
                             );
-                            if hover > 0.01 {
-                                ui.painter().rect_filled(
-                                    cell,
-                                    8.0,
-                                    design::with_alpha(palette.text, 0.07 * hover),
-                                );
-                            }
-                            if response.is_pointer_button_down_on() {
-                                ui.painter().rect_filled(
-                                    cell,
-                                    8.0,
-                                    design::with_alpha(palette.text, 0.05),
-                                );
-                            }
-                            if response.has_focus() {
-                                design::paint_focus_ring(ui.painter(), cell, 8.0);
-                            }
                             let on = design::animate_bool(
                                 ui.ctx(),
                                 response.id.with("action-on"),
                                 active,
                                 0.18,
                             );
+                            let pressed = response.is_pointer_button_down_on();
+                            let fill = if pressed {
+                                design::mix(palette.surface2, egui::Color32::BLACK, 0.16)
+                            } else {
+                                design::mix(
+                                    palette.surface2,
+                                    design::with_alpha(palette.accent, 0.16),
+                                    on.max(hover * 0.55),
+                                )
+                            };
+                            ui.painter().rect_filled(cell, 10.0, fill);
+                            ui.painter().rect_stroke(
+                                cell,
+                                10.0,
+                                egui::Stroke::new(
+                                    1.0,
+                                    design::mix(
+                                        palette.border,
+                                        palette.accent,
+                                        on.max(hover * 0.4),
+                                    ),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            if response.has_focus() {
+                                design::paint_focus_ring(ui.painter(), cell, 10.0);
+                            }
                             let color = design::mix(
                                 design::mix(palette.text2, palette.text, 0.5 * hover),
                                 palette.accent,
                                 on,
                             );
-                            let icon_center = egui::pos2(cell.center().x, cell.top() + 26.0);
+                            let icon_center = egui::pos2(cell.center().x, cell.top() + 23.0);
                             match id {
                                 "favorite" => {
                                     design::paint_bookmark(ui.painter(), icon_center, color, active)
@@ -18989,7 +21289,7 @@ impl App {
                                 _ => {}
                             }
                             ui.painter().text(
-                                egui::pos2(cell.center().x, cell.top() + 47.0),
+                                egui::pos2(cell.center().x, cell.top() + 44.0),
                                 egui::Align2::CENTER_CENTER,
                                 label,
                                 egui::FontId::proportional(10.5),
@@ -19012,31 +21312,121 @@ impl App {
                             }
                         }
                     });
-                    ui.add_space(18.0);
                     let heat = extra_int(&item, "hot")
                         .max(extra_int(&item, "heat"))
                         .max(extra_int(&item, "hot_score"))
                         .max(badge_metric(&item, "热度"));
                     let follows = extra_int(&item, "follow_count");
                     let plays = extra_int(&item, "play_count");
-                    ui.horizontal(|ui| {
-                        for (value, label) in [(heat, "热度"), (follows, "追剧"), (plays, "播放")]
-                        {
-                            if value <= 0 {
-                                continue;
+                    if heat > 0 || follows > 0 || plays > 0 {
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            for (value, label) in
+                                [(heat, "热度"), (follows, "追剧"), (plays, "播放")]
+                            {
+                                if value <= 0 {
+                                    continue;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format_count(value))
+                                        .size(15.0)
+                                        .color(palette.text),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(label).size(11.0).color(palette.text3),
+                                );
+                                ui.add_space(20.0);
                             }
-                            ui.label(
-                                egui::RichText::new(format_count(value))
-                                    .size(15.0)
-                                    .color(palette.text),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(label).size(11.0).color(palette.text3));
-                            ui.add_space(20.0);
-                        }
-                    });
+                        });
+                    }
                 });
             });
+
+            let detail_fields: Vec<&(String, Vec<(String, Option<Value>)>)> = meta_fields
+                .iter()
+                .filter(|(label, _)| {
+                    !["标题", "发行日期", "番号", "时长", "片长"]
+                        .iter()
+                        .any(|skip| skip == label)
+                })
+                .collect();
+            if !detail_fields.is_empty() {
+                ui.add_space(22.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0);
+                    let card_width = (ui.available_width() - 48.0).max(320.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(card_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(palette.surface)
+                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                .corner_radius(egui::CornerRadius::same(14))
+                                .inner_margin(egui::Margin::symmetric(20, 16))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_width - 40.0);
+                                    ui.label(
+                                        egui::RichText::new("详细信息")
+                                            .size(12.5)
+                                            .color(palette.text3),
+                                    );
+                                    ui.add_space(10.0);
+                                    for chunk in detail_fields.chunks(2) {
+                                        ui.columns(2, |cols| {
+                                            for (index, field) in chunk.iter().enumerate() {
+                                                let (label, values) = *field;
+                                                let col = &mut cols[index];
+                                                col.horizontal_top(|ui| {
+                                                    ui.add_sized(
+                                                        [70.0, 22.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(label)
+                                                                .size(11.5)
+                                                                .color(palette.text3),
+                                                        ),
+                                                    );
+                                                    ui.vertical(|ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing =
+                                                                egui::vec2(6.0, 5.0);
+                                                            for (text, target) in values {
+                                                                let fill = if label == "类型" {
+                                                                    display
+                                                                        .badge_styles
+                                                                        .get(text)
+                                                                        .and_then(|style| {
+                                                                            parse_hex_color(&style.bg)
+                                                                        })
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                let interactive = target.is_some();
+                                                                let response = chip_pill(
+                                                                    ui,
+                                                                    text,
+                                                                    palette,
+                                                                    fill,
+                                                                    interactive,
+                                                                );
+                                                                if interactive && response.clicked()
+                                                                {
+                                                                    meta_target = target.clone();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                                col.add_space(6.0);
+                                            }
+                                        });
+                                    }
+                                });
+                        },
+                    );
+                });
+            }
             ui.add_space(30.0);
 
             // ---------------------------------------------------- 选集
@@ -19445,16 +21835,23 @@ impl App {
 
             // ---------------------------------------------- 相关作品 / 相关推荐
             let mut fallback_groups: Vec<(String, Vec<Item>)> = Vec::new();
-            let groups: &[(String, Vec<Item>)] = match related_groups.as_deref() {
-                Some(groups) => groups,
-                None => {
-                    if !related.is_empty() {
-                        fallback_groups.push(("相关推荐".to_string(), related.clone()));
+            let groups: &[(String, Vec<Item>)] =
+                match related_groups.as_deref().filter(|groups| !groups.is_empty()) {
+                    Some(groups) => groups,
+                    None => {
+                        if !related.is_empty() {
+                            fallback_groups.push(("相关推荐".to_string(), related.clone()));
+                        }
+                        if fallback_groups.is_empty() && !extra_related_groups.is_empty() {
+                            fallback_groups.extend(extra_related_groups.clone());
+                        }
+                        if fallback_groups.is_empty() && !extra_related.is_empty() {
+                            fallback_groups.push(("相关推荐".to_string(), extra_related.clone()));
+                        }
+                        &fallback_groups
                     }
-                    &fallback_groups
-                }
-            };
-            for (group_index, (title, entries)) in groups.iter().enumerate() {
+                };
+            for (title, entries) in groups.iter() {
                 detail_header(
                     ui,
                     title,
@@ -19463,89 +21860,210 @@ impl App {
                     palette,
                 );
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(48.0);
-                    let available = (ui.available_width() - 48.0).max(240.0);
-                    let columns = 6.0;
-                    let gap = 14.0;
-                    let card_w = ((available - gap * (columns - 1.0)) / columns).max(90.0);
-                    let card_h = card_w * 1.33;
-                    let block_h = card_h + 24.0;
-                    let (block, _) = ui
-                        .allocate_exact_size(egui::vec2(available, block_h), egui::Sense::hover());
-                    for (index, entry) in entries.iter().take(6).enumerate() {
-                        let card = egui::Rect::from_min_size(
-                            block.min + egui::vec2(index as f32 * (card_w + gap), 0.0),
-                            egui::vec2(card_w, card_h),
-                        );
-                        let poster =
-                            egui::Rect::from_min_size(card.min, egui::vec2(card_w, card_h));
-                        if let Some((texture, size, alpha)) =
-                            self.cover_texture_at(&entry.cover, 320)
-                        {
-                            design::paint_cover(
-                                ui.painter(),
-                                texture,
-                                poster,
-                                design::cover_uv(size, poster),
-                                4.0,
-                                image_tint(alpha),
-                            );
-                        } else {
-                            ui.painter().rect_filled(
-                                poster,
-                                egui::CornerRadius::same(4),
-                                palette.surface2,
-                            );
-                        }
-                        ui.painter().text(
-                            egui::pos2(card.left(), card.bottom() + 6.0),
-                            egui::Align2::LEFT_TOP,
-                            design::ellipsize(ui, &entry.title, 11.5, card_w),
-                            egui::FontId::proportional(11.5),
-                            palette.text2,
-                        );
-                        let response = ui
-                            .interact(
-                                poster,
-                                egui::Id::unique((
-                                    "detail-related",
-                                    item.id.as_str(),
-                                    group_index,
-                                    index,
-                                )),
+                let available = (ui.available_width() - 48.0).max(240.0);
+                let gap = 14.0;
+                let card_min = if landscape_cards { 188.0 } else { 120.0 };
+                let columns = ((available + gap) / (card_min + gap)).floor().max(2.0) as usize;
+                let card_w = ((available - gap * (columns - 1) as f32) / columns as f32).floor();
+                let card_h = if landscape_cards {
+                    card_w * 9.0 / 16.0
+                } else {
+                    card_w * 1.33
+                };
+                for row in entries.chunks(columns) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(48.0);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for entry in row {
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(card_w, card_h + 24.0),
                                 egui::Sense::click(),
-                            )
-                            .on_hover_text(&entry.title)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.title)
-                        });
-                        let hover = design::hover_amount(ui, &response);
-                        if hover > 0.01 {
-                            ui.painter().rect_stroke(
-                                poster,
-                                egui::CornerRadius::same(4),
-                                egui::Stroke::new(
-                                    1.0 + hover,
-                                    design::mix(
-                                        design::with_alpha(palette.text, 0.10),
-                                        palette.accent,
-                                        hover,
-                                    ),
-                                ),
-                                egui::StrokeKind::Inside,
                             );
+                            let response = response
+                                .on_hover_text(&entry.title)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.title)
+                            });
+                            if response.hovered() {
+                                self.ensure_card_preview(entry);
+                            } else if self.card_preview_item == entry.id {
+                                self.clear_card_preview();
+                            }
+                            let preview_attached = self.card_preview_item == entry.id
+                                && self.card_preview.load.is_some();
+                            let preview_failed = self
+                                .card_preview
+                                .load
+                                .as_ref()
+                                .is_some_and(|load| load.phase == feed_preview::Phase::Failed);
+                            if preview_attached {
+                                let scale = ui.ctx().pixels_per_point();
+                                let output_size = (
+                                    (card_w * scale).round() as i32,
+                                    (card_h * scale).round() as i32,
+                                );
+                                if output_size.0 > 0 && output_size.1 > 0 {
+                                    let poster_rect =
+                                        egui::Rect::from_min_size(rect.min, egui::vec2(card_w, card_h));
+                                    feed_preview::queue_upload(
+                                        ui,
+                                        poster_rect,
+                                        &self.card_preview,
+                                        output_size,
+                                        true,
+                                    );
+                                }
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(16));
+                            }
+                            let poster =
+                                egui::Rect::from_min_size(rect.min, egui::vec2(card_w, card_h));
+                            if preview_attached && self.card_preview.uploaded() {
+                                if let Some(texture) = self.card_preview.texture {
+                                    let painter = ui.painter().with_clip_rect(poster);
+                                    design::paint_video_texture_uv(
+                                        &painter,
+                                        texture,
+                                        poster,
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                    );
+                                }
+                            } else if let Some((texture, size, alpha)) = self
+                                .cover_texture_at(
+                                    &entry.cover,
+                                    if landscape_cards { 640 } else { 320 },
+                                )
+                            {
+                                design::paint_cover(
+                                    ui.painter(),
+                                    texture,
+                                    poster,
+                                    design::cover_uv(size, poster),
+                                    4.0,
+                                    image_tint(alpha),
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    poster,
+                                    egui::CornerRadius::same(4),
+                                    palette.surface2,
+                                );
+                            }
+                            if preview_attached && !self.card_preview.uploaded() {
+                                paint_preview_loading(ui, poster, preview_failed);
+                            }
+                            if response.is_pointer_button_down_on() {
+                                ui.painter().rect_filled(
+                                    poster,
+                                    egui::CornerRadius::same(4),
+                                    egui::Color32::from_black_alpha(34),
+                                );
+                            }
+                            if display.show_badges && !entry.badges.is_empty() {
+                                let painter = ui.painter();
+                                let mut x = poster.left() + 6.0;
+                                for badge in entry.badges.iter().take(2) {
+                                    let fill = display
+                                        .badge_styles
+                                        .get(badge)
+                                        .and_then(|style| parse_hex_color(&style.bg))
+                                        .unwrap_or_else(|| default_badge_color(badge));
+                                    let galley = painter.layout_no_wrap(
+                                        badge.clone(),
+                                        egui::FontId::proportional(9.5),
+                                        egui::Color32::WHITE,
+                                    );
+                                    let badge_w = galley.size().x + 10.0;
+                                    if x + badge_w > poster.right() - 46.0 {
+                                        break;
+                                    }
+                                    let badge_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            x,
+                                            poster.bottom() - 6.0 - galley.size().y - 5.0,
+                                        ),
+                                        egui::vec2(badge_w, galley.size().y + 5.0),
+                                    );
+                                    painter.rect_filled(badge_rect, 4.0, fill);
+                                    painter.galley(
+                                        egui::pos2(
+                                            badge_rect.left() + 5.0,
+                                            badge_rect.center().y - galley.size().y * 0.5,
+                                        ),
+                                        galley,
+                                        egui::Color32::WHITE,
+                                    );
+                                    x = badge_rect.right() + 4.0;
+                                }
+                            }
+                            let related_duration = extra_int(entry, "duration_sec");
+                            if display.show_duration && related_duration > 0 {
+                                let label = format_duration_sec(related_duration);
+                                let painter = ui.painter();
+                                let galley = painter.layout_no_wrap(
+                                    label,
+                                    egui::FontId::proportional(9.5),
+                                    egui::Color32::WHITE,
+                                );
+                                let badge_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        poster.right() - 6.0 - galley.size().x - 10.0,
+                                        poster.bottom() - 6.0 - galley.size().y - 5.0,
+                                    ),
+                                    egui::vec2(galley.size().x + 10.0, galley.size().y + 5.0),
+                                );
+                                painter.rect_filled(
+                                    badge_rect,
+                                    4.0,
+                                    egui::Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 0xB8),
+                                );
+                                painter.galley(
+                                    egui::pos2(
+                                        badge_rect.left() + 5.0,
+                                        badge_rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            let hover = design::hover_amount(ui, &response);
+                            if hover > 0.01 {
+                                ui.painter().rect_stroke(
+                                    poster,
+                                    egui::CornerRadius::same(4),
+                                    egui::Stroke::new(
+                                        1.0 + hover,
+                                        design::mix(
+                                            design::with_alpha(palette.text, 0.10),
+                                            palette.accent,
+                                            hover,
+                                        ),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(rect.left(), poster.bottom() + 6.0),
+                                egui::Align2::LEFT_TOP,
+                                design::ellipsize(ui, &entry.title, 11.5, card_w),
+                                egui::FontId::proportional(11.5),
+                                palette.text2,
+                            );
+                            if response.has_focus() {
+                                design::paint_focus_ring(ui.painter(), poster, 4.0);
+                            }
+                            if response.clicked() {
+                                open_item = Some(entry.id.clone());
+                            }
                         }
-                        if response.has_focus() {
-                            design::paint_focus_ring(ui.painter(), poster, 4.0);
-                        }
-                        if response.clicked() {
-                            open_item = Some(entry.id.clone());
-                        }
-                    }
-                });
-                ui.add_space(24.0);
+                    });
+                    ui.add_space(12.0);
+                }
+                ui.add_space(12.0);
             }
             ui.add_space(80.0);
             let _ = width;
@@ -19559,6 +22077,10 @@ impl App {
         self.detail_review_score = detail_review_score;
         self.reviews_error = reviews_error;
 
+        if let Some(target) = meta_target {
+            self.open_target(&target);
+            return;
+        }
         if toggle_favorite {
             self.toggle_favorite(&item);
         }
@@ -20627,6 +23149,8 @@ impl App {
                 let mut sprite_uv =
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
                 let mut sprite_texture = None;
+                let mut sprite_pending = false;
+                let mut sprite_failed = false;
                 let mut tip_h = 0.0f32;
                 let mut tip_w = 168.0f32;
                 if let Some(strip) = &thumbs {
@@ -20664,6 +23188,14 @@ impl App {
                         let key = jpeg_image_url(&self.cover_url(&sheet_url), 1600);
                         if let Some(texture) = self.images.get(&key) {
                             sprite_texture = Some(texture.id());
+                        } else if self
+                            .failed_images
+                            .get(&key)
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+                        {
+                            sprite_failed = true;
+                        } else {
+                            sprite_pending = true;
                         }
                     }
                 }
@@ -20671,6 +23203,8 @@ impl App {
                 // either a real sprite tile exists or only the time is shown.
                 let (width, height) = if sprite_texture.is_some() {
                     (tip_w.clamp(84.0, 240.0), tip_h + 22.0)
+                } else if thumbs.is_some() {
+                    (128.0, 30.0)
                 } else {
                     (58.0, 24.0)
                 };
@@ -20702,13 +23236,37 @@ impl App {
                         egui::CornerRadius::same(6),
                         egui::Color32::from_black_alpha(220),
                     ));
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format_time(time),
-                        egui::FontId::proportional(10.5),
-                        egui::Color32::WHITE,
-                    );
+                    if thumbs.is_some() && (sprite_pending || sprite_failed) {
+                        if sprite_pending {
+                            design::paint_spinner(
+                                ui.painter(),
+                                egui::pos2(rect.left() + 17.0, rect.center().y),
+                                7.0,
+                                ui.input(|input| input.time),
+                            );
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(33));
+                        }
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 32.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            if sprite_failed {
+                                "缩略图不可用"
+                            } else {
+                                "缩略图加载中…"
+                            },
+                            egui::FontId::proportional(10.5),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format_time(time),
+                            egui::FontId::proportional(10.5),
+                            egui::Color32::WHITE,
+                        );
+                    }
                 }
             }
         }
@@ -22586,13 +25144,16 @@ impl App {
         area.add_space(4.0);
         let mut open: Option<Item> = None;
         let mut retry_more = false;
+        let landscape_rows = self.catalog.ui().display.landscape();
+        let display_rows = self.catalog.ui().display.clone();
         egui::ScrollArea::vertical()
             .id_salt("search-results")
             .auto_shrink([false, false])
             .show(&mut area, |ui| {
                 for (index, item) in items.iter().enumerate() {
+                    let row_h = if landscape_rows { 86.0 } else { 78.0 };
                     let (row, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 78.0),
+                        egui::vec2(ui.available_width(), row_h),
                         egui::Sense::click(),
                     );
                     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -22610,11 +25171,56 @@ impl App {
                         egui::FontId::monospace(9.0),
                         palette.text3,
                     );
+                    let cover_size = if landscape_rows {
+                        egui::vec2(106.0, 59.625)
+                    } else {
+                        egui::vec2(46.0, 62.0)
+                    };
                     let cover = egui::Rect::from_min_size(
-                        egui::pos2(row.left() + 40.0, row.top() + 8.0),
-                        egui::vec2(46.0, 62.0),
+                        egui::pos2(
+                            row.left() + 40.0,
+                            row.top() + (row_h - cover_size.y) * 0.5,
+                        ),
+                        cover_size,
                     );
-                    if let Some((texture, size, alpha)) = self.cover_texture_at(&item.cover, 160) {
+                    let preview_attached = self.card_preview_item == item.id
+                        && self.card_preview.load.is_some();
+                    let preview_failed = self
+                        .card_preview
+                        .load
+                        .as_ref()
+                        .is_some_and(|load| load.phase == feed_preview::Phase::Failed);
+                    if preview_attached {
+                        let scale = ui.ctx().pixels_per_point();
+                        let output_size = (
+                            (cover.width() * scale).round() as i32,
+                            (cover.height() * scale).round() as i32,
+                        );
+                        if output_size.0 > 0 && output_size.1 > 0 {
+                            feed_preview::queue_upload(
+                                ui,
+                                cover,
+                                &self.card_preview,
+                                output_size,
+                                true,
+                            );
+                        }
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                    if preview_attached && self.card_preview.uploaded() {
+                        if let Some(texture) = self.card_preview.texture {
+                            let painter = ui.painter().with_clip_rect(cover);
+                            design::paint_video_texture_uv(
+                                &painter,
+                                texture,
+                                cover,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                            );
+                        }
+                    } else if let Some((texture, size, alpha)) =
+                        self.cover_texture_at(&item.cover, if landscape_rows { 640 } else { 160 })
+                    {
                         design::paint_cover(
                             ui.painter(),
                             texture,
@@ -22632,19 +25238,53 @@ impl App {
                             palette,
                         );
                     }
+                    if preview_attached && !self.card_preview.uploaded() {
+                        paint_preview_loading(ui, cover, preview_failed);
+                    }
+                    if response.is_pointer_button_down_on() {
+                        ui.painter().rect_filled(
+                            cover,
+                            egui::CornerRadius::same(4),
+                            egui::Color32::from_black_alpha(34),
+                        );
+                    }
+                    if response.hovered() {
+                        self.ensure_card_preview(item);
+                    } else if self.card_preview_item == item.id {
+                        self.clear_card_preview();
+                    }
+                    let text_x = if landscape_rows {
+                        row.left() + 160.0
+                    } else {
+                        row.left() + 100.0
+                    };
+                    let text_max = (row.right() - 32.0 - text_x).max(80.0);
                     ui.painter().text(
-                        egui::pos2(row.left() + 100.0, row.top() + 26.0),
+                        egui::pos2(text_x, row.top() + 26.0),
                         egui::Align2::LEFT_CENTER,
                         design::ellipsize_font(
                             ui,
                             &item.title,
                             design::display_font(20.0),
-                            row.width() - 180.0,
+                            text_max,
                         ),
                         design::display_font(20.0),
                         palette.text,
                     );
                     let mut meta = item.tags.iter().take(3).cloned().collect::<Vec<_>>();
+                    if display_rows.show_badges {
+                        for badge in item.badges.iter().take(2) {
+                            if !meta.contains(badge) {
+                                meta.insert(0, badge.clone());
+                            }
+                        }
+                    }
+                    if display_rows.show_duration {
+                        let duration = extra_int(item, "duration_sec");
+                        if duration > 0 {
+                            meta.push(format_duration_sec(duration));
+                        }
+                    }
                     if item.episode_count > 0 {
                         meta.push(format!("全 {} 集", item.episode_count));
                     }
@@ -22653,9 +25293,14 @@ impl App {
                         meta.push(format!("{}次播放", format_count(play)));
                     }
                     ui.painter().text(
-                        egui::pos2(row.left() + 100.0, row.top() + 51.0),
+                        egui::pos2(text_x, row.top() + 51.0),
                         egui::Align2::LEFT_CENTER,
-                        meta.join(" · "),
+                        design::ellipsize_font(
+                            ui,
+                            &meta.join(" · "),
+                            egui::FontId::monospace(9.5),
+                            text_max,
+                        ),
                         egui::FontId::monospace(9.5),
                         palette.text3,
                     );
@@ -23556,9 +26201,9 @@ impl App {
             }
             let mut paused = row.clone();
             paused.state = "paused".to_string();
-            if let Some((done, _)) = self.download_progress.get(&row.asset_id) {
-                if *done as i64 > paused.bytes {
-                    paused.bytes = *done as i64;
+            if let Some(live) = self.download_progress.get(&row.asset_id) {
+                if live.done as i64 > paused.bytes {
+                    paused.bytes = live.done as i64;
                 }
             }
             changed.push(paused);
@@ -24322,6 +26967,7 @@ impl App {
         let Some(http) = self.http.clone() else {
             return;
         };
+        let media_headers = self.catalog.media_headers_for_url(&full);
         let slots = self.cover_slots.clone();
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -24345,7 +26991,8 @@ impl App {
                     .await
                 }
                 Err(_) => {
-                    let bytes = match http.get(&full).send().await {
+                    let request = with_media_headers(http.get(&full), &media_headers);
+                    let bytes = match request.send().await {
                         Ok(response) if response.status().is_success() => {
                             read_limited_response(response, MAX_IMAGE_BYTES)
                                 .await
@@ -24515,6 +27162,7 @@ impl App {
             return;
         };
         let original = self.cover_url(url);
+        let media_headers = self.catalog.media_headers_for_url(&original);
         let full = jpeg_image_url(&original, 1600);
         if full.is_empty()
             || self
@@ -24546,14 +27194,17 @@ impl App {
                 let cached = std::fs::read(&cache).ok();
                 let bytes = match cached {
                     Some(bytes) => bytes,
-                    None => match http.get(&candidate).send().await {
-                        Ok(response) if response.status().is_success() => {
-                            read_limited_response(response, MAX_IMAGE_BYTES)
-                                .await
-                                .unwrap_or_default()
+                    None => {
+                        let request = with_media_headers(http.get(&candidate), &media_headers);
+                        match request.send().await {
+                            Ok(response) if response.status().is_success() => {
+                                read_limited_response(response, MAX_IMAGE_BYTES)
+                                    .await
+                                    .unwrap_or_default()
+                            }
+                            _ => Vec::new(),
                         }
-                        _ => Vec::new(),
-                    },
+                    }
                 };
                 if bytes.is_empty() {
                     continue;
@@ -26124,6 +28775,13 @@ impl App {
 
     fn library_ui(&mut self, ui: &mut egui::Ui) {
         let palette = self.palette();
+        if self.library_tab == 2
+            && !self.catalog.manifest().supports("follow")
+            && !self.catalog.manifest().supports("reserve")
+        {
+            self.library_tab = 0;
+            self.library_sub = 0;
+        }
         let body = Self::body_rect(ui);
         self.paint_page_backdrop(ui, body, palette);
         let content = design::page_rect(body, 1280.0);
@@ -27460,6 +30118,7 @@ impl App {
         });
         let mut open_group: Option<String> = None;
         let mut select_group: Option<String> = None;
+        let mut row_actions: Vec<(String, String)> = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt("library-downloads")
             .auto_shrink([false, false])
@@ -27480,7 +30139,7 @@ impl App {
                             && self
                                 .download_progress
                                 .get(&row.asset_id)
-                                .is_some_and(|(_, total)| *total > 0)
+                                .is_some_and(|live| live.percent.is_some() || live.total > 0)
                     });
                     let percent = if pending == 0 {
                         0.0
@@ -27494,12 +30153,16 @@ impl App {
                                 } else {
                                     self.download_progress
                                         .get(&row.asset_id)
-                                        .map(|(done, total)| {
-                                            if *total > 0 {
-                                                *done as f64 / *total as f64
-                                            } else {
-                                                0.0
-                                            }
+                                        .map(|live| {
+                                            live.percent
+                                                .map(|value| value as f64)
+                                                .or_else(|| {
+                                                    (live.total > 0).then(|| {
+                                                        live.done as f64 / live.total as f64
+                                                    })
+                                                })
+                                                .unwrap_or(0.0)
+                                                .clamp(0.0, 1.0)
                                         })
                                         .unwrap_or(0.0)
                                 }
@@ -27559,9 +30222,15 @@ impl App {
                     if response.has_focus() {
                         design::paint_focus_ring(ui.painter(), rect.shrink(2.0), 6.0);
                     }
+                    let landscape_cover = self.catalog.ui().display.landscape();
+                    let (thumb_w, thumb_h) = if landscape_cover {
+                        (96.0, 54.0)
+                    } else {
+                        (46.0, 62.0)
+                    };
                     let thumb = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 10.0, rect.top() + 15.0),
-                        egui::vec2(46.0, 62.0),
+                        egui::pos2(rect.left() + 10.0, rect.top() + (92.0 - thumb_h) / 2.0),
+                        egui::vec2(thumb_w, thumb_h),
                     );
                     if let Some((texture, size, alpha)) = self.cover_texture_at(&first.cover, 160) {
                         design::paint_cover(
@@ -27582,7 +30251,12 @@ impl App {
                     ui.painter().text(
                         egui::pos2(thumb.right() + 14.0, rect.top() + 33.0),
                         egui::Align2::LEFT_CENTER,
-                        design::ellipsize(ui, &first.title, 19.0, rect.width() - 170.0),
+                        design::ellipsize(
+                            ui,
+                            &first.title,
+                            19.0,
+                            (rect.width() - thumb_w - 124.0).max(80.0),
+                        ),
                         egui::FontId::proportional(19.0),
                         palette.text,
                     );
@@ -27596,7 +30270,7 @@ impl App {
                     if active + queued + paused > 0 {
                         let track = egui::Rect::from_min_size(
                             egui::pos2(thumb.right() + 14.0, rect.top() + 72.0),
-                            egui::vec2(rect.width() - 100.0, 2.0),
+                            egui::vec2((rect.width() - thumb_w - 54.0).max(40.0), 2.0),
                         );
                         ui.painter().rect_filled(
                             track,
@@ -27631,7 +30305,36 @@ impl App {
                             ui.painter().circle_filled(check, 9.0, palette.accent);
                         }
                     }
-                    if response.clicked() {
+                    let mut action_clicked = false;
+                    if !self.library_selecting {
+                        let group_action = if active > 0 {
+                            Some(("暂停", "暂停"))
+                        } else if paused > 0 {
+                            Some(("继续", "继续"))
+                        } else if failed > 0 {
+                            Some(("重试", "重试"))
+                        } else if queued > 0 {
+                            Some(("暂停", "暂停"))
+                        } else {
+                            None
+                        };
+                        if let Some((label, action)) = group_action {
+                            let action_rect = egui::Rect::from_min_size(
+                                egui::pos2(rect.right() - 102.0, rect.center().y - 15.0),
+                                egui::vec2(60.0, 30.0),
+                            );
+                            let mut action_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(action_rect)
+                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            );
+                            if design::ghost_pill_p(&mut action_ui, label, palette).clicked() {
+                                row_actions.push((series_key.clone(), action.to_string()));
+                                action_clicked = true;
+                            }
+                        }
+                    }
+                    if response.clicked() && !action_clicked {
                         if self.library_selecting {
                             select_group = Some(series_key.clone());
                         } else {
@@ -27644,6 +30347,22 @@ impl App {
         if let Some(series_key) = select_group {
             if !self.library_selected.remove(&series_key) {
                 self.library_selected.insert(series_key);
+            }
+        }
+        for (series_key, action) in row_actions {
+            let ids: Vec<String> = self
+                .downloads
+                .iter()
+                .filter(|row| row.series_key == series_key)
+                .filter(|row| match action.as_str() {
+                    "暂停" => row.state == "downloading" || row.state == "queued",
+                    "继续" | "重试" => row.state == "paused" || row.state == "error",
+                    _ => false,
+                })
+                .map(|row| row.asset_id.clone())
+                .collect();
+            for asset_id in ids {
+                self.apply_download_action(&asset_id, &action);
             }
         }
         if let Some(series_key) = open_group {
@@ -27733,11 +30452,17 @@ impl App {
                     let progress =
                         self.download_progress
                             .get(&record.asset_id)
-                            .map(|(done, total)| {
-                                if *total > 0 {
-                                    format!("下载中 {:.0}%", *done as f64 / *total as f64 * 100.0)
-                                } else {
-                                    format!("下载中 {}", format_bytes(*done as i64))
+                            .map(|live| {
+                                let ratio = live.percent.or_else(|| {
+                                    (live.total > 0).then(|| live.done as f32 / live.total as f32)
+                                });
+                                match ratio {
+                                    Some(value) => format!(
+                                        "下载中 {:.0}% · {}",
+                                        value.clamp(0.0, 1.0) * 100.0,
+                                        format_bytes(live.done as i64)
+                                    ),
+                                    None => format!("下载中 {}", format_bytes(live.done as i64)),
                                 }
                             });
                     let exists = !record.path.is_empty() && Path::new(&record.path).is_file();
@@ -27745,6 +30470,9 @@ impl App {
                         "done" if exists => format!("已下载 · {}", format_bytes(record.bytes)),
                         "done" => "文件已失效 · 可重试".to_string(),
                         "error" => "失败 · 可重试".to_string(),
+                        "paused" if record.bytes > 0 => {
+                            format!("已暂停 · {} · 可继续", format_bytes(record.bytes))
+                        }
                         "paused" => "已暂停 · 可继续".to_string(),
                         "queued" => "排队中".to_string(),
                         "downloading" => progress.unwrap_or_else(|| "下载中".to_string()),
@@ -27763,7 +30491,7 @@ impl App {
                         "downloading" => &["暂停", "取消"],
                         "paused" => &["继续", "取消"],
                         "error" => &["重试", "取消"],
-                        "queued" => &["取消"],
+                        "queued" => &["暂停", "取消"],
                         _ => &[],
                     };
                     if !labels.is_empty() {
@@ -27807,6 +30535,25 @@ impl App {
             "暂停" => {
                 if let Some(flag) = self.download_cancels.get(asset_id) {
                     flag.store(2, Ordering::Relaxed);
+                } else if self.download_queue.iter().any(|id| id == asset_id) {
+                    self.download_queue.retain(|id| id != asset_id);
+                    for row in &mut self.downloads {
+                        if row.asset_id == asset_id {
+                            row.state = "paused".to_string();
+                        }
+                    }
+                    if let Some(row) = self
+                        .downloads
+                        .iter()
+                        .find(|row| row.asset_id == asset_id)
+                        .cloned()
+                    {
+                        if let Ok(mut store) = self.store.lock() {
+                            let _ = store.add_download(&row);
+                        }
+                        self.error = Some("已暂停下载".to_string());
+                    }
+                    self.pump_downloads();
                 }
             }
             "取消" => {
@@ -28258,6 +31005,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _timer = UiTimer::start("frame");
         let ctx = ui.ctx().clone();
+        self.sync_dynamic_zoom(&ctx);
         if self.theme_watch_at.elapsed() >= Duration::from_secs(1) {
             self.theme_watch_at = std::time::Instant::now();
             let mut restyle = false;
@@ -28501,6 +31249,7 @@ impl eframe::App for App {
             Screen::Settings => self.settings_ui(ui),
             Screen::Feedback => self.feedback_ui(ui),
             Screen::List => self.list_ui(ui),
+            Screen::V2Page => self.v2_page_ui(ui),
         }
         if screen_fade < 0.999 {
             ui.set_opacity(1.0);
@@ -29186,6 +31935,7 @@ async fn download_direct(
                 asset_id: asset_id.to_string(),
                 done,
                 total,
+                percent: (total > 0).then(|| (done as f32 / total as f32).clamp(0.0, 1.0)),
             });
             last_report = std::time::Instant::now();
         }
@@ -29319,7 +32069,7 @@ async fn download_hls(
         .map_err(|error| format!("准备续传文件失败：{error}"))?;
     file.seek(SeekFrom::Start(done))
         .map_err(|error| format!("准备续传文件失败：{error}"))?;
-    let mut last_report = std::time::Instant::now();
+    let mut last_report: Option<std::time::Instant> = None;
     while next < segments.len() {
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err("已取消".to_string());
@@ -29366,13 +32116,14 @@ async fn download_hls(
         // Persist the completed segment count and byte offset so a pause can
         // resume exactly here.
         write_hls_progress(&count_path, next, done);
-        if last_report.elapsed() >= Duration::from_millis(400) {
+        if last_report.is_none_or(|at| at.elapsed() >= Duration::from_millis(400)) {
             let _ = tx.send(Msg::DownloadProgress {
                 asset_id: asset_id.to_string(),
                 done,
                 total: 0,
+                percent: Some((next as f32 / segments.len() as f32).clamp(0.0, 1.0)),
             });
-            last_report = std::time::Instant::now();
+            last_report = Some(std::time::Instant::now());
         }
     }
     drop(file);
@@ -29589,6 +32340,224 @@ fn capability_label(capability: &str) -> Option<&'static str> {
         "progress" => "进度",
         _ => return None,
     })
+}
+
+fn paint_preview_loading(ui: &egui::Ui, rect: egui::Rect, failed: bool) {
+    let time = ui.input(|input| input.time);
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(10),
+        egui::Color32::from_black_alpha(126),
+    );
+    if failed {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "预览暂不可用",
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_white_alpha(220),
+        );
+    } else {
+        design::paint_spinner(
+            &painter,
+            egui::pos2(rect.center().x, rect.center().y - 7.0),
+            12.0,
+            time,
+        );
+        painter.text(
+            egui::pos2(rect.center().x, rect.center().y + 16.0),
+            egui::Align2::CENTER_CENTER,
+            "预览加载中…",
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+fn inline_loading(ui: &mut egui::Ui, palette: design::Palette, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+    design::paint_spinner(
+        ui.painter(),
+        rect.center(),
+        7.0,
+        ui.input(|input| input.time),
+    );
+    ui.label(egui::RichText::new(label).size(12.0).color(palette.text2));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+fn measure_text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(size),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+}
+
+fn chip_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    palette: design::Palette,
+    fill: Option<egui::Color32>,
+    interactive: bool,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+    let size = egui::vec2(galley.size().x + 18.0, galley.size().y + 10.0);
+    let sense = if interactive {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    let hover = if interactive {
+        design::hover_amount(ui, &response)
+    } else {
+        0.0
+    };
+    let pressed = interactive && response.is_pointer_button_down_on();
+    let (bg, ink) = match fill {
+        Some(color) => (
+            design::mix(color, egui::Color32::WHITE, 0.08 * hover),
+            egui::Color32::WHITE,
+        ),
+        None => (
+            design::mix(
+                design::with_alpha(palette.text, 0.055),
+                design::with_alpha(palette.text, 0.13),
+                hover,
+            ),
+            design::mix(
+                palette.text2,
+                if interactive {
+                    palette.accent
+                } else {
+                    palette.text
+                },
+                hover,
+            ),
+        ),
+    };
+    let bg = if pressed {
+        design::mix(bg, egui::Color32::BLACK, 0.12)
+    } else {
+        bg
+    };
+    ui.painter().rect_filled(rect, 7.0, bg);
+    if interactive && fill.is_none() {
+        ui.painter().rect_stroke(
+            rect,
+            7.0,
+            egui::Stroke::new(
+                1.0,
+                design::mix(
+                    design::with_alpha(palette.text, 0.10),
+                    palette.accent,
+                    hover,
+                ),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().galley_with_override_text_color(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        ink,
+    );
+    if interactive && response.has_focus() {
+        design::paint_focus_ring(ui.painter(), rect, 7.0);
+    }
+    if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn parse_hex_color(value: &str) -> Option<egui::Color32> {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some(egui::Color32::from_rgb(r, g, b));
+    }
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(egui::Color32::from_rgb(r, g, b));
+    }
+    None
+}
+
+fn format_duration_sec(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    let s = seconds % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn nav_icon(icon: &str, page: &str) -> &'static str {
+    match icon.trim().to_ascii_lowercase().as_str() {
+        "home" => design::icon::HOME,
+        "search" => design::icon::SEARCH,
+        "leaderboard" | "rank" | "trophy" => design::icon::LEADERBOARD,
+        "new" | "release" => design::icon::FIBER_NEW,
+        "category" | "categories" | "asia" => design::icon::CATEGORY,
+        "history" => design::icon::HISTORY,
+        "favorite" | "favorites" => design::icon::FAVORITE_BORDER,
+        "follow" | "follows" => design::icon::NOTIFICATIONS,
+        "download" | "downloads" => design::icon::DOWNLOAD,
+        _ => match page {
+            "home.feed" | "home" => design::icon::HOME,
+            "search" => design::icon::SEARCH,
+            "library.history" => design::icon::HISTORY,
+            "library.favorites" => design::icon::FAVORITE_BORDER,
+            "library.follows" => design::icon::NOTIFICATIONS,
+            "library.downloads" => design::icon::DOWNLOAD,
+            _ => design::icon::CATEGORY,
+        },
+    }
+}
+
+fn default_badge_color(label: &str) -> egui::Color32 {
+    if label.contains("中文字幕") || label.contains("英文字幕") {
+        egui::Color32::from_rgb(0xb9, 0x1c, 0x1c)
+    } else if label.contains("无码") {
+        egui::Color32::from_rgb(0x1d, 0x4e, 0xd8)
+    } else {
+        egui::Color32::from_rgb(0x33, 0x41, 0x55)
+    }
+}
+
+fn with_media_headers(
+    mut builder: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
 }
 
 fn image_tint(alpha: f32) -> egui::Color32 {

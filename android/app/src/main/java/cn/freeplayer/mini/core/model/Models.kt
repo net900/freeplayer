@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.core.model
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
@@ -51,6 +52,7 @@ object Cap {
     const val RELATED_WORKS = "related_works"
     const val ALBUM = "album"
     const val UI_MANIFEST = "ui_manifest"
+    const val UI_PAGE = "ui_page"
     const val EMOTICONS = "emoticons"
     const val EMOJIS = "emojis"
     const val SHARE = "share"
@@ -252,6 +254,7 @@ class UIManifest(
     val defaultPage: String,
     val labels: Map<String, String>,
     val newGenderTabs: Boolean,
+    val display: UiDisplay = UiDisplay(),
 ) {
     companion object {
         val EMPTY = UIManifest(emptyList(), emptyList(), "", emptyMap(), true)
@@ -262,7 +265,107 @@ class UIManifest(
             defaultPage = json.str("default_page"),
             labels = json.stringMap("labels"),
             newGenderTabs = if (json.has("new_gender_tabs")) json.bool("new_gender_tabs") else true,
+            display = json.obj("display")?.let(UiDisplay::from) ?: UiDisplay(),
         )
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("navigation", JSONArray().apply {
+            navigation.forEach { group ->
+                put(JSONObject().apply {
+                    put("title", group.title)
+                    put("icon", group.icon)
+                    put("items", JSONArray().apply {
+                        group.items.forEach { item ->
+                            put(JSONObject().apply {
+                                put("title", item.title)
+                                put("icon", item.icon)
+                                put("page", item.page)
+                                put("params", JSONObject().apply {
+                                    item.params.forEach { (key, value) -> put(key, value) }
+                                })
+                            })
+                        }
+                    })
+                })
+            }
+        })
+        put("home_tabs", JSONArray().apply {
+            homeTabs.forEach { tab ->
+                put(JSONObject().apply {
+                    put("key", tab.key)
+                    put("title", tab.title)
+                    put("channel", tab.channel)
+                    put("requires_auth", tab.requiresAuth)
+                    put("category_tag", tab.categoryTag)
+                })
+            }
+        })
+        put("default_page", defaultPage)
+        put("labels", JSONObject().apply { labels.forEach { (key, value) -> put(key, value) } })
+        put("new_gender_tabs", newGenderTabs)
+        put("display", display.toJson())
+    }
+}
+
+class BadgeStyle(val bg: String, val fg: String) {
+    companion object {
+        fun from(json: JSONObject) = BadgeStyle(json.optString("bg"), json.optString("fg", "#ffffff"))
+    }
+}
+
+class UiDisplay(
+    val coverAspect: String = "",
+    val paging: String = "",
+    val hoverPreview: Boolean = false,
+    val previewMuted: Boolean = false,
+    val showBadges: Boolean = true,
+    val showDuration: Boolean = false,
+    val badgeStyles: Map<String, BadgeStyle> = emptyMap(),
+) {
+    fun landscape(): Boolean =
+        coverAspect == "landscape" || coverAspect == "horizontal" || coverAspect == "16:9"
+
+    fun pagesByDefault(): Boolean = paging != "load_more" && paging != "lazy"
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("cover_aspect", coverAspect)
+        put("paging", paging)
+        put("hover_preview", hoverPreview)
+        put("preview_muted", previewMuted)
+        put("show_badges", showBadges)
+        put("show_duration", showDuration)
+        put("badge_styles", JSONObject().apply {
+            badgeStyles.forEach { (name, style) ->
+                put(name, JSONObject().put("bg", style.bg).put("fg", style.fg))
+            }
+        })
+    }
+
+    companion object {
+        fun from(json: JSONObject): UiDisplay {
+            val styles = LinkedHashMap<String, BadgeStyle>()
+            json.obj("badge_styles")?.let { map ->
+                val keys = map.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val style = map.optJSONObject(key) ?: continue
+                    val bg = style.optString("bg")
+                    if (bg.isNotBlank()) {
+                        styles[key] = BadgeStyle(bg, style.optString("fg", "#ffffff"))
+                    }
+                }
+            }
+            return UiDisplay(
+                coverAspect = json.str("cover_aspect").lowercase(),
+                paging = json.str("paging").ifBlank { json.str("pagination") }.lowercase(),
+                hoverPreview = json.bool("hover_preview"),
+                previewMuted = json.bool("preview_muted"),
+                showBadges = if (json.has("show_badges")) json.bool("show_badges") else true,
+                showDuration = json.bool("show_duration"),
+                badgeStyles = styles,
+            )
+        }
     }
 }
 
@@ -338,6 +441,11 @@ class Item(
     fun extraLong(key: String): Long = extra?.long(key) ?: 0L
     fun extraBool(key: String): Boolean = extra?.bool(key) ?: false
     fun backdrop(): String = extraString("backdrop").ifEmpty { cover }
+    fun durationSec(): Int = extraInt("duration_sec").let { if (it > 0) it else (extraInt("duration_ms") / 1000) }
+    fun previewUrl(): String = extraString("preview").ifEmpty {
+        val vid = extraString("vid").ifEmpty { id }
+        if (vid.isNotBlank()) "https://d.surrit.com/$vid/preview.mp4" else ""
+    }
 
     /** Compact hand-off for DetailActivity; keeps feed-only ids such as vid. */
     fun toJson(): JSONObject = JSONObject().apply {

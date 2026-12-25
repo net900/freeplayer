@@ -202,6 +202,7 @@ class SearchActivity : BaseActivity() {
         if (adapter != null && adapter === source) return
         request?.cancel()
         source = adapter
+        posters.display = adapter?.uiManifest?.display ?: cn.freeplayer.mini.core.model.UiDisplay()
         val filterEnabled = adapter?.supports(Cap.SEARCH) == true && adapter.supports(Cap.SEARCH_FILTER)
         filters.reset(filterEnabled)
         if (filterEnabled) {

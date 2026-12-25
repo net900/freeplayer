@@ -5,7 +5,7 @@
 - `desktop/`：Windows 客户端（Rust）
 - `android/`：Android 客户端（Kotlin / Gradle）
 - `ios/`：iOS 客户端（SwiftUI / AVFoundation）
-- `gateway/`：SourceProtocol V2 红果脚本与协议说明
+- `gateway/`：SourceProtocol V2 脚本与协议说明
 - `assets/`：应用图标（PNG/ICO）
 - `screenshots/`：README 截图
 
@@ -110,10 +110,11 @@ zip -qry FreePlayer-iOS-unsigned.ipa Payload
 
 ## Gateway 脚本部署
 
-客户端不再内置 `hongguo-v2.js`。请将 `gateway/hongguo-v2.js` 部署到：
+客户端不内置任何内容源脚本；`gateway/` 提供 SourceProtocol V2 参考脚本与协议文档。请将需要使用的脚本部署到自己的静态托管地址，并在同目录提供同名 `.sha256` 校验文件：
 
 ```text
-https://freeplayer.8a5.cn/sources/hongguo-v2.js
+https://<your-static-host>/sources/<script>.js
+https://<your-static-host>/sources/<script>.js.sha256
 ```
 
 客户端首次加载会下载并缓存到应用私有目录；后续启动会在后台比较远端与本地哈希，发现变化时提示用户「下载更新并重载网关」。

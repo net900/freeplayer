@@ -552,4 +552,10 @@
     <string name="login_required_action">Please sign in first</string>
     <string name="action_failed">Action failed</string>
     <string name="player_decode_failed_refreshing">Current quality failed to decode; fetching a fresh stream…</string>
+    <string name="preferences_browsing">Browsing</string>
+    <string name="st_paging_mode">List paging</string>
+    <string name="st_paging_source">Source default</string>
+    <string name="st_paging_pages">Page numbers</string>
+    <string name="st_paging_lazy">Lazy load</string>
+    <string name="st_paging_summary">ThisAv2 defaults to page numbers; switch to lazy loading to append more on scroll</string>
 </resources>

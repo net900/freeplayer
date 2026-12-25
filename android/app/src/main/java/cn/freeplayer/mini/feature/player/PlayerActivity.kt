@@ -2293,11 +2293,13 @@ class PlayerActivity : BaseActivity() {
         if (sheet == thumbSheet && (seekThumb?.hasSheet(sheet) == true || thumbJob?.isActive == true)) return
         thumbSheet = sheet
         thumbJob?.cancel()
+        val mediaHeaders = plan?.mediaHeaders.orEmpty()
         thumbJob = lifecycleScope.launch {
             val bitmap = runCatching {
                 val request = ImageRequest.Builder(this@PlayerActivity)
                     .data(url)
                     .allowHardware(false)
+                    .apply { mediaHeaders.forEach { (key, value) -> addHeader(key, value) } }
                     .build()
                 (this@PlayerActivity.imageLoader.execute(request).drawable as? BitmapDrawable)?.bitmap
             }.getOrNull()

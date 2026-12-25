@@ -195,6 +195,8 @@ class LibraryFragment : Fragment() {
             progress = { item -> entryFor(item)?.progress?.takeIf { it > 0f } },
             subtitle = { item -> subtitleFor(item) },
         )
+        adapter.display = container.sources.active.value?.uiManifest?.display
+            ?: cn.freeplayer.mini.core.model.UiDisplay()
         val grid = GridLayoutManager(context, 2)
         grid.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
             override fun getSpanSize(position: Int) = if (position == 0) grid.spanCount else 1
@@ -256,6 +258,8 @@ class LibraryFragment : Fragment() {
                             historyFilter = 0
                             clearShelfRows()
                             resumeRow.bind(null)
+                            adapter.display = source?.uiManifest?.display
+                                ?: cn.freeplayer.mini.core.model.UiDisplay()
                             adapter.submitList(emptyList())
                             recycler.scrollToPosition(0)
                         }
@@ -331,12 +335,11 @@ class LibraryFragment : Fragment() {
         val caps = source?.capabilities.orEmpty()
         val keys = mutableListOf<TabKey>()
         val hongguo = source?.usesHongguoCloudFavorites() == true
-        val localJs = source?.record?.kind == cn.freeplayer.mini.core.model.SourceKind.LOCAL_JS
         if (source != null && (!hongguo || Cap.FAVORITE in caps)) keys.add(TabKey("favorites", getString(R.string.nav_favorites)))
         keys.add(TabKey("history", getString(R.string.nav_history)))
         if (Cap.LIKE in caps || Cap.localFeedLikes(caps)) keys.add(TabKey("likes", getString(R.string.nav_likes)))
-        if (caps.contains(Cap.FOLLOW) || localJs) keys.add(TabKey("follows", getString(R.string.nav_follow)))
-        if (caps.contains(Cap.RESERVE) || caps.contains(Cap.RESERVATION_ALIAS) || localJs) {
+        if (caps.contains(Cap.FOLLOW)) keys.add(TabKey("follows", getString(R.string.nav_follow)))
+        if (caps.contains(Cap.RESERVE) || caps.contains(Cap.RESERVATION_ALIAS)) {
             keys.add(TabKey("reservations_offline", getString(R.string.nav_reservations_offline)))
             keys.add(TabKey("reservations_online", getString(R.string.nav_reservations_online)))
         }

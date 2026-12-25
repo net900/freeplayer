@@ -14,6 +14,7 @@ import cn.freeplayer.mini.feature.download.DownloadsActivity
 import cn.freeplayer.mini.feature.discover.ListActivity
 import cn.freeplayer.mini.feature.home.TvFeedActivity
 import cn.freeplayer.mini.feature.login.LoginActivity
+import cn.freeplayer.mini.feature.page.V2PageActivity
 import cn.freeplayer.mini.feature.person.PersonActivity
 import cn.freeplayer.mini.feature.player.PlayerActivity
 import cn.freeplayer.mini.feature.search.SearchActivity
@@ -46,6 +47,8 @@ object Router {
     const val EXTRA_METHOD = "login_method"
     const val EXTRA_PICK_SOURCE = "pick_source"
     const val EXTRA_OPEN_HOME = "open_home"
+    const val EXTRA_PAGE = "v2_page"
+    const val EXTRA_ARGS_JSON = "v2_page_args"
 
     const val MODE_RANK = "rank"
     const val MODE_NEW = "new"
@@ -146,6 +149,67 @@ object Router {
 
     fun openSearch(context: Context, query: String = "") {
         start(context, Intent(context, SearchActivity::class.java).putExtra(EXTRA_QUERY, query))
+    }
+
+    fun openV2Page(
+        context: Context,
+        page: String,
+        args: org.json.JSONObject = org.json.JSONObject(),
+        title: String = "",
+    ) {
+        if (page.isBlank()) return
+        val copy = org.json.JSONObject(args.toString())
+        if (!copy.has("page")) copy.put("page", page)
+        val intent = Intent(context, V2PageActivity::class.java).apply {
+            putExtra(EXTRA_PAGE, page)
+            putExtra(EXTRA_TITLE, title.ifBlank { copy.optString("title") })
+            putExtra(EXTRA_ARGS_JSON, copy.toString())
+        }
+        start(context, intent)
+    }
+
+    /** Opens a JS-defined page from a source navigation item. */
+    fun openV2PageFromNav(context: Context, item: cn.freeplayer.mini.core.model.NavItem) {
+        val page = if (item.page == "page" || item.page == "list") {
+            item.params["page"].orEmpty().ifBlank { item.page }
+        } else {
+            item.page
+        }
+        val args = org.json.JSONObject()
+        args.put("page", page)
+        item.params["tab"]?.let { args.put("tab", it) }
+        item.params["href"]?.let { args.put("href", it) }
+        args.put("title", item.params["title"] ?: item.title)
+        args.put("params", org.json.JSONObject().apply {
+            item.params.forEach { (key, value) -> put(key, value) }
+        })
+        openV2Page(context, page, args, item.title)
+    }
+
+    /** Follows a JS-declared target object (`item`, `page` or `search`). */
+    fun openTarget(context: Context, target: org.json.JSONObject?) {
+        if (target == null) return
+        when (target.optString("kind")) {
+            "item" -> {
+                val id = target.optString("id").trim()
+                if (id.isNotEmpty()) openDetail(context, id)
+            }
+            "page" -> {
+                val page = target.optString("page").trim()
+                if (page.isNotEmpty()) {
+                    openV2Page(
+                        context,
+                        page,
+                        target.optJSONObject("args") ?: org.json.JSONObject(),
+                        target.optString("title"),
+                    )
+                }
+            }
+            "search" -> {
+                val query = target.optString("q").trim()
+                if (query.isNotEmpty()) openSearch(context, query)
+            }
+        }
     }
 
     fun openRank(context: Context, title: String = "排行榜", type: String = "") {

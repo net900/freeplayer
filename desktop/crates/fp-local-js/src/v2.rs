@@ -36,6 +36,7 @@ const OPERATIONS: &[&str] = &[
     "play",
     "feed",
     "hero",
+    "ui_page",
     "suggest",
     "rank",
     "rank_meta",
@@ -201,7 +202,7 @@ impl V2HttpPolicy {
         Ok(self)
     }
 
-    pub(super) fn media_headers(&self) -> BTreeMap<String, String> {
+    pub fn media_headers(&self) -> BTreeMap<String, String> {
         self.media_headers.clone()
     }
 
@@ -548,49 +549,94 @@ impl V2HttpTransport for V2ReqwestTransport {
                 }
                 return Ok(response);
             }
-            let mut builder = self
-                .client
-                .request(request.method, request.url)
-                .headers(request.headers)
-                .timeout(timeout);
-            if let Some(body) = request.body {
-                builder = builder.body(body);
-            }
-            let mut response = builder
-                .send()
-                .await
-                .map_err(|_| V2Error::host("V2 HTTP request failed"))?;
-            let status = response.status().as_u16();
-            validate_status(status)?;
-            if response
-                .content_length()
-                .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-            {
-                return Err(V2Error::host("V2 HTTP response exceeds size limit"));
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| V2Error::host("could not read V2 HTTP response"))?
-            {
-                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+            let mut method = request.method;
+            let mut url = request.url;
+            let mut headers = request.headers;
+            let mut body = request.body;
+            let mut redirects = 0u8;
+            loop {
+                let mut builder = self
+                    .client
+                    .request(method.clone(), url.clone())
+                    .headers(headers.clone())
+                    .timeout(timeout);
+                if let Some(bytes) = body.clone() {
+                    builder = builder.body(bytes);
+                }
+                let mut response = builder
+                    .send()
+                    .await
+                    .map_err(|_| V2Error::host("V2 HTTP request failed"))?;
+                let status = response.status().as_u16();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if redirects >= 5 {
+                        return Err(V2Error::host("V2 HTTP too many redirects"));
+                    }
+                    let location = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if location.is_empty() {
+                        validate_status(status)?;
+                        return Err(V2Error::host("V2 HTTP redirect location is missing"));
+                    }
+                    let next = url
+                        .join(&location)
+                        .map_err(|_| V2Error::host("V2 HTTP redirect location is invalid"))?;
+                    if next.scheme() != url.scheme()
+                        || next.host_str() != url.host_str()
+                        || next.port_or_known_default() != url.port_or_known_default()
+                    {
+                        return Err(V2Error::host(
+                            "V2 HTTP cross-origin redirects are forbidden",
+                        ));
+                    }
+                    if status == 303
+                        || ((status == 301 || status == 302) && method == reqwest::Method::POST)
+                    {
+                        method = reqwest::Method::GET;
+                        body = None;
+                        headers.remove(reqwest::header::CONTENT_TYPE);
+                        headers.remove(reqwest::header::CONTENT_LENGTH);
+                    }
+                    url = next;
+                    redirects += 1;
+                    continue;
+                }
+                validate_status(status)?;
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+                {
                     return Err(V2Error::host("V2 HTTP response exceeds size limit"));
                 }
-                bytes.extend_from_slice(&chunk);
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| V2Error::host("could not read V2 HTTP response"))?
+                {
+                    if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                        return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let body = String::from_utf8(bytes)
+                    .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
+                if std::env::var_os("FP_V2_LOG").is_some() {
+                    eprintln!(
+                        "v2 {} {} -> {} {} bytes",
+                        log_method,
+                        log_url,
+                        status,
+                        body.len()
+                    );
+                }
+                return Ok(V2HttpResponse { status, body });
             }
-            let body = String::from_utf8(bytes)
-                .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
-            if std::env::var_os("FP_V2_LOG").is_some() {
-                eprintln!(
-                    "v2 {} {} -> {} {} bytes",
-                    log_method,
-                    log_url,
-                    status,
-                    body.len()
-                );
-            }
-            Ok(V2HttpResponse { status, body })
         })
     }
 
@@ -922,6 +968,20 @@ impl LocalV2Source {
     }
     pub fn ui(&self) -> &UIManifest {
         &self.ui
+    }
+
+    /// Host-fixed media request headers for CDN artwork/sprite requests.
+    pub fn media_headers_for_url(&self, raw_url: &str) -> BTreeMap<String, String> {
+        Url::parse(raw_url)
+            .ok()
+            .filter(|url| self.policy.media_allowed(url))
+            .map(|_| self.policy.media_headers())
+            .unwrap_or_default()
+    }
+
+    /// Generic JS-defined page data used by manifest `ui.navigation`.
+    pub async fn ui_page(&self, args: Value) -> Result<Value, V2Error> {
+        self.run("ui_page", args).await
     }
 
     /// Reuse the anonymous device across app launches instead of registering

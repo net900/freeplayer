@@ -353,7 +353,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let origin = format!("https://{HOST}:{}", addr.port());
         let server = std::thread::spawn(move || {
-            for route in ["catalog", "redirect", "large"] {
+            for route in ["catalog", "redirect", "catalog", "large"] {
                 let deadline = Instant::now() + Duration::from_secs(6);
                 let socket = loop {
                     match listener.accept() {
@@ -438,12 +438,8 @@ mod tests {
             .unwrap();
         let page = source.search("catalog", "", 30).await.unwrap();
         assert_eq!(page.items[0].id, "tls-result");
-        assert!(source
-            .search("redirect", "", 30)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("redirects are forbidden"));
+        let redirected = source.search("redirect", "", 30).await.unwrap();
+        assert_eq!(redirected.items[0].id, "tls-result");
         assert!(source
             .search("large", "", 30)
             .await

@@ -16,6 +16,8 @@ data class AppSettings(
     val autoPip: Boolean = false,
     val feedAutoClean: Boolean = false,
     val feedCleanProgress: Boolean = true,
+    /** Generic V2 pages: source default, pages (page numbers), or load_more (lazy scroll). */
+    val v2Paging: String = "source",
     /** Non-short-drama series: auto-skip intro/outro. Off by default. */
     val skipIntroOutro: Boolean = false,
     /** Global opening end in seconds; 0 = use source `skips`. */
@@ -78,6 +80,9 @@ class SettingsStore(context: Context) {
             autoPip = prefs.getBoolean("auto_pip", false),
             feedAutoClean = prefs.getBoolean("feed_auto_clean", false),
             feedCleanProgress = prefs.getBoolean("feed_clean_progress", true),
+            v2Paging = prefs.getString("v2_paging", "source").orEmpty().let {
+                if (it == "pages" || it == "load_more") it else "source"
+            },
             skipIntroOutro = prefs.getBoolean("skip_intro_outro", false),
             skipIntroSec = prefs.getInt("skip_intro_sec", 0).coerceIn(0, 1800),
             skipOutroSec = prefs.getInt("skip_outro_sec", 0).coerceIn(0, 1800),
@@ -120,6 +125,7 @@ class SettingsStore(context: Context) {
         editor.putBoolean("auto_pip", next.autoPip)
         editor.putBoolean("feed_auto_clean", next.feedAutoClean)
         editor.putBoolean("feed_clean_progress", next.feedCleanProgress)
+        editor.putString("v2_paging", next.v2Paging)
         editor.putBoolean("skip_intro_outro", next.skipIntroOutro)
         editor.putInt("skip_intro_sec", next.skipIntroSec.coerceIn(0, 1800))
         editor.putInt("skip_outro_sec", next.skipOutroSec.coerceIn(0, 1800))

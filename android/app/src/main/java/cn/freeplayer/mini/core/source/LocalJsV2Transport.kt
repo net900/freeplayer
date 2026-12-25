@@ -40,7 +40,7 @@ data class LocalJsV2Request internal constructor(
     val ech: Boolean = false,
 )
 
-data class LocalJsV2Response(val status: Int, val body: String)
+data class LocalJsV2Response(val status: Int, val body: String, val location: String? = null)
 
 internal fun interface EchChallengeVerifier {
     suspend fun verify(client: EchClient, host: String, path: String): Boolean
@@ -193,12 +193,46 @@ internal class OkHttpLocalJsV2Transport(
     override suspend fun execute(
         request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int,
     ): LocalJsV2Response {
+        var current = request
+        var redirects = 0
+        while (true) {
+            val response = executeHop(current, timeoutNanos, maxResponseBytes)
+            if (response.status !in REDIRECT_CODES) return response
+            if (redirects >= 5) {
+                throw SourceException("V2 HTTP too many redirects", kind = SourceException.Kind.HTTP)
+            }
+            val location = response.location?.trim().orEmpty()
+            if (location.isEmpty()) {
+                throw SourceException("V2 HTTP redirect location is missing", kind = SourceException.Kind.HTTP)
+            }
+            val next = current.url.resolve(location)
+                ?: throw SourceException("V2 HTTP redirect location is invalid", kind = SourceException.Kind.HTTP)
+            if (!next.isHttps || next.host != current.url.host || next.port != current.url.port) {
+                throw SourceException("V2 HTTP cross-origin redirects are forbidden", kind = SourceException.Kind.HTTP)
+            }
+            val switchToGet = response.status == 303 ||
+                ((response.status == 301 || response.status == 302) && current.method == "POST")
+            val headers = if (switchToGet) current.headers.filterKeys { it != "content-type" } else current.headers
+            current = current.copy(
+                method = if (switchToGet) "GET" else current.method,
+                url = next,
+                headers = headers,
+                body = if (switchToGet) null else current.body,
+            )
+            redirects += 1
+        }
+    }
+
+    private suspend fun executeHop(
+        request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int,
+    ): LocalJsV2Response {
         if (!request.ech) return executeOnce(client, request, timeoutNanos, maxResponseBytes)
         var last: SourceException? = null
         for (attempt in 0..1) {
             ech.ensure(request.url.host)
             try {
                 val response = executeOnce(ech.httpClient(), request, timeoutNanos, maxResponseBytes)
+                if (response.status in REDIRECT_CODES) return response
                 if (attempt == 0 && EchClient.isChallengeStatus(
                         response.status, emptyList(), response.body.toByteArray(Charsets.UTF_8),
                     )
@@ -257,6 +291,10 @@ internal class OkHttpLocalJsV2Transport(
                 try {
                     val result = response.use {
                         if (request.ech) ech.captureResponseCookies(request.url.host, it.headers)
+                        if (it.code in REDIRECT_CODES) {
+                            continuation.resume(LocalJsV2Response(it.code, "", it.header("Location")))
+                            return
+                        }
                         requireV2ResponseStatus(it.code)
                         val body = it.body
                         LocalJsV2Response(it.code, if (body == null) "" else {
@@ -285,6 +323,7 @@ internal class OkHttpLocalJsV2Transport(
 
     private companion object {
         val TRANSPORT_HEADERS = setOf("accept-encoding", "content-length", "host", "connection")
+        val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
     }
 }
 
