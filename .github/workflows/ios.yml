@@ -20,7 +20,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini -configuration Release -sdk iphoneos -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build | tee xcodebuild.log | tail -n 120
+          if ! xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini -configuration Release -sdk iphoneos -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > xcodebuild.log 2>&1; then
+            echo "=== Xcode errors ==="
+            grep -nE "error:|fatal error|BUILD FAILED" xcodebuild.log | head -100 || true
+            tail -n 80 xcodebuild.log
+            exit 1
+          fi
+          tail -n 40 xcodebuild.log
           APP="build/ios/Build/Products/Release-iphoneos/FreePlayerMini.app"
           test -d "$APP"
           rm -rf Payload FreePlayer-iOS-unsigned.ipa
