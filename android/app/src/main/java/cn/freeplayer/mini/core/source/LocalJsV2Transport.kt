@@ -26,6 +26,9 @@ import kotlin.coroutines.resumeWithException
 /** The adapter validates requests before calling this trusted, cancellation-aware host hook. */
 fun interface LocalJsV2Transport {
     suspend fun execute(request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int): LocalJsV2Response
+
+    /** Whether this host transport can carry `manifest.ech` requests. */
+    fun supportsEch(): Boolean = false
 }
 
 data class LocalJsV2Request internal constructor(
@@ -33,9 +36,15 @@ data class LocalJsV2Request internal constructor(
     val url: HttpUrl,
     val headers: Map<String, String>,
     val body: ByteArray?,
+    /** Set by the adapter only for hosts opted in by `manifest.ech`. */
+    val ech: Boolean = false,
 )
 
 data class LocalJsV2Response(val status: Int, val body: String)
+
+internal fun interface EchChallengeVerifier {
+    suspend fun verify(client: EchClient, host: String, path: String): Boolean
+}
 
 internal class LocalJsV2HttpPolicy(
     allowedOrigins: Set<String>,
@@ -103,6 +112,14 @@ internal class LocalJsV2HttpPolicy(
         return LocalJsV2Request(method, url, headers.toMap(), body) to bytes
     }
 
+    /** Manifest ECH domains must already be granted by this host policy. */
+    fun hostAllowed(domain: String): Boolean {
+        val wanted = domain.trim().lowercase(Locale.ROOT).trimEnd('.')
+        if (wanted.isEmpty()) return false
+        if (origins.any { it.first == wanted }) return true
+        return (mediaSuffixes + requestSuffixes).any { wanted == it || wanted.endsWith(".$it") }
+    }
+
     fun directMediaUrl(raw: String): HttpUrl {
         val url = parseHttps(raw)?.takeIf { candidate ->
             candidate.origin() in origins || mediaSuffixes.any { suffix ->
@@ -142,7 +159,12 @@ internal class LocalJsV2HttpPolicy(
 }
 
 /** Optional future transport. Explicit injection only; the Hongguo pilot never uses real HTTP. */
-internal class OkHttpLocalJsV2Transport(shared: OkHttpClient) : LocalJsV2Transport {
+internal class OkHttpLocalJsV2Transport(
+    shared: OkHttpClient,
+    cookieFile: java.io.File? = null,
+    private val verifier: EchChallengeVerifier? = null,
+) : LocalJsV2Transport {
+    private val ech = EchClient(cookieFile)
     // Do not inherit the shared client's interceptors, TLS/auth settings, proxy, cache or CookieJar.
     private val client = OkHttpClient.Builder()
         .dispatcher(shared.dispatcher)
@@ -166,7 +188,41 @@ internal class OkHttpLocalJsV2Transport(shared: OkHttpClient) : LocalJsV2Transpo
         }
         .build()
 
+    override fun supportsEch(): Boolean = true
+
     override suspend fun execute(
+        request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int,
+    ): LocalJsV2Response {
+        if (!request.ech) return executeOnce(client, request, timeoutNanos, maxResponseBytes)
+        var last: SourceException? = null
+        for (attempt in 0..1) {
+            ech.ensure(request.url.host)
+            try {
+                val response = executeOnce(ech.httpClient(), request, timeoutNanos, maxResponseBytes)
+                if (attempt == 0 && EchClient.isChallengeStatus(
+                        response.status, emptyList(), response.body.toByteArray(Charsets.UTF_8),
+                    )
+                ) {
+                    ech.clearCloudflareCookies(request.url.host)
+                    val verified = verifier?.verify(ech, request.url.host, request.url.encodedPath) ?: false
+                    if (verified) continue
+                    throw SourceException(
+                        "需要人工安全验证，请完成验证后重试",
+                        kind = SourceException.Kind.NETWORK,
+                    )
+                }
+                return response
+            } catch (e: SourceException) {
+                last = e
+                if (attempt == 0 && ech.handleFailure(e)) continue
+                throw e
+            }
+        }
+        throw last ?: SourceException("V2 ECH request failed", kind = SourceException.Kind.NETWORK)
+    }
+
+    private suspend fun executeOnce(
+        client: OkHttpClient,
         request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int,
     ): LocalJsV2Response = suspendCancellableCoroutine { continuation ->
         if (request.url.host.trimEnd('.').endsWith(".invalid")) {
@@ -178,6 +234,9 @@ internal class OkHttpLocalJsV2Transport(shared: OkHttpClient) : LocalJsV2Transpo
                 // OkHttp only adds transparent gzip (and decompresses it) when the
                 // caller did not set Accept-Encoding itself.
                 if (key.lowercase(Locale.ROOT) !in TRANSPORT_HEADERS) header(key, value)
+            }
+            if (request.ech) {
+                ech.cookieHeaderFor(request.url.host)?.let { header("Cookie", it) }
             }
             if (request.method == "POST") post((request.body ?: ByteArray(0)).toRequestBody()) else get()
         }.build()
@@ -197,6 +256,7 @@ internal class OkHttpLocalJsV2Transport(shared: OkHttpClient) : LocalJsV2Transpo
             override fun onResponse(call: Call, response: Response) {
                 try {
                     val result = response.use {
+                        if (request.ech) ech.captureResponseCookies(request.url.host, it.headers)
                         requireV2ResponseStatus(it.code)
                         val body = it.body
                         LocalJsV2Response(it.code, if (body == null) "" else {

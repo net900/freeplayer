@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT"
@@ -30,6 +30,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "gzip",
     "deflate",
     "default-tls",
+    "native-tls-alpn",
+    "http2",
 ] }
 thiserror = "2"
 log = "0.4"

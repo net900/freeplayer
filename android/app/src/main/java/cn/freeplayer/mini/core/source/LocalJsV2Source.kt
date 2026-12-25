@@ -45,6 +45,7 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * A host-owned opt-in: the cloud loader and every network/media permission are
@@ -61,6 +62,8 @@ class LocalJsV2Plugin(
     internal val transport: LocalJsV2Transport,
     internal val auth: HongguoV2Auth? = null,
     internal val localLibrary: V2LocalLibrary? = null,
+    /** Host-fixed media headers applied when playing HLS streams. */
+    internal val mediaHeaders: Map<String, String> = emptyMap(),
 ) {
     /** Offline fixture tests keep the original three-argument shape. */
     constructor(script: String, allowedOrigins: Set<String>, transport: LocalJsV2Transport) :
@@ -114,6 +117,9 @@ internal class LocalJsV2Source(
         private set
     @Volatile
     private var script: String? = null
+    /** Hosts opted into the DoH + ECH transport by this source's manifest. */
+    @Volatile
+    private var echDomains: Set<String> = emptySet()
     @Volatile
     private var cachedDevice: JSONObject? = null
     @Volatile
@@ -862,7 +868,9 @@ internal class LocalJsV2Source(
             .put("quality", request.quality).put("max_height", request.maxHeight)
             .put("prewarm", request.prewarm).put("skip_warm", request.skipWarm).put("preview", request.preview)
         if (request.contentType.isNotBlank()) args.put("content_type", request.contentType)
-        return operate(Cap.PLAY, args) { decodeDirectPlay(it, record.id, request, plugin.policy) }
+        return operate(Cap.PLAY, args) {
+            decodeDirectPlay(it, record.id, request, plugin.policy, mediaHeaders = plugin.mediaHeaders)
+        }
     }
 
 
@@ -1050,8 +1058,9 @@ internal class LocalJsV2Source(
                     if (++requests > limits.maxRequests) invalidV2("V2 request count budget exceeded")
                     val rawRequest = step.optJSONObject("request") ?: invalidV2("V2 step is missing HTTP request")
                     val state = step.optJSONObject("state") ?: invalidV2("V2 HTTP step requires an object state")
-                    val (request, bytes) = plugin.policy.validate(rawRequest, requestBytes)
+                    val (validated, bytes) = plugin.policy.validate(rawRequest, requestBytes)
                     requestBytes -= bytes
+                    val request = withEch(validated)
                     val response = plugin.transport.execute(request, remaining(deadline), responseBytes)
                     job.ensureActive()
                     remaining(deadline)
@@ -1075,9 +1084,9 @@ internal class LocalJsV2Source(
                     for (index in 0 until count) {
                         val rawRequest = rawRequests.optJSONObject(index)
                             ?: invalidV2("V2 parallel step has an invalid request")
-                        val (request, bytes) = plugin.policy.validate(rawRequest, requestBytes)
+                        val (validated, bytes) = plugin.policy.validate(rawRequest, requestBytes)
                         requestBytes -= bytes
-                        prepared.add(request)
+                        prepared.add(withEch(validated))
                     }
                     val timeoutNanos = remaining(deadline)
                     // Give every request a fair share of the remaining response
@@ -1182,6 +1191,13 @@ internal class LocalJsV2Source(
 
     private fun deadlineExceeded() = SourceException("V2 operation deadline exceeded", kind = SourceException.Kind.TIMEOUT)
 
+    private fun withEch(request: LocalJsV2Request): LocalJsV2Request {
+        if (request.ech || echDomains.isEmpty()) return request
+        val host = request.url.host.lowercase(Locale.ROOT).trimEnd('.')
+        val enabled = echDomains.any { domain -> host == domain || host.endsWith(".$domain") }
+        return if (enabled) request.copy(ech = true) else request
+    }
+
     private fun readManifest(json: JSONObject): SourceManifest {
         val id = json.opt("id") as? String ?: invalidV2("Missing V2 manifest id")
         val name = json.opt("name") as? String ?: invalidV2("Missing V2 manifest name")
@@ -1192,6 +1208,25 @@ internal class LocalJsV2Source(
             name.isBlank() || name.length > 256 || capabilities.isEmpty() ||
             capabilities.any { it !in V2_CAPABILITIES } || capabilities.toSet().size != capabilities.size
         ) invalidV2("Invalid V2 manifest or source ID")
+        val echJson = json.optJSONObject("ech")
+        var declaredEch: Set<String> = emptySet()
+        if (echJson != null && echJson.optBoolean("enabled", false)) {
+            val domains = echJson.optJSONArray("domains")
+            if (domains == null || domains.length() !in 1..16) invalidV2("Invalid V2 manifest ech domains")
+            val parsed = LinkedHashSet<String>()
+            for (index in 0 until domains.length()) {
+                val domain = (domains.opt(index) as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (!ECH_DOMAIN.matches(domain) || !plugin.policy.hostAllowed(domain)) {
+                    invalidV2("Invalid V2 manifest ech domain")
+                }
+                parsed.add(domain)
+            }
+            declaredEch = parsed
+        }
+        if (declaredEch.isNotEmpty() && !plugin.transport.supportsEch()) {
+            invalidV2("V2 ECH transport is not configured for this plugin")
+        }
+        echDomains = declaredEch
         // Only feed routes are part of the V2 UI contract. No account or navigation overrides.
         if (Cap.FEED in capabilities) {
             val tabs = json.optJSONObject("ui")?.let { UIManifest.from(it).homeTabs }.orEmpty()
@@ -1199,11 +1234,11 @@ internal class LocalJsV2Source(
                 !it.requiresAuth && it.categoryTag.isBlank() && it.channel.length <= 64 && it.title.length in 1..32
             }.take(8), "", emptyMap(), true)
         }
-        return SourceManifest.from(
-            JSONObject().put("id", id).put("name", name)
-                .put("version", json.optString("version"))
-                .put("protocol", "2").put("capabilities", caps)
-        )
+        val raw = JSONObject().put("id", id).put("name", name)
+            .put("version", json.optString("version"))
+            .put("protocol", "2").put("capabilities", caps)
+        if (echJson != null) raw.put("ech", echJson)
+        return SourceManifest.from(raw)
     }
 
     private fun scriptError(step: JSONObject): SourceException {
@@ -1273,6 +1308,7 @@ internal class LocalJsV2Source(
             synchronized(compiledCacheLock) { compiledCache.containsKey(scriptSha.lowercase()) }
 
         private val SOURCE_ID = Regex("[A-Za-z0-9._-]{1,64}")
+        private val ECH_DOMAIN = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
         val V2_CAPABILITIES = setOf(
             Cap.SEARCH, Cap.DETAIL, Cap.EPISODES, Cap.PLAY,
             Cap.FEED, Cap.HERO, Cap.SUGGEST, Cap.RANK, Cap.RANK_META, Cap.NEW,

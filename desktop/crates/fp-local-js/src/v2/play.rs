@@ -7,10 +7,13 @@ use serde_json::{Map, Value};
 use super::{https_url, V2Error, V2HttpPolicy};
 
 /// The legacy metadata deliberately does not carry the authorized media URL.
+/// HLS plans carry loopback proxy URLs only inside the host-owned legacy plan;
+/// metadata streams stay URL-free, exactly like direct MP4 plans.
 #[derive(Clone)]
 pub struct V2DirectPlan {
     metadata: MediaPlan,
-    media: DirectMediaUrl,
+    media: Option<DirectMediaUrl>,
+    hls: Option<MediaPlan>,
 }
 
 impl V2DirectPlan {
@@ -18,16 +21,32 @@ impl V2DirectPlan {
         &self.metadata
     }
     pub fn media(&self) -> &DirectMediaUrl {
-        &self.media
+        self.media
+            .as_ref()
+            .expect("HLS plans use the local HLS proxy, not DirectMediaUrl")
+    }
+    pub fn is_hls(&self) -> bool {
+        self.hls.is_some()
+    }
+    /// The host-owned HLS plan whose stream URLs are loopback proxy URLs.
+    pub fn hls_plan(self) -> Option<MediaPlan> {
+        self.hls
+    }
+    pub(super) fn with_hls_plan(mut self, plan: MediaPlan) -> Self {
+        self.hls = Some(plan);
+        self
     }
 
     /// Converts an encrypted direct plan into the legacy media plan shape so
     /// the app can hand it to the existing CENC decryption proxy. The URL is
     /// only exposed inside the host process.
     pub fn legacy_plan(self) -> MediaPlan {
+        if let Some(plan) = self.hls {
+            return plan;
+        }
         let mut plan = self.metadata;
-        if let Some(stream) = plan.streams.first_mut() {
-            stream.url = self.media.url().to_string();
+        if let (Some(stream), Some(media)) = (plan.streams.first_mut(), self.media.as_ref()) {
+            stream.url = media.url().to_string();
         }
         plan
     }
@@ -127,6 +146,12 @@ pub(super) fn direct_plan(
         return Err(V2Error::host("invalid V2 media duration"));
     }
     let decryption = parse_play_decryption(&wire.decryption)?;
+    let is_hls = wire.streams.iter().any(|stream| {
+        stream.protocol == "hls" || stream.container == "hls" || stream.mime_type == "application/vnd.apple.mpegurl"
+    });
+    if is_hls {
+        return hls_plan(wire, request, policy, decryption);
+    }
     let requested = request.quality.trim();
     let requested_quality = !requested.is_empty() && !requested.eq_ignore_ascii_case("auto");
     let rebuild = wire.rebuild.trim().to_string();
@@ -210,6 +235,8 @@ pub(super) fn direct_plan(
     }
     let stream_decryption = selected_stream.decryption.clone().unwrap_or(decryption);
     Ok(V2DirectPlan {
+        hls: None,
+        media: Some(media),
         metadata: MediaPlan {
             item_id: wire.item_id,
             episode_id: wire.episode_id,
@@ -225,7 +252,141 @@ pub(super) fn direct_plan(
             decryption: stream_decryption,
             extra: wire.extra,
         },
-        media,
+    })
+}
+
+fn hls_plan(
+    wire: PlayWire,
+    request: &PlayRequest,
+    policy: &V2HttpPolicy,
+    decryption: DecryptionSpec,
+) -> Result<V2DirectPlan, V2Error> {
+    if decryption.required {
+        return Err(V2Error::host("V2 HLS playback requires clear media"));
+    }
+    let requested = request.quality.trim();
+    let requested_quality = !requested.is_empty() && !requested.eq_ignore_ascii_case("auto");
+    let mut entries: Vec<(u8, bool, i64, Stream)> = Vec::new();
+    let mut seen = HashSet::new();
+    for stream in wire.streams {
+        if stream.protocol != "hls"
+            || stream.container != "hls"
+            || stream.mime_type != "application/vnd.apple.mpegurl"
+            || !matches!(stream.codec.as_str(), "h264" | "hevc")
+            || stream.id.trim().is_empty()
+            || !seen.insert(stream.id.clone())
+            || stream.quality.trim().is_empty()
+            || stream.width <= 0
+            || stream.height <= 0
+        {
+            return Err(V2Error::host(
+                "V2 playback requires a supported MP4 or HLS stream",
+            ));
+        }
+        if let Some(spec) = &stream.decryption {
+            let dec = parse_play_decryption(spec)?;
+            if dec.required {
+                return Err(V2Error::host("V2 HLS playback requires clear media"));
+            }
+        }
+        let url = https_url(&stream.url)?;
+        if !policy.media_allowed(&url) {
+            return Err(V2Error::host(
+                "V2 HLS media origin is not allowlisted",
+            ));
+        }
+        if DirectMediaUrl::authorize_with(url.clone(), wire.expires_at, |candidate| {
+            policy.media_allowed(candidate)
+        })
+        .is_none()
+        {
+            return Err(V2Error::host("V2 HLS media plan expired or invalid"));
+        }
+        let ranked_quality = requested_quality && stream.quality.trim().eq_ignore_ascii_case(requested);
+        let rank = (0u8, ranked_quality, stream.height);
+        let mut extra = stream.extra;
+        if !wire.rebuild.trim().is_empty() && !extra.contains_key("rebuild") {
+            extra.insert(
+                "rebuild".into(),
+                Value::String(wire.rebuild.trim().to_string()),
+            );
+        }
+        entries.push((
+            rank.0,
+            rank.1,
+            rank.2,
+            Stream {
+                id: stream.id,
+                quality: stream.quality,
+                width: stream.width,
+                height: stream.height,
+                bandwidth: 0,
+                codec: stream.codec,
+                container: "hls".into(),
+                mime_type: "application/vnd.apple.mpegurl".into(),
+                decryption: Some(decryption.clone()),
+                extra,
+                url: url.to_string(),
+            },
+        ));
+    }
+    if entries.is_empty() {
+        return Err(V2Error::host("V2 HLS playback has no stream"));
+    }
+    let max_height = request.max_height;
+    let mut eligible: Vec<usize> = (0..entries.len())
+        .filter(|index| max_height <= 0 || entries[*index].2 <= max_height)
+        .collect();
+    if eligible.is_empty() {
+        return Err(V2Error::host(
+            "V2 HLS playback has no stream matching the height limit",
+        ));
+    }
+    eligible.sort_by(|left, right| {
+        let l = &entries[*left];
+        let r = &entries[*right];
+        (r.1, r.2).cmp(&(l.1, l.2))
+    });
+    let selected = eligible[0];
+    let downgraded = requested_quality
+        && !entries[selected]
+            .3
+            .quality
+            .trim()
+            .eq_ignore_ascii_case(requested);
+    let mut ordered: Vec<Stream> = Vec::with_capacity(entries.len());
+    ordered.push(entries[selected].3.clone());
+    for (index, entry) in entries.into_iter().enumerate() {
+        if index != selected {
+            ordered.push(entry.3);
+        }
+    }
+    let hls = MediaPlan {
+        item_id: wire.item_id.clone(),
+        episode_id: wire.episode_id.clone(),
+        expires_at: wire.expires_at.to_string(),
+        downgraded,
+        next_episode_id: wire.next_episode_id.clone(),
+        duration_ms: wire.duration_ms,
+        streams: ordered.iter().map(|stream| {
+            let mut metadata_stream = stream.clone();
+            metadata_stream.url.clear();
+            metadata_stream
+        }).collect(),
+        decryption: decryption.clone(),
+        extra: wire.extra,
+    };
+    let metadata = MediaPlan {
+        streams: hls.streams.clone(),
+        ..hls.clone()
+    };
+    Ok(V2DirectPlan {
+        metadata,
+        media: None,
+        hls: Some(MediaPlan {
+            streams: ordered,
+            ..hls
+        }),
     })
 }
 

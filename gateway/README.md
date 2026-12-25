@@ -5,6 +5,8 @@
 | 文件 | 说明 |
 | --- | --- |
 | `hongguo-v2.js` | 真实红果 V2 源，单文件 ES5，约 428 KB（1.0.4：首页 feed/hero 快速首屏、`related_works` 并行与缓存修复、全量清晰度保留、弹幕单窗游标与去重、meta/热搜账号隔离缓存、播放匿名化、源更新 sidecar 与审查修复） |
+| `thisav2-v2.js` | ThisAV V2 源（源名 `ThisAv2`，插件 id `thisav2-v2`），manifest 声明 `ech`，封面横屏、动态预览视频、多张进度条雪碧图、HLS 播放计划；云端地址 `https://freeplayer.8a5.cn/sources/thisav2-v2.js`（同时部署 `.sha256`） |
+| `thisav2-v2.js.sha256` | `thisav2-v2.js` 的 LF 归一化 SHA-256 sidecar |
 | `README.md` | 接口、上游流程、宿主接入与边界 |
 
 V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本地 HTTP 服务；目录和播放计划请求由宿主执行，媒体由播放组件直连 CDN。V1 HTTP 网关已废弃并删除，不作为 V2 失败后的回退。
@@ -163,7 +165,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 
 客户端从本地缓存立即启动（Windows 启动不再等待云端下载，Android 启动不发起网络刷新）；显式更新/云端分发地址为 `https://freeplayer.8a5.cn/sources/hongguo-v2.js`。
 
-更新检查采用双文件：脚本本体 `hongguo-v2.js` + 旁边的校验文件 `hongguo-v2.js.sha256`（内容为 64 位 SHA-256，兼容 `sha256sum` 的 `<hex>  hongguo-v2.js` 格式）。客户端先请求体积很小的 `.sha256`，与本地已安装脚本的 SHA-256 比较：相同则不发完整 JS 请求；不同才下载 `hongguo-v2.js` 并要求下载内容的 SHA-256 与校验文件一致。旧部署没有 `.sha256` 时客户端自动回退为原来的整文件下载比较。部署 `hongguo-v2.js` 时必须同时上传同目录的 `hongguo-v2.js.sha256`（极光 `jiguang.js` 同理可放 `jiguang.js.sha256`）。源站、请求头和媒体后缀等权限仍由宿主内置配置授予，脚本不能扩大权限。
+更新检查采用双文件：脚本本体 `hongguo-v2.js` + 旁边的校验文件 `hongguo-v2.js.sha256`（内容为 64 位 SHA-256，兼容 `sha256sum` 的 `<hex>  hongguo-v2.js` 格式）。客户端先请求体积很小的 `.sha256`，与本地已安装脚本的 SHA-256 比较：相同则不发完整 JS 请求；不同才下载 `hongguo-v2.js` 并要求下载内容的 SHA-256 与校验文件一致。旧部署没有 `.sha256` 时客户端自动回退为原来的整文件下载比较。部署 `hongguo-v2.js` 时必须同时上传同目录的 `hongguo-v2.js.sha256`（极光 `jiguang.js` 同理可放 `jiguang.js.sha256`）。校验文件按 Git 仓库中的 LF 内容生成；若静态托管上传的是 Windows 工作区 CRLF 文件，请先转换为 LF，或按实际上传字节重新生成 `.sha256`。新版客户端的 sidecar/推荐源校验会同时接受原始字节与 CRLF↔LF 规范化后的哈希，避免仅因换行符不同导致启动或更新失败。源站、请求头和媒体后缀等权限仍由宿主内置配置授予，脚本不能扩大权限。
 
 ## 真实登录账号验证（2026-12-20）
 
@@ -191,3 +193,99 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 - **封面**：沿用旧版 Go `JPEGCover` 规则，把签名 `/novel-pic/` 封面（含 `.heic/.heif`）改写为 `https://p3-novel.byteimg.com/...~tplv-shrink:640:0.image` 的 JPEG 地址（绝对 URL 也正确解析路径，不再因判断相对路径失败而返回 HEIC）；其他签名路径不能改模板（会 403），保留原 URL 并由宿主解码（Android Coil；Windows WIC，缺失 HEIF 扩展时跳过该封面/预览，不再依赖 FFmpeg）。
 - **详情 ID**：真实 `video_detail` 的 `series_id` 是 19 位数字，`JSON.parse` 会丢精度；插件用请求里的 `item_id` 作为详情/分集身份。
 - **单文件维护**：`hongguo-v2.js` 是唯一脚本交付物（另配同内容 SHA-256 的 `hongguo-v2.js.sha256` 校验文件供更新检查）；修改时直接改脚本，不要再拆出 `require` 或外部表文件。签名表已以十六进制字符串内嵌。
+
+
+## 通用 V2 扩展：ECH、动态预览与多图雪碧图（其他源可复用）
+
+以下字段属于 SourceProtocol V2 的通用约定，任何单文件 V2 源都可以声明；宿主默认关闭，只有源声明且宿主策略放行时才生效。
+
+### 1. 源级 ECH（`manifest.ech`）
+
+```js
+manifest: {
+  id: 'thisav2-v2', name: 'ThisAv2', protocol: '2', version: '1.0.0',
+  ech: { enabled: true, domains: ['thisav2.com'] },
+  capabilities: ['feed', 'hero', 'search', 'detail', 'episodes', 'play', ...]
+}
+```
+
+- 默认关闭：未声明 `ech`（或 `enabled:false`）的源完全不使用 ECH；宿主不会因为其他源/全局开关自动开启。
+- 源内声明后，宿主仅对列出的 **域名**（当前源自身允许的 origin/域名后缀内）启用 DoH + ECH 直连；脚本不能借此扩大 origins 或 headers 权限。
+- 每个域名只能在其宿主授予的 origin/请求域名范围内声明，越权声明会被宿主拒绝（manifest 无效）。
+- 传输流程：AliDNS DoH 查 `cloudflare-ech.com` 的 HTTPS(65) 记录取 `ech="..."` → base64 解码 ECHConfigList（TTL 缓存）→ DNSPod DoH 解析目标 A 记录 + Cloudflare Anycast 兜底 → TLS 1.3 + ECH 握手，必须 `ECHAccepted=true`，拒绝/失败时用 DoH 刷新配置重试，不降级为明文 SNI。
+- 宿主实现：Windows 使用 rustls ECH（`fp-local-js` 的 `V2ReqwestTransport`），Android 使用 Conscrypt 2.8.0 ECH（`OkHttpLocalJsV2Transport`）。`manifest.ech` 由宿主在 V2 加载时校验，仅对该源请求生效。
+
+### 2. 封面、动态预览视频与进度条雪碧图
+
+- **横屏封面**：`Item.cover` 可由源返回任意宽高比（ThisAV 为 16:9/3:2 横图）；详情/播放可选提供 `extra.backdrop` / `extra.cover_large`。
+- **动态预览**：列表项 `extra.preview` 可带短预览视频 URL（ThisAV 为 `https://d.surrit.com/<id>/preview.mp4`，短 H.264 MP4）。宿主在列表/信息流预览时会以 `play` 操作携带 `args.preview=true` 请求播放计划；源可直接返回一个短时长明文 MP4 计划（`streams[0]` 为 `protocol:"http", container:"mp4", mime_type:"video/mp4"` 的 preview 流），无需再请求完整页面。列表项建议同时带 `extra.vid` / `extra.episode_id` 指向首集，省去 `episodes` 预请求。
+- **多图进度条雪碧图**：播放计划 `extra.thumbs` 支持单图或多图：
+
+```json
+{
+  "url": "https://c.surrit.com/<uuid>/seek/_0.jpg",
+  "urls": ["https://.../seek/_0.jpg", "https://.../seek/_1.jpg"],
+  "cols": 6, "rows": 6,
+  "count": 5259,
+  "tile_width": 300, "tile_height": 168,
+  "interval_sec": 2.0
+}
+```
+
+  - `urls` 为可选数组（没有时回退单 `url`）；每张图切成 `cols × rows` 个小图；
+  - `count` 为所有图片合计的小图数量（ThisAV 等于 `pic_num`），宿主按全局序号 `index` 取 `sheet = index / (cols*rows)`、`tile = index % (cols*rows)`，再定位 `col/row`；
+  - `interval_sec > 0` 时按时间取帧，否则按进度比例取 `count` 内序号；
+  - Windows 与 Android 均按需加载当前 sheet（Android 悬停/拖动时异步加载对应 sheet 并缓存；Windows 端在进度条悬停时加载当前 sheet）。
+
+### 3. HLS 播放计划与宿主媒体头
+
+V2 播放计划在原有「直连 MP4 + 明文/CENC」契约上增加 HLS 分支：
+
+```json
+streams: [{
+  "id": "hls-1080", "protocol": "hls", "container": "hls", "codec": "h264",
+  "mime_type": "application/vnd.apple.mpegurl",
+  "url": "https://c.surrit.com/<uuid>/1080p/video.m3u8",
+  "quality": "1080p", "width": 1920, "height": 1080,
+  "decryption": {"location": "none", "scheme": "none", "required": false}
+}]
+```
+
+- 所有流需同为 HLS（`protocol="hls"`、`container="hls"`、`mime_type="application/vnd.apple.mpegurl"`），`codec` 允许 `h264`/`hevc`；计划级与流级 `decryption` 必须为明文（`required:false`）。HLS 与 MP4 流不能混在同一个计划中。
+- 媒体 URL 必须落在宿主授予的 media origin/域名后缀白名单内（ThisAv2 为 `surrit.com`）；脚本**不能**自带媒体请求头，CDN 所需 `Referer`/`Origin`/`User-Agent` 由宿主插件配置（`media_headers`）固定注入：
+  - Windows：V2 HLS 计划通过本地 loopback HLS 代理（fp-hls）改写播放列表并注入宿主媒体头，播放器只访问 `127.0.0.1`；
+  - Android：Media3 `HlsMediaSource` + `DefaultHttpDataSource`，宿主媒体头作为默认请求头应用到播放列表与全部分段；`extra.thumbs` 多图寻址、`extra.subtitle_url` 等既有扩展保持兼容。
+- 这些字段均为可选扩展，不改变已有 MP4/CENC 源的行为；其他源可以按同样契约接入横屏封面、预览视频、雪碧图和 HLS。
+
+## ThisAv2 源（`thisav2-v2.js`）
+
+- 目标：`https://thisav2.com/`（Cloudflare 站点，域名 SNI/系统 DNS 被污染）；manifest：`id: "thisav2-v2"`, `name: "ThisAv2"`, `ech: {enabled:true, domains:["thisav2.com"]}`。
+- 能力：`feed` / `hero`（最新、今日/本周/本月热门、中文字幕等频道）、`search`、`detail`、`episodes`（单片一集）、`play`（HLS 多清晰度 360p/480p/720p/1080p + `preview:true` 短预览 MP4）、`rank` / `rank_meta`、`new`、`category` / `category_meta`。
+- 宿主必须内置插件策略（脚本不能扩大权限）：
+  - `allowed_origins`: `https://thisav2.com`
+  - `allowed_headers`: `user-agent`, `accept`, `accept-language`, `referer`, `origin`, `content-type`, `accept-encoding`
+  - `media_domains` / `request_domains`: `surrit.com`（`c.surrit.com` 播放列表与分段、`d.surrit.com` 封面/预览/VTT）
+  - `media_headers`: `Referer: https://thisav2.com/`, `Origin: https://thisav2.com`, 浏览器 `User-Agent`
+  - ECH 由 manifest 声明、宿主校验域名后仅对该源启用；宿主策略中必须已授予 `thisav2.com`。
+- 部署：`https://freeplayer.8a5.cn/sources/thisav2-v2.js` 与 `thisav2-v2.js.sha256` 同目录部署；推荐源列表条目 `{id:"src_thisav2", kind:"local-js", name:"ThisAv2", source_id:"thisav2-v2", package_url:"https://freeplayer.8a5.cn/sources/thisav2-v2.js", package_sha256:"<sidecar>", package_size:<bytes>, package_version:"1.0.0", ...}`。
+- 已知边界：仅匿名访问，无账号/收藏/评论/下载能力；播放依赖宿主允许 HLS 流（Media3 HlsMediaSource / fp-hls 代理）与宿主注入的 Referer；封面为横屏图，列表/详情按源返回比例展示；`surrit.com` 使用 HTTP/2 或规范头大小写访问（c.surrit.com 对 HTTP/1.1 小写头会返回 403）。
+
+### 4. Cloudflare 人机验证（ECH 挑战）
+
+- 触发：ECH 请求收到 `cf-mitigated: challenge` 或 403/429/503 的 `Just a moment...` / `Attention Required! | Cloudflare` 页面（含 `challenges.cloudflare.com`、`/cdn-cgi/challenge-platform/`、`cf-chl` 等标记）。
+- Windows：宿主识别挑战后打开一个独立 Edge/Chrome 验证窗口（使用固定浏览器 UA、独立临时 profile 与 `--proxy-server=http://127.0.0.1:<port>`、`--ignore-certificate-errors`）；本地代理对目标域名做 TLS 终结并把所有 HTTP 请求经 ECH 直连转发，其他域名（如 `challenges.cloudflare.com`）直接隧道。Cloudflare 自动 JS 校验通过后自动关闭窗口并继续原请求；若出现交互式 Turnstile/验证码，由用户在窗口内人工完成，完成后同样自动继续。
+- Android：宿主启动 `EchVerifyActivity`（WebView，`androidx.webkit.ProxyController` 仅对 WebView 设置本地代理；本地代理仅对目标域名 MITM 并经 Conscrypt ECH 转发，`onReceivedSslError` 仅放行内嵌校验证书），同样支持自动 JS 挑战和人工 Turnstile；完成后关闭页面并重试原请求。
+- 验证凭据：代理捕获 `Set-Cookie` 中的 `cf_clearance`、`__cf_bm`、`cf_chl_*` 等并持久化（Windows `%APPDATA%/FreePlayer2/ech_cookies.json`，Android `filesDir/thisav2_ech_cookies.json`），后续 ECH 请求自动附带 `Cookie` 且 UA 与验证窗口一致；再次遇到挑战会先清理旧 Cloudflare cookie 再重新验证。
+- 失败/超时：用户取消或 180 秒内未完成时返回明确的“需要人工安全验证”错误，不降级为明文 SNI。
+- 源脚本无需处理验证页面；只按普通 V2 请求获得正常内容或错误即可。
+
+### 5. 程序内版本更新测速
+
+宿主更新安装包前会并发对以下候选地址做一次有上限的 Range 测速（256 KB，5–7 秒超时），按实测吞吐从快到慢排序后下载，失败自动回退下一个候选：
+
+- `https://wget.la/https://github.com/...`
+- `https://v4.gh-proxy.org/https://github.com/...`
+- `https://gh-proxy.org/https://github.com/...`
+- `https://github.com/...`（原生）
+
+Windows 与 Android 均已实现；版本检查（API / version.txt / sha256.txt）仍保持多上游兜底。

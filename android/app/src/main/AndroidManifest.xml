@@ -212,5 +212,9 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-    </application>
+        <activity
+        android:name="cn.freeplayer.mini.core.source.EchVerifyActivity"
+        android:exported="false"
+        android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+</application>
 </manifest>

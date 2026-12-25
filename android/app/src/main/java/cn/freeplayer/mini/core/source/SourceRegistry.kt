@@ -333,7 +333,9 @@ class SourceRegistry(
                     val plugin = knownV2
                         ?: if (isHongguoV2Script(script)) {
                             localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
-                        } else null
+                        } else {
+                            v2PluginForScript(script, localJsV2Plugins)?.second
+                        }
                     if (plugin != null) {
                         LocalJsV2Source(record, plugin, loadScript = { script })
                     } else {
@@ -573,6 +575,21 @@ class SourceRegistry(
             } finally {
                 probe.close()
             }
+        } else if (script.contains("__FP_SOURCE_V2")) {
+            val (pluginId, plugin) = v2PluginForScript(script, localJsV2Plugins)
+                ?: throw SourceException("该 V2 源不可用")
+            val v2ProbeRecord = probeRecord.copy(id = pluginId, packageSha256 = scriptSha)
+            val probe = LocalJsV2Source(v2ProbeRecord, plugin, loadScript = { script })
+            try {
+                probe.init().getOrThrow()
+                val manifest = probe.manifest ?: throw SourceException("JS 缺少清单")
+                metaId = manifest.id.ifBlank { pluginId }
+                metaName = manifest.name.ifBlank { sourceName.ifBlank { metaId } }
+                metaVersion = manifest.version
+                cachedManifest = probe.manifestCacheJson(scriptSha).orEmpty()
+            } finally {
+                probe.close()
+            }
         } else {
             val v1ProbeRecord = probeRecord.copy(packageSha256 = scriptSha)
             val probe = LocalJsSource(v1ProbeRecord, script, http) {}
@@ -669,7 +686,9 @@ class SourceRegistry(
                 probe.close()
             }
         } else if (script.contains("__FP_SOURCE_V2")) {
-            val plugin = localJsV2Plugins[record.id] ?: localJsV2Plugins.values.firstOrNull()
+            val plugin = localJsV2Plugins[record.id]
+                ?: v2PluginForScript(script, localJsV2Plugins)?.second
+                ?: localJsV2Plugins.values.firstOrNull()
                 ?: throw SourceException("该 V2 源不可用")
             val probe = LocalJsV2Source(probeRecord, plugin, loadScript = { script })
             try {
@@ -1108,6 +1127,23 @@ internal fun isHongguoV2Recommendation(source: RecommendedSource): Boolean {
 
 internal fun isHongguoV2Script(script: String): Boolean =
     script.contains("__FP_SOURCE_V2") && script.contains("hongguo-v2")
+
+/**
+ * Resolve a host-owned V2 plugin for a local script by its manifest source id
+ * (falls back to the plugin id marker). The script can never invent a plugin
+ * or expand a plugin's origins/headers.
+ */
+internal fun v2PluginForScript(
+    script: String,
+    plugins: Map<String, LocalJsV2Plugin>,
+): Pair<String, LocalJsV2Plugin>? {
+    if (!script.contains("__FP_SOURCE_V2")) return null
+    val declared = Regex("SOURCE_ID\\s*=\\s*['\"]([A-Za-z0-9._-]+)['\"]").find(script)
+        ?.groupValues?.get(1)
+    if (declared != null) plugins[declared]?.let { return declared to it }
+    for ((id, plugin) in plugins) if (script.contains(id)) return id to plugin
+    return null
+}
 
 /** Restore the explicitly chosen installed source; never invent a default source. */
 internal fun startupSource(id: String, chosen: Boolean, records: List<SourceRecord>): String? {
