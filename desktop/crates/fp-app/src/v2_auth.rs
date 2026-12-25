@@ -180,15 +180,17 @@ fn cookie_domain_key(host: &str, domain_attr: Option<&str>) -> Option<String> {
     if h != attr && !h.ends_with(&format!(".{attr}")) {
         return None;
     }
-    Some(if attr == "hongguoduanju.com" || attr.ends_with(".hongguoduanju.com") {
-        "hongguoduanju.com".to_string()
-    } else if attr == "snssdk.com" || attr == "security.snssdk.com" {
-        "security.snssdk.com".to_string()
-    } else if attr.ends_with(".snssdk.com") {
-        attr
-    } else {
-        h
-    })
+    Some(
+        if attr == "hongguoduanju.com" || attr.ends_with(".hongguoduanju.com") {
+            "hongguoduanju.com".to_string()
+        } else if attr == "snssdk.com" || attr == "security.snssdk.com" {
+            "security.snssdk.com".to_string()
+        } else if attr.ends_with(".snssdk.com") {
+            attr
+        } else {
+            h
+        },
+    )
 }
 
 fn trusted_qr_host(host: &str) -> bool {
@@ -323,9 +325,14 @@ impl V2Auth {
         }
         let id = next_id();
         if let Ok(mut state) = self.state.lock() {
-            state
-                .qr_attempts
-                .insert(id.clone(), QrAttempt { token, cookies, candidate: None });
+            state.qr_attempts.insert(
+                id.clone(),
+                QrAttempt {
+                    token,
+                    cookies,
+                    candidate: None,
+                },
+            );
             while state.qr_attempts.len() > 8 {
                 let Some(oldest) = state.qr_attempts.keys().next().cloned() else {
                     break;
@@ -498,7 +505,8 @@ impl V2Auth {
                             let mut headers = HeaderMap::new();
                             headers.insert(USER_AGENT, header(PASSPORT_UA));
                             headers.insert(REFERER, header(&format!("{PASSPORT_BASE}/")));
-                            headers.insert(ACCEPT, header("application/json, text/javascript, */*"));
+                            headers
+                                .insert(ACCEPT, header("application/json, text/javascript, */*"));
                             let cookie = cookies.header(target.host_str().unwrap_or(""));
                             if !cookie.is_empty() {
                                 headers.insert(reqwest::header::COOKIE, header(&cookie));
@@ -512,7 +520,8 @@ impl V2Auth {
                             {
                                 Ok(response) => response,
                                 Err(_) => {
-                                    redirect_error = "暂时无法连接红果扫码登录服务，请稍后重试".into();
+                                    redirect_error =
+                                        "暂时无法连接红果扫码登录服务，请稍后重试".into();
                                     break;
                                 }
                             };
@@ -1188,7 +1197,10 @@ mod tests {
 
     #[test]
     fn cookie_domains_accept_passport_and_snssdk_subdomains() {
-        assert_eq!(cookie_domain_key("www.hongguoduanju.com", None), Some("hongguoduanju.com".into()));
+        assert_eq!(
+            cookie_domain_key("www.hongguoduanju.com", None),
+            Some("hongguoduanju.com".into())
+        );
         assert_eq!(
             cookie_domain_key("hongguoduanju.com", Some(".hongguoduanju.com")),
             Some("hongguoduanju.com".into())
@@ -1201,7 +1213,10 @@ mod tests {
             cookie_domain_key("security.snssdk.com", Some(".snssdk.com")),
             Some("security.snssdk.com".into())
         );
-        assert_eq!(cookie_domain_key("hongguoduanju.com", Some(".evil.example")), None);
+        assert_eq!(
+            cookie_domain_key("hongguoduanju.com", Some(".evil.example")),
+            None
+        );
         assert_eq!(
             cookie_domain_key("api5-normal-lq.fqnovel.com", None),
             Some("api5-normal-lq.fqnovel.com".into())
@@ -1258,7 +1273,8 @@ mod tests {
 
     #[test]
     fn numeric_status_and_redirect_fields_are_read_as_text() {
-        let data = serde_json::json!({"status": 3, "token": 12345, "redirect_url": "/passport/sso"});
+        let data =
+            serde_json::json!({"status": 3, "token": 12345, "redirect_url": "/passport/sso"});
         assert_eq!(str_at(&data, "status"), "3");
         assert_eq!(str_at(&data, "token"), "12345");
     }
