@@ -42,7 +42,7 @@
     <string name="src_reload_done">已重新加载当前源</string>
     <string name="src_reload_failed">重载失败：%1$s</string>
 
-    <string name="src_check_update">检测更新</string>
+    <string name="src_check_update">检查更新</string>
     <string name="src_check_started">已开始后台检测更新</string>
     <string name="src_check_done">源信息已刷新</string>
     <string name="src_update_js">更新脚本</string>
