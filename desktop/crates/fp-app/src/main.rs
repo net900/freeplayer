@@ -8549,13 +8549,13 @@ impl App {
         self.detail_job = Some(source_job::Job::start(
             &self.rt,
             self.egui_ctx.clone(),
-            Duration::from_secs(20),
+            Duration::from_secs(50),
             async move {
                 if catalog.is_live_v2() && catalog.manifest().supports("episodes") {
-                    let (item, episodes) =
-                        tokio::join!(catalog.detail(&item_id), catalog.episodes(&item_id),);
-                    let item = item?;
-                    let mut episodes = episodes.unwrap_or_default();
+                    let item = catalog.detail(&item_id).await?;
+                    // Fetch episodes after detail: V2 scripts can answer from
+                    // the detail result instead of re-fetching the item page.
+                    let mut episodes = catalog.episodes(&item_id).await.unwrap_or_default();
                     if episodes.is_empty() {
                         episodes = fallback_episodes(&item);
                     }

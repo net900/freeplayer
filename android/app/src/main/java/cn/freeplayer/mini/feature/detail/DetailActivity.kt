@@ -916,10 +916,6 @@ class DetailActivity : BaseActivity() {
             // Some gateway manifests omit `detail` although /detail exists.
             // Always try the endpoint; the failure path falls back to feed data.
             val detailDeferred = async { capture { adapter.detail(itemId) } }
-            val episodesDeferred = async {
-                if (adapter.supports(Cap.EPISODES)) capture { adapter.episodes(itemId) }
-                else Result.success(EpisodePage(emptyList(), ""))
-            }
             val statsDeferred = async {
                 if (adapter.supports(Cap.STATS)) capture { adapter.stats(listOf(itemId)) }.getOrNull()?.get(itemId) else null
             }
@@ -982,7 +978,11 @@ class DetailActivity : BaseActivity() {
                     launch { loadShelf(slot, R.string.detail_related, if (isTv) 132 else 104, adapter) { adapter.related(itemId) } }
                 }
             }
-            val episodeResult = episodesDeferred.await()
+            val episodeResult = if (adapter.supports(Cap.EPISODES)) {
+                capture { adapter.episodes(itemId) }
+            } else {
+                Result.success(EpisodePage(emptyList(), ""))
+            }
             if (!isCurrentDetail(adapter)) return@launch
             episodesLoading = false
             bindEpisodePage(detail, episodeResult)
