@@ -18,4 +18,9 @@
     <string name="src_builtin_uninstall_confirm">Uninstall %1$s? This removes the source and any updated local script. Watch history, favorites, offline downloads, and other sources are kept. Reinstall from Official recommendations.</string>
     <string name="src_gateway_manage">Manage in Sources</string>
     <string name="src_gateway_manage_hint">There is no enabled Hongguo core to update. Choose Hongguo in Sources first.</string>
+    <string name="src_mode_url">Gateway / Script URL</string>
+    <string name="src_url_label">SourceProtocol gateway URL or JS script URL</string>
+    <string name="src_url_hint">https://example.com or https://…/source.js</string>
+    <string name="src_url_empty">Enter a gateway URL or script URL</string>
+    <string name="src_url_invalid">URL must start with http:// or https://</string>
 </resources>

@@ -3955,6 +3955,7 @@ struct App {
     catalog_epoch: u64,
     switching: Option<(SwitchOrigin, source_job::Job<SourceHome>)>,
     package_job: Option<(RecommendedSource, source_job::Job<Vec<u8>>)>,
+    source_js_job: Option<source_job::Job<(String, Vec<u8>, Option<String>)>>,
     screen: Screen,
     back_stack: Vec<Screen>,
     last_screen: Screen,
@@ -4622,6 +4623,7 @@ impl App {
             catalog_epoch: 0,
             switching: None,
             package_job: None,
+            source_js_job: None,
             catalog,
             screen: initial_screen,
             back_stack: Vec::new(),
@@ -5414,7 +5416,7 @@ impl App {
             return;
         }
         if let Some(path) = active_reload {
-            if self.switching.is_none() && self.package_job.is_none() {
+            if self.switching.is_none() && self.package_job.is_none() && self.source_js_job.is_none() {
                 let args = Args {
                     base: None,
                     local_v2: None,
@@ -6913,6 +6915,7 @@ impl App {
                                     self.core_base = Some(core_base);
                                     if self.switching.is_none()
                                         && self.package_job.is_none()
+                                        && self.source_js_job.is_none()
                                         && matches!(
                                             self.screen,
                                             Screen::Home | Screen::Settings | Screen::Sources
@@ -12765,10 +12768,15 @@ impl App {
     fn cancel_source(&mut self) {
         self.switching = None;
         self.package_job = None;
+        self.source_js_job = None;
+    }
+
+    fn source_busy(&self) -> bool {
+        self.switching.is_some() || self.package_job.is_some() || self.source_js_job.is_some()
     }
 
     fn poll_source(&mut self) {
-        if (self.switching.is_some() || self.package_job.is_some())
+        if self.source_busy()
             && !matches!(
                 self.screen,
                 Screen::Sources | Screen::Settings | Screen::Home
@@ -12776,6 +12784,16 @@ impl App {
         {
             self.cancel_source();
             return;
+        }
+        if let Some(result) = self.source_js_job.as_mut().and_then(|job| job.poll()) {
+            self.source_js_job = None;
+            match result {
+                Ok((url, bytes, sidecar)) => self.finish_remote_js_source(url, bytes, sidecar),
+                Err(error) => {
+                    self.error = Some(error.clone());
+                    self.push_toast(ToastKind::Error, error, None);
+                }
+            }
         }
         if let Some(result) = self.package_job.as_mut().and_then(|(_, job)| job.poll()) {
             if let Some((entry, _)) = self.package_job.take() {
@@ -12838,11 +12856,35 @@ impl App {
                     0,
                     SavedSource {
                         name: next.manifest().name.clone(),
-                        url: key,
+                        url: key.clone(),
                         kind: kind.to_string(),
                     },
                 );
                 self.save_saved_sources();
+                if kind == "local" {
+                    let name = next.manifest().name.clone();
+                    let version = next.manifest().version.clone();
+                    let source_id = next.manifest().id.clone();
+                    let mut changed = false;
+                    if let Some(install) = self
+                        .source_installs
+                        .iter_mut()
+                        .find(|install| same_source_url(&install.path, &key))
+                    {
+                        if install.name != name
+                            || install.version != version
+                            || install.source_id != source_id
+                        {
+                            install.name = name;
+                            install.version = version;
+                            install.source_id = source_id;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.save_source_installs();
+                    }
+                }
             }
         }
         self.source_editing = None;
@@ -12974,7 +13016,7 @@ impl App {
         self.error = None;
         let url = self.source_url_input.trim().to_string();
         if url.is_empty() {
-            self.error = Some("请填写网关地址".to_string());
+            self.error = Some("请填写网关地址或源脚本 URL".to_string());
             return false;
         }
         if self.source_editing.is_none() && same_source_url(&url, &self.source_key) {
@@ -13001,7 +13043,42 @@ impl App {
         }
         let demo = false;
         let core = url == "core" || url == "core:hongguo";
-        let local = !demo && !core && url.to_ascii_lowercase().ends_with(".js");
+        let remote_url = url.starts_with("https://") || url.starts_with("http://");
+        let remote_js = !demo
+            && !core
+            && remote_url
+            && url::Url::parse(&url)
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .path_segments()
+                        .and_then(|mut segments| segments.next_back().map(str::to_string))
+                })
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".js"));
+        if remote_js {
+            let Some(http) = self.http.clone() else {
+                self.error = Some("当前无法联网下载源脚本".to_string());
+                return false;
+            };
+            let target = url.clone();
+            let job = source_job::Job::start(
+                &self.rt,
+                self.egui_ctx.clone(),
+                Duration::from_secs(35),
+                async move {
+                    let bytes = fetch_source_script(&http, &target)
+                        .await
+                        .ok_or_else(|| "下载源脚本失败，请检查地址或网络".to_string())?;
+                    let sidecar =
+                        fetch_source_sha256(&http, &target, Duration::from_secs(12)).await;
+                    Ok((target, bytes, sidecar))
+                },
+            );
+            self.source_js_job = Some(job);
+            self.egui_ctx.request_repaint();
+            return true;
+        }
+        let local = !demo && !core && !remote_url && url.to_ascii_lowercase().ends_with(".js");
         let core_base = if core {
             match self.core_base.clone() {
                 Some(base) => Some(base),
@@ -17330,7 +17407,7 @@ impl App {
                     self.source_add_open = true;
                     self.source_local_open = false;
                 }
-                if self.switching.is_some() || self.package_job.is_some() {
+                if self.source_busy() {
                     if console_key(ui, "取消", 66., 36., false).clicked() {
                         self.cancel_source();
                     }
@@ -17964,6 +18041,118 @@ impl App {
         self.egui_ctx.request_repaint();
     }
 
+    /// Saves a directly downloaded remote `.js` source into the managed
+    /// sources directory, registers its origin for background updates, and
+    /// switches to it through the normal local-script path.
+    fn finish_remote_js_source(&mut self, url: String, bytes: Vec<u8>, sidecar: Option<String>) {
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            self.error = Some("源脚本为空或超过 2 MB".to_string());
+            self.push_toast(ToastKind::Error, "源脚本无效".to_string(), None);
+            return;
+        }
+        if let Some(expected) = sidecar.as_deref() {
+            if !expected.trim().is_empty() && !source_sha256_matches(&bytes, expected) {
+                self.error = Some("源脚本 SHA-256 校验失败".to_string());
+                self.push_toast(ToastKind::Error, "源脚本校验失败".to_string(), None);
+                return;
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.contains("__FP_SOURCE_V2") && !text.contains("__FP_SOURCE") {
+            self.error = Some("该地址不是有效的源脚本".to_string());
+            self.push_toast(ToastKind::Error, "该地址不是有效的源脚本".to_string(), None);
+            return;
+        }
+        let stem = url::Url::parse(&url)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .path_segments()
+                    .and_then(|mut segments| segments.next_back().map(str::to_string))
+            })
+            .unwrap_or_else(|| "source.js".to_string());
+        let stem = stem
+            .strip_suffix(".js")
+            .or_else(|| stem.strip_suffix(".JS"))
+            .unwrap_or(&stem);
+        let safe: String = stem
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.is_empty() {
+            "source".to_string()
+        } else {
+            safe
+        };
+        let dir = data_dir().join("sources");
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.error = Some(format!("无法创建本地源目录：{error}"));
+            return;
+        }
+        let path = dir.join(format!("{safe}.js"));
+        let part = path.with_extension("js.part");
+        if let Err(error) = std::fs::write(&part, &bytes) {
+            self.error = Some(format!("保存本地源失败：{error}"));
+            return;
+        }
+        if let Err(error) = std::fs::rename(&part, &path) {
+            let _ = std::fs::remove_file(&part);
+            self.error = Some(format!("保存本地源失败：{error}"));
+            return;
+        }
+        let digest = core_update::sha256_hex(&bytes);
+        let path_text = path.display().to_string();
+        self.source_installs
+            .retain(|install| install.path != path_text && !same_source_url(&install.origin, &url));
+        self.source_installs.push(SourceInstall {
+            path: path_text.clone(),
+            origin: url.clone(),
+            sha256: digest,
+            version: String::new(),
+            name: safe,
+            source_id: String::new(),
+        });
+        self.save_source_installs();
+        let editing = self.source_editing.take();
+        let args = Args {
+            base: None,
+            local_v2: None,
+            local_v2_fixtures: None,
+            local_v2_config: None,
+            local: Some(PathBuf::from(&path_text)),
+            file: None,
+            demo: false,
+            shots: None,
+            autoplay: false,
+            light: self.light,
+            compact: false,
+            hero_repeat: false,
+            toast_demo: false,
+            login_sms: false,
+            list_cache_test: false,
+            back_test: false,
+            download_first: false,
+            core: None,
+            managed_core: false,
+            install_hevc: false,
+            switch_bench: 0,
+        };
+        self.queue_source(
+            SwitchOrigin::External {
+                url: path_text,
+                kind: "local",
+                editing,
+            },
+            async move { build_catalog(&args).await },
+        );
+    }
+
     fn finish_local_package(&mut self, entry: RecommendedSource, bytes: Vec<u8>) {
         let dir = data_dir().join("sources");
         if let Err(error) = std::fs::create_dir_all(&dir) {
@@ -18455,14 +18644,14 @@ impl App {
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("网关地址，或本地 .js 源脚本路径。")
+                            egui::RichText::new("网关地址、远程 .js 源脚本 URL，或本地 .js 源脚本路径。")
                                 .font(c::mono(9.5))
                                 .color(c::FOG),
                         );
                         ui.add_space(10.0);
                         ui.add(console_edit(
                             &mut self.source_url_input,
-                            "http://127.0.0.1:8787",
+                            "https://example.com 或 https://example.com/source.js",
                         ));
                         if let Some(error) = self.error.clone() {
                             ui.add_space(6.0);
@@ -28202,7 +28391,7 @@ impl App {
                 self.go(Screen::Sources);
                 self.push_toast(
                     ToastKind::Info,
-                    "在地址栏填入网关地址后点击接入".to_string(),
+                    "在地址栏填入网关地址或源脚本 URL 后点击接入".to_string(),
                     None,
                 );
                 self.finish_onboarding();

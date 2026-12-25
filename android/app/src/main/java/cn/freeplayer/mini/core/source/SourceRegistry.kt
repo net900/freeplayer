@@ -444,6 +444,29 @@ class SourceRegistry(
             }
         }
 
+    /** Downloads a remote single-file JS source URL and installs it as a local V2 source. */
+    suspend fun addJsUrl(url: String): Result<SourceRecord> = withContext(Dispatchers.IO) {
+        runCatching {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) throw SourceException("地址不能为空")
+            val bytes = download(trimmed)
+            if (bytes.isEmpty()) throw SourceException("源脚本为空")
+            if (bytes.size > 2 * 1024 * 1024) throw SourceException("源脚本超过 2 MB")
+            val announced = fetchSidecarSha(trimmed)
+            if (announced != null && !scriptSha256Matches(bytes, announced)) {
+                throw SourceException("源脚本 SHA-256 校验失败")
+            }
+            val script = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+            installLocalScript(
+                sourceName = "",
+                script = script,
+                packageUrl = trimmed,
+                packageSha256 = sha256(bytes),
+                packageVersion = "",
+            )
+        }
+    }
+
     suspend fun deleteSource(id: String): Result<Unit> = withContext(Dispatchers.IO + NonCancellable) {
         val result = runCatching {
             initialized.first { it }

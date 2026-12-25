@@ -280,10 +280,15 @@ class AddSourceActivity : BaseActivity() {
             FpToast.show(this, getString(R.string.src_url_invalid))
             return
         }
+        val isScriptUrl = Uri.parse(url).path?.endsWith(".js", ignoreCase = true) == true
         busy = true
         urlButton.setLoading(true)
         lifecycleScope.launch {
-            val result = container.sources.addProtocol(url)
+            val result = if (isScriptUrl) {
+                container.sources.addJsUrl(url)
+            } else {
+                container.sources.addProtocol(url)
+            }
             result.onSuccess { record ->
                 FpToast.show(this@AddSourceActivity, getString(R.string.src_added, record.name))
                 switchAndFinish(record)
