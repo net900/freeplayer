@@ -20,6 +20,23 @@ class PaletteContrastTest {
             atLeast(name, "onAccent/accent", palette.onAccent, palette.accent, 4.5)
             atLeast(name, "onAccent/gold", palette.onAccent, palette.gold, 4.5)
             atLeast(name, "white/danger", palette.white, palette.danger, 4.5)
+            atLeast(name, "dangerText/bg", palette.dangerText, palette.bg, 4.5)
+            atLeast(name, "dangerText/surface", palette.dangerText, palette.surface, 4.5)
+            for ((label, fg) in listOf(
+                "text" to palette.text,
+                "dim" to palette.textDim,
+                "faint" to palette.textFaint,
+                "accent" to palette.accent,
+            )) {
+                for ((surfaceName, surfaceColor) in listOf(
+                    "surface" to palette.surface,
+                    "surface2" to palette.surface2,
+                    "surface3" to palette.surface3,
+                )) {
+                    atLeast(name, "$label/$surfaceName", fg, surfaceColor, 4.5)
+                }
+            }
+            atLeast(name, "onAccent/accentPressed", palette.onAccent, palette.accentPressed, 4.5)
             atLeast(name, "accent/bg", palette.accent, palette.bg, 3.0)
             atLeast(name, "gold/bg", palette.gold, palette.bg, 3.0)
             atLeast(name, "green/bg", palette.green, palette.bg, 3.0)

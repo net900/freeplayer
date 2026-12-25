@@ -1,0 +1,52 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini -configuration Release -sdk iphoneos -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build | tee xcodebuild.log | tail -n 120
+          APP="build/ios/Build/Products/Release-iphoneos/FreePlayerMini.app"
+          test -d "$APP"
+          rm -rf Payload FreePlayer-iOS-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry FreePlayer-iOS-unsigned.ipa Payload
+          shasum -a 256 FreePlayer-iOS-unsigned.ipa | awk '{print $1}' > ios-sha256.txt
+          cat ios-sha256.txt
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreePlayer-iOS-unsigned
+          path: |
+            FreePlayer-iOS-unsigned.ipa
+            ios-sha256.txt
+            xcodebuild.log
+
+      - name: Attach IPA to GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --title "Free Player ${GITHUB_REF_NAME#v}" --notes "iOS 构建产物（未签名 IPA，需要自行签名后安装）。"
+          fi
+          gh release upload "$GITHUB_REF_NAME" FreePlayer-iOS-unsigned.ipa ios-sha256.txt --clobber

@@ -1230,30 +1230,39 @@ function v5SealPlayback(query, bodyBytes, ts, nowMillis, deviceID, fixedEnv, fix
     input = { querySM3: sm3(utf8(query)), bodyMD5: bodyMD5, digest: digest, ts: ts };
     return v5Seal(v5BuildMessage(input, deviceID, env, rnd, flags), input, rnd, flags);
 }
+/* 75132 (7.5.1.32) 是当前 App 版本：混合播放路由
+   /novel/player/multi_video_model/:dr_scene/v1/ + BODY 只有
+   biz_param/dr_scene/mixed_video_id_map，query 里不再带
+   pv_player / player_so_load / host_abi / dragon_device_type /
+   compliance_status / need_personal_recommend（APK diff 74932→75132）。 */
+var HG_PLAY_VERSION = '75132';
+var HG_PLAY_VERSION_NAME = '7.5.1.32';
 function v5PlayerPairs(d, rt) {
     return {
         device_platform: 'android', os: 'android', ssmix: 'a', _rticket: String(rt),
         cdid: d.CDID, channel: d.Channel, aid: '8662', app_name: 'novelread',
-        version_code: '74532', version_name: '7.4.5.32',
-        manifest_version_code: '74532', update_version_code: '74532',
+        version_code: HG_PLAY_VERSION, version_name: HG_PLAY_VERSION_NAME,
+        manifest_version_code: HG_PLAY_VERSION, update_version_code: HG_PLAY_VERSION,
         resolution: d.Resolution, dpi: d.DPI, device_type: d.DeviceType, device_brand: d.DeviceBrand,
         language: 'zh', os_api: d.OSAPI, os_version: d.OSVersion, ac: 'wifi',
-        host_abi: 'arm64-v8a', dragon_device_type: 'phone', pv_player: '74532',
-        compliance_status: '0', need_personal_recommend: '1', player_so_load: '1',
-        is_android_pad_screen: '0', iid: d.InstallID, device_id: d.DeviceID
+        iid: d.InstallID, device_id: d.DeviceID
     };
 }
+// legacy 路由 /novel/player/video_model/v1/ 仍按 7.3.9.32 的完整参数集发送，
+// 它和精简后的 player query 不能共用一份 pairs。
 function v5LegacyPairs(d, rt) {
-    var p = v5PlayerPairs(d, rt);
-    delete p.device_platform; delete p.os; delete p.ssmix; delete p.language;
-    delete p.ac; delete p.host_abi; delete p.dragon_device_type; delete p.compliance_status;
-    delete p.need_personal_recommend; delete p.player_so_load; delete p.is_android_pad_screen;
-    p.device_platform = 'android'; p.os = 'android'; p.ssmix = 'a';
-    p.device_type = d.DeviceType; p.device_brand = d.DeviceBrand; p.language = 'zh';
-    p.ac = 'wifi'; p.host_abi = 'arm64-v8a'; p.dragon_device_type = 'phone';
-    p.compliance_status = '0'; p.need_personal_recommend = '1'; p.player_so_load = '1';
-    p.is_android_pad_screen = '0'; p.openudid = d.OpenUDID;
-    return p;
+    return {
+        device_platform: 'android', os: 'android', ssmix: 'a', _rticket: String(rt),
+        cdid: d.CDID, channel: d.Channel, aid: '8662', app_name: 'novelread',
+        version_code: '73932', version_name: '7.3.9.32',
+        manifest_version_code: '73932', update_version_code: '73932',
+        resolution: d.Resolution, dpi: d.DPI, device_type: d.DeviceType, device_brand: d.DeviceBrand,
+        language: 'zh', os_api: d.OSAPI, os_version: d.OSVersion, ac: 'wifi',
+        host_abi: 'arm64-v8a', dragon_device_type: 'phone', pv_player: '73932',
+        compliance_status: '0', need_personal_recommend: '1', player_so_load: '1',
+        is_android_pad_screen: '0', iid: d.InstallID, device_id: d.DeviceID,
+        openudid: d.OpenUDID
+    };
 }
 function v5SignPlayer(pairs, bodyBytes, nowMillis, d) {
     var ts = Math.floor(nowMillis / 1000), bodyMD5 = bodyBytes && bodyBytes.length ? md5(bodyBytes) : zeros16();
@@ -1400,10 +1409,12 @@ var HG_PATH_LEGACY = '/novel/player/video_model/v1/';
 var HG_READ_PLAY_HOSTS = ['reading.snssdk.com', 'api5-normal-sinfonlinea.fqnovel.com', 'api5-normal-sinfonlinec.fqnovel.com'];
 var HG_V5_HOSTS = ['api5-normal-sinfonlinea.fqnovel.com', 'api5-normal-sinfonlinec.fqnovel.com', 'reading.snssdk.com'];
 var HG_PLAY_LANES = [
-    { id: 'video_tab_multi', kind: 'get', path: HG_PATH_PLAY, hosts: HG_READ_PLAY_HOSTS },
-    { id: 'video_tab_single', kind: 'get', path: HG_PATH_PLAY_SINGLE, hosts: HG_READ_PLAY_HOSTS },
+    // player_v5 是 75132 的主路由，先走它：video_tab 的两个 GET 目前稳定回
+    // HTTP 200 空包，放在前面只会多两跳并触发 lane 冷却。
     { id: 'player_v5', kind: 'post', sign: 'v5', path: HG_PATH_PLAYER, hosts: HG_V5_HOSTS },
     { id: 'player_v5_model', kind: 'post', sign: 'v5', path: HG_PATH_PLAYER_MODEL, hosts: HG_V5_HOSTS },
+    { id: 'video_tab_multi', kind: 'get', path: HG_PATH_PLAY, hosts: HG_READ_PLAY_HOSTS },
+    { id: 'video_tab_single', kind: 'get', path: HG_PATH_PLAY_SINGLE, hosts: HG_READ_PLAY_HOSTS },
     { id: 'player_legacy', kind: 'post', sign: 'legacy', path: HG_PATH_LEGACY, hosts: HG_V5_HOSTS }
 ];
 var HG_LANE_MEM = { preferred: 0, empty: {}, penalty: {} };
@@ -1484,6 +1495,11 @@ function hgPlayQuery(d, vid, rt) {
         if (!part) continue;
         key = part.split('=')[0];
         if (key === '_rticket') { out.push('_rticket=' + rt); continue; }
+        if (key === 'version_code' || key === 'manifest_version_code' ||
+            key === 'update_version_code' || key === 'pv_player') {
+            out.push(key + '=' + HG_PLAY_VERSION);
+            continue;
+        }
         if (Object.prototype.hasOwnProperty.call(ident, key)) {
             v = String(ident[key] || '');
             if (v) out.push(key + '=' + v.replace(/ /g, '+'));
@@ -2005,17 +2021,24 @@ function settleAlbumDetail(item, album) {
     return item;
 }
 function onAlbumDetail(st, res) {
-    var hostIdx = st.hostIdx || 0, top = null;
+    var hostIdx = st.hostIdx || 0, top = null, envelopeOk = false, businessError = false;
     if (res.status === 200 || res.status === 0) {
         top = parseEnvelope(res.body);
-        if (top && envCode(top) !== 0) {
-            if (envCode(top) === '110001' && hostIdx + 1 < HG_API_HOSTS.length) return albumDetailIssue(st, hostIdx + 1);
-            top = null;
+        if (top) {
+            var code = envCode(top);
+            if (code === 0) envelopeOk = true;
+            else if (code === '110001') {
+                top = null;
+                if (hostIdx + 1 < HG_API_HOSTS.length) return albumDetailIssue(st, hostIdx + 1);
+            } else {
+                top = null;
+                businessError = true;
+            }
         }
     } else if (hostIdx + 1 < HG_API_HOSTS.length) {
         return albumDetailIssue(st, hostIdx + 1);
     }
-    if (!top && (res.status === 200 || res.status === 0) && hostIdx + 1 < HG_API_HOSTS.length) {
+    if (!top && !businessError && (res.status === 200 || res.status === 0) && hostIdx + 1 < HG_API_HOSTS.length) {
         return albumDetailIssue(st, hostIdx + 1);
     }
     var album = top ? albumDetailParse(top, st.itemId) : null;
@@ -2068,7 +2091,7 @@ function searchParams(st) {
     var p = hgBaseParams(st.d), count;
     p._rticket = String((new Date()).getTime());
     p.query = st.q;
-    p.count = String(Math.max(st.limit, 10));
+    p.count = String(st.limit);
     p.offset = String(st.offset);
     p.tab_type = '11';
     p.use_correct = 'true';
@@ -2112,19 +2135,25 @@ function onSearch(st, res) {
         if (!item.id || st.seen[item.id]) continue;
         st.seen[item.id] = true; st.items.push(item);
     }
-    var next = '', adv, sid, pb;
+    var next = '', adv = st.offset, sid, pb;
     if (truthy(tab.has_more)) {
         adv = num(tab.next_offset);
-        if (adv <= st.offset) adv = st.offset + found.length;
+        if (adv <= st.offset) adv = found.length ? st.offset + found.length : st.offset;
         sid = txt(tab.search_id) || st.sid;
         pb = txt(tab.passback) || st.pb;
-        next = adv + '|' + sid + '|' + pb;
+        if (adv > st.offset) next = adv + '|' + sid + '|' + pb;
     }
-    if (st.offset === 0 && st.items.length < Math.max(st.limit, 20) && next && st.pages < 3) {
+    if (st.offset === 0 && st.items.length < st.limit && next && st.pages < 3) {
         st.pages++; st.offset = adv; st.sid = sid; st.pb = pb;
         return issueSearch(st, 0);
     }
-    var data = { items: st.items, has_more: !!next };
+    var limited = st.items.slice(0, st.limit);
+    if (st.items.length > st.limit) {
+        // Upstream ignored count or returned extra rows: keep the cursor at the
+        // number of rows actually returned so pagination does not skip items.
+        next = (st.offset + limited.length) + '|' + (sid || st.sid) + '|' + (pb || st.pb);
+    }
+    var data = { items: limited, has_more: !!next };
     if (next) data.next_cursor = next;
     return ok(data);
 }
@@ -2317,7 +2346,7 @@ function playStep(st, laneIndex, hostIdx) {
             query = signed.query;
             pathQuery = lane.path + '?' + query;
             headers = {
-                'User-Agent': hgUserAgent(d, 74532),
+                'User-Agent': hgUserAgent(d, 73932),
                 'Accept': 'application/json; charset=utf-8,application/x-protobuf',
                 'Content-Type': 'application/json; charset=utf-8',
                 'Cookie': hgPlaybackCookie(d),
@@ -2338,6 +2367,8 @@ function playStep(st, laneIndex, hostIdx) {
                     detail_page_version: 0, device_level: osPlayer ? 0 : 1, disable_digg_stat: false,
                     disable_video_relate_book: false, need_all_video_definition: true,
                     need_mp4_align: false, use_os_player: osPlayer, use_server_dns: false,
+                    // 75132 的 Kotlin 模型里没有 videoPlatform 字段，但服务端
+                    // 仍要求它：缺省会回 100001 "video platform ..."。
                     video_platform: 1024
                 },
                 mixed_video_id_map: map,
@@ -2345,13 +2376,12 @@ function playStep(st, laneIndex, hostIdx) {
             });
             body = gzipStored(utf8(payload));
             pairs = v5PlayerPairs(d, rt);
-            if (osPlayer) pairs.player_so_load = '0';
             signed = v5SignPlayer(pairs, body, rt, d);
             if (!signed) return fail('upstream', 'playback signature unavailable');
             query = signed.query;
             pathQuery = lane.path + '?' + query;
             headers = {
-                'User-Agent': hgUserAgent(d, 74532),
+                'User-Agent': hgUserAgent(d, 75132),
                 'Accept': 'application/json; charset=utf-8,application/x-protobuf',
                 'Accept-Encoding': 'gzip',
                 'Content-Type': 'application/json; charset=utf-8',
@@ -2371,7 +2401,7 @@ function playStep(st, laneIndex, hostIdx) {
         else if (String(st.ct) === '1001') query += '&video_id_type=1';
         pathQuery = lane.path + '?' + query;
         headers = {
-            'User-Agent': hgUserAgent(d, 74532),
+            'User-Agent': hgUserAgent(d, 75132),
             'Accept': 'application/json; charset=utf-8,application/x-protobuf',
             'Accept-Encoding': 'gzip',
             'Cookie': hgPlaybackCookie(d),
@@ -2440,8 +2470,8 @@ function nextPlayAttempt(st) {
     }
     return rotateDevice(st);
 }
-function emptyPlayAttempt(st) {
-    markLaneEmpty(st.lane);
+function emptyPlayAttempt(st, cool) {
+    if (cool !== false) markLaneEmpty(st.lane);
     return nextPlayAttempt(st) || fail('not_found', 'episode not found or unavailable');
 }
 function rotateDevice(st) {
@@ -2471,7 +2501,7 @@ function onPlay(st, res) {
         // not a content decision: try the next lane/device without cooling.
         // Content-unavailable codes can mean the episode lives under PUGC 1001;
         // retrying the lane/PUGC pass is handled by emptyPlayAttempt.
-        if (code === '110001' || HG_PLAY_UNAVAILABLE[String(code)]) return emptyPlayAttempt(st);
+        if (code === '110001' || HG_PLAY_UNAVAILABLE[String(code)]) return emptyPlayAttempt(st, false);
         return mapCode(code);
     }
     var data = isObj(top.data) ? top.data : {}, model = null, v, vmd;
@@ -2490,9 +2520,9 @@ function onPlay(st, res) {
         }
     }
     if (!isObj(model)) return emptyPlayAttempt(st);
-    var plan = planFromModel(st, model, false);
+    var plan = planFromModel(st, model);
     if (plan.type === 'error') {
-        if (plan.code === 'unsupported') return emptyPlayAttempt(st);
+        if (plan.code === 'unsupported') return emptyPlayAttempt(st, false);
         return plan;
     }
     if (plan.type !== 'result') return plan;
@@ -2514,17 +2544,34 @@ function onPlay(st, res) {
 function shortSide(w, h) { return w <= 0 || h <= 0 ? 0 : (w < h ? w : h); }
 function definitionNumber(s) {
     s = String(s).toLowerCase().replace(/^\s+|\s+$/g, '');
-    if (s.length > 1 && s.charAt(s.length - 1) === 'p') s = s.slice(0, -1);
+    if (s === '4k' || s === 'uhd') return 2160;
+    if (s === '2k') return 1440;
+    if (s === '8k') return 4320;
+    if (s.length > 1 && (s.charAt(s.length - 1) === 'p' || s.charAt(s.length - 1) === 'k')) s = s.slice(0, -1);
     var n = parseInt(s, 10);
     return isFinite(n) && n > 0 ? n : 0;
 }
 function videoEntries(v) {
-    var keys = [], out = [], i;
+    var keys = [], out = [], i, entry;
     if (isArr(v)) return v;
     if (!isObj(v)) return out;
     for (i in v) if (Object.prototype.hasOwnProperty.call(v, i)) keys.push(i);
     keys.sort();
-    for (i = 0; i < keys.length; i++) out.push(v[keys[i]]);
+    for (i = 0; i < keys.length; i++) {
+        entry = v[keys[i]];
+        var mapKey = trim(txt(keys[i]));
+        var defLike = definitionNumber(mapKey) > 0 ||
+            /^(4k|2k|8k|蓝光|高清|标清|超清|流畅|原画|hd|sd|fhd|uhd)$/i.test(mapKey);
+        if (isObj(entry) && defLike && !txt(entry.definition) &&
+            !(isObj(entry.video_meta) && txt(entry.video_meta.definition)) &&
+            !txt(entry.quality) && !txt(entry.quality_desc)) {
+            entry = {};
+            var ek, src = v[keys[i]];
+            for (ek in src) if (Object.prototype.hasOwnProperty.call(src, ek)) entry[ek] = src[ek];
+            entry.definition = mapKey;
+        }
+        out.push(entry);
+    }
     return out;
 }
 function codecRaw(entry, meta) {
@@ -2710,7 +2757,7 @@ function thumbStrip(model) {
         tile_width: tileW, tile_height: tileH, interval_sec: interval
     };
 }
-function planFromModel(st, model, allowFallback) {
+function planFromModel(st, model) {
     var seed = txt(model && model.key_seed), list = videoEntries(model.video_list), cands = [], i, entry, alt, q;
     for (i = 0; i < list.length; i++) {
         entry = playbackCandidate(list[i], seed, false);
@@ -2728,7 +2775,11 @@ function planFromModel(st, model, allowFallback) {
             entry = playbackCandidate(altList[i], seed, true);
             if (entry) altCands.push(entry);
         }
-        if (altCands.length && (!cands.length || hasDecodableCandidates(altCands))) {
+        // Match MyDouyin: dynamic renditions are a fallback for an empty or
+        // entirely-undecodable static list. Replacing a populated static list
+        // with a single-rendition dynamic set hid the other qualities.
+        if (altCands.length && (!cands.length ||
+            (!hasDecodableCandidates(cands) && hasDecodableCandidates(altCands)))) {
             cands = altCands;
             var auList = isArr(dyn.dynamic_audio_list) ? dyn.dynamic_audio_list : [];
             if (auList.length && isObj(auList[0])) {
@@ -2747,31 +2798,13 @@ function planFromModel(st, model, allowFallback) {
         }
     }
     if (!cands.length) return fail('unsupported', 'source returned no playable stream');
-    var onlyVVC = !hasDecodableCandidates(cands), fb;
-    if (allowFallback !== false && onlyVVC && !st.fbTried) {
-        fb = fallbackAPIURL(model);
-        if (fb) {
-            st.fbTried = true;
-            st.fbModel = model;
-            st.fbUndecodable = null;
-            st.stage = 'play_fallback';
-            return { type: 'http', request: { method: 'GET', url: fb, headers: { 'Accept': 'application/json', 'Cookie': '', 'x-tt-token': '' } }, state: st };
-        }
-    }
-    // Full playback prefers a codec the desktop/player can normally decode;
-    // feed preview keeps the lossless VVC stream. If every stream is VVC the
-    // source still returns it and the host reports its own decoder limit.
-    if (!st.args.preview) {
-        var decodable = [];
-        for (i = 0; i < cands.length; i++) if (cands[i].codec !== 'bytevc2') decodable.push(cands[i]);
-        if (decodable.length) cands = decodable;
-    }
-    // Keep one stream per codec+quality (highest bitrate); upstream can return
-    // duplicate definitions and the host requires unique stream IDs.
+    // Keep every source rendition (including VVC/HEVC/H.264 variants) so the
+    // host quality picker can decide what its decoder supports. Collapse only
+    // exact codec+definition duplicates, keeping the highest bitrate.
     var dedup = [], seenCands = {};
     for (i = 0; i < cands.length; i++) {
         var cand = cands[i];
-        var ckey = cand.codec + '|' + String(cand.def || cand.quality()).replace(/^\s+|\s+$/g, '').toLowerCase();
+        var ckey = cand.codec + '|' + (cand.def || String(cand.quality())).replace(/^\s+|\s+$/g, '').toLowerCase() + '|' + cand.height;
         if (!Object.prototype.hasOwnProperty.call(seenCands, ckey)) { seenCands[ckey] = dedup.length; dedup.push(cand); }
         else if (cand.bitrate > dedup[seenCands[ckey]].bitrate) dedup[seenCands[ckey]] = cand;
     }
@@ -2790,6 +2823,7 @@ function planFromModel(st, model, allowFallback) {
         var c = selected[i], sid = c.def || String(c.quality()), baseSid = sid, sidN = 1;
         while (usedIds[sid]) sid = baseSid + '_' + (++sidN);
         usedIds[sid] = 1;
+        c.streamId = sid;
         var streamDec = c.encrypted && c.keyHex
             ? { location: 'client', scheme: 'cenc-ctr', algorithm: 'cenc-aes-ctr', required: true, key_hex: c.keyHex, iv_size: 8 }
             : { location: 'none', scheme: 'none', required: false };
@@ -2821,7 +2855,7 @@ function planFromModel(st, model, allowFallback) {
     for (i = 0; i < selected.length; i++) {
         if (selected[i].dash || selected[i].initRange || selected[i].indexRange) {
             anyDash = true;
-            rangeMeta.push({ id: selected[i].def || String(selected[i].quality()), dash: !!selected[i].dash,
+            rangeMeta.push({ id: selected[i].streamId || selected[i].def || String(selected[i].quality()), dash: !!selected[i].dash,
                 init_range: selected[i].initRange || '', index_range: selected[i].indexRange || '' });
         }
     }
@@ -2863,13 +2897,17 @@ var HG_PATH_BOOK_PACK = '/reading/distribution/book_pack_fields/v1/';
 var HG_PATH_HISTORY_LIST = '/reading/bookapi/read_history/list/v';
 var HG_PATH_HISTORY_UPDATE = '/reading/bookapi/read_history/update/v';
 var HG_PATH_PROGRESS_UPLOAD = '/reading/bookapi/read_progress/upload/v1/';
-var HG_PROGRESS_COOLDOWN_UNTIL = 0;
-function hgProgressCooldown(top) {
+var HG_PROGRESS_COOLDOWN_UNTIL = {};
+function hgProgressCooldownKey(st) { return hgCloudAuthKey(st); }
+function hgProgressCooldown(top, st) {
     var raw = (isObj(top) ? (txt(top.message) + ' ' + txt(top.data && top.data.message)) : '') || '';
     var m = /"?min_ban_time"?\s*[:=]\s*(\d+)/.exec(raw);
     var seconds = m ? parseInt(m[1], 10) : 60;
     if (!isFinite(seconds) || seconds <= 0) seconds = 60;
-    HG_PROGRESS_COOLDOWN_UNTIL = (new Date()).getTime() + seconds * 1000;
+    HG_PROGRESS_COOLDOWN_UNTIL[hgProgressCooldownKey(st)] = (new Date()).getTime() + seconds * 1000;
+}
+function hgProgressCooling(st) {
+    return (HG_PROGRESS_COOLDOWN_UNTIL[hgProgressCooldownKey(st)] || 0) > (new Date()).getTime();
 }
 var HG_PATH_LIKE_LIST = '/reading/ugc/action/mget/v';
 var HG_PATH_ARTICLE_ACTION = '/novel/articleapi/do_action/v1/';
@@ -2985,8 +3023,7 @@ function hgDecCursor(prefix, token) {
     if (!token) return {};
     var s = String(token);
     if (s.indexOf(prefix) !== 0) throw new Error('cursor');
-    var bytes = b64dec(s.slice(prefix.length)), text = '', i;
-    for (i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+    var bytes = b64dec(s.slice(prefix.length)), text = bytesToText(bytes);
     var out = JSON.parse(text);
     if (!isObj(out)) throw new Error('cursor');
     return out;
@@ -3264,10 +3301,15 @@ function feedParsePage(st, data, isMore) {
     var cont = hgFindContinuation(chosen.cell_data || [], chosen.tab_type || ch.resp, chosen.client_template);
     if (cont && items.length) {
         cont.session = txt(chosen.session_id);
-        // The discover tab's first cell is mostly static ("猜你喜欢" head).
-        // Immediately pull the first unlimited
-        // cell/change page and merge it so startup shows a varied shelf
-        // instead of the same three cards on every launch.
+        // New hosts return the discover cards immediately and fetch the large
+        // cell/change continuation as the next page, so first playback no longer
+        // waits for two sequential upstream requests + a ~2 MB JSON parse.
+        if ((st.op === 'feed' || st.op === 'hero') && truthy(st.args.__feed_fast)) {
+            st.feedCur = cont;
+            return { data: { items: items, has_more: true, next_cursor: hgEncCursor('d1.', cont), total: 0 } };
+        }
+        // Legacy hosts: pull the first unlimited cell/change page and merge it
+        // before returning.
         st.feedCont = cont;
         st.feedBaseItems = items;
         return feedCellIssue(st, 'x_feed_preload', cont, 0);
@@ -3376,7 +3418,7 @@ function shortRankIssue(st, hostIdx, metaOnly) {
     var d = st.d, args = st.args;
     var content = trim(txt(args.type)) || 'all';
     var board = trim(txt(args.sub));
-    var cur = metaOnly ? { o: 0, s: '', seen: [] } : st.rankCur;
+    var cur = metaOnly ? { o: 0, s: '', seen: [] } : (st.rankCur || { o: 0, s: '', seen: [] });
     var params = hgDevicePairs(d);
     params.cell_id = '7470092475068071998'; params.tab_type = '26';
     params.selected_items = content;
@@ -3543,11 +3585,15 @@ function rankMetaFrom(contents, data, panels, wantOuter, wantSub) {
     return { groups: groups, defaults: defaults };
 }
 function onRank(st, res) {
-    var err = hgApiFailure(st, res, HG_API_HOSTS, function (s, h) { return shortRankIssue(s, h, false); });
+    var err = hgApiFailure(st, res, HG_API_HOSTS, function (s, h) { return shortRankIssue(s, h, s.op === 'rank_meta'); });
     if (err) return err;
     var top = parseEnvelope(res.body), data = isObj(top.data) ? top.data : {};
     var parsed = rankParse(data);
-    if (st.op === 'rank_meta') return ok(rankMetaFrom(parsed.contents, data, parsed.panels, st.rankType, st.rankSub));
+    if (st.op === 'rank_meta') {
+        var rankMeta = rankMetaFrom(parsed.contents, data, parsed.panels, st.rankType, st.rankSub);
+        if (st.metaCacheKey) hgMetaCachePut(st.metaCacheKey, rankMeta);
+        return ok(rankMeta);
+    }
     var seen = isArr(st.rankCur.seen) ? st.rankCur.seen.slice() : [], i;
     for (i = 0; i < parsed.items.length && seen.length < 200; i++) {
         var id = parsed.items[i].id;
@@ -3654,59 +3700,99 @@ function onNewRelease(st, res) {
     var top = parseEnvelope(res.body), data = isObj(top.data) ? top.data : {};
     return ok(newReleaseParse(st, data, calendar));
 }
-function shortFilterScene(genre) {
-    genre = trim(txt(genre));
-    if (!genre || genre === 'short_play' || genre === 'default') return 'default';
-    if (genre === 'comic_series' || genre === 'ai_series') return genre;
-    return 'default';
+function shortFilterScene(genre, contentType, tag) {
+    function sceneOfOne(raw) {
+        var value = trim(txt(raw)), low;
+        if (!value || value === 'short_play' || value === 'default') return '';
+        if (value === 'comic_series' || value === 'ai_series') return value;
+        low = value.toLowerCase();
+        if (low === 'ai' || low === 'ai_comic' || low === 'ai_series' || low.indexOf('ai_dynamic_comic') >= 0 ||
+            low.indexOf('ai_series') >= 0) return 'ai_series';
+        if (low === 'comic' || low === 'motion' || low === 'comic_series' || low.indexOf('dynamic_comic') >= 0 ||
+            low.indexOf('comic_series') >= 0) return 'comic_series';
+        return '';
+    }
+    function sceneOf(raw) {
+        if (isArr(raw)) {
+            var i, found;
+            for (i = 0; i < raw.length; i++) {
+                found = sceneOfOne(raw[i]);
+                if (found) return found;
+            }
+            return '';
+        }
+        var pieces = trim(txt(raw)).split(','), j, out;
+        for (j = 0; j < pieces.length; j++) {
+            out = sceneOfOne(pieces[j]);
+            if (out) return out;
+        }
+        return '';
+    }
+    return sceneOf(contentType) || sceneOf(genre) || sceneOf(tag) || 'default';
 }
 function categorySelects(args) {
     var p = isObj(args.params) ? args.params : {}, out = {}, map = {
         theme: 'category_dim_theme', role: 'category_dim_role', epoch: 'category_dim_epoch',
         online: 'online_time', online_time: 'online_time', genre: 'genre', gender: 'gender',
         sort: 'sort', creation_status: 'creation_status', category_dim_theme: 'category_dim_theme',
-        category_dim_role: 'category_dim_role', category_dim_epoch: 'category_dim_epoch'
+        category_dim_role: 'category_dim_role', category_dim_epoch: 'category_dim_epoch',
+        art_style: 'category_dim_art_style', content_type: 'content_type',
+        update_status: 'update_status', series_status: 'update_status'
     };
-    var keys = ['category_dim_epoch', 'online_time', 'gender', 'category_dim_role', 'genre', 'creation_status', 'sort', 'category_dim_theme'], i;
+    var keys = ['category_dim_epoch', 'online_time', 'gender', 'category_dim_role', 'genre',
+        'creation_status', 'sort', 'category_dim_theme'], i;
+    var blocked = { '__proto__': 1, 'constructor': 1, 'prototype': 1, 'hasOwnProperty': 1 };
+    var safeKey = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
     for (i = 0; i < keys.length; i++) out[keys[i]] = [];
-    for (var k in p) {
-        if (!Object.prototype.hasOwnProperty.call(p, k)) continue;
-        var target = map[k] || k;
-        if (!out[target]) continue;
-        if (isArr(p[k])) {
-            var vals = [], vi, vv;
-            for (vi = 0; vi < p[k].length; vi++) {
-                vv = trim(txt(p[k][vi]));
+    function addValues(target, raw) {
+        var vals = [], vi, vv, pieces, pi, pv;
+        if (isArr(raw)) {
+            for (vi = 0; vi < raw.length; vi++) {
+                vv = trim(txt(raw[vi]));
                 if (vv && vals.indexOf(vv) < 0) vals.push(vv);
             }
-            if (vals.length) out[target] = vals;
         } else {
-            var v = trim(txt(p[k]));
-            if (v && v.indexOf(',') >= 0 && (target === 'category_dim_theme' ||
-                target === 'category_dim_role' || target === 'category_dim_epoch')) {
-                var splitVals = [], pieces = v.split(','), pi, pv;
+            vv = trim(txt(raw));
+            if (vv && vv.indexOf(',') >= 0) {
+                pieces = vv.split(',');
                 for (pi = 0; pi < pieces.length; pi++) {
                     pv = trim(pieces[pi]);
-                    if (pv && splitVals.indexOf(pv) < 0) splitVals.push(pv);
+                    if (pv && vals.indexOf(pv) < 0) vals.push(pv);
                 }
-                if (splitVals.length) out[target] = splitVals;
-            } else if (v) out[target] = [v];
+            } else if (vv) {
+                vals.push(vv);
+            }
         }
+        if (vals.length) out[target] = vals;
+    }
+    for (var k in p) {
+        if (!Object.prototype.hasOwnProperty.call(p, k)) continue;
+        if (blocked[k] || k === 'tag') continue;
+        var target = map[k] || k;
+        if (!map[k] && !safeKey.test(target)) continue;
+        if (out[target] === undefined) out[target] = [];
+        addValues(target, p[k]);
     }
     var tag = trim(txt(args.tag));
-    if (tag && tag !== 'short_play' && tag !== 'comic_series' && tag !== 'ai_series' && (!out.genre || !out.genre.length)) out.genre = [tag];
+    if (tag && tag !== 'short_play' && tag !== 'comic_series' && tag !== 'ai_series' &&
+        (!out.genre || !out.genre.length)) out.genre = [tag];
     return out;
 }
 function categoryIssue(st, hostIdx, metaOnly) {
     var d = st.d;
     var sel = metaOnly ? null : st.catCur.sel;
-    var genre = '';
-    if (sel && sel.genre && sel.genre.length) genre = sel.genre[0];
-    if (metaOnly) genre = trim(txt(st.args.tag));
-    var scene = shortFilterScene(genre);
+    var metaSel = categorySelects(st.args);
+    var genreList = (sel && isArr(sel.genre) ? sel.genre : metaSel.genre) || [];
+    var ctList = (sel && isArr(sel.content_type) ? sel.content_type : metaSel.content_type) || [];
+    var genre = trim(txt(genreList[0])) || trim(txt(st.args.tag));
+    var contentType = ctList.join(',') || trim(txt(st.args.content_type));
+    var scene = shortFilterScene(genre, contentType, trim(txt(st.args.tag)));
     var body;
     if (metaOnly) {
-        body = { req_scene: scene, need_selector_panel: false, req_type: 'only_panel' };
+        body = { req_scene: scene, need_selector_panel: false, req_type: 'only_panel', select_items: metaSel };
+        if (genre) body.genre = genre;
+        if (contentType) body.content_type = contentType;
+        if (trim(txt(st.args.tag))) body.tag = trim(txt(st.args.tag));
     } else {
         var cur = st.catCur;
         body = {
@@ -3719,7 +3805,10 @@ function categoryIssue(st, hostIdx, metaOnly) {
     return hgApiStep(st, metaOnly ? 'x_category_meta' : 'x_category', 'POST', HG_PATH_SHORT_FILTER, params, body, HG_API_HOSTS, hostIdx);
 }
 function categoryMetaFrom(data) {
-    var rows = isArr(data.selector_rows) ? data.selector_rows : [], out = [], i, j;
+    var rows = isArr(data.selector_rows) ? data.selector_rows : [], out = [], rowKeys = {}, i, j;
+    for (i = 0; i < rows.length; i++) {
+        if (isObj(rows[i]) && txt(rows[i].type)) rowKeys[txt(rows[i].type)] = 1;
+    }
     for (i = 0; i < rows.length; i++) {
         var row = rows[i];
         if (!isObj(row)) continue;
@@ -3731,12 +3820,26 @@ function categoryMetaFrom(data) {
             if (!isObj(items[j])) continue;
             var id = txt(items[j].selector_item_id);
             if (!id) continue;
-            opts.push({ id: id, label: txt(items[j].show_name), parent: '' });
+            opts.push({
+                id: id, label: txt(items[j].show_name),
+                parent: txt(items[j].parent_id) || txt(items[j].parent_selector_item_id) || txt(items[j].parent)
+            });
         }
         var multi = num(row.selection_type) === 2 || num(row.select_type) === 2 ||
-            num(row.multi_select) === 1 || key === 'category_dim_theme' ||
-            key === 'category_dim_role' || key === 'category_dim_epoch';
-        out.push({ key: key, title: name, multi: multi, depends_on: '', options: opts });
+            num(row.multi_select) === 1 || row.multi_select === true ||
+            key === 'category_dim_theme' || key === 'category_dim_role' || key === 'category_dim_epoch';
+        var depends = txt(row.depends_on) || txt(row.depend_on) || txt(row.dependsOn) ||
+            txt(row.parent_key) || txt(row.parent_type) || txt(row.parent_row) ||
+            txt(row.parent_selector_type);
+        if (!depends) {
+            var pid = txt(row.parent_id);
+            if (pid && rowKeys[pid] && pid !== key) depends = pid;
+        }
+        var parentId = txt(row.parent_id);
+        out.push({
+            key: key, title: name, multi: multi, depends_on: depends,
+            parent_id: parentId, options: opts
+        });
     }
     return out;
 }
@@ -3745,7 +3848,11 @@ function onCategory(st, res) {
     var err = hgApiFailure(st, res, HG_API_HOSTS, function (s, h) { return categoryIssue(s, h, metaOnly); });
     if (err) return err;
     var top = parseEnvelope(res.body), data = isObj(top.data) ? top.data : {};
-    if (metaOnly) return ok({ groups: categoryMetaFrom(data) });
+    if (metaOnly) {
+        var catMeta = { groups: categoryMetaFrom(data) };
+        if (st.metaCacheKey) hgMetaCachePut(st.metaCacheKey, catMeta);
+        return ok(catMeta);
+    }
     var items = hgSeriesList(data.video_data || {});
     var nextOffset = num(data.next_offset), hasMore = truthy(data.has_more), session = txt(data.session_id), cur = st.catCur;
     var seen = (cur.seen || []).slice(), i;
@@ -3882,7 +3989,9 @@ function onHotSearch(st, res) {
     var err = hgApiFailure(st, res, HG_API_HOSTS, function (s, h) { return hotSearchIssue(s, h); });
     if (err) return err;
     var top = parseEnvelope(res.body);
-    return ok(hotSearchParse(top.data));
+    var hotOut = hotSearchParse(top.data);
+    if (st.metaCacheKey) hgMetaCachePut(st.metaCacheKey, hotOut);
+    return ok(hotOut);
 }
 function personIssue(st, hostIdx) {
     var params = hgDevicePairs(st.d);
@@ -4093,6 +4202,341 @@ function rwMergeItem(base, detail) {
     }
     return out;
 }
+var HG_META_CACHE = {}, HG_META_CACHE_ORDER = [], HG_META_CACHE_TTL = 600000;
+function hgMetaCacheGet(key) {
+    var entry = HG_META_CACHE[key];
+    if (!entry) return null;
+    if ((new Date()).getTime() - entry.at > HG_META_CACHE_TTL) {
+        delete HG_META_CACHE[key];
+        var oi = HG_META_CACHE_ORDER.indexOf(key);
+        if (oi >= 0) HG_META_CACHE_ORDER.splice(oi, 1);
+        return null;
+    }
+    return entry.data;
+}
+function hgMetaCachePut(key, data) {
+    if (!key) return;
+    var oi = HG_META_CACHE_ORDER.indexOf(key);
+    if (oi >= 0) HG_META_CACHE_ORDER.splice(oi, 1);
+    HG_META_CACHE_ORDER.push(key);
+    HG_META_CACHE[key] = { at: (new Date()).getTime(), data: data };
+    while (HG_META_CACHE_ORDER.length > 32) {
+        var old = HG_META_CACHE_ORDER.shift();
+        if (old !== key) delete HG_META_CACHE[old];
+    }
+}
+function hgParamsKey(obj) {
+    if (!isObj(obj)) return '';
+    var keys = [], k, sorted = {};
+    for (k in obj) if (Object.prototype.hasOwnProperty.call(obj, k)) keys.push(k);
+    keys.sort();
+    for (var i = 0; i < keys.length; i++) sorted[keys[i]] = obj[keys[i]];
+    return JSON.stringify(sorted);
+}
+function hgMetaKey(st) {
+    var a = st.args || {}, auth = hgCloudAuthKey(st);
+    if (st.op === 'rank_meta') {
+        return 'rm|' + JSON.stringify([trim(txt(a.type)), trim(txt(a.sub)), trim(txt(a.panel))]) + '|' + auth;
+    }
+    if (st.op === 'category_meta') {
+        return 'cm|' + JSON.stringify([trim(txt(a.tag)), hgParamsKey(a.params), trim(txt(a.content_type))]) + '|' + auth;
+    }
+    return '';
+}
+var HG_RW_CACHE = {}, HG_RW_CACHE_ORDER = [], HG_RW_CACHE_TTL = 300000;
+function hgRwCacheGet(key) {
+    var entry = HG_RW_CACHE[key];
+    if (!entry) return null;
+    if ((new Date()).getTime() - entry.at > HG_RW_CACHE_TTL) {
+        delete HG_RW_CACHE[key];
+        var oi = HG_RW_CACHE_ORDER.indexOf(key);
+        if (oi >= 0) HG_RW_CACHE_ORDER.splice(oi, 1);
+        return null;
+    }
+    return entry.data;
+}
+function hgRwCachePut(key, data) {
+    if (!key) return;
+    var oi = HG_RW_CACHE_ORDER.indexOf(key);
+    if (oi >= 0) HG_RW_CACHE_ORDER.splice(oi, 1);
+    HG_RW_CACHE_ORDER.push(key);
+    HG_RW_CACHE[key] = { at: (new Date()).getTime(), data: data };
+    while (HG_RW_CACHE_ORDER.length > 16) {
+        var old = HG_RW_CACHE_ORDER.shift();
+        if (old !== key) delete HG_RW_CACHE[old];
+    }
+}
+function rwCacheKey(itemId, cur, novel, auth) {
+    var nid = novel ? trim(txt(novel.book_id || novel.book_id_str)) : '';
+    var tags = cur && isArr(cur.tags) ? cur.tags.slice().sort() : [];
+    var payload = {
+        id: txt(itemId),
+        title: trim(txt(cur && cur.title)).slice(0, 128),
+        category: trim(txt(cur && cur.category)).slice(0, 64),
+        cover: txt(cur && cur.cover),
+        description: trim(txt(cur && cur.description)).slice(0, 256),
+        ct: num(cur && cur.extra && cur.extra.content_type),
+        novel: nid,
+        tags: tags,
+        auth: auth || ''
+    };
+    return hex(md5(utf8(JSON.stringify(payload))));
+}
+function rwSetCacheKey(st) {
+    var rw = st.rw;
+    if (!rw) return '';
+    rw.cacheKey = rwCacheKey(st.itemId, rw.current, rw.novel, hgCloudAuthKey(st));
+    return rw.cacheKey;
+}
+function rwPrepareKeys(st) {
+    var rw = st.rw, cur = rw.current, novel = rw.novel;
+    var titleCore = rwCoreTitle(cur.title);
+    var keys = [], novelKeys = [], i, nt, nc, nk, tk;
+    if (novel) {
+        nt = [novel.short_title, novel.title];
+        for (i = 0; i < nt.length; i++) {
+            nc = rwCoreTitle(nt[i]);
+            if (nc.length >= 2) {
+                if (!rw.searchQuery) rw.searchQuery = nc;
+                nk = rwNormTitleKey(nc);
+                if (nk && keys.indexOf(nk) < 0) keys.push(nk);
+                if (nk && novelKeys.indexOf(nk) < 0) novelKeys.push(nk);
+            }
+        }
+    }
+    if (titleCore.length >= 2) {
+        if (!rw.searchQuery) rw.searchQuery = titleCore;
+        tk = rwNormTitleKey(titleCore);
+        if (tk && keys.indexOf(tk) < 0) keys.push(tk);
+    }
+    rw.matchKeys = keys;
+    rw.novelKeys = novelKeys;
+    rw.comicQuery = rwComicGenre(cur, novel);
+    rw.isComic = rwIsComicItem(cur, novel);
+}
+function rwFastAddRequest(st, reqs, stages, hosts, stage, step) {
+    if (!step || step.type !== 'http') return false;
+    reqs.push(step.request);
+    stages.push(stage);
+    hosts.push(0);
+    return true;
+}
+function rwFastIssue(st, reqs, stages, hosts, phase) {
+    var rw = st.rw;
+    rw.fastStages = stages;
+    rw.fastHosts = hosts;
+    rw.fastPhase = phase;
+    st.stage = 'x_rw_parallel';
+    st.hostIdx = 0;
+    return { type: 'parallel', requests: reqs, state: st };
+}
+function rwFastStart(st) {
+    rwPrepareKeys(st);
+    var reqs = [], stages = [], hosts = [], rw = st.rw;
+    rwFastAddRequest(st, reqs, stages, hosts, 'x_rw_album', rwAlbumIssue(st, 0));
+    rwFastAddRequest(st, reqs, stages, hosts, 'x_rw_rec', rwRecIssue(st, 0));
+    if (rw.searchQuery) rwFastAddRequest(st, reqs, stages, hosts, 'x_rw_search', rwTitleSearchIssue(st, 0));
+    if (rw.comicQuery) rwFastAddRequest(st, reqs, stages, hosts, 'x_rw_comic_search', rwComicSearchIssue(st, 0));
+    if (!rw.isComic && (rw.comicQuery || rw.searchQuery)) rwFastAddRequest(st, reqs, stages, hosts, 'x_rw_rel_search', rwRelSearchIssue(st, 0));
+    if (rw.isComic) rwFastAddRequest(st, reqs, stages, hosts, 'x_rw_discover', rwDiscoverIssue(st, 0));
+    if (!reqs.length) return rwFinalize(st);
+    return rwFastIssue(st, reqs, stages, hosts, 'data');
+}
+function rwFastPlanResponse(host, res, mode) {
+    var hosts = HG_API_HOSTS, max = hosts.length;
+    function canRetry() { return host + 1 < max; }
+    if (!res || (res.status !== 200 && res.status !== 0)) return { retry: canRetry(), top: null };
+    var top = parseEnvelope(res.body);
+    if (!top) return { retry: canRetry(), top: null };
+    var code = envCode(top);
+    if (code !== 0) {
+        if (code === '110001' && canRetry()) return { retry: true, top: null };
+        return { retry: false, top: null };
+    }
+    return { retry: false, top: top };
+}
+function rwFastSearchResponse(host, res) {
+    var hosts = HG_READ_HOSTS, max = hosts.length, top = null;
+    var transport = !res || (res.status !== 200 && res.status !== 0);
+    if (!transport) {
+        top = parseEnvelope(res.body);
+        if (top) {
+            var code = envCode(top);
+            if (code !== 0) {
+                if (code === '110001' && host + 1 < max) return { retry: true, items: [] };
+                // Valid envelope business error (not 110001): never retry it on
+                // every host or disguise it as an empty successful page.
+                return { retry: false, items: [] };
+            }
+        }
+    }
+    if (!top && (transport || (res && (res.status === 200 || res.status === 0))) && host + 1 < max) {
+        return { retry: true, items: [] };
+    }
+    return { retry: false, items: top ? rwParseSearch(top) : [] };
+}
+function rwFastDiscoverParse(res) {
+    if (!res || (res.status !== 200 && res.status !== 0)) return [];
+    var top = parseEnvelope(res.body);
+    if (!top || envCode(top) !== 0) return [];
+    var data = isObj(top.data) ? top.data : {};
+    var tabs = isArr(data.tab_item) ? data.tab_item : [], chosen = null, i;
+    for (i = 0; i < tabs.length; i++) if (isObj(tabs[i]) && num(tabs[i].tab_type) === 36) { chosen = tabs[i]; break; }
+    if (!chosen) for (i = 0; i < tabs.length; i++) if (isObj(tabs[i]) && isArr(tabs[i].cell_data)) { chosen = tabs[i]; break; }
+    return chosen ? hgSeriesList(chosen.cell_data || {}) : [];
+}
+function rwFastStageStep(st, stage, host) {
+    if (stage === 'x_rw_album') return rwAlbumIssue(st, host);
+    if (stage === 'x_rw_rec') return rwRecIssue(st, host);
+    if (stage === 'x_rw_search') return rwTitleSearchIssue(st, host);
+    if (stage === 'x_rw_comic_search') return rwComicSearchIssue(st, host);
+    if (stage === 'x_rw_rel_search') return rwRelSearchIssue(st, host);
+    if (stage === 'x_rw_discover') return rwDiscoverIssue(st, host);
+    return null;
+}
+function rwHydrateStep(st, batch, hostIdx) {
+    st.rw.hyBatch = batch;
+    return hgApiStep(st, 'x_rw_hydrate', 'POST', HG_PATH_SERIES_BATCH, hgDevicePairs(st.d), {
+        series_id: batch.join(','),
+        dr_scene: 'player',
+        biz_param: {
+            detail_page_version: 0, need_all_video_definition: false, need_mp4_align: false,
+            source: 7, use_os_player: false, use_server_dns: false
+        }
+    }, HG_API_HOSTS, hostIdx);
+}
+function rwFastHydrateIssue(st, batches, hosts) {
+    var reqs = [], stages = [], hs = [], i;
+    for (i = 0; i < batches.length; i++) {
+        var host = hosts ? hosts[i] : 0;
+        var step = rwHydrateStep(st, batches[i], host);
+        if (step && step.type === 'http') {
+            reqs.push(step.request);
+            stages.push('x_rw_hydrate');
+            hs.push(host);
+        }
+    }
+    if (!reqs.length) return rwFinalize(st);
+    return rwFastIssue(st, reqs, stages, hs, 'hydrate');
+}
+function rwFastHydrateStart(st) {
+    var rw = st.rw;
+    if (!rw.hyStarted) rwCopyHydrateIds(st);
+    if (!rw.hyIds.length) {
+        rw.hydrateDone = true;
+        return rwFinalize(st);
+    }
+    var batches = [], i, count = 0, start = rw.hyIdx || 0;
+    for (i = start; i < rw.hyIds.length && batches.length < 4; i += 10) {
+        var batch = rw.hyIds.slice(i, i + 10);
+        batches.push(batch);
+        count += batch.length;
+    }
+    if (!batches.length) {
+        rw.hydrateDone = true;
+        return rwFinalize(st);
+    }
+    rw.fastHydrateBatches = batches;
+    rw.fastRoundCount = count;
+    return rwFastHydrateIssue(st, batches, null);
+}
+function rwFastAfterData(st) {
+    var rw = st.rw;
+    if (!rw.albumItems.length && !rw.albumFallbackTried) {
+        var albumId = trim(txt(rw.current && rw.current.extra && rw.current.extra.album_id));
+        if (albumId && albumId !== '0') {
+            rw.albumFallbackTried = true;
+            rw.albumFallbackId = albumId;
+            rw.fastPhase = 'after_album_detail';
+            return rwAlbumDetailIssue(st, 0);
+        }
+    }
+    return rwFastHydrateStart(st);
+}
+function onRwParallel(st, res) {
+    var rw = st.rw, responses = isObj(res) && isArr(res.responses) ? res.responses : null;
+    var stages = rw && isArr(rw.fastStages) ? rw.fastStages : [];
+    var hosts = rw && isArr(rw.fastHosts) ? rw.fastHosts : [];
+    if (!responses || responses.length !== stages.length) return fail('upstream', 'invalid parallel response');
+    var retryReqs = [], retryStages = [], retryHosts = [], i, stage, host, out, retry, resOne;
+    if (rw.fastPhase === 'hydrate') {
+        var batches = isArr(rw.fastHydrateBatches) ? rw.fastHydrateBatches : [];
+        var nextBatches = [], nextHosts = [], reqsH = [], stagesH = [], hostsH = [];
+        for (i = 0; i < stages.length; i++) {
+            resOne = responses[i]; host = hosts[i] || 0;
+            retry = false;
+            if (resOne && (resOne.status === 200 || resOne.status === 0)) {
+                var topH = parseEnvelope(resOne.body);
+                if (topH && envCode(topH) === 0) rwHydrateParse(st, resOne);
+                else if (topH && envCode(topH) === '110001' && host + 1 < HG_API_HOSTS.length) retry = true;
+            } else if (host + 1 < HG_API_HOSTS.length) retry = true;
+            if (retry && batches[i]) {
+                var stepH = rwHydrateStep(st, batches[i], host + 1);
+                if (stepH && stepH.type === 'http') {
+                    nextBatches.push(batches[i]);
+                    nextHosts.push(host + 1);
+                    reqsH.push(stepH.request);
+                    stagesH.push('x_rw_hydrate');
+                    hostsH.push(host + 1);
+                }
+            }
+        }
+        if (reqsH.length) {
+            rw.fastHydrateBatches = nextBatches;
+            return rwFastIssue(st, reqsH, stagesH, hostsH, 'hydrate');
+        }
+        rw.hyIdx = (rw.hyIdx || 0) + (rw.fastRoundCount || 0);
+        rw.fastRoundCount = 0;
+        if (rw.hyIdx < rw.hyIds.length) return rwFastHydrateStart(st);
+        rw.hydrateDone = true;
+        return rwFinalize(st);
+    }
+    for (i = 0; i < stages.length; i++) {
+        stage = stages[i]; host = hosts[i] || 0; resOne = responses[i]; retry = false;
+        if (stage === 'x_rw_album') {
+            out = rwFastPlanResponse(host, resOne, 'album');
+            if (out.retry) retry = true;
+            else st.rw.albumItems = out.top ? rwPlanItems(out.top, 'album').items : [];
+        } else if (stage === 'x_rw_rec') {
+            out = rwFastPlanResponse(host, resOne, 'related');
+            if (out.retry) retry = true;
+            else {
+                var parsedRec = out.top ? rwPlanItems(out.top, 'related') : { items: [], generic: true };
+                st.rw.recItems = parsedRec.items;
+                st.rw.recGeneric = parsedRec.generic;
+            }
+        } else if (stage === 'x_rw_search') {
+            out = rwFastSearchResponse(host, resOne);
+            if (out.retry) retry = true;
+            else { st.rw.searchHits = out.items; st.rw.searchDone = true; }
+        } else if (stage === 'x_rw_comic_search') {
+            out = rwFastSearchResponse(host, resOne);
+            if (out.retry) retry = true;
+            else { st.rw.comicHits = out.items; st.rw.comicSearchDone = true; }
+        } else if (stage === 'x_rw_rel_search') {
+            out = rwFastSearchResponse(host, resOne);
+            if (out.retry) retry = true;
+            else { st.rw.relHits = out.items; st.rw.relSearchDone = true; }
+        } else if (stage === 'x_rw_discover') {
+            st.rw.discoverItems = rwFastDiscoverParse(resOne);
+            st.rw.discoverDone = true;
+        }
+        if (retry) {
+            var retryStep = rwFastStageStep(st, stage, host + 1);
+            if (retryStep && retryStep.type === 'http') {
+                retryReqs.push(retryStep.request);
+                retryStages.push(stage);
+                retryHosts.push(host + 1);
+            }
+        }
+    }
+    if (retryReqs.length) return rwFastIssue(st, retryReqs, retryStages, retryHosts, 'data');
+    return rwFastAfterData(st);
+}
+function rwNextAfterDetail(st) {
+    if (st.rw && st.rw.fast) return st.rw.albumItems.length || st.rw.fastPhase === 'after_album_detail' ? rwFastAfterData(st) : rwFastStart(st);
+    return rwAlbumIssue(st, 0);
+}
 function rwDetailIssue(st, hostIdx) {
     var p = hgBaseParams(st.d);
     p._rticket = String((new Date()).getTime());
@@ -4102,22 +4546,22 @@ function rwDetailIssue(st, hostIdx) {
 function rwDetailRetry(st, res) {
     if (res.status !== 200 && res.status !== 0) {
         if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwDetailIssue(st, (st.hostIdx || 0) + 1);
-        return rwAlbumIssue(st, 0);
+        return rwNextAfterDetail(st);
     }
     var top = parseEnvelope(res.body);
     if (!top) {
         if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwDetailIssue(st, (st.hostIdx || 0) + 1);
-        return rwAlbumIssue(st, 0);
+        return rwNextAfterDetail(st);
     }
     var code = envCode(top);
     if (code !== 0) {
         if (code === '110001' && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwDetailIssue(st, (st.hostIdx || 0) + 1);
-        return rwAlbumIssue(st, 0);
+        return rwNextAfterDetail(st);
     }
     var data = isObj(top.data) ? top.data : {}, video = isObj(data.video_data) ? data.video_data : null;
     if (!video) {
         if (!st.rwDetailLegacy) { st.rwDetailLegacy = true; return rwDetailIssueLegacy(st, 0); }
-        return rwAlbumIssue(st, 0);
+        return rwNextAfterDetail(st);
     }
     var item = toDetailItem(video, st.itemId);
     st.rw.current = item;
@@ -4129,7 +4573,8 @@ function rwDetailRetry(st, res) {
         var novel = rwNormNovel(book);
         if (novel) st.rw.novel = novel;
     }
-    return rwAlbumIssue(st, 0);
+    rwSetCacheKey(st);
+    return rwNextAfterDetail(st);
 }
 function rwDetailIssueLegacy(st, hostIdx) {
     var p = hgBaseParams(st.d);
@@ -4141,13 +4586,13 @@ function onRwDetail(st, res) {
     if (st.rwDetailLegacy) {
         if (res.status !== 200 && res.status !== 0) {
             if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwDetailIssueLegacy(st, (st.hostIdx || 0) + 1);
-            return rwAlbumIssue(st, 0);
+            return rwNextAfterDetail(st);
         }
         var topL = parseEnvelope(res.body);
         var videoL = topL && isObj(topL.data) && isObj(topL.data.video_data) ? topL.data.video_data : null;
         if (!videoL) {
             if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwDetailIssueLegacy(st, (st.hostIdx || 0) + 1);
-            return rwAlbumIssue(st, 0);
+            return rwNextAfterDetail(st);
         }
         var itemL = toDetailItem(videoL, st.itemId);
         st.rw.current = itemL;
@@ -4160,7 +4605,8 @@ function onRwDetail(st, res) {
             var novelL = rwNormNovel(bookL);
             if (novelL) st.rw.novel = novelL;
         }
-        return rwAlbumIssue(st, 0);
+        rwSetCacheKey(st);
+        return rwNextAfterDetail(st);
     }
     return rwDetailRetry(st, res);
 }
@@ -4261,7 +4707,7 @@ function rwAlbumDetailParse(top, albumId) {
         stxt = hgApplyStatus(ex, row, null);
         out.push({
             source: SOURCE_ID, id: String(sid), item_id: String(sid), type: 'series',
-            title: title, cover: jpegCover(txt(row.series_cover) || txt(row.cover) || txt(raw.album_cover)),
+            title: title, cover: jpegCover(txt(row.series_cover) || txt(row.cover) || txt(row.series_cover_url) || txt(row.cover_url) || txt(row.thumb_url)),
             description: txt(row.series_intro) || txt(row.intro) || txt(raw.album_intro),
             episode_count: num(row.episode_cnt), badges: stxt ? [stxt] : [], tags: [], extra: ex
         });
@@ -4283,6 +4729,7 @@ function onRwAlbumDetail(st, res) {
         return rwAlbumDetailIssue(st, hostIdx + 1);
     }
     if (parsed && parsed.length) st.rw.albumItems = parsed;
+    if (st.rw && st.rw.fast) return rwFastHydrateStart(st);
     return rwRecIssue(st, 0);
 }
 function rwHydrateIssue(st, hostIdx) {
@@ -4301,14 +4748,14 @@ function rwHydrateIssue(st, hostIdx) {
         }
     }, HG_API_HOSTS, hostIdx);
 }
-function rwHydrateCollect(st) {
+function rwCopyHydrateIds(st) {
     var rw = st.rw, ids = [], i, item, ex, novel = rw.novel;
     var novelId = novel ? trim(txt(novel.book_id)) : '';
     for (i = 0; i < rw.albumItems.length; i++) {
         item = rw.albumItems[i];
         if (!item || !item.id || item.id === st.itemId) continue;
         ex = isObj(item.extra) ? item.extra : {};
-        if (!num(ex.content_type) || !txt(ex.related_novel_book_id)) {
+        if (!num(ex.content_type) || !txt(ex.related_novel_book_id) || !txt(item.cover)) {
             if (ids.indexOf(item.id) < 0) ids.push(item.id);
         }
     }
@@ -4327,8 +4774,11 @@ function rwHydrateCollect(st) {
     rw.hyIdx = 0;
     rw.hyBy = {};
     rw.hyStarted = true;
-    if (!ids.length) {
-        rw.hydrateDone = true;
+    return ids.length;
+}
+function rwHydrateCollect(st) {
+    if (!rwCopyHydrateIds(st)) {
+        st.rw.hydrateDone = true;
         return rwMaybeDiscoverRaw(st);
     }
     return rwHydrateIssue(st, 0);
@@ -4408,20 +4858,30 @@ function rwRelSearchIssue(st, hostIdx) {
     return signedStep(st, HG_PATH_SEARCH, rwSearchParams(st, query, 'content_type_short_play'), HG_READ_HOSTS, hostIdx, 'x_rw_rel_search', HG_PROFILE_LEGACY);
 }
 function onRwRelSearch(st, res) {
-    var top = null;
+    var top = null, envelopeOk = false;
     if (res.status === 200 || res.status === 0) {
         top = parseEnvelope(res.body);
-        if (top && envCode(top) !== 0) {
-            if (envCode(top) === '110001' && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwRelSearchIssue(st, (st.hostIdx || 0) + 1);
-            top = null;
+        if (top) {
+            var rc = envCode(top);
+            if (rc === 0) envelopeOk = true;
+            else if (rc === '110001') {
+                top = null;
+                if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return rwRelSearchIssue(st, (st.hostIdx || 0) + 1);
+            } else {
+                // Valid-envelope business error: stop retrying hosts.
+                st.rw.relHits = [];
+                st.rw.relSearchDone = true;
+                if (st.rw.searchQuery) { st.rw.searchDone = true; return rwTitleSearchIssue(st, 0); }
+                return rwAfterSearch(st);
+            }
         }
     } else if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
         return rwRelSearchIssue(st, (st.hostIdx || 0) + 1);
     }
-    if (!top && (res.status === 200 || res.status === 0) && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
+    if (!envelopeOk && !top && (res.status === 200 || res.status === 0) && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
         return rwRelSearchIssue(st, (st.hostIdx || 0) + 1);
     }
-    st.rw.relHits = top ? rwParseSearch(top) : [];
+    st.rw.relHits = envelopeOk ? rwParseSearch(top) : [];
     st.rw.relSearchDone = true;
     if (st.rw.searchQuery) {
         st.rw.searchDone = true;
@@ -4508,23 +4968,27 @@ function onRwDiscover(st, res) {
 }
 function onRwSearch(st, res, isComic) {
     var issue = function (host) { return isComic ? rwComicSearchIssue(st, host) : rwTitleSearchIssue(st, host); };
-    var top = null;
+    var top = null, envelopeOk = false, businessError = false;
     if (res.status === 200 || res.status === 0) {
         top = parseEnvelope(res.body);
         if (top) {
             var code = envCode(top);
-            if (code !== 0) {
-                if (code === '110001' && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return issue((st.hostIdx || 0) + 1);
+            if (code === 0) envelopeOk = true;
+            else if (code === '110001') {
                 top = null;
+                if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return issue((st.hostIdx || 0) + 1);
+            } else {
+                top = null;
+                businessError = true;
             }
         }
     } else if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
         return issue((st.hostIdx || 0) + 1);
     }
-    if (!top && (res.status === 200 || res.status === 0) && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
+    if (!top && !businessError && (res.status === 200 || res.status === 0) && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
         return issue((st.hostIdx || 0) + 1);
     }
-    var items = top ? rwParseSearch(top) : [];
+    var items = envelopeOk ? rwParseSearch(top) : [];
     if (isComic) { st.rw.comicHits = items; st.rw.comicSearchDone = true; }
     else { st.rw.searchHits = items; st.rw.searchDone = true; }
     if (!isComic && st.rw.comicQuery && !st.rw.comicSearchDone) {
@@ -4642,10 +5106,15 @@ function rwFinalize(st) {
         recs.push(item);
     }
     var cleanNovel = novel ? rwNormNovel(novel) : null;
-    return ok({
+    var outResult = {
         novel: cleanNovel, current_id: curId,
         adaptations: adapt, comics: comics, recommends: recs
-    });
+    };
+    if (st.rw && st.rw.cacheKey) hgRwCachePut(st.rw.cacheKey, outResult);
+    if (st.rw && st.rw.initialCacheKey && st.rw.initialCacheKey !== st.rw.cacheKey) {
+        hgRwCachePut(st.rw.initialCacheKey, outResult);
+    }
+    return ok(outResult);
 }
 
 /* ---------------------------------------------------------------- extended operations start/resume */
@@ -5448,7 +5917,7 @@ function onLibWrite(st, res, reissue) {
             return reissue(st, (st.hostIdx || 0) + 1);
         }
         if (String(code) === '100' && st.op === 'progress') {
-            hgProgressCooldown(top);
+            hgProgressCooldown(top, st);
             return ok({ saved: false, cooling: true });
         }
         return hgLibFailCode(code, top);
@@ -5517,7 +5986,7 @@ function onLibProgressUp(st, res) {
         if (code === '110001' && (st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) {
             return libProgressUpIssue(st, (st.hostIdx || 0) + 1);
         }
-        if (String(code) === '100') { hgProgressCooldown(top); return ok({ saved: false, cooling: true }); }
+        if (String(code) === '100') { hgProgressCooldown(top, st); return ok({ saved: false, cooling: true }); }
         return hgLibFailCode(code, top);
     }
     return libProgressHistIssue(st, 0);
@@ -5677,7 +6146,7 @@ function hgStartExt(st) {
             if (a.cursor) {
                 try {
                     var pc = hgDecCursor('p1.', a.cursor);
-                    if (txt(pc.u) && txt(pc.u) !== st.userId) return fail('bad_request', 'invalid cursor');
+                    if (txt(pc.u) !== st.userId) return fail('bad_request', 'invalid cursor');
                     st.personCur = { c: txt(pc.c), t: num(pc.t), s: num(pc.s) };
                     if (st.personCur.t < 0) return fail('bad_request', 'invalid cursor');
                 } catch (_) { return fail('bad_request', 'invalid cursor'); }
@@ -5790,12 +6259,23 @@ function hgStartExt(st) {
             recGeneric: false, matchKeys: [], novelKeys: [], searchDone: false, comicSearchDone: false,
             relSearchDone: false, discoverDone: false, hostIdx: 0,
             albumFallbackTried: false, albumFallbackId: '',
-            hyStarted: false, hydrateDone: false, hyIds: [], hyIdx: 0, hyBatch: [], hyBy: {}
+            hyStarted: false, hydrateDone: false, hyIds: [], hyIdx: 0, hyBatch: [], hyBy: {},
+            fast: truthy(a.__parallel), cacheKey: ''
         };
-        st.rwDetail = !rwCur.title || !rwNovel || !rwCt;
+        rwSetCacheKey(st);
+        st.rw.initialCacheKey = st.rw.cacheKey;
+        var rwCached = hgRwCacheGet(st.rw.cacheKey);
+        if (rwCached) return ok(rwCached);
+        // Detail is only needed when the caller could not pass a title. Novel ID
+        // can be recovered from hydrated adaptations, so do not refetch detail
+        // just for that (matching MyDouyin's ResolveRelated).
+        st.rwDetail = !rwCur.title;
     } else if (op === 'favorites' || op === 'history' || op === 'likes' || op === 'follows' || op === 'reservations') {
         var lcur = a.cursor === undefined ? '' : a.cursor;
         if (!validCursor(lcur, 4096)) return fail('bad_request', 'invalid cursor');
+        if ((op === 'favorites' || op === 'likes') && lcur !== '' && !/^[0-9]{1,9}$/.test(lcur)) {
+            return fail('bad_request', 'invalid cursor');
+        }
         st.cursor = lcur;
         var llim = num(a.limit);
         if (llim < 1 || llim > 100) llim = 20;
@@ -5855,7 +6335,7 @@ function hgStartExt(st) {
         st.prog = { index: lpidx + 1, pos: lppos, dur: lpdur };
         st.hostIdx = 0;
         if (!st.auth) return ok({ saved: false });
-        if (HG_PROGRESS_COOLDOWN_UNTIL > (new Date()).getTime()) return ok({ saved: false, cooling: true });
+        if (hgProgressCooling(st)) return ok({ saved: false, cooling: true });
         hgCloudCacheClear('history|');
     } else if (op === 'stats') {
         var lsids = isArr(a.ids) ? a.ids : (a.item_id ? [a.item_id] : []);
@@ -5877,14 +6357,20 @@ function hgStartExt(st) {
             st.commentId = a.comment_id;
         }
         if (op === 'danmaku') {
-            var dur = num(a.duration_sec), off = num(a.offset_sec);
-            if (dur < 0 || off < 0) return fail('bad_request', 'invalid danmaku position');
-            st.dmCur = { e: st.episodeId, d: dur > 0 ? dur * 1000 : 3600000, t: off * 1000, n: '' }; st.dmItems = []; st.dmPages = 0;
+            var dur = floatOf(a.duration_sec), off = floatOf(a.offset_sec);
+            if (!isFinite(dur) || !isFinite(off) || dur < 0 || off < 0) return fail('bad_request', 'invalid danmaku position');
+            var durMs = dur > 0 ? Math.min(Math.round(dur * 1000), 86400000) : 3600000;
+            var offMs = Math.min(Math.round(off * 1000), durMs);
+            st.dmCur = { e: st.episodeId, d: durMs, t: offMs, n: '' }; st.dmItems = []; st.dmPages = 0; st.dmSeen = {};
             if (a.cursor) {
                 try {
                     var dc = hgDecCursor('m1.', a.cursor);
-                    st.dmCur = { e: txt(dc.e), d: num(dc.d) || st.dmCur.d, t: num(dc.t), n: txt(dc.n) }; st.dmItems = []; st.dmPages = 0;
-                    if (st.dmCur.e !== st.episodeId || st.dmCur.d <= 0) return fail('bad_request', 'invalid cursor');
+                    var curD = num(dc.d), curT = num(dc.t), curN = txt(dc.n);
+                    if (txt(dc.e) !== st.episodeId || !isFinite(curD) || curD <= 0 || curD > 86400000 ||
+                        !isFinite(curT) || curT < 0 || curT >= curD || !curN || curN.length > 4096) {
+                        return fail('bad_request', 'invalid cursor');
+                    }
+                    st.dmCur = { e: st.episodeId, d: curD, t: curT, n: curN }; st.dmItems = []; st.dmPages = 0; st.dmSeen = {};
                 } catch (_) { return fail('bad_request', 'invalid cursor'); }
             }
         } else if (!validCursor(a.cursor === undefined ? '' : a.cursor, 4096)) return fail('bad_request', 'invalid cursor');
@@ -5895,20 +6381,32 @@ function hgIssueExt(st) {
     if (st.op === 'feed' || st.op === 'hero') return feedIssue(st, 0);
     if (st.op === 'suggest') return issueSuggest(st, 0);
     if (st.op === 'rank') return shortRankIssue(st, 0, false);
-    if (st.op === 'rank_meta') return shortRankIssue(st, 0, true);
+    if (st.op === 'rank_meta' || st.op === 'category_meta') {
+        st.metaCacheKey = hgMetaKey(st);
+        var cachedMeta = hgMetaCacheGet(st.metaCacheKey);
+        if (cachedMeta) return ok(cachedMeta);
+        return st.op === 'rank_meta' ? shortRankIssue(st, 0, true) : categoryIssue(st, 0, true);
+    }
     if (st.op === 'new') return newReleaseIssue(st, 0, false);
     if (st.op === 'calendar') return newReleaseIssue(st, 0, true);
     if (st.op === 'category') return categoryIssue(st, 0, false);
-    if (st.op === 'category_meta') return categoryIssue(st, 0, true);
     if (st.op === 'album') return planIssue(st, 0, 'album');
     if (st.op === 'related') return planIssue(st, 0, 'related');
     if (st.op === 'comments' || st.op === 'comments_reply') return commentIssue(st, 0);
     if (st.op === 'danmaku') return danmakuIssue(st, 0);
-    if (st.op === 'hot_search') return hotSearchIssue(st, 0);
+    if (st.op === 'hot_search') {
+        st.metaCacheKey = 'hs|' + hgCloudAuthKey(st);
+        var cachedHot = hgMetaCacheGet(st.metaCacheKey);
+        if (cachedHot) return ok(cachedHot);
+        return hotSearchIssue(st, 0);
+    }
     if (st.op === 'person') return personIssue(st, 0);
     if (st.op === 'person_works') return personWorksIssue(st, 0);
     if (st.op === 'account') return accountIssue(st, 0);
-    if (st.op === 'related_works') return st.rwDetail ? rwDetailIssue(st, 0) : rwAlbumIssue(st, 0);
+    if (st.op === 'related_works') {
+        if (st.rwDetail) return rwDetailIssue(st, 0);
+        return st.rw && st.rw.fast ? rwFastStart(st) : rwAlbumIssue(st, 0);
+    }
     if (st.op === 'favorites') return libFavoritesStart(st);
     if (st.op === 'history') return libHistoryIssue(st, 0);
     if (st.op === 'likes') return libLikesIssue(st, 0);
@@ -5969,6 +6467,7 @@ function onAccount(st, res) {
         if ((st.hostIdx || 0) + 1 < HG_READ_HOSTS.length) return accountIssue(st, (st.hostIdx || 0) + 1);
         return null;
     };
+    if (res.status === 401 || res.status === 403) return ok({ logged_in: false, error: '登录态无效或已过期' });
     if (res.status !== 200 && res.status !== 0) return retryHost() || fail('upstream', 'source request failed');
     var top = parseEnvelope(res.body);
     if (!top) return retryHost() || fail('upstream', 'invalid source response');
@@ -6019,6 +6518,7 @@ function onAccountProfile(st, res) {
             user_name: p.name || info.name, avatar: httpsUrl(p.avatar || info.avatar)
         });
     };
+    if (res.status === 401 || res.status === 403) return ok({ logged_in: false, error: '登录态无效或已过期' });
     if (res.status !== 200 && res.status !== 0) return retryHost() || result(null);
     var top = parseEnvelope(res.body);
     if (!top) return retryHost() || result(null);
@@ -6221,6 +6721,7 @@ function hgResumeExt(st, res) {
     if (st.stage === 'x_upload_picture') return onUploadPicture(st, res);
     if (st.stage === 'x_account') return onAccount(st, res);
     if (st.stage === 'x_account_profile') return onAccountProfile(st, res);
+    if (st.stage === 'x_rw_parallel') return onRwParallel(st, res);
     if (st.stage === 'x_rw_detail') return onRwDetail(st, res);
     if (st.stage === 'x_rw_album') return onRwAlbum(st, res);
     if (st.stage === 'x_rw_album_detail') return onRwAlbumDetail(st, res);
@@ -6458,16 +6959,20 @@ function reportCommentIssue(st, hostIdx) {
 }
 function commentWriteError(res) {
     if (res.status === 401 || res.status === 403) return fail('unauthorized', '请先登录');
+    if (res.status === 401 || res.status === 403) return fail('unauthorized', '请先登录');
     if (res.status !== 200 && res.status !== 0) return fail('upstream', 'comments request failed');
     var top = parseEnvelope(res.body);
     if (!top) return fail('upstream', 'invalid comments response');
     var code = envCode(top);
     if (code !== 0) {
-        var n = parseInt(code, 10);
-        if (n === 401 || n === 40100 || n === 403 || n === 40300) return fail('unauthorized', '请先登录');
+        var mapped = mapCode(code);
         var msg = trim(txt(top.message)) || trim(txt(top.debug_info)) || trim(txt(top.msg));
+        if (mapped && mapped.type === 'error' && mapped.code && mapped.code !== 'upstream') {
+            if (mapped.code === 'bad_request' && msg) return fail('bad_request', msg);
+            return mapped;
+        }
         if (msg) return fail('bad_request', msg);
-        return mapCode(code);
+        return mapped || fail('upstream', 'source request failed');
     }
     return { top: top, data: isObj(top.data) ? top.data : {} };
 }
@@ -6770,7 +7275,7 @@ function danmakuIssue(st, hostIdx) {
     return commentStep(st, 'x_danmaku', 'comment/list/' + encodeURIComponent(st.episodeId), payload, 601, 1000, hostIdx);
 }
 function danmakuParsePage(data) {
-    var rows = isArr(data.data_list) ? data.data_list : [], items = [], i, row, c, off, text;
+    var rows = isArr(data.data_list) ? data.data_list : [], items = [], i, row, c, off, text, seen = {};
     for (i = 0; i < rows.length; i++) {
         row = rows[i];
         if (!isObj(row) || !isObj(row.comment)) continue;
@@ -6784,8 +7289,12 @@ function danmakuParsePage(data) {
         var color = txt(content.color);
         if (color.length !== 7 || color.charAt(0) !== '#') color = '#FFFFFF';
         var base = c.common && c.common.user_info && c.common.user_info.base_info && isObj(c.common.user_info.base_info) ? c.common.user_info.base_info : {};
+        var itemId = txt(c.comment_id);
+        var dedupe = itemId || ('t' + off + '|' + text);
+        if (seen[dedupe]) continue;
+        seen[dedupe] = 1;
         items.push({
-            id: txt(c.comment_id), t: off / 1000, text: text, color: color, mode: 'scroll',
+            id: itemId || dedupe, t: off / 1000, text: text, color: color, mode: 'scroll',
             like_count: num(stat.digg_count), liked: truthy(action.user_digg), user_name: trim(txt(base.user_name))
         });
     }
@@ -6814,7 +7323,14 @@ function onCommentOrDanmaku(st, res) {
             return danmakuIssue(st, 0);
         }
         var page = danmakuParsePage(data);
-        st.dmItems = (st.dmItems || []).concat(page.items);
+        if (!isObj(st.dmSeen)) st.dmSeen = {};
+        for (var di = 0; di < page.items.length; di++) {
+            var dmItem = page.items[di];
+            var dmKey = dmItem.id || ('t' + dmItem.t + '|' + dmItem.text);
+            if (st.dmSeen[dmKey]) continue;
+            st.dmSeen[dmKey] = 1;
+            st.dmItems.push(dmItem);
+        }
         st.dmPages = (st.dmPages || 0) + 1;
         var cur = st.dmCur;
         var nextStart = page.next;
@@ -6822,9 +7338,12 @@ function onCommentOrDanmaku(st, res) {
             var winNext = num(page.window.end_offset_time) + 1;
             if (winNext > cur.t) nextStart = winNext;
         }
-        var canNext = page.hasMore && page.infoCursor && page.infoCursor !== cur.n &&
+        var canNext = page.items.length > 0 && page.hasMore && page.infoCursor && page.infoCursor !== cur.n &&
             nextStart > cur.t && nextStart < cur.d;
-        if (canNext && st.dmPages < HG_DANMAKU_MAX_PAGES) {
+        // Hosts advertising cursor support get one window immediately and merge
+        // later windows in the background; legacy hosts still receive all pages.
+        var pagesPerCall = truthy(st.args.__danmaku_cursor) ? 1 : HG_DANMAKU_MAX_PAGES;
+        if (canNext && st.dmPages < pagesPerCall) {
             st.dmCur = { e: cur.e, d: cur.d, t: nextStart, n: page.infoCursor };
             return danmakuIssue(st, 0);
         }
@@ -6868,7 +7387,7 @@ function startInner(operation, args) {
     }
     if (operation === 'emojis') return ok({ map: HG_EMOJI_MAP });
     var st = { op: operation, args: args, d: newDevice(), rot: 0, stage: 'register' };
-    if (isObj(args.__auth)) {
+    if (operation !== 'play' && isObj(args.__auth)) {
         var ac = trim(txt(args.__auth.cookie).replace(/[\r\n\x00-\x1f\x7f]/g, ''));
         var at = trim(txt(args.__auth.token));
         var au = trim(txt(args.__auth.user_id) || txt(args.__auth.userId));
@@ -6969,7 +7488,7 @@ function resumeInner(state, response) {
                     if (typeof fbModel === 'string') { try { fbModel = JSON.parse(fbModel); } catch (_) { fbModel = null; } }
                 }
                 if (isObj(fbModel)) {
-                    var fbPlan = planFromModel(st, fbModel, false);
+                    var fbPlan = planFromModel(st, fbModel);
                     if (fbPlan.type === 'result' && (st.args.preview || hasDecodableStreams(fbPlan.data.streams))) {
                         markLaneSuccess(st.lane);
                         return fbPlan;
@@ -6980,7 +7499,7 @@ function resumeInner(state, response) {
         }
         if (fbOriginal) return ok(fbOriginal);
         if (fbDecodable) return ok(fbDecodable);
-        return planFromModel(st, st.fbModel, false);
+        return planFromModel(st, st.fbModel);
     }
     return fail('upstream', 'unexpected source state');
 }
@@ -6988,24 +7507,34 @@ function resumeInner(state, response) {
 function start(operation, args) {
     var result = startInner(operation, args);
     if (result && result.type === 'http' && isObj(result.state)) result.state.httpCount = 1;
+    if (result && result.type === 'parallel' && isObj(result.state)) {
+        var n = isArr(result.requests) ? result.requests.length : 0;
+        result.state.httpCount = n;
+    }
     return result;
 }
 function resume(state, response) {
     var answered = isObj(state) && typeof state.httpCount === 'number' ? state.httpCount : 1;
     var result = resumeInner(state, response);
     if (result && result.type === 'http') {
-        if (answered >= 23) {
+        if (answered >= 24) {
             return fail('upstream', 'source request budget reached');
         }
         var nextCount = answered + 1;
         if (isObj(state)) state.httpCount = nextCount;
         if (isObj(result.state) && result.state !== state) result.state.httpCount = nextCount;
+    } else if (result && result.type === 'parallel') {
+        var batch = isArr(result.requests) ? result.requests.length : 0;
+        if (!batch || answered + batch > 24) return fail('upstream', 'source request budget reached');
+        var totalCount = answered + batch;
+        if (isObj(state)) state.httpCount = totalCount;
+        if (isObj(result.state) && result.state !== state) result.state.httpCount = totalCount;
     }
     return result;
 }
 
 return {
-    manifest: { id: SOURCE_ID, name: '红果免费短剧（V2）', protocol: '2',
+    manifest: { id: SOURCE_ID, name: '红果免费短剧（V2）', protocol: '2', version: '1.0.4',
     ui: { default_page: 'home.feed', home_tabs: [
         { key: 'recommend', title: '推荐', channel: '' },
         { key: 'live', title: '真人剧', channel: 'live' },

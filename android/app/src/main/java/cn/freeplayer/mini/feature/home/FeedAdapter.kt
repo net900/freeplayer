@@ -19,7 +19,7 @@ class FeedAdapter(
 ) : RecyclerView.Adapter<FeedAdapter.Holder>() {
 
     private val items = ArrayList<Item>()
-    private val holders = HashMap<Int, FeedPageView>()
+    private val holders = HashMap<Int, Holder>()
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val page = FeedPageView(parent.context)
@@ -70,13 +70,20 @@ class FeedAdapter(
 
     private fun register(holder: Holder) {
         val position = holder.holderPosition
-        val item = holder.item ?: return
-        if (items.getOrNull(position) !== item) return
+        val expected = items.getOrNull(position) ?: return
+        val bound = holder.item ?: return
+        if (expected !== bound) {
+            // A SWR refresh may replace Item instances while this holder was
+            // detached/cached. Same card id+vid is still the same page.
+            if (expected.id != bound.id || expected.extraString("vid") != bound.extraString("vid")) return
+            holder.item = expected
+            holder.page.updateItem(expected)
+        }
         val page = holder.page
-        holders[position] = page
+        holders[position] = holder
         page.setCurrent(position == currentPosition())
         syncPage(position, page)
-        onViewBound(position, item, page.playerView)
+        onViewBound(position, expected, page.playerView)
     }
 
     private fun unregister(holder: Holder) {
@@ -85,14 +92,14 @@ class FeedAdapter(
         val page = holder.page
         page.setCurrent(false)
         onViewRecycled(position, page.playerView)
-        if (holders[position] === page) holders.remove(position)
+        if (holders[position] === holder) holders.remove(position)
     }
 
     fun submit(newItems: List<Item>, reset: Boolean) {
         if (reset) {
-            holders.forEach { (position, page) ->
-                page.setCurrent(false)
-                onViewRecycled(position, page.playerView)
+            holders.forEach { (position, holder) ->
+                holder.page.setCurrent(false)
+                onViewRecycled(position, holder.page.playerView)
             }
             holders.clear()
             items.clear()
@@ -105,13 +112,26 @@ class FeedAdapter(
         }
     }
 
-    fun pageAt(position: Int): FeedPageView? = holders[position]
-
-    fun onSelected(position: Int?) {
-        holders.forEach { (index, page) -> page.setCurrent(index == position) }
+    /** Stale-while-revalidate refresh: same cards with new Item instances, no rebind/reset. */
+    fun replaceItems(newItems: List<Item>) {
+        if (newItems.size != items.size) return
+        items.clear()
+        items.addAll(newItems)
+        holders.forEach { (position, holder) ->
+            val item = newItems.getOrNull(position) ?: return@forEach
+            holder.item = item
+            holder.page.updateItem(item)
+        }
+        syncInteractions()
     }
 
-    fun syncInteractions() = holders.forEach { (position, page) -> syncPage(position, page) }
+    fun pageAt(position: Int): FeedPageView? = holders[position]?.page
+
+    fun onSelected(position: Int?) {
+        holders.forEach { (index, holder) -> holder.page.setCurrent(index == position) }
+    }
+
+    fun syncInteractions() = holders.forEach { (position, holder) -> syncPage(position, holder.page) }
 
     private fun syncPage(position: Int, page: FeedPageView) {
         val social = socialProvider()?.takeIf { position == currentPosition() && it.itemId == page.itemId }

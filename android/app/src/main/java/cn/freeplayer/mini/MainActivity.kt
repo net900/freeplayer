@@ -20,6 +20,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.FpIcons
@@ -54,14 +55,14 @@ class MainActivity : BaseActivity() {
     private var feedClean = false
     private var catalogHeroVisible = false
     private var currentTab = 0
-    private lateinit var pages: List<Fragment>
+    /** Tabs are created on first visit; a cold start never inflates hidden tabs. */
+    private lateinit var pages: MutableList<Fragment?>
     private val labels = intArrayOf(R.string.nav_home, R.string.nav_discover, R.string.nav_library)
     private var sourcePickerShown = false
-    private var sourceUpdatePromptedKey = ""
     private var appUpdatePromptedVersion = ""
-    private var sourceUpdateBusy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        StartupTrace.markOnce("main_create_start")
         super.onCreate(savedInstanceState)
         sourcePickerShown = savedInstanceState?.getBoolean("source_picker_shown") == true
         extendBrowseBackground()
@@ -73,6 +74,14 @@ class MainActivity : BaseActivity() {
         setContentView(root)
         installFragments()
         applyBars()
+        StartupTrace.markOnce("main_create_end")
+        root.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                StartupTrace.markOnce("main_first_draw")
+                root.viewTreeObserver.removeOnPreDrawListener(this)
+                return true
+            }
+        })
         lifecycleScope.launch {
             container.sources.active.collect {
                 if (it?.isShortDramaHome() != true) setFeedClean(false)
@@ -84,55 +93,12 @@ class MainActivity : BaseActivity() {
             container.sources.initialized.collect { ready ->
                 if (ready && container.sources.needsStartupChoice && !sourcePickerShown) {
                     sourcePickerShown = true
-                    Router.openSources(this@MainActivity, pick = true)
+                    Router.openOfficialSources(this@MainActivity)
                 }
             }
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                launch {
-                    container.sources.pendingSourceUpdates.collect { updates ->
-                        val key = updates.joinToString("|") { it.record.id + ":" + it.sha256 }
-                        if (updates.isEmpty()) {
-                            sourceUpdatePromptedKey = ""
-                        } else if (key != sourceUpdatePromptedKey && !sourceUpdateBusy &&
-                            !isFinishing && !isDestroyed
-                        ) {
-                            sourceUpdatePromptedKey = key
-                            val names = updates.joinToString("、") { it.record.name }
-                            FpDialog.confirm(
-                                this@MainActivity,
-                                getString(R.string.source_update_title),
-                                getString(R.string.source_update_message, names),
-                                getString(R.string.source_update_action),
-                                negative = getString(R.string.settings_update_later),
-                            ) {
-                                if (sourceUpdateBusy) return@confirm
-                                sourceUpdateBusy = true
-                                lifecycleScope.launch {
-                                    val result = container.sources.applyPendingSourceUpdates()
-                                    sourceUpdateBusy = false
-                                    result.onSuccess { count ->
-                                        if (count > 0) {
-                                            FpToast.show(
-                                                this@MainActivity,
-                                                getString(R.string.source_update_done, count),
-                                            )
-                                        }
-                                    }.onFailure { error ->
-                                        FpToast.show(
-                                            this@MainActivity,
-                                            getString(
-                                                R.string.source_update_failed,
-                                                error.message ?: getString(R.string.error_unknown),
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 launch {
                     container.updater.state.collect { state ->
                         if (state is UpdateState.Available &&
@@ -167,18 +133,39 @@ class MainActivity : BaseActivity() {
 
     private fun installFragments() {
         val fm = supportFragmentManager
-        pages = listOf(
-            fm.findFragmentByTag("tab0") ?: HomeHostFragment(),
-            fm.findFragmentByTag("tab1") ?: DiscoverFragment(),
-            fm.findFragmentByTag("tab2") ?: LibraryFragment(),
-        )
+        pages = MutableList(labels.size) { null }
         val tx = fm.beginTransaction()
-        pages.forEachIndexed { index, page ->
-            if (!page.isAdded) tx.add(content.id, page, "tab$index")
-            if (index == currentTab) tx.show(page) else tx.hide(page)
-            tx.setMaxLifecycle(page, if (index == currentTab) Lifecycle.State.RESUMED else Lifecycle.State.STARTED)
+        for (index in labels.indices) {
+            val existing = fm.findFragmentByTag("tab$index") ?: continue
+            pages[index] = existing
+            if (index == currentTab) {
+                if (!existing.isAdded) tx.add(content.id, existing, "tab$index") else tx.show(existing)
+                tx.setMaxLifecycle(existing, Lifecycle.State.RESUMED)
+            } else {
+                tx.hide(existing)
+                tx.setMaxLifecycle(existing, Lifecycle.State.STARTED)
+            }
+        }
+        if (pages[currentTab] == null) {
+            val home = HomeHostFragment()
+            pages[currentTab] = home
+            tx.add(content.id, home, "tab$currentTab")
+            tx.setMaxLifecycle(home, Lifecycle.State.RESUMED)
         }
         tx.commit()
+    }
+
+    private fun ensurePage(index: Int, tx: androidx.fragment.app.FragmentTransaction): Fragment {
+        pages.getOrNull(index)?.let { return it }
+        val fm = supportFragmentManager
+        val page = fm.findFragmentByTag("tab$index") ?: when (index) {
+            0 -> HomeHostFragment()
+            1 -> DiscoverFragment()
+            else -> LibraryFragment()
+        }
+        if (!page.isAdded) tx.add(content.id, page, "tab$index")
+        pages[index] = page
+        return page
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -349,15 +336,31 @@ class MainActivity : BaseActivity() {
         }
         setFeedClean(false)
         val previous = currentTab
+        val previousPage = pages[previous]
         currentTab = index
         val tx = supportFragmentManager.beginTransaction()
         if (Ui.motionEnabled(this)) tx.setCustomAnimations(R.anim.fp_fragment_in, R.anim.fp_fragment_out)
-        tx.hide(pages[previous]).show(pages[index])
-            .setMaxLifecycle(pages[previous], Lifecycle.State.STARTED)
-            .setMaxLifecycle(pages[index], Lifecycle.State.RESUMED)
+        val nextPage = ensurePage(index, tx)
+        if (previousPage != null) {
+            tx.hide(previousPage).setMaxLifecycle(previousPage, Lifecycle.State.STARTED)
+        }
+        tx.show(nextPage).setMaxLifecycle(nextPage, Lifecycle.State.RESUMED)
             .commitAllowingStateLoss()
         applyTopNavInset()
-        if (navigation == Navigation.BOTTOM || navigation == Navigation.TOP) renderNav(focusMenu = false) else {
+        if (navigation == Navigation.BOTTOM || navigation == Navigation.TOP) {
+            renderNav(focusMenu = false)
+            if (isTv && navigation == Navigation.TOP && pages.getOrNull(currentTab) !is DiscoverFragment) {
+                // Discover focuses its own category chip; other tabs don't, so
+                // keep focus on the selected destination instead of losing it
+                // when renderNav removes the old menu views.
+                root.post {
+                    val focus = currentFocus
+                    if (focus == null || !focus.isAttachedToWindow || !focus.isShown) {
+                        destinations.getOrNull(currentTab)?.requestFocus()
+                    }
+                }
+            }
+        } else {
             updateDestination(previous)
             updateDestination(index)
             if (isTv) destinations[index].requestFocus()
@@ -396,6 +399,15 @@ class MainActivity : BaseActivity() {
         applyBars()
     }
 
+    private var homeFeedStateVisible = false
+
+    /** The phone feed normally sits on black video; its loading/empty state uses the browse surface. */
+    internal fun setHomeFeedStateVisible(visible: Boolean) {
+        if (homeFeedStateVisible == visible) return
+        homeFeedStateVisible = visible
+        applyBars()
+    }
+
     private fun videoHome() = currentTab == 0 && !isTv && !homeCatalog() &&
         container.sources.active.value?.isShortDramaHome() == true
 
@@ -414,8 +426,10 @@ class MainActivity : BaseActivity() {
         window.navigationBarColor = Color.TRANSPARENT
         val light = Tokens.palette(this).isLight
         val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.isAppearanceLightStatusBars = light && !overCatalogHero() && (currentTab != 0 || navigation != Navigation.BOTTOM)
-        controller.isAppearanceLightNavigationBars = light && currentTab != 0
+        val homeBottom = currentTab == 0 && navigation == Navigation.BOTTOM
+        val homeLight = homeBottom && homeFeedStateVisible
+        controller.isAppearanceLightStatusBars = light && !overCatalogHero() && (!homeBottom || homeLight)
+        controller.isAppearanceLightNavigationBars = light && (currentTab != 0 || homeLight)
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false

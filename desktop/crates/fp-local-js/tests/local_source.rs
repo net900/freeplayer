@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -222,13 +222,29 @@ globalThis.__FP_SOURCE = {
     play: (o) => `/play/${o.item_id}?sid=${o.sid}&nid=${o.nid}`,
     categoryMeta: (o) => `/category?type=${o.type}`
   },
-  parseList: (html) => JSON.parse(html),
+  parseList: (html, ctx) => {
+    if (ctx && ctx.content_type === "comic_series") {
+      if (ctx.update_status !== "finished" || ctx.category_dim_art_style !== "guofeng,shouhui" ||
+          ctx.area !== "都市" || ctx.scene !== "comic_series" || ctx.type !== "短剧") {
+        throw new Error("missing category filters: " + JSON.stringify(ctx));
+      }
+    }
+    return JSON.parse(html);
+  },
   parseRank: (html) => JSON.parse(html),
   parseDetail: (html) => JSON.parse(html),
   parsePlay: (html) => JSON.parse(html),
   parseHero: (html) => JSON.parse(html),
   parseSuggest: (html) => JSON.parse(html),
-  parseCategoryMeta: (html) => JSON.parse(html),
+  parseCategoryMeta: (html, ctx) => {
+    if (ctx.content_type === "comic_series" || ctx.genre === "comic_series") {
+      return {groups: [
+        {key: "content_type", title: "类型", options: [{id: "comic_series", label: "漫剧"}]},
+        {key: "category_dim_art_style", title: "画风", options: [{id: "guofeng", label: "国风"}]}
+      ]};
+    }
+    return {groups: [{key: "genre", title: "体裁", options: [{id: "ai_series", label: "AI剧"}]}]};
+  },
   rankMeta: () => ({groups: [], defaults: {}})
 };
 "#
@@ -263,10 +279,7 @@ async fn loads_manifest_ui_and_catalog() {
         source.search("示例", "", 20).await.unwrap(),
         source.rank("movie", "", "", "", "", 20).await.unwrap(),
         source.new_items("2", "", 20).await.unwrap(),
-        source
-            .category("", "", "", "", "", "", "", "", "", 20)
-            .await
-            .unwrap(),
+        source.category("", &BTreeMap::new(), "", 20).await.unwrap(),
     ] {
         assert_eq!(page.items.len(), 1);
     }
@@ -278,6 +291,46 @@ async fn loads_manifest_ui_and_catalog() {
     );
     assert_eq!(source.tabs().await.len(), 1);
     assert!(source.rank_meta().await.unwrap().groups.is_empty());
+}
+
+#[tokio::test]
+async fn category_and_meta_forward_all_selector_groups_and_refresh_by_scene() {
+    let origin = Origin::start(true).await;
+    let source = load(&origin).await;
+    let filters = BTreeMap::from([
+        ("content_type".to_string(), "comic_series".to_string()),
+        ("update_status".to_string(), "finished".to_string()),
+        (
+            "category_dim_art_style".to_string(),
+            "guofeng,shouhui".to_string(),
+        ),
+        ("category_dim_theme".to_string(), "都市".to_string()),
+    ]);
+    let page = source.category("短剧", &filters, "", 20).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+
+    let comic = source.category_meta("短剧", &filters).await.unwrap();
+    assert_eq!(
+        comic
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect::<Vec<_>>(),
+        ["content_type", "category_dim_art_style"]
+    );
+    let ai_filters = BTreeMap::from([
+        ("content_type".to_string(), "ai_series".to_string()),
+        ("genre".to_string(), "ai_series".to_string()),
+    ]);
+    let ai = source.category_meta("短剧", &ai_filters).await.unwrap();
+    assert_eq!(
+        ai.iter()
+            .map(|group| group.key.as_str())
+            .collect::<Vec<_>>(),
+        ["genre"]
+    );
+    // Switching genre must not reuse the previous panel from the cache.
+    let comic_again = source.category_meta("短剧", &filters).await.unwrap();
+    assert_eq!(comic_again, comic);
 }
 
 #[tokio::test]

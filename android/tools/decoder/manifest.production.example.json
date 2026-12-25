@@ -2,12 +2,12 @@
   "version": "1.0.0",
   "files": {
     "arm64-v8a": {
-      "url": "https://freeplayer.8a5.cn/downloads/decoder/arm64-v8a/libffmpegJNI.so",
+      "url": "https://freeplayer.8a5.cn/download/decoder/arm64-v8a/libffmpegJNI.so",
       "sha256": "388ee80729214a993a923918e821055c2d8342ca3de141b745498038310111ed",
       "size": 2722080
     },
     "armeabi-v7a": {
-      "url": "https://freeplayer.8a5.cn/downloads/decoder/armeabi-v7a/libffmpegJNI.so",
+      "url": "https://freeplayer.8a5.cn/download/decoder/armeabi-v7a/libffmpegJNI.so",
       "sha256": "d4efd790c36dadd7db19b343396c1a4035223e827b1a1da4878aeb1cc01559a8",
       "size": 2209516
     }

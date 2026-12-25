@@ -301,9 +301,85 @@ async fn category_meta_uses_the_type_query() {
     });
 
     let groups = client(&server, "")
-        .category_meta("hg", Some("短剧"))
+        .category_meta("hg", Some("短剧"), &BTreeMap::new())
         .await
         .unwrap();
     assert_eq!(groups[0].key, "tag");
+    mock.assert();
+}
+
+#[tokio::test]
+async fn category_forwards_every_selector_group_and_legacy_aliases() {
+    let server = MockServer::start();
+    let mut filters = BTreeMap::new();
+    filters.insert("content_type".to_string(), "comic_series".to_string());
+    filters.insert("update_status".to_string(), "finished".to_string());
+    filters.insert(
+        "category_dim_art_style".to_string(),
+        "guofeng,ri漫".to_string(),
+    );
+    filters.insert("category_dim_theme".to_string(), "都市,sweet".to_string());
+    let mock = server.mock(|when, then| {
+        when.method(GET)
+            .path("/v1/hg/category")
+            .query_param("tag", "短剧")
+            .query_param("content_type", "comic_series")
+            .query_param("update_status", "finished")
+            .query_param("category_dim_art_style", "guofeng,ri漫")
+            .query_param("category_dim_theme", "都市,sweet")
+            .query_param("theme", "都市,sweet")
+            .query_param("cursor", "20")
+            .query_param("limit", "20");
+        then.status(200).json_body(json!({
+            "code": 0,
+            "data": {"items": [], "next": ""}
+        }));
+    });
+
+    let page = client(&server, "")
+        .category("hg", Some("短剧"), &filters, Some("20"), 20)
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+    mock.assert();
+}
+
+#[tokio::test]
+async fn category_meta_carries_genre_content_type_and_scene() {
+    let server = MockServer::start();
+    let mut filters = BTreeMap::new();
+    filters.insert("genre".to_string(), "comic_series".to_string());
+    filters.insert("content_type".to_string(), "ai_series".to_string());
+    filters.insert("update_status".to_string(), "finished".to_string());
+    let mock = server.mock(|when, then| {
+        when.method(GET)
+            .path("/v1/hg/category/meta")
+            .query_param("type", "短剧")
+            .query_param("tag", "短剧")
+            .query_param("genre", "comic_series")
+            .query_param("content_type", "ai_series")
+            .query_param("update_status", "finished")
+            .query_param("scene", "ai_series");
+        then.status(200).json_body(json!({
+            "code": 0,
+            "data": {"groups": [
+                {"key": "content_type", "title": "类型", "options": []},
+                {"key": "update_status", "title": "状态", "options": []},
+                {"key": "category_dim_art_style", "title": "画风", "options": []}
+            ]}
+        }));
+    });
+
+    let groups = client(&server, "")
+        .category_meta("hg", Some("短剧"), &filters)
+        .await
+        .unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect::<Vec<_>>(),
+        ["content_type", "update_status", "category_dim_art_style"]
+    );
     mock.assert();
 }

@@ -20,6 +20,8 @@ class FpIconView @JvmOverloads constructor(
         setTextColor(Color.WHITE)
         maxLines = 1
         textDirection = TEXT_DIRECTION_LTR
+        // Decorative icon glyph: interactive parents carry the description.
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
     fun setIcon(code: String, sizeDp: Int = 22, color: Int = Color.WHITE) {

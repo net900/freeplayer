@@ -594,7 +594,10 @@ fn run() -> Result<(), String> {
     let media = abi.resolve().map_err(|err| err.to_string())?;
     let ((width, height), post_seek_pts) = probe_native(media).map_err(|err| err.to_string())?;
     println!("fixture native first-frame: {width}x{height}");
-    println!("fixture native post-seek frame: pts={}ms", post_seek_pts.as_millis());
+    println!(
+        "fixture native post-seek frame: pts={}ms",
+        post_seek_pts.as_millis()
+    );
     Ok(())
 }
 

@@ -34,7 +34,7 @@ class DanmakuPreviewView(context: Context) : View(context) {
 
     init {
         setWillNotDraw(false)
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         contentDescription = context.getString(R.string.st_dm_preview)
         applySettings(textSizeSp, opacity, speed, area, "#FFFFFF", showUser)
     }

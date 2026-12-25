@@ -4,6 +4,8 @@ import android.content.Context
 import cn.freeplayer.mini.core.model.LoginQr
 import cn.freeplayer.mini.core.model.SmsLoginSession
 import cn.freeplayer.mini.core.model.SourceException
+import cn.freeplayer.mini.core.net.BodyTooLargeException
+import cn.freeplayer.mini.core.net.readTextBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -290,8 +292,13 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
         http.newCall(request).execute().use { response ->
             cookies.capture(response)
             if (response.code != 200) throw authError("扫码登录服务暂时不可用，请稍后重试")
-            val raw = response.body?.string().orEmpty()
-            if (raw.length > 2 * 1024 * 1024) throw authError("扫码登录服务返回异常，请刷新二维码")
+            val raw = try {
+                response.body?.readTextBounded(2L * 1024 * 1024).orEmpty()
+            } catch (_: BodyTooLargeException) {
+                throw authError("扫码登录服务返回异常，请刷新二维码")
+            } catch (_: java.io.IOException) {
+                throw authError("扫码登录服务暂时不可用，请稍后重试")
+            }
             val top = runCatching { JSONObject(raw) }.getOrNull()
                 ?: throw authError("扫码登录服务返回异常，请刷新二维码")
             val data = top.optJSONObject("data") ?: throw authError("扫码登录服务返回异常，请刷新二维码")
@@ -325,7 +332,8 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
     // ------------------------------------------------------------ browser login
 
     suspend fun createBrowserSession(): SmsLoginSession = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("return_url", "freeplayer://login?session={session}&status={status}").toString()
+        // The return URL is only a foreground hint; never put the bearer session id in it.
+        val body = JSONObject().put("return_url", "freeplayer://login").toString()
         val request = Request.Builder().url("$HGLOGIN_BASE/api/session")
             .header("Accept", "application/json")
             .header("User-Agent", "FreePlayer")
@@ -383,15 +391,16 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
     private fun hgLoginJson(request: Request, label: String): JSONObject {
         val raw = try {
             http.newCall(request).execute().use { response ->
-                if (response.code >= 400) throw authError("$label（HTTP ${response.code}）")
-                response.body?.string().orEmpty()
+                if (response.code !in 200..299) throw authError("$label（HTTP ${response.code}）")
+                response.body?.readTextBounded(1024L * 1024).orEmpty()
             }
         } catch (e: SourceException) {
             throw e
+        } catch (_: BodyTooLargeException) {
+            throw authError("$label：响应过大")
         } catch (_: Exception) {
             throw authError("$label，请稍后重试")
         }
-        if (raw.length > 1024 * 1024) throw authError("$label：响应过大")
         return runCatching { JSONObject(raw) }.getOrNull() ?: throw authError("$label：响应格式异常")
     }
 
@@ -471,15 +480,16 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
         val raw = try {
             http.newCall(request).execute().use { response ->
                 cookies.capture(response)
-                if (response.code >= 500) throw authError("登录服务暂时不可用（HTTP ${response.code}）")
-                response.body?.string().orEmpty()
+                if (response.code !in 200..299) throw authError("登录服务暂时不可用（HTTP ${response.code}）")
+                response.body?.readTextBounded(1024L * 1024).orEmpty()
             }
         } catch (e: SourceException) {
             throw e
+        } catch (_: BodyTooLargeException) {
+            throw authError("登录服务响应过大")
         } catch (_: Exception) {
             throw authError("无法连接登录服务，请稍后重试")
         }
-        if (raw.length > 1024 * 1024) throw authError("登录服务响应过大")
         val top = runCatching { JSONObject(raw) }.getOrNull()
             ?: throw authError("登录服务返回格式异常")
         val message = str(top, "message")

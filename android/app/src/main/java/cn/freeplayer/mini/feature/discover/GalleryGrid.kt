@@ -265,7 +265,7 @@ internal class GallerySection(
         fun bind(item: Item, rank: Int, open: (Item) -> Unit) {
             cover.loadCover(item.cover.ifBlank { item.backdrop() })
             number?.apply {
-                text = rank.toString().padStart(2, '0')
+                text = String.format(java.util.Locale.getDefault(), "%02d", rank)
                 setTextColor(if (rank <= 3) Tokens.dark.accent else Tokens.dark.text)
             }
             title.text = item.title

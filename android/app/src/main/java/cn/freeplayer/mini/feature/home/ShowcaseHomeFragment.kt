@@ -10,7 +10,6 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
@@ -21,11 +20,10 @@ import androidx.recyclerview.widget.RecyclerView
 import cn.freeplayer.mini.MainActivity
 import cn.freeplayer.mini.MiniApp
 import cn.freeplayer.mini.R
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.PageTypes
-import cn.freeplayer.mini.core.model.SourceKind
-import cn.freeplayer.mini.core.source.GatewayState
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.isHongguoV2Source
 import cn.freeplayer.mini.core.source.SourceStatus
@@ -43,15 +41,15 @@ import cn.freeplayer.mini.core.ui.widget.FpButton
 import cn.freeplayer.mini.core.ui.widget.FpIconButton
 import cn.freeplayer.mini.core.ui.widget.FpIconView
 import cn.freeplayer.mini.core.ui.widget.FpStateView
+import cn.freeplayer.mini.core.ui.widget.FpToast
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.descendants
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 internal fun SourceAdapter.hasCatalogHero(): Boolean = supports(Cap.HERO) && (!isShortDramaHome() || isHongguoV2Source)
 
@@ -60,6 +58,9 @@ open class ShowcaseHomeFragment : Fragment() {
 
     private val container get() = MiniApp.container(requireActivity().application)
     private val vm: FeedViewModel by viewModels()
+    private val snapshots by lazy {
+        ShowcaseSnapshotStore(java.io.File(requireContext().filesDir, "home_snapshots"))
+    }
 
     private lateinit var chrome: LinearLayout
     private lateinit var channelLane: LinearLayout
@@ -98,7 +99,6 @@ open class ShowcaseHomeFragment : Fragment() {
     private var rankItems: List<Item> = emptyList()
     private var newItems: List<Item> = emptyList()
 
-    private var gatewayState: GatewayState = GatewayState.Idle
     private var sourceStatus: SourceStatus = SourceStatus.Idle
     private var boundAdapter: SourceAdapter? = null
 
@@ -223,7 +223,6 @@ open class ShowcaseHomeFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         val context = requireContext()
         sourceStatus = container.sources.status.value
-        gatewayState = container.sources.gatewayState.value
 
         val threshold = Ui.dp(context, 420)
         scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
@@ -248,12 +247,6 @@ open class ShowcaseHomeFragment : Fragment() {
                             refreshLibrary()
                             renderHero()
                         }
-                    }
-                }
-                launch {
-                    container.sources.gatewayState.collect { state ->
-                        gatewayState = state
-                        if (!hasContent()) renderState()
                     }
                 }
             }
@@ -329,8 +322,35 @@ open class ShowcaseHomeFragment : Fragment() {
         }
         renderAll()
         if (rebuilt) {
-            loadSections(adapter)
             if (isResumed) refreshLibrary()
+            val sourceId = adapter.record.id
+            viewLifecycleOwner.lifecycleScope.launch {
+                val snapshot = withContext(Dispatchers.IO) { snapshots.load(sourceId) }
+                if (!isActive(adapter)) return@launch
+                var restored = false
+                if (snapshot != null) {
+                    val snappedHero = if (adapter.hasCatalogHero()) snapshot.hero else emptyList()
+                    val snappedRank = if (adapter.supports(Cap.RANK)) snapshot.rank else emptyList()
+                    val snappedNew = if (adapter.supports(Cap.NEW)) snapshot.fresh else emptyList()
+                    if (snappedHero.isNotEmpty() || snappedRank.isNotEmpty() || snappedNew.isNotEmpty()) {
+                        heroItems = snappedHero
+                        rankItems = snappedRank
+                        newItems = snappedNew
+                        renderAll()
+                        StartupTrace.markOnce(
+                            "showcase_snapshot_restored",
+                            "hero=${snappedHero.size} rank=${snappedRank.size} new=${snappedNew.size}",
+                        )
+                        StartupTrace.markOnce("first_content", "surface=showcase snapshot=1")
+                        if (adapter.usesHongguoCloudFavorites() && snappedHero.isNotEmpty()) refreshLibrary()
+                        restored = true
+                    }
+                }
+                // Give the first feed/playback plan a head start on the JS
+                // sandbox before refreshing sections in the background.
+                if (restored) delay(SNAPSHOT_REFRESH_DELAY_MS)
+                if (isActive(adapter) && sectionJobs.isEmpty() && !sectionsLoaded) loadSections(adapter)
+            }
         }
     }
 
@@ -429,6 +449,7 @@ open class ShowcaseHomeFragment : Fragment() {
         feedState = state
         feedStateReceived = true
         renderFeedRow()
+        if (state.items.isNotEmpty()) StartupTrace.markOnce("first_content", "surface=showcase feed_items=${state.items.size}")
         renderFooter()
         renderNotice()
         renderState()
@@ -694,6 +715,9 @@ open class ShowcaseHomeFragment : Fragment() {
                     if (current()) {
                         sectionsLoading--
                         sectionsLoaded = sectionsLoading == 0
+                        // Serialize/write the combined snapshot once all shelves settle
+                        // instead of rewriting the whole file after each shelf.
+                        if (sectionsLoaded) persistSections(adapter)
                         renderNotice()
                         renderState()
                     }
@@ -705,18 +729,36 @@ open class ShowcaseHomeFragment : Fragment() {
             launchSection({ adapter.hero() }) {
                 heroItems = it
                 renderHero()
+                if (it.isNotEmpty()) StartupTrace.markOnce("first_content", "surface=showcase hero_items=${it.size}")
                 if (adapter.usesHongguoCloudFavorites() && it.isNotEmpty()) refreshLibrary()
             }
         }
         if (adapter.supports(Cap.RANK)) {
-            launchSection({ adapter.rank(limit = 12).items }) { rankItems = it; renderRankRow() }
+            launchSection({ adapter.rank(limit = 12).items }) {
+                rankItems = it; renderRankRow()
+                if (it.isNotEmpty()) StartupTrace.markOnce("first_content", "surface=showcase rank_items=${it.size}")
+            }
         }
         if (adapter.supports(Cap.NEW)) {
-            launchSection({ adapter.newItems(gender = "2", cursor = "", limit = 12).items }) { newItems = it; renderNewRow() }
+            launchSection({ adapter.newItems(gender = "2", cursor = "", limit = 12).items }) {
+                newItems = it; renderNewRow()
+                if (it.isNotEmpty()) StartupTrace.markOnce("first_content", "surface=showcase new_items=${it.size}")
+            }
         }
         sectionsLoaded = sectionsLoading == 0
         renderNotice()
         renderState()
+    }
+
+    private fun persistSections(adapter: SourceAdapter) {
+        if (!isActive(adapter)) return
+        val sourceId = adapter.record.id
+        val hero = heroItems
+        val rank = rankItems
+        val fresh = newItems
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { snapshots.save(sourceId, hero, rank, fresh) }
+        }
     }
 
     // ----------------------------------------------------------------- render
@@ -881,30 +923,7 @@ open class ShowcaseHomeFragment : Fragment() {
         stateView.setSecondaryAction(null, null)
     }
 
-    private fun loadingText(): String {
-        if (!gatewayActive()) return getString(R.string.state_loading)
-        return when (val state = gatewayState) {
-            is GatewayState.Downloading -> {
-                val received = state.received / (1024.0 * 1024.0)
-                val total = if (state.total > 0) state.total / (1024.0 * 1024.0) else 0.0
-                val percent = if (state.total > 0) (state.received * 100 / state.total).toInt() else 0
-                String.format(
-                    Locale.getDefault(),
-                    getString(R.string.showcase_gateway_downloading),
-                    received,
-                    total,
-                    percent,
-                )
-            }
-            GatewayState.Starting -> getString(R.string.showcase_gateway_starting)
-            GatewayState.Checking -> getString(R.string.showcase_gateway_checking)
-            GatewayState.Installing -> getString(R.string.showcase_gateway_installing)
-            else -> getString(R.string.state_loading)
-        }
-    }
-
-    private fun gatewayActive(): Boolean =
-        (boundAdapter?.record ?: container.sources.activeRecord.value)?.kind == SourceKind.GATEWAY
+    private fun loadingText(): String = getString(R.string.state_loading)
 
     // ---------------------------------------------------------------- actions
 
@@ -1038,7 +1057,7 @@ open class ShowcaseHomeFragment : Fragment() {
             } catch (e: Exception) {
                 if (owns()) {
                     if (hongguo && e.isFavoriteAuthError() && source.supports(Cap.AUTH)) Router.openLogin(requireContext())
-                    else Toast.makeText(requireContext(), R.string.fp_home_save_error, Toast.LENGTH_SHORT).show()
+                    else FpToast.show(requireContext(), getString(R.string.fp_home_save_error))
                 }
             }
         }
@@ -1063,9 +1082,6 @@ open class ShowcaseHomeFragment : Fragment() {
         val record = sources.activeRecord.value ?: return
         showLoadingState()
         viewLifecycleOwner.lifecycleScope.launch {
-            if (record.kind == SourceKind.GATEWAY && gatewayState is GatewayState.Failed) {
-                container.gateway.retry()
-            }
             if (sources.active.value == null && sources.activeRecord.value?.id == record.id &&
                 sources.status.value != SourceStatus.Loading) sources.reloadActive()
         }
@@ -1099,14 +1115,20 @@ open class ShowcaseHomeFragment : Fragment() {
     }
 
     /** State and footer widgets normally inherit the browse theme. This stage is always dark. */
-    private fun ViewGroup.useCinemaInk() {
+    private fun View.useCinemaInk() {
         if (!Tokens.palette(context).isLight) return
-        descendants.forEach { child ->
-            when (child) {
-                is TextView -> child.setTextColor(Tokens.dark.text)
-                is android.widget.ProgressBar -> child.indeterminateTintList = android.content.res.ColorStateList.valueOf(Tokens.dark.text)
+        fun visit(view: View) {
+            when (view) {
+                is FpButton -> view.applyPalette(Tokens.dark)
+                is TextView -> view.setTextColor(Tokens.dark.text)
+                is android.widget.ProgressBar ->
+                    view.indeterminateTintList = android.content.res.ColorStateList.valueOf(Tokens.dark.text)
+            }
+            if (view is ViewGroup && view !is FpButton) {
+                for (i in 0 until view.childCount) visit(view.getChildAt(i))
             }
         }
+        visit(this)
     }
 
     private fun buildFooter(): LinearLayout {
@@ -1136,5 +1158,6 @@ open class ShowcaseHomeFragment : Fragment() {
 
     private companion object {
         const val MAX_ROW_ITEMS = 20
+        const val SNAPSHOT_REFRESH_DELAY_MS = 700L
     }
 }

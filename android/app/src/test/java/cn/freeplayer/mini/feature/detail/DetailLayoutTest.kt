@@ -3,6 +3,7 @@ package cn.freeplayer.mini.feature.detail
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -228,6 +229,63 @@ class DetailLayoutTest {
         assertEquals(tv.findViewWithTag<View>("source-21"), tv.focusSearch(tv.control("21–40"), View.FOCUS_DOWN))
     }
 
+    @Test fun actionGridWrapsAllActionsByWidthAndFontScaleWithoutHorizontalClipping() {
+        data class Case(val width: Int, val fontScale: Float, val expectedColumns: Int)
+        for (case in listOf(
+            Case(320, 1f, 4),
+            Case(620, 1f, 6),
+            Case(320, 1.4f, 3),
+            Case(280, 1f, 3),
+        )) {
+            val ctx = if (case.fontScale == 1f) context else context.createConfigurationContext(
+                Configuration(context.resources.configuration).apply { fontScale = case.fontScale },
+            )
+            val grid = DetailActionGrid(ctx).apply { setPadding(4, 4, 4, 4) }
+            val actions = (0 until 7).map { index ->
+                TextView(ctx).apply {
+                    text = "Action $index"
+                    minimumHeight = 78
+                    gravity = Gravity.CENTER
+                }
+            }
+            actions.forEach { grid.addAction(it) }
+            grid.measureAt(case.width)
+            val label = "case=$case"
+            assertTrue(label, actions.all { it.width > 0 && it.height >= 78 })
+            assertTrue(label, actions.all { it.left >= 0 && it.right <= case.width && it.bottom <= grid.height })
+            val columns = case.expectedColumns
+            val firstRow = actions.take(columns)
+            val equalWidth = firstRow.maxOf { it.width } - firstRow.minOf { it.width } <= 6
+            assertTrue("$label widths=${firstRow.map { it.width }}", equalWidth)
+            if (actions.size > columns) {
+                val second = actions[columns]
+                assertTrue("$label first.bottom=${firstRow[0].bottom} second.top=${second.top}",
+                    second.top > firstRow[0].bottom)
+            }
+        }
+    }
+
+    @Test fun actionGridFollowsRtlReadingOrder() {
+        val grid = DetailActionGrid(context)
+        val actions = (0 until 4).map { TextView(context).apply { text = "Action $it"; minimumHeight = 60 } }
+        actions.forEach { grid.addAction(it) }
+        grid.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        grid.measureAt(320)
+        assertTrue(actions[0].left > actions[1].left)
+        assertTrue(actions[3].left < actions[0].left)
+    }
+
+    @Test fun reAddingAnActionDoesNotDuplicateIt() {
+        val grid = DetailActionGrid(context)
+        val action = TextView(context).apply { text = "Once" }
+        grid.addAction(action)
+        grid.addAction(action, 0)
+        assertEquals(1, grid.actionCount)
+        assertEquals(action, grid.firstAction())
+        grid.removeAction(action)
+        assertEquals(0, grid.actionCount)
+    }
+
     @Test fun browsingOtherRangesKeepsLastWatchedVisibleAndJumpNeverStartsPlayback() {
         var opened = ""
         val pages = EpisodePages(context, false) { opened = it.id }
@@ -274,5 +332,26 @@ class DetailLayoutTest {
         pages.measureAt(288)
         assertEquals(6700, pages.control("24").foreground.level)
         assertTrue(pages.control("23").foreground == null)
+    }
+
+    @Test fun validEpisodesDropBlankAndDuplicateIdsInWireOrder() {
+        val list = listOf(
+            Episode("", 1, "blank", 0, null),
+            Episode("a", 2, "first", 0, null),
+            Episode("a", 3, "duplicate", 0, null),
+            Episode("b", 4, "second", 0, null),
+        )
+        val valid = validEpisodeList(list)
+        assertEquals(listOf("a", "b"), valid.map { it.id })
+        assertEquals(2, valid.first().index)
+    }
+
+    @Test fun episodeCursorCycleStopsWithoutDroppingAdvancedCursor() {
+        val visited = mutableSetOf("A")
+        assertEquals("B", advanceEpisodeCursor("A", " B ", visited))
+        assertEquals("C", advanceEpisodeCursor("B", "C", visited))
+        assertEquals("", advanceEpisodeCursor("C", "A", visited))
+        assertEquals("", advanceEpisodeCursor("C", "C", visited))
+        assertEquals("", advanceEpisodeCursor("C", "  ", visited))
     }
 }

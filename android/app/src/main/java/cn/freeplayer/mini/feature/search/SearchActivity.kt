@@ -78,12 +78,14 @@ class SearchActivity : BaseActivity() {
     private var request: Job? = null
     private val historyLock = Mutex()
     private var firstTerm: View? = null
+    private var pendingFilter: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         extendBrowseBackground()
         val query = savedInstanceState?.getString(QUERY) ?: intent.getStringExtra(Router.EXTRA_QUERY).orEmpty().trim()
         submitted = savedInstanceState?.getBoolean(SUBMITTED) ?: query.isNotEmpty()
+        pendingFilter = savedInstanceState?.getString(FILTER)
         recordInitial = savedInstanceState == null && submitted
         val page = buildPage()
         setContentView(page)
@@ -103,6 +105,7 @@ class SearchActivity : BaseActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(QUERY, bar.query)
         outState.putBoolean(SUBMITTED, submitted)
+        if (::filters.isInitialized) outState.putString(FILTER, filters.value)
         super.onSaveInstanceState(outState)
     }
 
@@ -199,7 +202,15 @@ class SearchActivity : BaseActivity() {
         if (adapter != null && adapter === source) return
         request?.cancel()
         source = adapter
-        filters.reset(adapter?.supports(Cap.SEARCH) == true && adapter.supports(Cap.SEARCH_FILTER))
+        val filterEnabled = adapter?.supports(Cap.SEARCH) == true && adapter.supports(Cap.SEARCH_FILTER)
+        filters.reset(filterEnabled)
+        if (filterEnabled) {
+            val restoredFilter = pendingFilter
+            pendingFilter = null
+            if (!restoredFilter.isNullOrEmpty()) filters.selectValue(restoredFilter)
+        } else if (adapter != null) {
+            pendingFilter = null
+        }
         bar.setSource(adapter?.record?.name)
         results = SearchResults()
         posters.submitList(null)
@@ -314,20 +325,31 @@ class SearchActivity : BaseActivity() {
         request?.cancel()
         if (focusIndex == null) showTerms()
         request = lifecycleScope.launch {
-            try {
-                val history = historyLock.withLock { container.library.searchHistory(adapter.record.id) }
-                ensureActive()
-                val hot = if (adapter.supports(Cap.HOT_SEARCH)) {
-                    runCatching { adapter.hotSearch() }.getOrNull()
-                } else null
-                ensureActive()
-                renderHistory(adapter, history, focusIndex, hot)
+            val history = try {
+                historyLock.withLock { container.library.searchHistory(adapter.record.id) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 ensureActive()
                 showState { showError(messageText = getString(R.string.browse_history_failed)) { showHistory(adapter) } }
+                return@launch
             }
+            ensureActive()
+            if (source !== adapter || submitted || bar.query.isNotEmpty()) return@launch
+            renderHistory(adapter, history, focusIndex, null)
+            if (!adapter.supports(Cap.HOT_SEARCH)) return@launch
+            val hot = try {
+                adapter.hotSearch()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            ensureActive()
+            if (hot == null || source !== adapter || submitted || bar.query.isNotEmpty()) return@launch
+            // Do not steal focus or rebuild while the viewer is already
+            // interacting with the local history rows.
+            if (terms.findFocus() == null) renderHistory(adapter, history, focusIndex, hot)
         }
     }
 
@@ -338,11 +360,13 @@ class SearchActivity : BaseActivity() {
         hot: HotSearchResult? = null,
     ) {
         showTerms()
-        if (hot != null) renderHotSearch(hot)
         if (history.isEmpty()) {
             terms.addView(heading(R.string.search_history))
             terms.addView(Ui.text(this, getString(R.string.search_history_empty), if (isTv) 18f else 15f, palette.textDim))
             if (focusIndex != null) bar.edit(showKeyboard = false)
+            // Trending searches stay below the history block so local history
+            // sits directly under the search box instead of being pushed down.
+            if (hot != null) renderHotSearch(hot)
             return
         }
         val header = Ui.row(this)
@@ -385,6 +409,7 @@ class SearchActivity : BaseActivity() {
             terms.addView(row, Ui.lp(MATCH_PARENT))
         }
         restore?.requestFocus()
+        if (hot != null) renderHotSearch(hot)
     }
 
     private fun removeHistory(adapter: SourceAdapter, query: String?, index: Int) {
@@ -616,6 +641,7 @@ class SearchActivity : BaseActivity() {
     private companion object {
         const val QUERY = "query"
         const val SUBMITTED = "submitted"
+        const val FILTER = "filter"
     }
 }
 
@@ -670,6 +696,11 @@ internal class SearchFilters(
     private fun select(index: Int) {
         selectedIndex = index
         for (i in 0 until row.childCount) (row.getChildAt(i) as FpChip).setSelectedChip(i == index)
+    }
+
+    fun selectValue(value: String) {
+        val index = SEARCH_FILTERS.indexOfFirst { it.first == value }
+        if (index >= 0) select(index)
     }
 
     fun focusSelection() = visibility == VISIBLE && row.getChildAt(selectedIndex).requestFocus()

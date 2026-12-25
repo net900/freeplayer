@@ -1,0 +1,703 @@
+import SwiftUI
+import UIKit
+
+struct SourcesView: View {
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var showAdd = false
+    @State private var showGateway = false
+    @State private var deleteTarget: SourceRecord?
+    @State private var showDeleteConfirm = false
+    @State private var busyId = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpTopBar(title: "内容源", onBack: { dismiss() }) {
+                Button {
+                    showAdd = true
+                } label: {
+                    Image(systemName: FpIcons.plus)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(FpColor.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("添加内容源")
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                    ForEach(registry.enabledSources) { record in
+                        sourceRow(record)
+                    }
+                    if registry.sources.contains(where: { !$0.enabled }) {
+                        DisclosureGroup {
+                            ForEach(registry.sources.filter { !$0.enabled }) { record in
+                                sourceRow(record)
+                            }
+                        } label: {
+                            Text("已停用").fpFont(.body).foregroundStyle(FpColor.text2).frame(minHeight: 44)
+                        }
+                        .padding(.horizontal, FpSpacing.x4).tint(FpColor.text)
+                    }
+                    Button { Task { await registry.refreshList() } } label: {
+                        Label("刷新列表", systemImage: FpIcons.retry).fpFont(.body)
+                            .foregroundStyle(FpColor.text2).frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle()).padding(.horizontal, FpSpacing.x4)
+                }
+                .padding(.vertical, FpSpacing.x2)
+                .padding(.bottom, FpSpacing.x8)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .background(FpCanvas())
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showAdd) {
+            AddSourceView()
+                .environmentObject(registry)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showGateway) {
+            RemoteGatewaySheet()
+                .environmentObject(registry)
+                .environmentObject(navigation)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
+        .confirmationDialog("删除这个内容源？", isPresented: $showDeleteConfirm) {
+            Button("删除", role: .destructive) {
+                if let record = deleteTarget {
+                    Task { await delete(record) }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除源文件、凭据与本地关联记录，无法恢复。")
+        }
+    }
+
+    private func sourceRow(_ record: SourceRecord) -> some View {
+        let active = registry.activeRecord?.id == record.id
+        let status = registry.recordState(record)
+        return HStack(alignment: .top, spacing: FpSpacing.x3) {
+            Button {
+                switchSource(record)
+            } label: {
+                HStack(alignment: .top, spacing: FpSpacing.x3) {
+                    Image(systemName: record.isGateway ? FpIcons.network : FpIcons.localSource)
+                        .font(.system(size: 21, weight: .medium))
+                        .foregroundStyle(active ? FpColor.accent : FpColor.text3)
+                        .frame(width: 28, height: 26).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(record.name).fpFont(.title).foregroundStyle(FpColor.text)
+                        if !record.enabled {
+                            Text("轻点启用").fpFont(.body).foregroundStyle(FpColor.text3)
+                        } else if record.needsRemoteGateway {
+                            Text("配置 HTTPS 远程网关").fpFont(.body).foregroundStyle(FpColor.text2)
+                        } else if case .error(let message) = status {
+                            Text(message).fpFont(.body).foregroundStyle(FpColor.text2)
+                                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                            Text("轻点重试").fpFont(.micro).foregroundStyle(FpColor.text)
+                        } else if !record.packageVersion.isEmpty {
+                            Text("v\(record.packageVersion)").fpFont(.micro).foregroundStyle(FpColor.text3)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if busyId == record.id || status == .loading {
+                        ProgressView().tint(FpColor.text)
+                    } else if active && status == .ready {
+                        Image(systemName: FpIcons.checkCircleFill).font(.title3).foregroundStyle(FpColor.accent)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .multilineTextAlignment(.leading).frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .disabled(!busyId.isEmpty)
+            .accessibilityValue(active && status == .ready ? "当前内容源" : "")
+            .accessibilityAddTraits(active && status == .ready ? .isSelected : [])
+
+            Menu {
+                if record.isGateway && record.enabled {
+                    Button("配置远程网关") { showGateway = true }
+                }
+                Button(record.enabled ? "禁用" : "启用") {
+                    Task {
+                        do { try await registry.setEnabled(record.id, enabled: !record.enabled) }
+                        catch { toast.show((error as? SourceError)?.message ?? "操作失败") }
+                    }
+                }
+                if !record.builtin {
+                    Button("删除", role: .destructive) {
+                        deleteTarget = record
+                        showDeleteConfirm = true
+                    }
+                }
+                Button("查看能力") {
+                    toast.show(manifest(for: record)?.capabilities.sorted().joined(separator: " · ") ?? "尚未加载")
+                }
+            } label: {
+                Image(systemName: FpIcons.more)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(FpColor.text3)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("管理内容源").disabled(!busyId.isEmpty)
+        }
+        .padding(.vertical, FpSpacing.x3)
+        .padding(.horizontal, FpSpacing.x4)
+    }
+
+    private func switchSource(_ record: SourceRecord) {
+        guard busyId.isEmpty else { return }
+        if !record.enabled {
+            busyId = record.id
+            Task {
+                defer { busyId = "" }
+                do { try await registry.setEnabled(record.id, enabled: true) }
+                catch { toast.show((error as? SourceError)?.message ?? "启用失败") }
+            }
+            return
+        }
+        if record.needsRemoteGateway { showGateway = true; return }
+        if registry.activeRecord?.id == record.id && registry.status == .ready { dismiss(); return }
+        busyId = record.id
+        Task {
+            await registry.select(record.id)
+            busyId = ""
+            if registry.status == .ready {
+                navigation.resetAll()
+                dismiss()
+            } else {
+                toast.show(registry.status.message.isEmpty ? "切换失败" : registry.status.message)
+            }
+        }
+    }
+
+    private func delete(_ record: SourceRecord) async {
+        do {
+            try await registry.deleteSource(record.id)
+            toast.show("已删除 \(record.name)")
+        } catch {
+            toast.show((error as? SourceError)?.message ?? "删除失败")
+        }
+    }
+
+    private func manifest(for record: SourceRecord) -> SourceManifest? {
+        if registry.activeRecord?.id == record.id, let manifest = registry.activeManifest {
+            return manifest
+        }
+        return record.manifestJson.isEmpty ? nil : parseJSONObject(record.manifestJson).map(SourceManifest.from)
+    }
+
+}
+
+struct SourceSwitcherSheet: View {
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var switcher: SourceSwitcher
+    @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+    @State private var showGateway = false
+    @State private var busyId = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(title: "切换内容源", onClose: { switcher.isPresented = false })
+            ScrollView {
+                VStack(spacing: FpSpacing.x2) {
+                    ForEach(registry.enabledSources) { record in
+                        Button {
+                            if record.needsRemoteGateway {
+                                showGateway = true
+                            } else {
+                                switchTo(record)
+                            }
+                        } label: {
+                            HStack(spacing: FpSpacing.x3) {
+                                ZStack {
+                                    Image(systemName: record.id == "jiguang" ? FpIcons.play
+                                          : (record.id == "hongguo" ? FpIcons.tv : FpIcons.network))
+                                        .font(.system(size: 20, weight: .semibold))
+                                        .foregroundStyle(registry.activeRecord?.id == record.id ? FpColor.accent : FpColor.text2)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(width: 44, height: 44)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.name).fpFont(.title).foregroundStyle(FpColor.text)
+                                    if case .error(let message) = registry.recordState(record) {
+                                        Text(message).fpFont(.micro).foregroundStyle(FpColor.text2)
+                                            .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                                        Text("轻点重试").fpFont(.micro).foregroundStyle(FpColor.text)
+                                    } else if record.needsRemoteGateway {
+                                        Text("配置 HTTPS 远程网关").fpFont(.micro).foregroundStyle(FpColor.text2)
+                                    }
+                                }
+                                Spacer()
+                                if busyId == record.id {
+                                    ProgressView().tint(FpColor.accent)
+                                } else if registry.activeRecord?.id == record.id && registry.status == .ready {
+                                    Image(systemName: FpIcons.check)
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundStyle(FpColor.accent)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .padding(FpSpacing.x2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .disabled(!busyId.isEmpty)
+                        .accessibilityAddTraits(registry.activeRecord?.id == record.id && registry.status == .ready ? .isSelected : [])
+                    }
+                }
+                .padding(FpSpacing.x4)
+            }
+            Button {
+                switcher.isPresented = false
+                navigation.open(.sources)
+            } label: {
+                Text("添加或管理内容源").fpFont(.title)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(FpSecondaryButtonStyle())
+            .padding(.horizontal, FpSpacing.x4)
+            .padding(.bottom, FpSpacing.x4)
+        }
+        .background(FpCanvas())
+        .sheet(isPresented: $showGateway) {
+            RemoteGatewaySheet(onConnected: { switcher.isPresented = false })
+                .environmentObject(registry)
+                .environmentObject(navigation)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
+    }
+
+    private func switchTo(_ record: SourceRecord) {
+        guard busyId.isEmpty else { return }
+        if registry.activeRecord?.id == record.id && registry.status == .ready {
+            switcher.isPresented = false
+            return
+        }
+        guard record.enabled else {
+            toast.show("该内容源已禁用")
+            return
+        }
+        busyId = record.id
+        Task {
+            await registry.select(record.id)
+            busyId = ""
+            if registry.status == .ready {
+                navigation.resetAll()
+                switcher.isPresented = false
+            } else {
+                toast.show(registry.status.message.isEmpty ? "切换失败" : registry.status.message)
+            }
+        }
+    }
+}
+
+struct RemoteGatewaySheet: View {
+    var onConnected: (() -> Void)? = nil
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+    @State private var url = ""
+    @State private var manifest: SourceManifest?
+    @State private var validating = false
+    @State private var saving = false
+    @State private var error: String?
+
+    private var headerCloseAction: (() -> Void)? {
+        guard !validating, !saving else { return nil }
+        return { dismiss() }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(title: "红果远程网关", subtitle: "HTTPS SourceProtocol v1",
+                          onClose: headerCloseAction)
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                    Text("输入已运行的红果网关地址，验证通过后即可连接。")
+                        .fpFont(.body).foregroundStyle(FpColor.text2)
+                    TextField("https://gateway.example.com", text: $url)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .fpFont(.body)
+                        .fpInputField()
+                        .disabled(validating || saving)
+                        .onChange(of: url) { _ in manifest = nil; error = nil }
+                    if let error {
+                        Text(error).fpFont(.body).foregroundStyle(FpColor.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let manifest {
+                        ManifestPreview(manifest: manifest)
+                    }
+                    Button {
+                        Task { await validate() }
+                    } label: {
+                        if validating {
+                            ProgressView().tint(FpColor.text)
+                        } else {
+                            Text(manifest == nil ? "验证网关" : "重新验证")
+                        }
+                    }
+                    .buttonStyle(FpSecondaryButtonStyle())
+                    .disabled(validating || saving || url.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityLabel(manifest == nil ? "验证网关" : "重新验证")
+                    .accessibilityValue(validating ? "正在验证" : "")
+                    Button {
+                        Task { await save() }
+                    } label: {
+                        if saving {
+                            ProgressView().tint(FpColor.text)
+                        } else {
+                            Text("保存并连接")
+                        }
+                    }
+                    .buttonStyle(FpPrimaryButtonStyle())
+                    .disabled(manifest == nil || saving)
+                    .accessibilityLabel("保存并连接")
+                    .accessibilityValue(saving ? "正在保存" : "")
+                }
+                .padding(FpSpacing.x4)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .background(FpCanvas())
+        .interactiveDismissDisabled(validating || saving)
+        .task {
+            if url.isEmpty {
+                url = await registry.recordedBaseUrl(for: "hongguo")
+            }
+        }
+    }
+
+    private func validate() async {
+        guard !validating, !installing else { return }
+        validating = true
+        error = nil
+        manifest = nil
+        do {
+            let manifests = try await registry.gatewayManifests(url: url)
+            manifest = manifests.first
+            if manifest == nil { error = "该地址没有返回 SourceProtocol 源" }
+        } catch {
+            self.error = (error as? SourceError)?.message ?? "验证失败"
+        }
+        validating = false
+    }
+
+    private func save() async {
+        saving = true
+        error = nil
+        do {
+            _ = try await registry.configureHongguo(url: url)
+            await registry.select("hongguo")
+            if registry.status == .ready {
+                navigation.resetAll()
+                toast.show("红果远程网关已连接")
+                dismiss()
+                onConnected?()
+            } else {
+                error = registry.status.message
+            }
+        } catch {
+            self.error = (error as? SourceError)?.message ?? "保存失败"
+        }
+        saving = false
+    }
+}
+
+struct AddSourceView: View {
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode = 0
+    @State private var url = ""
+    @State private var script = ""
+    @State private var manifest: SourceManifest?
+    @State private var validating = false
+    @State private var installing = false
+    @State private var error: String?
+    @State private var acknowledged = false
+    @State private var showPicker = false
+    @State private var showReplace = false
+
+    private var headerCloseAction: (() -> Void)? {
+        guard !validating, !installing else { return nil }
+        return { dismiss() }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(title: "添加内容源", subtitle: "SourceProtocol 或本地 JS",
+                          onClose: headerCloseAction)
+            FpSegmented(
+                items: [(value: 0, label: "远程地址"), (value: 1, label: "本地 JS")],
+                selection: Binding(get: { mode }, set: { value in
+                    mode = value
+                    manifest = nil
+                    error = nil
+                    acknowledged = false
+                })
+            )
+            .padding(.horizontal, FpSpacing.x4)
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                    if mode == 0 {
+                        Text("填写 HTTPS SourceProtocol v1 地址。验证时会请求 /v1/meta 与 /v1/sources。")
+                            .fpFont(.body).foregroundStyle(FpColor.text2)
+                        TextField("https://example.com", text: $url)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .fpFont(.body)
+                            .fpInputField()
+                    } else {
+                        Text("粘贴一个 `__FP_SOURCE` ES5 脚本，或从文件导入。脚本会在 JavaScriptCore 沙箱中执行，网络请求由 Swift 发起。")
+                            .fpFont(.body).foregroundStyle(FpColor.text2)
+                        TextEditor(text: $script)
+                            .fpFont(.body)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 180)
+                            .padding(FpSpacing.x2)
+                            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
+                        HStack(spacing: FpSpacing.x2) {
+                            Button {
+                                showPicker = true
+                            } label: {
+                                Label("从文件导入", systemImage: FpIcons.importFile)
+                            }
+                            .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                            if !script.isEmpty {
+                                Text("\(script.utf8.count) 字节")
+                                    .fpFont(.micro).foregroundStyle(FpColor.text3)
+                            }
+                        }
+                    }
+                    if let error {
+                        Text(error).fpFont(.body).foregroundStyle(FpColor.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let manifest {
+                        ManifestPreview(manifest: manifest)
+                        if mode == 1 {
+                            let sha = script.isEmpty ? "" : fpSHA256(Data(script.utf8))
+                            if !sha.isEmpty {
+                                Text("SHA-256 \(sha.prefix(16))…")
+                                    .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                            }
+                            Button {
+                                acknowledged.toggle()
+                            } label: {
+                                HStack(alignment: .top, spacing: FpSpacing.x2) {
+                                    Image(systemName: acknowledged ? FpIcons.checkSquare : FpIcons.square)
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(acknowledged ? FpColor.accent : FpColor.text3)
+                                        .accessibilityHidden(true)
+                                    Text("我了解脚本会在本机执行，并向 \(manifest.hostSummary) 发起请求")
+                                        .fpFont(.body).foregroundStyle(FpColor.text2)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel("我了解脚本会在本机执行，并向 \(manifest.hostSummary) 发起请求")
+                            .accessibilityValue(acknowledged ? "已勾选" : "未勾选")
+                            .accessibilityAddTraits(acknowledged ? .isSelected : [])
+                        }
+                    }
+                    Button {
+                        Task { await validate() }
+                    } label: {
+                        if validating {
+                            ProgressView().tint(FpColor.text)
+                        } else {
+                            Text(manifest == nil ? "验证源" : "重新验证")
+                        }
+                    }
+                    .buttonStyle(FpSecondaryButtonStyle())
+                    .disabled(validating || installing || (mode == 0 ? url.trimmingCharacters(in: .whitespaces).isEmpty
+                                             : script.utf8.count < 16))
+                    .accessibilityLabel(manifest == nil ? "验证源" : "重新验证")
+                    .accessibilityValue(validating ? "正在验证" : "")
+                    Button {
+                        Task { await install(replace: false) }
+                    } label: {
+                        if installing {
+                            ProgressView().tint(FpColor.text)
+                        } else {
+                            Text("安装")
+                        }
+                    }
+                    .buttonStyle(FpPrimaryButtonStyle())
+                    .disabled(manifest == nil || installing || validating || (mode == 1 && !acknowledged))
+                    .accessibilityLabel("安装")
+                    .accessibilityValue(installing ? "正在安装" : "")
+                }
+                .padding(FpSpacing.x4)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .background(FpCanvas())
+        .interactiveDismissDisabled(validating || installing)
+        .onChange(of: url) { _ in
+            guard mode == 0 else { return }
+            manifest = nil
+            error = nil
+            acknowledged = false
+        }
+        .onChange(of: script) { _ in
+            guard mode == 1 else { return }
+            manifest = nil
+            error = nil
+            acknowledged = false
+        }
+        .sheet(isPresented: $showPicker) {
+            DocumentPicker { urls in
+                showPicker = false
+                guard let picked = urls.first else { return }
+                let accessing = picked.startAccessingSecurityScopedResource()
+                defer { if accessing { picked.stopAccessingSecurityScopedResource() } }
+                do {
+                    let handle = try FileHandle(forReadingFrom: picked)
+                    defer { try? handle.close() }
+                    let data = try handle.read(upToCount: 2 * 1024 * 1024 + 1) ?? Data()
+                    guard data.count <= 2 * 1024 * 1024 else {
+                        self.error = "JS 源过大（上限 2 MB）"
+                        return
+                    }
+                    guard let text = String(data: data, encoding: .utf8) else {
+                        self.error = "读取文件失败：不是 UTF-8 文本"
+                        return
+                    }
+                    script = text
+                    manifest = nil
+                    error = nil
+                    acknowledged = false
+                } catch {
+                    self.error = "读取文件失败：\(error.localizedDescription)"
+                }
+            }
+        }
+        .alert("同 id 的本地源已存在", isPresented: $showReplace) {
+            Button("替换", role: .destructive) {
+                Task { await install(replace: true) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("替换会更新脚本文件，但保留源 id 与本地设置。")
+        }
+    }
+
+    private func validate() async {
+        guard !validating, !installing else { return }
+        validating = true
+        error = nil
+        manifest = nil
+        do {
+            if mode == 0 {
+                manifest = try await registry.gatewayManifests(url: url).first
+                if manifest == nil { error = "该地址没有返回 SourceProtocol 源" }
+            } else {
+                manifest = try await registry.probeLocalJs(script: script)
+            }
+        } catch {
+            self.error = (error as? SourceError)?.message ?? "验证失败"
+        }
+        validating = false
+    }
+
+    private func install(replace: Bool) async {
+        guard !validating, !installing, manifest != nil else { return }
+        if mode == 1 && !acknowledged { return }
+        installing = true
+        error = nil
+        do {
+            if mode == 0 {
+                let record = try await registry.addProtocol(url: url)
+                toast.show("已添加 \(record.name)")
+            } else {
+                let record = try await registry.addLocalJs(script: script, replace: replace)
+                toast.show("已安装 \(record.name)")
+            }
+            dismiss()
+        } catch {
+            let message = (error as? SourceError)?.message ?? "安装失败"
+            if message.contains("已安装") {
+                showReplace = true
+            } else {
+                self.error = message
+            }
+        }
+        installing = false
+    }
+}
+
+struct ManifestPreview: View {
+    let manifest: SourceManifest
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+            HStack(spacing: 6) {
+                Text(manifest.name.isEmpty ? manifest.id : manifest.name)
+                    .fpFont(.title).foregroundStyle(FpColor.text)
+                if !manifest.version.isEmpty { FpBadge(text: "v\(manifest.version)") }
+            }
+            Text(manifest.id)
+                .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+            if let upstream = manifest.raw?.str("upstream"), !upstream.isEmpty {
+                Text(upstream)
+                    .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                    .lineLimit(1)
+            }
+            let capabilities = manifest.capabilities.sorted()
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 4)],
+                      alignment: .leading, spacing: 4) {
+                ForEach(capabilities, id: \.self) { cap in
+                    FpBadge(text: cap, color: FpColor.accent)
+                }
+            }
+        }
+        .padding(FpSpacing.x3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private extension SourceManifest {
+    /// Consent must cover every host the script is allowlisted to contact, not
+    /// only the upstream base host.
+    var hostSummary: String {
+        var hosts: [String] = []
+        if let upstream = raw?.str("upstream"), let host = URL(string: upstream)?.host?.lowercased(),
+           !host.isEmpty {
+            hosts.append(host)
+        }
+        for host in (raw?.strList("hosts") ?? []).map({ $0.lowercased() })
+            where !host.isEmpty && !hosts.contains(host) && hosts.count < 32 {
+            hosts.append(host)
+        }
+        return hosts.isEmpty ? "脚本声明的上游主机" : hosts.joined(separator: "、")
+    }
+}

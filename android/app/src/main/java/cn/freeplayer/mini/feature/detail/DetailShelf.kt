@@ -56,15 +56,29 @@ internal class DetailShelf(private val widthDp: Int, private val tv: Boolean, pr
 
     override fun onBindViewHolder(holder: Card, position: Int) {
         val item = getItem(position)
+        // Reused holders must never keep showing the previous card's cover while
+        // the new request loads (or if it fails); clear and tag before loading.
+        holder.cover.dispose()
+        holder.cover.setImageDrawable(null)
+        holder.cover.tag = item.cover
         holder.fallback.text = item.title
         holder.fallback.visibility = View.VISIBLE
-        if (item.cover.isBlank() || item.cover.equals("null", ignoreCase = true)) {
-            holder.cover.dispose()
-            holder.cover.setImageDrawable(null)
-        } else holder.cover.load(item.cover) {
-            scale(Scale.FILL)
-            crossfade(false)
-            listener(onSuccess = { _, _ -> holder.fallback.visibility = View.GONE })
+        if (!item.cover.isBlank() && !item.cover.equals("null", ignoreCase = true)) {
+            holder.cover.load(item.cover) {
+                scale(Scale.FILL)
+                crossfade(false)
+                listener(
+                    onSuccess = { _, _ ->
+                        if (holder.cover.tag == item.cover) holder.fallback.visibility = View.GONE
+                    },
+                    onError = { _, _ ->
+                        if (holder.cover.tag == item.cover) {
+                            holder.cover.setImageDrawable(null)
+                            holder.fallback.visibility = View.VISIBLE
+                        }
+                    },
+                )
+            }
         }
         holder.title.text = item.title
         holder.caption.text = item.displaySubtitle.ifBlank { item.badges.firstOrNull().orEmpty() }
@@ -80,6 +94,7 @@ internal class DetailShelf(private val widthDp: Int, private val tv: Boolean, pr
 
     override fun onViewRecycled(holder: Card) {
         holder.cover.dispose()
+        holder.cover.tag = null
         holder.cover.setImageDrawable(null)
         super.onViewRecycled(holder)
     }

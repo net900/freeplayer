@@ -122,6 +122,19 @@ class PlaybackRecoveryTest {
         ]}""")), 720)?.height)
     }
 
+    @Test fun freshPlanFallbackSkipsFailedDecoderHeights() {
+        val playback = PlaybackEnvironment(org.robolectric.RuntimeEnvironment.getApplication())
+        val plan = MediaPlan.from(JSONObject("""{"streams":[
+            {"url":"https://cdn.test/1080","height":1080},
+            {"url":"https://cdn.test/720","height":720},
+            {"url":"https://cdn.test/480","height":480}
+        ]}"""))
+        assertEquals(1080, playback.chooseStream(plan, 1080)?.height)
+        assertEquals(720, playback.chooseStream(plan, 1080, setOf(1080))?.height)
+        assertEquals(480, playback.chooseStream(plan, 1080, setOf(1080, 720))?.height)
+        assertEquals(null, playback.chooseStream(plan, 1080, setOf(1080, 720, 480)))
+    }
+
     @Test fun vvcPreviewFallsBackToDecodableHevc() {
         val playback = PlaybackEnvironment(org.robolectric.RuntimeEnvironment.getApplication())
         val cache = PlaybackEnvironment::class.java.getDeclaredField("cachedCodecs").apply { isAccessible = true }
@@ -140,5 +153,17 @@ class PlaybackRecoveryTest {
         assertTrue(budget.tryAcquire())
         repeat(3) { assertFalse(budget.tryAcquire()) }
         assertTrue(PlaybackRefreshBudget().tryAcquire())
+    }
+
+    @Test fun networkHandoverAllowsOneForcedRefreshForAnIpBoundUrl() {
+        val source = stream(480)
+        val budget = PlaybackRefreshBudget()
+        // A stale IP-bound URL may answer 403 without a provider expiry code.
+        assertFalse(budget.tryAcquireForMedia(source, http(403)))
+        val forced = PlaybackRefreshBudget()
+        assertTrue(forced.tryAcquireForMedia(source, http(403), force = true))
+        assertFalse(forced.tryAcquireForMedia(source, http(403), force = true))
+        assertFalse(forced.tryAcquire())
+        assertTrue(PlaybackRefreshBudget().tryAcquireForMedia(null, http(403), force = true))
     }
 }

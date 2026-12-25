@@ -347,8 +347,8 @@ class ProtocolSource(
     override suspend fun category(params: Map<String, String>, cursor: String, limit: Int): ItemPage =
         withContext(Dispatchers.IO) { feedItems(client.category(sourceId, params, cursor, limit)) }
 
-    override suspend fun categoryMeta(tag: String): List<FilterGroup> {
-        val data = client.categoryMeta(sourceId, tag)
+    override suspend fun categoryMeta(tag: String, params: Map<String, String>): List<FilterGroup> {
+        val data = client.categoryMeta(sourceId, tag, params)
         return data.arr("groups")?.objects()?.map(FilterGroup::from).orEmpty()
     }
 
@@ -535,7 +535,7 @@ class ProtocolSource(
         account = user
     }
 
-    override suspend fun prefetchFeed(channel: String) {
+    override suspend fun prefetchFeed(channel: String, cursor: String, limit: Int) {
         runCatching { client.prefetchFeed(sourceId, channel) }
     }
 

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -18,11 +18,13 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::stream;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
 
 use crate::{MediaError, MediaSource, FIRST_HOP, HOP};
 
-const MAX_ENTRIES: usize = 4;
+/// The playing episode, up to four upcoming preloads, and a feed preview can
+/// all be registered at once. Keeping eight entries avoids evicting the stream
+/// the player is actively reading while the next-episode window is warming.
+const MAX_ENTRIES: usize = 8;
 const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Entries touched in the last 30 seconds are protected from eviction; only
 /// when every entry is hot does the least recently used one go. Eviction used
@@ -43,14 +45,18 @@ impl DecryptServer {
     pub async fn start() -> Result<Self, MediaError> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
-        let registry = Arc::new(Registry::default());
+        let registry = Arc::new(Registry::new());
         let app = Router::new()
             .route("/v/{id}", get(handle).head(handle))
             .with_state(registry.clone());
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Self { port, registry, task: Arc::new(std::sync::Mutex::new(Some(task))) })
+        Ok(Self {
+            port,
+            registry,
+            task: Arc::new(std::sync::Mutex::new(Some(task))),
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -75,6 +81,26 @@ impl DecryptServer {
         Ok(format!("http://127.0.0.1:{}/v/{}", self.port, id))
     }
 
+    /// Releases a registration once its decrypted episode file is on disk.
+    /// Dropping the entry frees the cached header/index and warmed prefix
+    /// immediately instead of waiting for idle expiry or LRU eviction.
+    pub fn release(&self, loopback: &str) {
+        let Some(id) = loopback
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let mut state = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        remove(&mut state, id);
+    }
+
     /// Register a queued episode and decrypt its opening prefix in the
     /// background, so switching to it only has to open the loopback URL.
     pub async fn warm_prefix(
@@ -86,7 +112,7 @@ impl DecryptServer {
         let id = self.registry.register(url, key_hex).await?;
         let loopback = format!("http://127.0.0.1:{}/v/{}", self.port, id);
         let warmed = if let Some(media) = self.registry.get(&id).await {
-            media.lock().await.warm_prefix(fraction).await.unwrap_or(0)
+            media.warm_prefix(fraction).await.unwrap_or(0)
         } else {
             0
         };
@@ -94,24 +120,34 @@ impl DecryptServer {
     }
 }
 
-#[derive(Default)]
 struct Registry {
-    state: Mutex<RegistryState>,
-}
-
-#[derive(Default)]
-struct RegistryState {
-    media: HashMap<String, Arc<Mutex<MediaSource>>>,
-    by_source: HashMap<String, String>,
-    last_used: HashMap<String, Instant>,
-    sequence: u64,
+    /// Locked only for short, non-awaited registry edits so `release` can run
+    /// synchronously from the UI thread without silently missing the lock.
+    state: StdMutex<RegistryState>,
+    /// One pooled client for every registered stream: building a client per
+    /// episode switch dropped the connection pool and re-ran TLS setup.
+    client: reqwest::Client,
 }
 
 impl Registry {
+    fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Some(Duration::from_secs(20)))
+            .redirect(crate::redirect_policy())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            state: StdMutex::default(),
+            client,
+        }
+    }
+
     async fn register(&self, url: &str, key_hex: &str) -> Result<String, MediaError> {
         let source_key = format!("{url}|{key_hex}");
         {
-            let state = self.state.lock().await;
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(id) = state.by_source.get(&source_key) {
                 if state.media.contains_key(id) {
                     return Ok(id.clone());
@@ -119,9 +155,9 @@ impl Registry {
             }
         }
 
-        let media = MediaSource::open(url, key_hex).await?;
+        let media = MediaSource::open_with_client(&self.client, url, key_hex).await?;
 
-        let mut state = self.state.lock().await;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         // Another task may have registered the same stream while we opened it.
         if let Some(id) = state.by_source.get(&source_key) {
             if state.media.contains_key(id) {
@@ -140,22 +176,52 @@ impl Registry {
             remove(&mut state, &id);
         }
 
-        state.sequence += 1;
-        let id = format!("m{}", state.sequence);
-        state.media.insert(id.clone(), Arc::new(Mutex::new(media)));
+        state.sequence = state.sequence.wrapping_add(1);
+        let id = next_registration_id(&state);
+        state.media.insert(id.clone(), Arc::new(media));
         state.by_source.insert(source_key, id.clone());
         state.last_used.insert(id.clone(), now);
         evict(&mut state, now);
         Ok(id)
     }
 
-    async fn get(&self, id: &str) -> Option<Arc<Mutex<MediaSource>>> {
-        let mut state = self.state.lock().await;
+    async fn get(&self, id: &str) -> Option<Arc<MediaSource>> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let media = state.media.get(id).cloned();
         if media.is_some() {
-            state.last_used.insert(id.to_string(), Instant::now());
+            if let Some(at) = state.last_used.get_mut(id) {
+                *at = Instant::now();
+            }
         }
         media
+    }
+}
+
+#[derive(Default)]
+struct RegistryState {
+    media: HashMap<String, Arc<MediaSource>>,
+    by_source: HashMap<String, String>,
+    last_used: HashMap<String, Instant>,
+    sequence: u64,
+}
+
+/// Loopback registrations are unguessable so another local process or a web
+/// page cannot enumerate `/v/m1` and read a decrypted stream.
+fn next_registration_id(state: &RegistryState) -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    loop {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+            .hash(&mut hasher);
+        std::process::id().hash(&mut hasher);
+        state.sequence.hash(&mut hasher);
+        let id = format!("m{:016x}", hasher.finish());
+        if !state.media.contains_key(&id) {
+            return id;
+        }
     }
 }
 
@@ -211,7 +277,10 @@ async fn handle(
         return plain(StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    let size = media.lock().await.size();
+    let size = media.size();
+    if size <= 0 {
+        return plain(StatusCode::NOT_FOUND);
+    }
     let mut start = 0i64;
     let mut end = size - 1;
     let mut partial = false;
@@ -272,9 +341,9 @@ fn plain(status: StatusCode) -> Response {
     response
 }
 
-fn hop_body(media: Arc<Mutex<MediaSource>>, start: i64, end: i64) -> Body {
+fn hop_body(media: Arc<MediaSource>, start: i64, end: i64) -> Body {
     struct Hop {
-        media: Arc<Mutex<MediaSource>>,
+        media: Arc<MediaSource>,
         cursor: i64,
         end: i64,
         first: bool,
@@ -295,36 +364,35 @@ fn hop_body(media: Arc<Mutex<MediaSource>>, start: i64, end: i64) -> Body {
             // then larger hops to keep upstream request counts low.
             let hop_size = if hop.first { FIRST_HOP } else { HOP };
             hop.first = false;
-            let mut chunk_end = (hop.cursor + hop_size - 1).min(hop.end);
+            let mut chunk_end = hop.cursor.saturating_add(hop_size - 1).min(hop.end);
 
-            let mut media = hop.media.lock().await;
-            if let Some(bytes) = media.plain_slice(hop.cursor, chunk_end) {
-                hop.cursor = chunk_end + 1;
-                drop(media);
+            if let Some(bytes) = hop.media.plain_slice(hop.cursor, chunk_end) {
+                hop.cursor = chunk_end.saturating_add(1);
                 return Some((Ok::<Bytes, std::io::Error>(Bytes::from(bytes)), hop));
             }
-            let (span_start, span_end) = media.span_for(hop.cursor, chunk_end);
-            let mut fetched = match media.fetch(span_start, span_end).await {
+            let (span_start, span_end) = hop.media.span_for(hop.cursor, chunk_end);
+            let mut fetched = match hop.media.fetch(span_start, span_end).await {
                 Ok(fetched) => fetched,
                 Err(_) => return None,
             };
             if fetched.is_empty() {
                 return None;
             }
-            if (fetched.len() as i64) < span_end - span_start + 1 {
-                chunk_end = span_start + fetched.len() as i64 - 1;
+            if (fetched.len() as i64) < span_end.saturating_sub(span_start) + 1 {
+                let available_end = span_start.saturating_add(fetched.len() as i64);
+                let safe_end = hop.media.index().safe_end(span_start, available_end);
+                chunk_end = chunk_end.min(safe_end.saturating_sub(1));
                 if chunk_end < hop.cursor {
                     return None;
                 }
             }
-            if media.decrypt_window(&mut fetched, span_start).is_err() {
+            if hop.media.decrypt_window(&mut fetched, span_start).is_err() {
                 return None;
             }
 
             let from = (hop.cursor - span_start) as usize;
-            let to = (chunk_end.min(span_end) - span_start + 1) as usize;
-            hop.cursor = chunk_end.min(span_end) + 1;
-            drop(media);
+            let to = (chunk_end.min(span_end).saturating_sub(span_start) + 1) as usize;
+            hop.cursor = chunk_end.min(span_end).saturating_add(1);
             if to > from && to <= fetched.len() {
                 return Some((
                     Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&fetched[from..to])),
@@ -537,6 +605,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn releasing_a_loopback_url_frees_its_registration() {
+        let cdn = TestServer::start(fixture("enc.mp4"), false, None).await;
+        let server = DecryptServer::start().await.unwrap();
+        let url = server.register(&cdn.url(), &key_hex()).await.unwrap();
+        assert_eq!(
+            Client::new().get(&url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        server.release(&url);
+        assert_eq!(
+            Client::new().get(&url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
     async fn the_registry_is_capped_at_eight_entries() {
         let cdn = TestServer::start(fixture("enc.mp4"), false, None).await;
         let server = DecryptServer::start().await.unwrap();
@@ -550,6 +634,25 @@ mod tests {
         assert_eq!(first.status(), StatusCode::NOT_FOUND);
         let last = client.get(&urls[8]).send().await.unwrap();
         assert_eq!(last.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn release_waits_for_the_registry_lock_instead_of_dropping_the_request() {
+        let cdn = TestServer::start(fixture("enc.mp4"), false, None).await;
+        let server = DecryptServer::start().await.unwrap();
+        let url = server.register(&cdn.url(), &key_hex()).await.unwrap();
+        let thread = {
+            let guard = server.registry.state.lock().unwrap();
+            let releasing = server.clone();
+            let target = url.clone();
+            let thread = std::thread::spawn(move || releasing.release(&target));
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(guard.media.len(), 1, "release must wait, not miss");
+            thread
+        };
+        thread.join().unwrap();
+        let response = Client::new().get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

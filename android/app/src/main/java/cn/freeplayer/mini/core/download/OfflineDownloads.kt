@@ -2,6 +2,7 @@
 
 package cn.freeplayer.mini.core.download
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.os.Parcel
@@ -46,7 +47,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -122,9 +125,16 @@ class OfflineDownloads(
     private val directTasks = appContext.getSharedPreferences("fp_direct_tasks", Context.MODE_PRIVATE)
     private val directEntries = Collections.synchronizedMap(mutableMapOf<String, DirectEntry>())
     private val directRetryPending = Collections.synchronizedSet(mutableSetOf<String>())
+    private val seriesRemoved = Collections.synchronizedSet(mutableSetOf<String>())
     private val directGate = Semaphore(2)
+    private val directLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val directDir = File(appContext.filesDir, "offline_direct")
     @Volatile private var downloadGeneration = 0
+    @Volatile private var directHostRunning = false
+    private val downloadTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun downloadToken(id: String): Long = downloadTokens[id] ?: 0L
+    private fun bumpDownloadToken(id: String) { downloadTokens.merge(id, 1L, Long::plus) }
 
     private data class PausedDownload(val download: Download, val meta: OfflineMeta)
     private data class DirectEntry(
@@ -250,6 +260,7 @@ class OfflineDownloads(
     /** Queue one episode. Returns true when a new request was added. */
     suspend fun enqueue(meta: OfflineMeta, plan: MediaPlan, stream: Stream): Result<Boolean> =
         runCatching {
+            val generationAtStart = downloadGeneration
             val directId = meta.id
             if (plan.directPlayback != null) {
                 require(stream.url.isNotEmpty()) { "视频地址为空" }
@@ -270,12 +281,40 @@ class OfflineDownloads(
                         ).also { directEntries[directId] = it }
                     }
                 } ?: return@runCatching false
-                startForegroundHost()
+                try {
+                    startDirectHost()
+                } catch (e: Throwable) {
+                    synchronized(directEntries) {
+                        if (directEntries[directId] === entry) directEntries.remove(directId)
+                    }
+                    refresh(immediate = true)
+                    throw e
+                }
+                if (generationAtStart != downloadGeneration ||
+                    synchronized(directEntries) { directEntries[directId] } !== entry
+                ) {
+                    synchronized(directEntries) {
+                        if (directEntries[directId] === entry) directEntries.remove(directId)
+                    }
+                    refresh(immediate = true)
+                    return@runCatching false
+                }
                 metaStore.put(meta)
                 persistDirectTask(entry)
+                if (generationAtStart != downloadGeneration ||
+                    synchronized(directEntries) { directEntries[directId] } !== entry
+                ) {
+                    metaStore.remove(directId)
+                    directTasks.edit().remove(directId).apply()
+                    synchronized(directEntries) {
+                        if (directEntries[directId] === entry) directEntries.remove(directId)
+                    }
+                    refresh(immediate = true)
+                    return@runCatching false
+                }
                 refresh(immediate = true)
                 entry.job = scope.launch(Dispatchers.IO) {
-                    directGate.withPermit { runDirectDownload(entry, plan, stream) }
+                    directGate.withPermit { runDirectGuarded(entry, plan, stream) }
                 }
                 return@runCatching true
             }
@@ -302,10 +341,16 @@ class OfflineDownloads(
                 }
             }
             val request = prepare(meta, stream)
-            metaStore.put(meta)
-            queuedIds.add(id)
+            if (generationAtStart != downloadGeneration) return@runCatching false
+            var cancelled = false
             try {
                 withContext(Dispatchers.Main.immediate) {
+                    if (generationAtStart != downloadGeneration) {
+                        cancelled = true
+                        return@withContext
+                    }
+                    metaStore.put(meta)
+                    queuedIds.add(id)
                     DownloadService.sendAddDownload(
                         appContext,
                         OfflineDownloadService::class.java,
@@ -319,6 +364,11 @@ class OfflineDownloads(
                 queuedIds.remove(id)
                 metaStore.remove(id)
                 throw error
+            }
+            if (cancelled) {
+                queuedIds.remove(id)
+                metaStore.remove(id)
+                return@runCatching false
             }
             refresh()
             true
@@ -336,6 +386,18 @@ class OfflineDownloads(
         runCatching {
             DownloadService.startForeground(appContext, OfflineDownloadService::class.java)
         }
+    }
+
+    /** Direct downloads are outside Media3's index and need their own FGS host. */
+    private suspend fun startDirectHost() {
+        withContext(Dispatchers.Main.immediate) {
+            try {
+                DirectDownloadService.start(appContext)
+            } catch (e: Exception) {
+                throw IllegalStateException("无法启动下载服务，请保持应用在前台后重试", e)
+            }
+        }
+        directHostRunning = true
     }
 
     /** Single-episode enqueue that survives the initiating screen closing. */
@@ -418,14 +480,26 @@ class OfflineDownloads(
         initialEpisodes: List<Episode>,
         nextCursor: String = "",
         maxHeight: Int = downloadMaxHeight(),
+        onlyEpisodeIds: Set<String>? = null,
         onResult: ((SeriesEnqueueResult) -> Unit)? = null,
     ): Job {
         val jobKey = "${adapter.record.id}|${item.id}"
         seriesJobs[jobKey]?.takeIf { it.isActive }?.let { return it }
         val generation = downloadGeneration
+        val tombstonePrefix = "${adapter.record.id}|${item.id}|"
+        // A fresh "download whole series" should include episodes removed from
+        // a previous run, but never ones the user deletes during this run.
+        synchronized(seriesRemoved) { seriesRemoved.removeAll { it.startsWith(tombstonePrefix) } }
         val job = scope.launch {
-            val collected = collectEpisodes(adapter, item, initialEpisodes, nextCursor)
-            val all = collected.first
+            val subsetInInitial = onlyEpisodeIds != null &&
+                onlyEpisodeIds.all { id -> initialEpisodes.any { it.id == id } }
+            val collected = if (subsetInInitial) {
+                initialEpisodes.toList() to false
+            } else {
+                collectEpisodes(adapter, item, initialEpisodes, nextCursor)
+            }
+            val all = if (onlyEpisodeIds == null) collected.first
+                else collected.first.filter { it.id in onlyEpisodeIds }
             var incomplete = collected.second
             var added = 0
             var failed = 0
@@ -435,6 +509,7 @@ class OfflineDownloads(
                     break
                 }
                 if (episode.id.isEmpty()) continue
+                if (synchronized(seriesRemoved) { tombstonePrefix + episode.id in seriesRemoved }) continue
                 val episodeAlreadyQueued = synchronized(queuedIds) {
                     queuedIds.any { it.startsWith("${adapter.record.id}|${item.id}|${episode.id}|") }
                 } || state.value.items.any {
@@ -480,7 +555,9 @@ class OfflineDownloads(
                 val queued = enqueue(meta, plan, stream)
                 if (queued.getOrDefault(false)) {
                     added++
-                    delay(200)
+                    // Yield between episodes without adding an artificial
+                    // 200 ms sleep to a 300-episode series queue.
+                    kotlinx.coroutines.yield()
                 } else if (queued.isFailure) {
                     failed++
                 }
@@ -508,10 +585,12 @@ class OfflineDownloads(
     ): Pair<List<Episode>, Boolean> {
         val out = LinkedHashMap<String, Episode>()
         initial.forEach { if (it.id.isNotEmpty()) out[it.id] = it }
-        var cursor = startCursor
+        var cursor = startCursor.trim()
+        val visitedCursors = HashSet<String>()
         var pages = 0
         var incomplete = false
-        while (cursor.isNotEmpty() && pages < 40 && out.size < 2000) {
+        // A repeated/cyclic cursor stops instead of hammering the source 40 times.
+        while (cursor.isNotEmpty() && pages < 40 && out.size < 2000 && visitedCursors.add(cursor)) {
             val page = try {
                 adapter.episodes(item.id, cursor)
             } catch (e: CancellationException) {
@@ -522,7 +601,7 @@ class OfflineDownloads(
             }
             kotlin.coroutines.coroutineContext.ensureActive()
             page.episodes.forEach { if (it.id.isNotEmpty()) out.putIfAbsent(it.id, it) }
-            cursor = page.next
+            cursor = page.next.trim()
             pages++
         }
         if (cursor.isNotEmpty()) incomplete = true
@@ -604,6 +683,7 @@ class OfflineDownloads(
      * STOPPED row and persist enough to restore it after a process restart.
      * Resume goes through [retry], so an expired signed URL is re-resolved.
      */
+    @SuppressLint("ApplySharedPref")
     fun pause(id: String, onResult: (Result<Unit>) -> Unit = {}) {
         val direct = directEntries[id]
         if (direct != null) {
@@ -638,9 +718,20 @@ class OfflineDownloads(
                     progress,
                 )
                 pausedDownloads[id] = PausedDownload(paused, item.meta)
+                // Commit before removing the request from Media3's index: a
+                // process death after sendRemoveDownload must not lose the
+                // paused row (this coroutine runs on the IO dispatcher).
                 pausedPrefs.edit()
-                    .putString(PAUSED_PREFIX + id, requestToBase64(item.download.request))
-                    .apply()
+                    .putString(
+                        PAUSED_PREFIX + id,
+                        encodePausedRequest(
+                            item.download.request,
+                            item.bytes,
+                            item.download.contentLength,
+                            item.download.percentDownloaded,
+                        ),
+                    )
+                    .commit()
                 withContext(Dispatchers.Main.immediate) {
                     DownloadService.sendRemoveDownload(
                         appContext,
@@ -686,6 +777,7 @@ class OfflineDownloads(
             scope.launch {
                 val result = try {
                  runCatching {
+                    startDirectHost()
                     val meta = direct.meta
                     val adapter = sources.active.value
                         ?.takeIf { it.record.id == meta.sourceId }
@@ -716,12 +808,15 @@ class OfflineDownloads(
                         if (directEntries[id] !== direct) throw IllegalStateException("下载任务已变更")
                         if (generationAtStart != downloadGeneration) throw IllegalStateException("下载任务已取消")
                         directEntries[id] = fresh
+                        // Assign under the map lock so a concurrent remove(id)
+                        // either sees this job and cancels it, or wins first and
+                        // prevents the retry from starting at all.
+                        fresh.job = scope.launch(Dispatchers.IO) {
+                            directGate.withPermit { runDirectGuarded(fresh, plan, stream) }
+                        }
                     }
                     persistDirectTask(fresh)
                     refresh(immediate = true)
-                    fresh.job = scope.launch(Dispatchers.IO) {
-                        directGate.withPermit { runDirectDownload(fresh, plan, stream) }
-                    }
                  }
                 } finally {
                     directRetryPending.remove(id)
@@ -731,6 +826,7 @@ class OfflineDownloads(
             return
         }
         val item = item(id) ?: return
+        val tokenAtStart = downloadToken(id)
         scope.launch {
             val result = runCatching {
                 val meta = item.meta
@@ -753,12 +849,16 @@ class OfflineDownloads(
                 val stream = plan.streams.firstOrNull { it.label.equals(meta.quality, true) }
                     ?: playback.chooseStream(plan, maxHeight)
                     ?: throw IllegalStateException("没有可用的下载地址")
-                if (generationAtStart != downloadGeneration || metaStore.get(id) == null) {
+                if (generationAtStart != downloadGeneration || downloadToken(id) != tokenAtStart ||
+                    metaStore.get(id) == null
+                ) {
                     throw IllegalStateException("下载任务已取消")
                 }
                 val nextMeta = meta.copy(id = id, quality = stream.label)
                 withContext(Dispatchers.Main.immediate) {
-                    if (generationAtStart != downloadGeneration || metaStore.get(id) == null) {
+                    if (generationAtStart != downloadGeneration || downloadToken(id) != tokenAtStart ||
+                        metaStore.get(id) == null
+                    ) {
                         throw IllegalStateException("下载任务已取消")
                     }
                     DownloadService.sendRemoveDownload(
@@ -768,12 +868,28 @@ class OfflineDownloads(
                         false,
                     )
                 }
-                if (generationAtStart != downloadGeneration) throw IllegalStateException("下载任务已取消")
+                if (generationAtStart != downloadGeneration || downloadToken(id) != tokenAtStart) {
+                    throw IllegalStateException("下载任务已取消")
+                }
                 queuedIds.remove(id)
                 val request = prepare(nextMeta, stream)
+                // prepare() can take seconds for HLS; a delete during that
+                // window must win over this retry.
+                if (generationAtStart != downloadGeneration || downloadToken(id) != tokenAtStart ||
+                    metaStore.get(id) == null
+                ) {
+                    throw IllegalStateException("下载任务已取消")
+                }
                 metaStore.put(nextMeta)
                 queuedIds.add(id)
                 withContext(Dispatchers.Main.immediate) {
+                    if (generationAtStart != downloadGeneration || downloadToken(id) != tokenAtStart ||
+                        metaStore.get(id) == null
+                    ) {
+                        queuedIds.remove(id)
+                        metaStore.remove(id)
+                        throw IllegalStateException("下载任务已取消")
+                    }
                     DownloadService.sendAddDownload(
                         appContext,
                         OfflineDownloadService::class.java,
@@ -785,6 +901,43 @@ class OfflineDownloads(
                 pausedPrefs.edit().remove(PAUSED_PREFIX + id).apply()
                 refresh()
             }
+            if (result.isFailure && downloadToken(id) == tokenAtStart && generationAtStart == downloadGeneration) {
+                // A failed retry may have removed the request from Media3's index
+                // already. Keep a failed row so the task can be retried or deleted
+                // instead of vanishing while its metadata still exists.
+                val meta = metaStore.get(id) ?: item.meta
+                val failed = Download(
+                    item.download.request,
+                    Download.STATE_FAILED,
+                    item.download.startTimeMs,
+                    System.currentTimeMillis(),
+                    item.download.contentLength,
+                    Download.STOP_REASON_NONE,
+                    Download.FAILURE_REASON_UNKNOWN,
+                    DownloadProgress().apply {
+                        bytesDownloaded = item.bytes
+                        percentDownloaded = item.download.percentDownloaded
+                    },
+                )
+                synchronized(pausedDownloads) {
+                    val existing = pausedDownloads[id]
+                    if (existing == null || existing.download.state == Download.STATE_STOPPED) {
+                        pausedDownloads[id] = PausedDownload(failed, meta)
+                    }
+                }
+                pausedPrefs.edit()
+                    .putString(
+                        PAUSED_PREFIX + id,
+                        encodePausedRequest(
+                            item.download.request,
+                            item.bytes,
+                            item.download.contentLength,
+                            item.download.percentDownloaded,
+                        ),
+                    )
+                    .apply()
+                refresh(immediate = true)
+            }
             withContext(Dispatchers.Main.immediate) { onResult(result) }
         }
     }
@@ -795,6 +948,15 @@ class OfflineDownloads(
     }
 
     fun remove(id: String) {
+        // A running whole-series enqueue must not re-add an episode the user
+        // just deleted before its turn came.
+        val removedMeta = metaStore.get(id) ?: directEntries[id]?.meta ?: item(id)?.meta
+        if (removedMeta != null && removedMeta.sourceId.isNotEmpty() &&
+            removedMeta.itemId.isNotEmpty() && removedMeta.episodeId.isNotEmpty()
+        ) {
+            seriesRemoved.add("${removedMeta.sourceId}|${removedMeta.itemId}|${removedMeta.episodeId}")
+        }
+        bumpDownloadToken(id)
         val direct = directEntries.remove(id)
         if (direct != null) {
             direct.job?.cancel()
@@ -822,8 +984,11 @@ class OfflineDownloads(
 
     fun removeAll() {
         downloadGeneration++
-        seriesJobs.values.toList().forEach { it.cancel() }
-        seriesJobs.clear()
+        seriesRemoved.clear()
+        val jobs = synchronized(seriesJobs) {
+            seriesJobs.values.toList().also { seriesJobs.clear() }
+        }
+        jobs.forEach { it.cancel() }
         synchronized(directEntries) {
             directEntries.values.forEach { it.job?.cancel() }
             directEntries.clear()
@@ -892,6 +1057,10 @@ class OfflineDownloads(
                 emptyList()
             }
             val directRows = synchronized(directEntries) { directEntries.values.map { directItem(it) } }
+            if (directRows.none { it.isActive } && directHostRunning) {
+                directHostRunning = false
+                DirectDownloadService.stop(appContext)
+            }
             val cacheBytes = runCatching { cache.cacheSpace() }.getOrDefault(0L) +
                 synchronized(directEntries) { directEntries.values.filter { it.state == Download.STATE_COMPLETED }.sumOf { it.bytes } }
             val activeIds = (rows.map { it.id } + directRows.map { it.id }).toHashSet()
@@ -962,7 +1131,7 @@ class OfflineDownloads(
     private fun syncDirectBytes(entry: DirectEntry) {
         val bytes = partLength(entry.meta.id)
         synchronized(entry) {
-            if (bytes > entry.bytes) entry.bytes = bytes
+            entry.bytes = bytes
         }
     }
 
@@ -1032,12 +1201,20 @@ class OfflineDownloads(
         }
     }
 
+    /** Serialize attempts for one id so a cancelled job can never share `.part` with a retry. */
+    private suspend fun runDirectGuarded(entry: DirectEntry, plan: MediaPlan, stream: Stream) {
+        val lock = directLocks.computeIfAbsent(entry.meta.id) { Mutex() }
+        lock.withLock { runDirectDownload(entry, plan, stream) }
+    }
+
+    @SuppressLint("ApplySharedPref")
     private suspend fun runDirectDownload(entry: DirectEntry, plan: MediaPlan, stream: Stream) {
         val target = directFile(entry.meta.id)
         val part = File(target.parentFile, target.name + ".part")
         var source: DataSource? = null
         try {
             coroutineContext.ensureActive()
+            if (synchronized(directEntries) { directEntries[entry.meta.id] } !== entry) return
             directDir.mkdirs()
             val media = DirectMedia(plan, stream, entry.meta.id, directMediaHttpClient())
             val dataSource = media.dataSource()
@@ -1047,6 +1224,10 @@ class OfflineDownloads(
                 dataSource.contentLength().coerceAtLeast(0L)
             } else 0L
             var pos = if (part.isFile) part.length() else 0L
+            if (pos > MAX_DIRECT_DOWNLOAD_BYTES) {
+                runCatching { part.delete() }
+                pos = 0L
+            }
             var resetOnce = false
             fun resetPartial() {
                 runCatching { part.delete() }
@@ -1099,6 +1280,9 @@ class OfflineDownloads(
                             else -> 0L
                         }
                         if (knownTotal > 0L) {
+                            if (knownTotal > MAX_DIRECT_DOWNLOAD_BYTES) {
+                                throw IOException("下载文件过大")
+                            }
                             total = knownTotal
                             if (!restarted &&
                                 (pos > total || (savedTotal > 0L && savedTotal != total))
@@ -1112,6 +1296,7 @@ class OfflineDownloads(
                             persistDirectTask(entry)
                         } else if (total <= 0L && opened > 0L) {
                             total = pos + opened
+                            if (total > MAX_DIRECT_DOWNLOAD_BYTES) throw IOException("下载文件过大")
                             synchronized(entry) { entry.total = total }
                             persistDirectTask(entry)
                         }
@@ -1123,8 +1308,17 @@ class OfflineDownloads(
                                 val read = dataSource.read(buffer, 0, buffer.size)
                                 if (read < 0) break
                                 if (read == 0) continue
+                                // A blocking read can finish after pause/remove
+                                // cancels us; never append stale bytes to the part.
+                                coroutineContext.ensureActive()
+                                if (synchronized(directEntries) { directEntries[entry.meta.id] } !== entry) {
+                                    throw CancellationException("download removed")
+                                }
                                 out.write(buffer, 0, read)
                                 pos += read
+                                if (pos > MAX_DIRECT_DOWNLOAD_BYTES) {
+                                    throw IOException("下载文件过大")
+                                }
                                 slice += read
                                 val now = System.currentTimeMillis()
                                 synchronized(entry) {
@@ -1167,20 +1361,39 @@ class OfflineDownloads(
                 throw IOException("下载不完整：$pos/$total 字节")
             }
             coroutineContext.ensureActive()
-            if (target.exists()) target.delete()
-            if (!part.renameTo(target)) {
-                part.copyTo(target, overwrite = true)
-                part.delete()
+            // remove() may race with the final byte. Holding the entries map
+            // lock through rename + prefs commit makes remove() either win
+            // before this block (we delete the part) or wait and then delete
+            // the completed file/index together — never leave a resurrected
+            // path in SharedPreferences after deletion.
+            val kept = synchronized(directEntries) {
+                if (directEntries[entry.meta.id] !== entry) {
+                    false
+                } else {
+                    if (target.exists()) target.delete()
+                    if (!part.renameTo(target)) {
+                        part.copyTo(target, overwrite = true)
+                        part.delete()
+                    }
+                    synchronized(entry) {
+                        entry.path = target.absolutePath
+                        entry.total = maxOf(total, pos)
+                        entry.bytes = entry.total
+                        entry.state = Download.STATE_COMPLETED
+                        entry.updateAt = System.currentTimeMillis()
+                    }
+                    // Persist the completed path before clearing the in-progress
+                    // task marker; commit on this IO thread so a process death
+                    // between the two writes restores a completed item.
+                    directPrefs.edit().putString(entry.meta.id, target.absolutePath).commit()
+                    directTasks.edit().remove(entry.meta.id).commit()
+                    true
+                }
             }
-            synchronized(entry) {
-                entry.path = target.absolutePath
-                entry.total = maxOf(total, pos)
-                entry.bytes = entry.total
-                entry.state = Download.STATE_COMPLETED
-                entry.updateAt = System.currentTimeMillis()
+            if (!kept) {
+                runCatching { part.delete() }
+                return
             }
-            directPrefs.edit().putString(entry.meta.id, target.absolutePath).apply()
-            directTasks.edit().remove(entry.meta.id).apply()
             refresh(immediate = true)
         } catch (e: CancellationException) {
             val current = directEntries[entry.meta.id]
@@ -1217,23 +1430,61 @@ class OfflineDownloads(
     }
 
     private fun restorePaused() {
+        val stale = ArrayList<String>()
         pausedPrefs.all.forEach { (key, value) ->
-            if (!key.startsWith(PAUSED_PREFIX) || value !is String) return@forEach
+            if (value !is String) {
+                if (key.startsWith(PAUSED_PREFIX)) stale += key
+                return@forEach
+            }
+            if (!key.startsWith(PAUSED_PREFIX)) return@forEach
             val id = key.removePrefix(PAUSED_PREFIX)
-            val request = requestFromBase64(value) ?: return@forEach
-            val meta = metaStore.get(id) ?: return@forEach
+            val seed = decodePausedRequest(value)
+            if (seed == null) {
+                stale += key
+                return@forEach
+            }
+            val meta = metaStore.get(id)
+            if (meta == null) {
+                stale += key
+                return@forEach
+            }
             val paused = Download(
-                request,
+                seed.request,
                 Download.STATE_STOPPED,
                 0,
                 System.currentTimeMillis(),
-                0,
+                seed.total,
                 Download.STOP_REASON_NONE,
                 Download.FAILURE_REASON_NONE,
-                DownloadProgress(),
+                DownloadProgress().apply {
+                    bytesDownloaded = seed.bytes
+                    percentDownloaded = seed.percent
+                },
             )
             pausedDownloads[id] = PausedDownload(paused, meta)
         }
+        if (stale.isNotEmpty()) {
+            pausedPrefs.edit().apply { stale.forEach { remove(it) } }.apply()
+        }
+    }
+
+    private data class PausedSeed(
+        val request: DownloadRequest,
+        val bytes: Long,
+        val total: Long,
+        val percent: Float,
+    )
+
+    private fun encodePausedRequest(request: DownloadRequest, bytes: Long, total: Long, percent: Float): String =
+        "${requestToBase64(request)}|${bytes.coerceAtLeast(0L)}|${total.coerceAtLeast(0L)}|$percent"
+
+    private fun decodePausedRequest(raw: String): PausedSeed? {
+        val parts = raw.split('|', limit = 4)
+        val request = requestFromBase64(parts[0]) ?: return null
+        val bytes = parts.getOrNull(1)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val total = parts.getOrNull(2)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val percent = parts.getOrNull(3)?.toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(0f, 100f) ?: 0f
+        return PausedSeed(request, bytes, total, percent)
     }
 
     private fun requestToBase64(request: DownloadRequest): String {
@@ -1290,5 +1541,6 @@ class OfflineDownloads(
     companion object {
         private const val TAG = "FPOffline"
         private const val PAUSED_PREFIX = "req_"
+        private const val MAX_DIRECT_DOWNLOAD_BYTES = 4L * 1024 * 1024 * 1024
     }
 }

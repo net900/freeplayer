@@ -148,8 +148,13 @@
     <string name="src_cap_emoticons">表情</string>
     <string name="src_cap_decryptor">解密</string>
     <string name="src_official">官方推荐</string>
-    <string name="src_official_open">获取更多官方推荐</string>
-    <string name="src_pick_explanation">选择红果短剧完整版可使用登录和互动，首次需下载约 11 MB 核心。核心不可用时可选红果 V2，无需下载核心，不支持登录和点赞。</string>
+    <string name="src_official_open">查看官方推荐源</string>
+    <string name="src_official_hint">官方推荐不会自动加载或展示，点击查看后才会获取推荐列表。</string>
+    <string name="src_installed_badge">已安装</string>
+    <string name="src_use">切换使用</string>
+    <string name="src_update">更新</string>
+    <string name="src_update_and_use">更新并使用</string>
+    <string name="src_pick_explanation">选择已安装的内容源即可开始使用；也可以点开官方推荐查看精选内容源。</string>
     <string name="src_reinstall">重新安装「%1$s」</string>
     <string name="src_reinstall_unsupported">「%1$s」不支持当前设备</string>
     <string name="src_gateway_uninstall_confirm">卸载「%1$s」？将停止红果核心与正在进行的下载，删除核心文件、临时文件和运行日志。观看历史、收藏、离线下载与其他源不会删除。可在「官方推荐」重新安装。</string>

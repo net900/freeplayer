@@ -124,6 +124,150 @@ async fn shared_catalog_fixtures() {
     );
 }
 
+struct ParallelFake {
+    seen: std::sync::Mutex<Vec<usize>>,
+}
+
+impl V2HttpTransport for ParallelFake {
+    fn send<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        index: usize,
+        _: V2HttpRequest,
+        _: Duration,
+    ) -> V2HttpFuture<'a> {
+        self.seen.lock().unwrap().push(index);
+        Box::pin(async move {
+            if index == 0 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(V2HttpResponse {
+                status: 200,
+                body: format!("r{index}"),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn parallel_step_runs_concurrently_preserves_order_and_advertises_capability() {
+    let fake = Arc::new(ParallelFake {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let start = r#"
+        if (args.__parallel !== true) throw 'missing parallel capability';
+        return {type:'parallel', requests:[
+            {method:'GET', url:'https://hongguo-fixture.invalid/a'},
+            {method:'GET', url:'https://hongguo-fixture.invalid/b'},
+            {method:'GET', url:'https://hongguo-fixture.invalid/c'}
+        ], state:{id:'parallel'}};
+    "#;
+    let resume = r#"
+        if (!response.responses || response.responses.length !== 3) throw 'bad responses';
+        if (response.responses[0].body !== 'r0' || response.responses[1].body !== 'r1' ||
+            response.responses[2].body !== 'r2') throw 'reordered responses';
+        return {type:'result', data:{id:state.id, title:response.responses.map(function(r){return r.body;}).join(',')}};
+    "#;
+    let source = LocalV2Source::load_source(
+        &plugin(start, resume),
+        V2HttpPolicy::new(
+            HONGGUO_FIXTURE_PLUGIN,
+            &[HONGGUO_FIXTURE_ORIGIN, "https://hongguo-fixture.invalid"],
+        )
+        .unwrap(),
+        fake.clone(),
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let result = source
+        .run("search", json!({"q": "parallel"}))
+        .await
+        .unwrap();
+    assert_eq!(result["title"], "r0,r1,r2");
+    assert!(
+        started.elapsed() < Duration::from_millis(140),
+        "parallel requests ran sequentially: {:?}",
+        started.elapsed()
+    );
+    let mut seen = fake.seen.lock().unwrap().clone();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![0, 1, 2]);
+}
+
+#[tokio::test]
+async fn parallel_step_degrades_transport_failure_and_rejects_bad_batches() {
+    struct FailOne;
+    impl V2HttpTransport for FailOne {
+        fn send<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Value,
+            index: usize,
+            request: V2HttpRequest,
+            _: Duration,
+        ) -> V2HttpFuture<'a> {
+            Box::pin(async move {
+                if request.url().path() == "/fail" {
+                    Err(V2Error::host("network down"))
+                } else {
+                    Ok(V2HttpResponse {
+                        status: 200,
+                        body: format!("ok{index}"),
+                    })
+                }
+            })
+        }
+    }
+    let resume = r#"
+        if (response.responses[0].status !== 200 || response.responses[0].body !== 'ok0' ||
+            response.responses[1].status !== 0 || response.responses[1].body !== '') throw 'bad degradation';
+        return {type:'result', data:{id:'degraded', title:'ok'}};
+    "#;
+    let source = LocalV2Source::load_source(
+        &plugin(
+            r#"
+            if (args.__parallel !== true) throw 'missing parallel capability';
+            return {type:'parallel', requests:[
+                {method:'GET', url:'https://hongguo-fixture.invalid/ok'},
+                {method:'GET', url:'https://hongguo-fixture.invalid/fail'}
+            ], state:{}};
+        "#,
+            resume,
+        ),
+        V2HttpPolicy::new(
+            HONGGUO_FIXTURE_PLUGIN,
+            &[HONGGUO_FIXTURE_ORIGIN, "https://hongguo-fixture.invalid"],
+        )
+        .unwrap(),
+        Arc::new(FailOne),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        source.run("search", json!({"q": "x"})).await.unwrap()["title"],
+        "ok"
+    );
+
+    let nine = (0..9)
+        .map(|i| format!("{{method:'GET', url:'https://hongguo-fixture.invalid/{i}'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bad_start = format!("return {{type:'parallel', requests:[{nine}], state:{{}}}};");
+    let bad = LocalV2Source::load_source(
+        &plugin(&bad_start, "throw 'must not resume';"),
+        policy(),
+        Arc::new(Fake::default()),
+    )
+    .await
+    .unwrap();
+    let error = bad.run("search", json!({"q": "x"})).await.unwrap_err();
+    assert!(error.to_string().contains("out of range"), "{error}");
+}
+
 #[tokio::test]
 async fn resumes_with_json_text_and_preserves_state() {
     let fake = Arc::new(Fake {
@@ -345,6 +489,82 @@ async fn rejects_malformed_steps_and_pages() {
         assert!(matches!(source.search("hello", "", 3).await, Err(V2Error::Host(_))));
         assert_eq!(fake.count.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn category_passes_arbitrary_filter_groups_and_meta_scene() {
+    let script = r#"
+var __FP_SOURCE_V2 = {
+  manifest: {id: 'hongguo-v2-pilot', name: 'Test', protocol: '2',
+             capabilities: ['category','category_meta']},
+  start: function(operation, args) {
+    if (operation === 'category') {
+      var p = args.params || {};
+      if (p.content_type !== 'comic_series' ||
+          p.update_status !== 'finished' ||
+          p.category_dim_art_style !== 'guofeng' ||
+          p.category_dim_theme !== '都市' ||
+          p.theme !== '都市') {
+        throw new Error('missing category params: ' + JSON.stringify(args));
+      }
+      return {type: 'result', data: {items: [{id: 'a', title: 't', cover: ''}], has_more: false, total: 1}};
+    }
+    if (operation === 'category_meta') {
+      var p = args.params || {};
+      if (args.tag !== '短剧' || args.genre !== 'comic_series' ||
+          args.content_type !== 'comic_series' || args.scene !== 'comic_series' ||
+          args.req_scene !== 'comic_series' || p.update_status !== 'finished') {
+        throw new Error('missing category meta args: ' + JSON.stringify(args));
+      }
+      return {type: 'result', data: {groups: [
+        {key: 'content_type', title: '类型', options: []},
+        {key: 'update_status', title: '状态', options: []},
+        {key: 'category_dim_art_style', title: '画风', options: []}
+      ]}};
+    }
+    throw new Error('unexpected operation ' + operation);
+  },
+  resume: function() { throw new Error('no HTTP call expected'); }
+};
+"#;
+    let source = LocalV2Source::load_source(script, policy(), Arc::new(Fake::default()))
+        .await
+        .unwrap();
+    let filters = BTreeMap::from([
+        ("genre".to_string(), "comic_series".to_string()),
+        ("content_type".to_string(), "comic_series".to_string()),
+        ("update_status".to_string(), "finished".to_string()),
+        ("category_dim_art_style".to_string(), "guofeng".to_string()),
+        ("category_dim_theme".to_string(), "都市".to_string()),
+    ]);
+    let page = source.category("短剧", &filters, "", 20).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    let groups = source.category_meta("短剧", &filters).await.unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect::<Vec<_>>(),
+        ["content_type", "update_status", "category_dim_art_style"]
+    );
+
+    // AI剧 uses a different scene and asks for its own panel.
+    let ai = BTreeMap::from([
+        ("content_type".to_string(), "ai_series".to_string()),
+        ("genre".to_string(), "ai_series".to_string()),
+    ]);
+    assert!(source.category_meta("短剧", &ai).await.is_err());
+}
+
+#[test]
+fn json_argument_escapes_once_and_round_trips() {
+    let raw = r#"{"text":"a\"b\n[1]"} "#;
+    let arg = json_argument(raw);
+    assert!(arg.starts_with("JSON.parse(\""));
+    assert!(arg.ends_with("\")"));
+    let inner = &arg["JSON.parse(".len()..arg.len() - 1];
+    let decoded: String = serde_json::from_str(inner).unwrap();
+    assert_eq!(decoded, raw);
 }
 
 #[test]

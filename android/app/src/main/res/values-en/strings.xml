@@ -209,18 +209,17 @@
     <string name="background_playing">Playing in background</string>
     <string name="background_channel">Playback</string>
     <string name="background_channel_desc">Background playback and lock-screen controls</string>
-    <string name="player_software_decode">Hardware decoding does not support this codec; switched to software decoding</string>
     <string name="player_login_free_switch">This quality requires sign-in; switched to a no-login quality</string>
-    <string name="decoder_download_title">Software decoder required</string>
-    <string name="decoder_download_message">This video uses 10-bit H.264, which this device cannot decode in hardware. Download the ~2.5 MB software decoder (one time, SHA-256 verified before loading).</string>
-    <string name="decoder_download_action">Download</string>
-    <string name="decoder_downloading">Downloading the software decoder…</string>
-    <string name="decoder_download_ok">Software decoder ready</string>
+    <string name="player_software_decode">Hardware decoding does not support this codec; switching to the on-demand software decoder</string>
+    <string name="decoder_download_title">On-demand software decoder required</string>
+    <string name="decoder_download_message">Hardware decoding does not support this video codec. The software decoder is not bundled with the app; download it (~2.5 MB, one time, SHA-256 verified) only when needed.</string>
+    <string name="decoder_download_action">Download software decoder</string>
+    <string name="decoder_downloading">Downloading software decoder…</string>
+    <string name="decoder_download_ok">Software decoder ready; switching decoder</string>
     <string name="decoder_download_failed">Failed to download the software decoder</string>
-    <string name="player_error_decode_hint">Tried every quality. This device cannot decode the source; try another source or device.</string>
+    <string name="player_error_decode_hint">Tried every quality. Download the on-demand software decoder to retry, or switch sources/devices</string>
     <string name="player_error_network">Network lost. Playback paused.</string>
     <string name="player_external">External player</string>
-    <string name="player_transcode">Request transcode</string>
     <string name="player_switch_quality_failed">Failed to switch quality</string>
     <string name="player_no_quality">This source only provides one quality</string>
     <string name="player_speed_value">%1$s×</string>
@@ -545,4 +544,12 @@
     <string name="download_library_entry">Offline downloads</string>
     <string name="download_library_summary">%1$d tasks · %2$s</string>
     <string name="download_offline_play">Play offline</string>
+
+    <string name="feed_liked">Liked</string>
+    <string name="feed_unliked">Like removed</string>
+    <string name="feed_favorited">Added to favorites</string>
+    <string name="feed_unfavorited">Removed from favorites</string>
+    <string name="login_required_action">Please sign in first</string>
+    <string name="action_failed">Action failed</string>
+    <string name="player_decode_failed_refreshing">Current quality failed to decode; fetching a fresh stream…</string>
 </resources>

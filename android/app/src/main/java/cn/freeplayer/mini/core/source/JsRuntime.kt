@@ -1,8 +1,10 @@
 package cn.freeplayer.mini.core.source
 
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.SourceException
-import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.mozilla.javascript.ClassShutter
@@ -13,8 +15,11 @@ import org.mozilla.javascript.RhinoException
 import org.mozilla.javascript.ScriptableObject
 import org.mozilla.javascript.Undefined
 import java.io.Closeable
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Tiny QuickJS-like sandbox on top of Rhino. The script can only see standard
@@ -22,7 +27,13 @@ import java.util.concurrent.TimeUnit
  * All calls are serialized on one daemon thread and bounded by a wall clock
  * deadline plus an instruction-count guard.
  */
-class JsRuntime(script: String, private val label: String) : Closeable {
+class JsRuntime(
+    script: String,
+    private val label: String,
+    private val cacheKey: String = "",
+    private val hardCallTimeoutMs: Long = CALL_HARD_TIMEOUT_MS,
+    private val initTimeoutMs: Long = INIT_HARD_TIMEOUT_MS,
+) : Closeable {
 
     private val factory = object : ContextFactory() {
         override fun makeContext(): Context {
@@ -36,6 +47,9 @@ class JsRuntime(script: String, private val label: String) : Closeable {
         }
 
         override fun observeInstructionCount(cx: Context, instructionCount: Int) {
+            // A Java Error is not catchable by script try/catch and stops a
+            // script that otherwise catches the deadline exception forever.
+            if (closed) throw JsAbortedError
             val deadline = deadlineNanos
             if (deadline != 0L && System.nanoTime() > deadline) {
                 throw EvaluatorException("JS 执行超时")
@@ -45,11 +59,13 @@ class JsRuntime(script: String, private val label: String) : Closeable {
 
     @Volatile
     private var deadlineNanos: Long = 0L
+    @Volatile
+    private var closed = false
+    val isClosed: Boolean get() = closed
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "fp-js-$label").apply { isDaemon = true }
     }
-    private val dispatcher = executor.asCoroutineDispatcher()
-    private val scope: ScriptableObject
+    private lateinit var scope: ScriptableObject
 
     val meta: JsMeta
 
@@ -66,13 +82,52 @@ class JsRuntime(script: String, private val label: String) : Closeable {
                 kind = SourceException.Kind.JS,
             )
         }
+        val future = try {
+            executor.submit(Callable { initialize(script) })
+        } catch (_: RuntimeException) {
+            throw SourceException(message = "JS 初始化失败", kind = SourceException.Kind.JS)
+        }
+        val initialized = try {
+            future.get(initTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            abandon()
+            throw SourceException(message = "JS 初始化超时", kind = SourceException.Kind.TIMEOUT)
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            if (cause is SourceException) throw cause
+            if (cause is RhinoException) {
+                throw SourceException(
+                    message = cause.details() ?: cause.message ?: "JS 解析失败",
+                    kind = SourceException.Kind.JS,
+                    cause = cause,
+                )
+            }
+            if (cause is StackOverflowError) {
+                throw SourceException(message = "JS 初始化栈溢出", kind = SourceException.Kind.JS, cause = cause)
+            }
+            throw SourceException(message = cause?.message ?: "JS 初始化失败", kind = SourceException.Kind.JS, cause = cause)
+        } catch (e: InterruptedException) {
+            future.cancel(true)
+            abandon()
+            throw SourceException(message = "JS 初始化已取消", kind = SourceException.Kind.JS, cause = e)
+        }
+        meta = initialized
+    }
+
+    private fun initialize(script: String): JsMeta {
         val sourceText = if (script.startsWith("\uFEFF")) script.substring(1) else script
         val cx = factory.enterContext()
         try {
-            scope = cx.initStandardObjects()
-            stripDangerousGlobals()
             deadlineNanos = System.nanoTime() + INIT_TIMEOUT_NANOS
-            cx.evaluateString(scope, sourceText, "source-$label.js", 1, null)
+            val (compiledScript, fromCache) = RhinoSnapshotCache.compileOrLoad(
+                cx, sourceText, "source-$label.js", cacheKey,
+            )
+            if (fromCache) StartupTrace.markOnce("v1_script_cache_hit")
+            else if (cacheKey.isNotEmpty()) StartupTrace.markOnce("v1_script_cache_saved")
+            scope = cx.initSafeStandardObjects()
+            stripDangerousGlobals()
+            compiledScript.exec(cx, scope)
             val raw = evalChecked(
                 """
                 JSON.stringify((function () {
@@ -95,19 +150,22 @@ class JsRuntime(script: String, private val label: String) : Closeable {
                 })())
                 """.trimIndent(),
             ) ?: throw SourceException(message = "脚本没有声明 __FP_SOURCE", kind = SourceException.Kind.JS)
-            meta = JsMeta.from(JSONObject(raw))
-            if (meta.api != 0 && meta.api != 1) {
-                throw SourceException(message = "不支持的 JS 源 API 版本 ${meta.api}", kind = SourceException.Kind.JS)
+            val parsed = JsMeta.from(JSONObject(raw))
+            if (parsed.api != 0 && parsed.api != 1) {
+                throw SourceException(message = "不支持的 JS 源 API 版本 ${parsed.api}", kind = SourceException.Kind.JS)
             }
-            if (meta.id.isEmpty() || meta.name.isEmpty()) {
+            if (parsed.id.isEmpty() || parsed.name.isEmpty()) {
                 throw SourceException(message = "脚本缺少 id 或 name", kind = SourceException.Kind.JS)
             }
+            return parsed
         } catch (e: SourceException) {
             throw e
         } catch (e: RhinoException) {
             throw SourceException(message = e.details() ?: e.message ?: "JS 解析失败", kind = SourceException.Kind.JS, cause = e)
         } catch (e: StackOverflowError) {
             throw SourceException(message = "JS 初始化栈溢出", kind = SourceException.Kind.JS, cause = e)
+        } catch (e: JsAbortedError) {
+            throw SourceException(message = "JS 初始化已中止", kind = SourceException.Kind.TIMEOUT, cause = e)
         } catch (e: Throwable) {
             throw SourceException(message = e.message ?: "JS 初始化失败", kind = SourceException.Kind.JS, cause = e)
         } finally {
@@ -116,7 +174,7 @@ class JsRuntime(script: String, private val label: String) : Closeable {
         }
     }
 
-    suspend fun url(action: String, ctxJson: String): JsRequest = withContext(dispatcher) {
+    suspend fun url(action: String, ctxJson: String): JsRequest = bounded {
         val literal = JSONObject.quote(action)
         val script = """
             (function () {
@@ -128,7 +186,7 @@ class JsRuntime(script: String, private val label: String) : Closeable {
               return JSON.stringify(r);
             })()
         """.trimIndent()
-        val value = call(script, ctxJson) ?: return@withContext JsRequest("", null, null, emptyMap())
+        val value = call(script, ctxJson) ?: return@bounded JsRequest("", null, null, emptyMap())
         val json = JSONObject(value)
         JsRequest(
             url = json.optString("url", ""),
@@ -138,7 +196,7 @@ class JsRuntime(script: String, private val label: String) : Closeable {
         )
     }
 
-    suspend fun rankMeta(ctxJson: String): String? = withContext(dispatcher) {
+    suspend fun rankMeta(ctxJson: String): String? = bounded {
         call(
             """
             (function () {
@@ -151,7 +209,7 @@ class JsRuntime(script: String, private val label: String) : Closeable {
         )
     }
 
-    suspend fun headers(ctxJson: String): Map<String, String> = withContext(dispatcher) {
+    suspend fun headers(ctxJson: String): Map<String, String> = bounded {
         val value = call(
             """
             (function () {
@@ -165,7 +223,7 @@ class JsRuntime(script: String, private val label: String) : Closeable {
         if (value.isNullOrBlank()) emptyMap() else headerMap(runCatching { JSONObject(value) }.getOrNull())
     }
 
-    suspend fun parse(function: String, text: String, ctxJson: String): String? = withContext(dispatcher) {
+    suspend fun parse(function: String, text: String, ctxJson: String): String? = bounded {
         val literal = JSONObject.quote(function)
         val script = """
             (function () {
@@ -176,6 +234,45 @@ class JsRuntime(script: String, private val label: String) : Closeable {
             })()
         """.trimIndent()
         call(script, ctxJson, text)
+    }
+
+    /**
+     * Rhino's instruction observer cannot interrupt native built-ins such as a
+     * pathological RegExp. A hard wall-clock wrapper keeps callers responsive
+     * and poisons this runtime; LocalJsSource recreates it on the next call.
+     */
+    private suspend fun <T> bounded(block: () -> T): T = withContext(Dispatchers.IO) {
+        val future = try {
+            executor.submit(Callable { block() })
+        } catch (_: RuntimeException) {
+            throw SourceException(message = "JS 执行器已关闭", kind = SourceException.Kind.JS)
+        }
+        try {
+            future.get(hardCallTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            abandon()
+            throw SourceException(message = "JS 执行超时", kind = SourceException.Kind.TIMEOUT)
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            if (cause is SourceException) throw cause
+            throw SourceException(
+                message = cause?.message ?: "JS 执行失败",
+                kind = SourceException.Kind.JS,
+                cause = cause ?: e,
+            )
+        } catch (e: InterruptedException) {
+            future.cancel(true)
+            throw CancellationException("JS 调用已取消").also { it.initCause(e) }
+        }
+    }
+
+    private class Bounded<T>(val value: T)
+
+    private fun abandon() {
+        closed = true
+        deadlineNanos = 0L
+        runCatching { executor.shutdownNow() }
     }
 
     private fun call(script: String, ctxJson: String, text: String? = null): String? {
@@ -190,6 +287,8 @@ class JsRuntime(script: String, private val label: String) : Closeable {
             return if (value == "null" || value == "undefined") null else value
         } catch (e: RhinoException) {
             throw SourceException(message = e.details() ?: e.message ?: "JS 执行失败", kind = SourceException.Kind.JS, cause = e)
+        } catch (e: StackOverflowError) {
+            throw SourceException(message = "JS 执行栈溢出", kind = SourceException.Kind.JS, cause = e)
         } finally {
             deadlineNanos = 0L
             Context.exit()
@@ -222,6 +321,7 @@ class JsRuntime(script: String, private val label: String) : Closeable {
     }
 
     override fun close() {
+        closed = true
         executor.shutdownNow()
         runCatching { executor.awaitTermination(200, TimeUnit.MILLISECONDS) }
     }
@@ -244,11 +344,15 @@ class JsRuntime(script: String, private val label: String) : Closeable {
     companion object {
         private const val MAX_SCRIPT_CHARS = 2 * 1024 * 1024
         private const val CALL_TIMEOUT_NANOS = 3_000_000_000L
+        internal const val CALL_HARD_TIMEOUT_MS = 4_000L
+        private const val INIT_HARD_TIMEOUT_MS = 6_000L
         private const val INIT_TIMEOUT_NANOS = 4_000_000_000L
         private val LEGACY_GLOBAL = Regex("""\b__FP_SOURCE\b""")
         private val V2_GLOBAL = Regex("""\b__FP_SOURCE_V2\b""")
     }
 }
+
+private object JsAbortedError : Error("JS aborted")
 
 data class JsRequest(
     val url: String,

@@ -1,0 +1,112 @@
+import SwiftUI
+import UIKit
+
+struct AboutView: View {
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var toast: ToastCenter
+    @Environment(\.dismiss) private var dismiss
+    @State private var showUpdate = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpTopBar(title: "关于", onBack: { dismiss() })
+            ScrollView {
+                VStack(spacing: FpSpacing.x4) {
+                    VStack(spacing: FpSpacing.x2) {
+                        Image(systemName: FpIcons.app)
+                            .font(.system(size: 52, weight: .medium))
+                            .foregroundStyle(FpColor.accent).frame(height: 72).accessibilityHidden(true)
+                        Text("FreePlayer Mini").fpFont(.display).foregroundStyle(FpColor.text)
+                        Text("版本 \(AppInfo.version)（\(AppInfo.build)）")
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                    }
+                    .padding(.top, FpSpacing.x4)
+
+                    infoCard {
+                        infoRow("当前内容源", registry.activeRecord?.name ?? "未选择")
+                        infoRow("源协议", "SourceProtocol v1")
+                        infoRow("本地脚本", "JavaScriptCore · __FP_SOURCE api 1")
+                        infoRow("客户端 ID", settings.settings.clientId)
+                        infoRow("内置源", "极光影院（本地 JS） · 红果短剧（远程网关）")
+                    }
+
+                    infoCard {
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text("隐私与数据").fpFont(.title).foregroundStyle(FpColor.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Text("历史、本机收藏和搜索记录保存在本机 SQLite；账号凭据保存在系统 Keychain。支持点赞的内容源会收到点赞操作，否则仅在本机保存。追更和预约由内容源处理。应用不包含统计 SDK；只有你主动发送时，意见反馈才会提交至应用反馈服务。")
+                                .fpFont(.body).foregroundStyle(FpColor.text2)
+                            Text("本地 JS 源在无文件、无网络、无宿主对象的沙箱中执行；所有 HTTP 请求由 Swift 发出。")
+                                .fpFont(.body).foregroundStyle(FpColor.text2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    infoCard {
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text("技术栈").fpFont(.title).foregroundStyle(FpColor.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Text("SwiftUI · AVPlayer/AVKit · JavaScriptCore · URLSession · SQLite3 · CoreImage（二维码）。无第三方 Swift 包。")
+                                .fpFont(.body).foregroundStyle(FpColor.text2)
+                            Text("TV 端为 Android 独占；iOS 不构建 tvOS。")
+                                .fpFont(.body).foregroundStyle(FpColor.text2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    Button {
+                        showUpdate = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: FpIcons.external).font(.system(size: 13, weight: .semibold))
+                            Text("在 App Store 检查更新")
+                        }
+                    }
+                    .buttonStyle(FpSecondaryButtonStyle())
+
+                    Button {
+                        UIPasteboard.general.string = "FreePlayer Mini \(AppInfo.version) · client \(settings.settings.clientId)"
+                        toast.show("版本信息已复制")
+                    } label: {
+                        Text("复制版本信息")
+                    }
+                    .buttonStyle(FpGhostButtonStyle())
+                    Text("应用不提供自更新，所有版本升级均通过 App Store。")
+                        .fpFont(.micro).fontWeight(.regular)
+                        .foregroundStyle(FpColor.text3)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                .padding(.bottom, FpSpacing.x8)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .background(FpCanvas())
+        .toolbar(.hidden, for: .navigationBar)
+        .alert("应用更新", isPresented: $showUpdate) {
+            Button("打开 App Store") { AppFeedback.openURL(AppInfo.appStoreURL) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("当前版本 \(AppInfo.version)（\(AppInfo.build)）。iOS 版本只通过 App Store 更新。")
+        }
+    }
+
+    private func infoCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+            content()
+        }
+        .padding(FpSpacing.x4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(title).fpFont(.body).foregroundStyle(FpColor.text2)
+            Spacer(minLength: FpSpacing.x3)
+            Text(value).fpFont(.body).foregroundStyle(FpColor.text)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}

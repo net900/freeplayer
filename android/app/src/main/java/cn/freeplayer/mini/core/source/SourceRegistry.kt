@@ -2,12 +2,15 @@ package cn.freeplayer.mini.core.source
 
 import android.content.Context
 import cn.freeplayer.mini.BuildConfig
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.AccountUser
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.model.SourceManifest
 import cn.freeplayer.mini.core.model.SourceRecord
+import cn.freeplayer.mini.core.net.BodyTooLargeException
+import cn.freeplayer.mini.core.net.readBytesBounded
 import cn.freeplayer.mini.core.net.ProtocolClient
 import cn.freeplayer.mini.core.storage.SettingsStore
 import cn.freeplayer.mini.core.storage.SourceStore
@@ -37,9 +40,6 @@ sealed class SourceStatus {
     data class Error(val message: String, val unsupported: Boolean = false) : SourceStatus()
 }
 
-/** A gateway/local script whose remote copy differs from the installed copy. */
-data class SourceUpdate(val record: SourceRecord, val sha256: String)
-
 data class RecommendedSource(
     val id: String,
     val kind: String,
@@ -62,12 +62,17 @@ class SourceRegistry(
     private val http: OkHttpClient,
     private val store: SourceStore,
     private val settings: SettingsStore,
-    private val gateway: GatewayManager,
     private val scope: CoroutineScope,
     localJsV2Plugins: Map<String, LocalJsV2Plugin> = emptyMap(),
     private val onSourceRemoved: (String) -> Unit = {},
 ) {
     private val localJsV2Plugins = localJsV2Plugins.toMap()
+    private val packageClient by lazy {
+        http.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
     private val _sources = MutableStateFlow<List<SourceRecord>>(emptyList())
     val sources: StateFlow<List<SourceRecord>> = _sources.asStateFlow()
 
@@ -91,8 +96,6 @@ class SourceRegistry(
     private val _loginEpoch = MutableStateFlow(0)
     val loginEpoch: StateFlow<Int> = _loginEpoch.asStateFlow()
 
-    val gatewayState: StateFlow<GatewayState> = gateway.state
-
     private val selectMutex = Mutex()
 
     /**
@@ -109,15 +112,12 @@ class SourceRegistry(
     private val _builtins = MutableStateFlow<List<SourceRecord>>(emptyList())
     val builtins: StateFlow<List<SourceRecord>> = _builtins.asStateFlow()
 
-    private val _pendingSourceUpdates = MutableStateFlow<List<SourceUpdate>>(emptyList())
-    val pendingSourceUpdates: StateFlow<List<SourceUpdate>> = _pendingSourceUpdates.asStateFlow()
-    private val pendingUpdateBytes = HashMap<String, ByteArray>()
-
     var needsStartupChoice: Boolean = false
         private set
     private var pendingId: String? = null // guarded by selectMutex
 
     suspend fun init() {
+        StartupTrace.markOnce("source_init_start")
         try {
             migrateLegacyBuiltins()
             refreshList()
@@ -126,34 +126,48 @@ class SourceRegistry(
             needsStartupChoice = target == null
             _initialized.value = true
             if (target != null) {
-                selectInternal(target, persist = true, chosen = false,
-                    startupGateway = prefs.sourceChosen && prefs.activeSourceId == target, expectedGeneration = 0)
+                selectInternal(target, persist = true, chosen = false, expectedGeneration = 0)
+            } else {
+                StartupTrace.markOnce("source_choice_needed")
             }
         } finally {
             _initialized.value = true
+            StartupTrace.markOnce("source_init_end")
         }
     }
 
     /**
-     * Older builds seeded hardcoded rows (Hongguo / Jiguang). Keep only an
-     * explicitly chosen active row as an ordinary installed source; drop the
-     * rest so first launch and the source list come from official recommendations.
+     * Remove the retired Hongguo local-gateway core and bundled legacy rows.
+     * Local JS sources must come from the official cloud download; an old
+     * built-in row is kept only when it already points at a valid cached file.
+     * A removed active gateway choice is cleared so first launch asks again.
      */
     private suspend fun migrateLegacyBuiltins() {
-        val legacy = store.all().filter { it.builtin }
-        if (legacy.isEmpty()) return
+        val records = store.all()
         val prefs = settings.settings.value
-        var keepGateway = false
-        for (record in legacy) {
-            if (record.enabled && prefs.sourceChosen && prefs.activeSourceId == record.id) {
-                store.upsert(record.copy(builtin = false))
-                if (record.isGateway) keepGateway = true
-            } else {
-                store.delete(record.id)
-                if (record.isLocalJs) runCatching { removeOwnedScript(record) }
+        var removedActive = false
+        for (record in records) {
+            when {
+                record.isGateway -> {
+                    store.delete(record.id)
+                    if (prefs.activeSourceId == record.id) removedActive = true
+                }
+                record.builtin -> {
+                    val file = record.jsPath.takeIf { it.isNotBlank() }?.let(::File)
+                    val keepChosen = record.enabled && file?.isFile == true &&
+                        prefs.sourceChosen && prefs.activeSourceId == record.id
+                    if (keepChosen) {
+                        store.upsert(record.copy(builtin = false))
+                    } else {
+                        store.delete(record.id)
+                        if (record.isLocalJs) runCatching { removeOwnedScript(record) }
+                        if (prefs.activeSourceId == record.id) removedActive = true
+                    }
+                }
             }
         }
-        if (!keepGateway) runCatching { gateway.removeInstalled() }
+        if (removedActive) settings.clearChosenSource()
+        runCatching { File(context.filesDir, "gateway").deleteRecursively() }
     }
 
     suspend fun select(id: String, persist: Boolean = true, chosen: Boolean = false) {
@@ -162,17 +176,13 @@ class SourceRegistry(
     }
 
     private suspend fun selectInternal(
-        id: String, persist: Boolean, chosen: Boolean, startupGateway: Boolean = false,
+        id: String, persist: Boolean, chosen: Boolean,
         expectedGeneration: Int? = null,
     ) = withContext(Dispatchers.IO) {
         val selection = selectMutex.withLock {
             if (expectedGeneration != null && expectedGeneration != generation) return@withContext
-            var record = store.find(id) ?: return@withContext
-            if (!record.enabled) return@withContext
-            if (record.isGateway) {
-                if (chosen || startupGateway) gateway.authorize()
-                else if (!gateway.isAuthorized()) return@withContext
-            }
+            val record = store.find(id) ?: return@withContext
+            if (!record.enabled || record.isGateway) return@withContext
             val priorSettings = settings.settings.value
             val priorNeedsChoice = needsStartupChoice
             // Record only explicit user picks before any fallible network work.
@@ -206,6 +216,18 @@ class SourceRegistry(
                     kind = SourceException.Kind.UNSUPPORTED)
             adapter = candidate
             candidate.init().getOrThrow()
+            // Persist the validated JS manifest/UI snapshot before publishing
+            // the adapter so the next cold start can skip Rhino compilation
+            // until the first operation.
+            val manifestCache = (candidate as? LocalJsV2Source)?.manifestCacheJson()
+                ?: (candidate as? LocalJsSource)?.metaCacheJson()
+            manifestCache?.let { cache ->
+                if (cache != record.manifestJson) {
+                    runCatching {
+                        store.updateManifest(record.id, cache, record.name, record.packageVersion)
+                    }
+                }
+            }
             // ProtocolSource.init already resolved /auth/me. Avoid a second blocking request.
             val account = candidate.account
             selectMutex.withLock {
@@ -220,6 +242,7 @@ class SourceRegistry(
                 _account.value = account
                 pendingId = null
                 if (persist && !chosen) settings.update { it.copy(activeSourceId = id) }
+                StartupTrace.markOnce("source_ready")
             }
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
@@ -229,6 +252,17 @@ class SourceRegistry(
                         _activeRecord.value = previous?.record ?: record
                         _status.value = if (previous == null) SourceStatus.Idle else SourceStatus.Ready
                         if (_loginEpoch.value == loginEpoch) _account.value = previousAccount
+                        if (chosen) {
+                            // A cancelled explicit switch (Activity closed / back)
+                            // must not persist an adapter that never became ready.
+                            settings.update {
+                                it.copy(
+                                    activeSourceId = selection.previousSourceId,
+                                    sourceChosen = selection.previousSourceChosen,
+                                )
+                            }
+                            needsStartupChoice = selection.previousNeedsChoice
+                        }
                     }
                 }
             }
@@ -280,16 +314,7 @@ class SourceRegistry(
 
     private suspend fun createAdapter(record: SourceRecord, ownerGeneration: Int): SourceAdapter? {
         return when (record.kind) {
-            SourceKind.GATEWAY -> {
-                if (!gateway.isSupported()) return null
-                val base = gateway.ensure().getOrElse { throw it }
-                ProtocolSource(
-                    record = record.copy(baseUrl = base),
-                    http = http,
-                    clientId = settings.settings.value.clientId,
-                    onRecordChanged = { updated -> persistUpdated(updated, ownerGeneration) },
-                )
-            }
+            SourceKind.GATEWAY -> throw SourceException("红果完整版（本地核心）已停用，请使用本地 JS 源")
             SourceKind.PROTOCOL -> ProtocolSource(
                 record = record,
                 http = http,
@@ -297,15 +322,26 @@ class SourceRegistry(
                 onRecordChanged = { updated -> persistUpdated(updated, ownerGeneration) },
             )
             SourceKind.LOCAL_JS -> {
-                val script = loadScript(record)
-                val plugin = localJsV2Plugins[record.id]
-                    ?: if (isHongguoV2Script(script)) {
-                        localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
-                    } else null
-                if (plugin != null) {
-                    LocalJsV2Source(record, plugin, loadScript = { script })
+                val knownV2 = localJsV2Plugins[record.id]
+                if (knownV2 != null && LocalJsV2Source.recordHasManifestCache(record)) {
+                    // Cached cold start: the adapter only stats the private
+                    // script file in init(); the deferred read happens when an
+                    // operation actually compiles JS.
+                    LocalJsV2Source(record, knownV2, loadScript = { loadScript(record) })
                 } else {
-                    LocalJsSource(record, script, http) { updated -> persistUpdated(updated, ownerGeneration) }
+                    val script = loadScript(record)
+                    val plugin = knownV2
+                        ?: if (isHongguoV2Script(script)) {
+                            localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
+                        } else null
+                    if (plugin != null) {
+                        LocalJsV2Source(record, plugin, loadScript = { script })
+                    } else {
+                        LocalJsSource(
+                            record, script, http,
+                            preloadedMeta = LocalJsSource.decodeMetaCache(record),
+                        ) { updated -> persistUpdated(updated, ownerGeneration) }
+                    }
                 }
             }
         }
@@ -369,17 +405,23 @@ class SourceRegistry(
             val client = ProtocolClient(trimmed, settings.settings.value.clientId, http)
             val manifests = client.sources()
             val manifest = manifests.firstOrNull() ?: throw SourceException("该地址没有返回 SourceProtocol 源")
-            val existing = store.find(manifest.id) != null
-            val recordId = if (existing) "${manifest.id}_${System.currentTimeMillis() % 10000}" else manifest.id
-            val record = SourceRecord(
+            val all = store.all().filter { it.enabled && !it.isGateway }
+            val sameUrl = all.firstOrNull { it.baseUrl.trim().trimEnd('/') == trimmed }
+            val existingRecord = sameUrl ?: all.firstOrNull { it.id == manifest.id }
+            val recordId = existingRecord?.id ?: manifest.id
+            val record = (existingRecord ?: SourceRecord(
                 id = recordId,
                 name = manifest.name.ifEmpty { manifest.id },
                 kind = SourceKind.PROTOCOL,
                 baseUrl = trimmed,
                 builtin = false,
                 order = (_sources.value.maxOfOrNull { it.order } ?: 1) + 1,
-                manifestJson = manifest.raw?.toString().orEmpty(),
+            )).copy(
+                name = manifest.name.ifEmpty { manifest.id },
+                kind = SourceKind.PROTOCOL,
+                baseUrl = trimmed,
                 packageVersion = manifest.version,
+                manifestJson = manifest.raw?.toString().orEmpty(),
             )
             store.upsert(record)
             refreshList()
@@ -410,7 +452,6 @@ class SourceRegistry(
                 val retained = prior?.takeIf { selected && it.record.id != id }
                 val prefs = settings.settings.value
                 // Commit the tombstone before file cleanup or changing the last selection.
-                if (record.isGateway) gateway.revoke()
                 store.delete(id)
                 if (selected) {
                     ++generation
@@ -422,13 +463,12 @@ class SourceRegistry(
                     _status.value = if (retained == null) SourceStatus.Idle else SourceStatus.Ready
                 }
                 refreshList()
-                val fallback = _sources.value.filterNot { it.isGateway }.let { remaining ->
+                val fallback = _sources.value.let { remaining ->
                     remaining.firstOrNull { it.id == retained?.record?.id || it.id == prefs.activeSourceId }
                         ?: remaining.firstOrNull()
                 }
                 if (prefs.activeSourceId == id) settings.setChosenSource(retained?.record?.id ?: fallback?.id.orEmpty())
                 val cleanup = runCatching {
-                    if (record.isGateway) gateway.removeInstalled()
                     if (record.isLocalJs) removeOwnedScript(record)
                 }
                 runCatching { onSourceRemoved(record.id) }
@@ -470,9 +510,13 @@ class SourceRegistry(
                 when (source.kind) {
                     "local-js" -> {
                         if (source.packageUrl.isEmpty()) throw SourceException("推荐源没有下载地址")
+                        val pinned = source.packageSha256.trim()
+                        if (!BuildConfig.DEBUG && !SHA256_HEX.matches(pinned)) {
+                            throw SourceException("推荐源缺少有效的 SHA-256 校验信息")
+                        }
                         val bytes = download(source.packageUrl)
                         val actual = sha256(bytes)
-                        if (source.packageSha256.isNotEmpty() && !actual.equals(source.packageSha256, ignoreCase = true)) {
+                        if (pinned.isNotEmpty() && !actual.equals(pinned, ignoreCase = true)) {
                             throw SourceException("源包 SHA-256 校验失败")
                         }
                         installLocalScript(
@@ -484,7 +528,8 @@ class SourceRegistry(
                             updateOnly = updateOnly,
                         )
                     }
-                    "online", "gateway" -> {
+                    "gateway" -> throw SourceException("红果完整版（本地核心）已停用，请安装本地 JS 源")
+                    "online" -> {
                         if (source.url.isEmpty()) throw SourceException("推荐源没有地址")
                         addProtocol(source.url).getOrThrow()
                     }
@@ -504,14 +549,16 @@ class SourceRegistry(
         if (script.isEmpty() || script.toByteArray(Charsets.UTF_8).size > 2 * 1024 * 1024) {
             throw SourceException("JS 源过大")
         }
+        val scriptSha = packageSha256.ifBlank { sha256(script.toByteArray()) }
         val probeRecord = SourceRecord(id = "probe", name = sourceName, kind = SourceKind.LOCAL_JS)
         val metaId: String
         val metaName: String
         val metaVersion: String
+        var cachedManifest = ""
         if (isHongguoV2Script(script)) {
             val plugin = localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
                 ?: throw SourceException("该 V2 源不可用")
-            val v2ProbeRecord = probeRecord.copy(id = "hongguo-v2")
+            val v2ProbeRecord = probeRecord.copy(id = "hongguo-v2", packageSha256 = scriptSha)
             val probe = LocalJsV2Source(v2ProbeRecord, plugin, loadScript = { script })
             try {
                 probe.init().getOrThrow()
@@ -522,25 +569,46 @@ class SourceRegistry(
                 if (!probe.capabilities.containsAll(LocalJsV2Source.V2_CAPABILITIES) ||
                     !probe.uiManifest.homeTabs.map { it.channel }.containsAll(listOf("", "live", "comic"))
                 ) throw SourceException("红果 V2 缺少现有功能")
+                cachedManifest = probe.manifestCacheJson(scriptSha).orEmpty()
             } finally {
                 probe.close()
             }
         } else {
-            val probe = LocalJsSource(probeRecord, script, http) {}
-            val manifest = try { probe.manifest } finally { probe.close() }
-                ?: throw SourceException("JS 缺少清单")
-            metaId = manifest.id.takeIf { it.isNotBlank() } ?: throw SourceException("JS 缺少 id")
-            metaName = sourceName.ifBlank { manifest.name.ifBlank { metaId } }
-            metaVersion = manifest.version
+            val v1ProbeRecord = probeRecord.copy(packageSha256 = scriptSha)
+            val probe = LocalJsSource(v1ProbeRecord, script, http) {}
+            try {
+                val manifest = probe.manifest ?: throw SourceException("JS 缺少清单")
+                metaId = manifest.id.takeIf { it.isNotBlank() } ?: throw SourceException("JS 缺少 id")
+                metaName = sourceName.ifBlank { manifest.name.ifBlank { metaId } }
+                metaVersion = manifest.version
+                cachedManifest = probe.metaCacheJson(scriptSha).orEmpty()
+            } finally {
+                probe.close()
+            }
         }
         return selectMutex.withLock {
+            val packageKey = packageUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
             val existing = if (updateOnly != null) {
                 store.find(updateOnly.id)?.takeIf { it.enabled && it == updateOnly }
                     ?: throw SourceException("该源已被卸载或更新")
-            } else null
+            } else {
+                val all = store.all().filter { it.enabled && it.kind == SourceKind.LOCAL_JS }
+                val samePackage = packageKey.takeIf { it.isNotEmpty() }?.let { wanted ->
+                    all.firstOrNull {
+                        it.packageUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+                            .equals(wanted, ignoreCase = true)
+                    }
+                }
+                samePackage
+            }
             if (existing == null) {
                 val duplicate = store.find(metaId)?.takeIf { it.enabled && it.kind == SourceKind.LOCAL_JS }
-                if (duplicate != null && (duplicate.packageUrl == packageUrl || duplicate.packageUrl.isBlank() || packageUrl.isBlank())) {
+                // Same id with different bytes is a new version, not a duplicate:
+                // importing an updated JS file must not silently select the old one.
+                if (duplicate != null &&
+                    duplicate.packageSha256.equals(scriptSha, ignoreCase = true) &&
+                    (duplicate.packageUrl == packageUrl || duplicate.packageUrl.isBlank() || packageUrl.isBlank())
+                ) {
                     return@withLock duplicate
                 }
             }
@@ -555,8 +623,9 @@ class SourceRegistry(
                 name = metaName.ifBlank { sourceName.ifBlank { metaId } },
                 jsPath = file.absolutePath,
                 packageUrl = packageUrl,
-                packageSha256 = packageSha256.ifBlank { sha256(script.toByteArray()) },
+                packageSha256 = scriptSha,
                 packageVersion = packageVersion.ifBlank { metaVersion },
+                manifestJson = cachedManifest.ifEmpty { existing?.manifestJson.orEmpty() },
             )
             store.upsert(record)
             if (existing != null) runCatching { removeOwnedScript(existing) }
@@ -565,43 +634,57 @@ class SourceRegistry(
         }
     }
 
-    private fun currentScriptSha(record: SourceRecord): String {
+    /**
+     * SHA-256 of the actually installed script file, or null when the owned
+     * file is missing/unreadable. A missing file must not be confused with the
+     * last installed digest: update checks need to re-download and restore it.
+     */
+    private fun currentScriptSha(record: SourceRecord): String? {
         val file = ownedSourceScript(File(context.filesDir, "sources"), record.jsPath)
-        if (file?.isFile == true) {
-            runCatching { return sha256(file.readBytes()) }
-        }
-        return record.packageSha256.lowercase()
+        if (file?.isFile != true) return null
+        return runCatching { sha256(file.readBytes()) }.getOrNull()
     }
 
-    private suspend fun validateLocalScript(record: SourceRecord, script: String) {
+    private data class ValidatedScript(val version: String, val cacheJson: String)
+
+    private suspend fun validateLocalScript(record: SourceRecord, script: String): ValidatedScript {
+        // A validation probe must always execute the new script; never let the
+        // previously cached manifest short-circuit a script update check.
+        val probeRecord = record.copy(manifestJson = "", packageSha256 = sha256(script.toByteArray()))
         if (isHongguoV2Script(script)) {
             val plugin = localJsV2Plugins[record.id] ?: localJsV2Plugins["hongguo-v2"]
                 ?: localJsV2Plugins.values.firstOrNull() ?: throw SourceException("红果 V2 不可用")
-            val probe = LocalJsV2Source(record, plugin, loadScript = { script })
+            val probe = LocalJsV2Source(probeRecord, plugin, loadScript = { script })
             try {
                 probe.init().getOrThrow()
+                val version = probe.manifest?.version.orEmpty()
                 if (!probe.capabilities.containsAll(LocalJsV2Source.V2_CAPABILITIES) ||
                     !probe.uiManifest.homeTabs.map { it.channel }.containsAll(listOf("", "live", "comic"))
                 ) throw SourceException("红果 V2 更新缺少现有功能，保留当前版本")
+                return ValidatedScript(version, probe.manifestCacheJson(probeRecord.packageSha256).orEmpty())
             } finally {
                 probe.close()
             }
         } else if (script.contains("__FP_SOURCE_V2")) {
             val plugin = localJsV2Plugins[record.id] ?: localJsV2Plugins.values.firstOrNull()
                 ?: throw SourceException("该 V2 源不可用")
-            val probe = LocalJsV2Source(record, plugin, loadScript = { script })
+            val probe = LocalJsV2Source(probeRecord, plugin, loadScript = { script })
             try {
                 probe.init().getOrThrow()
+                return ValidatedScript(
+                    probe.manifest?.version.orEmpty(),
+                    probe.manifestCacheJson(probeRecord.packageSha256).orEmpty(),
+                )
             } finally {
                 probe.close()
             }
-        } else {
-            val probe = LocalJsSource(record, script, http) {}
-            try {
-                probe.manifest ?: throw SourceException("JS 缺少清单")
-            } finally {
-                probe.close()
-            }
+        }
+        val probe = LocalJsSource(probeRecord, script, http) {}
+        try {
+            val manifest = probe.manifest ?: throw SourceException("JS 缺少清单")
+            return ValidatedScript(manifest.version, probe.metaCacheJson(probeRecord.packageSha256).orEmpty())
+        } finally {
+            probe.close()
         }
     }
 
@@ -610,6 +693,8 @@ class SourceRegistry(
         script: String,
         sha: String,
         packageUrl: String,
+        version: String,
+        manifestCache: String,
     ): SourceRecord = selectMutex.withLock {
         val existing = store.find(recordId)?.takeIf { it.enabled }
             ?: throw SourceException("该源已被卸载")
@@ -618,80 +703,71 @@ class SourceRegistry(
             jsPath = file.absolutePath,
             packageUrl = existing.packageUrl.ifBlank { packageUrl },
             packageSha256 = sha,
+            packageVersion = version.ifBlank { existing.packageVersion },
+            manifestJson = manifestCache.ifEmpty { existing.manifestJson },
         )
         store.upsert(updated)
         runCatching { removeOwnedScript(existing) }
         refreshList()
+        if (_activeRecord.value?.id == recordId) _activeRecord.value = updated
         updated
     }
 
-    /** Downloads, validates and replaces one installed local JS gateway. */
+    /**
+     * Downloads, validates and atomically replaces one installed local JS source.
+     * The tiny `<script>.sha256` sidecar is checked first so an unchanged source
+     * costs one small request instead of re-downloading the whole script; old
+     * servers without a sidecar fall back to downloading and hashing the script.
+     */
     suspend fun updateLocalJsSource(record: SourceRecord): Boolean = withContext(Dispatchers.IO) {
         if (record.kind != SourceKind.LOCAL_JS) throw SourceException("只有本地 JS 源支持脚本更新")
         if (record.packageUrl.isBlank()) throw SourceException("此源没有脚本地址，无法在线更新")
+        val currentSha = currentScriptSha(record)
+        val announcedSha = fetchSidecarSha(record.packageUrl)
+        if (announcedSha != null && currentSha != null && announcedSha.equals(currentSha, true)) return@withContext false
         val bytes = download(record.packageUrl)
+        if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) throw SourceException("JS 源过大")
         val sha = sha256(bytes)
-        if (sha.equals(currentScriptSha(record), true)) return@withContext false
+        if (announcedSha != null && !sha.equals(announcedSha, true)) {
+            throw SourceException("源脚本 SHA-256 与校验文件不一致")
+        }
+        if (currentSha != null && sha.equals(currentSha, true)) return@withContext false
         val script = String(bytes, Charsets.UTF_8)
-        validateLocalScript(record, script)
-        replaceLocalScript(record.id, script, sha, record.packageUrl)
+        val validated = validateLocalScript(record, script)
+        replaceLocalScript(record.id, script, sha, record.packageUrl, validated.version, validated.cacheJson)
         true
     }
 
     /**
-     * Startup background pass for every installed local-JS gateway: compares
-     * the deployed script with the installed copy and exposes pending updates
-     * for the UI to confirm before replacing and reloading anything.
+     * Background pass for installed local JS sources. Startup already uses the
+     * cached local file; this silently compares the cloud copy and replaces the
+     * core only when its SHA-256 differs and the new script validates. The
+     * active source is re-selected only when playback is not running; otherwise
+     * the new file takes effect on the next launch or manual reload.
      */
-    suspend fun checkInstalledSourceUpdates(): List<SourceUpdate> = withContext(Dispatchers.IO) {
+    suspend fun syncInstalledLocalSources(): List<String> = withContext(Dispatchers.IO) {
         val records = store.all().filter {
             it.enabled && it.kind == SourceKind.LOCAL_JS && it.packageUrl.isNotBlank()
         }
-        val found = ArrayList<SourceUpdate>()
-        val bytesById = HashMap<String, ByteArray>()
+        val updated = ArrayList<String>()
         for (record in records) {
-            val bytes = runCatching { download(record.packageUrl) }.getOrNull() ?: continue
-            val script = String(bytes, Charsets.UTF_8)
-            if (!isHongguoV2Script(script) && !script.contains("__FP_SOURCE")) continue
-            val sha = sha256(bytes)
-            val current = currentScriptSha(record)
-            if (current.isNotBlank() && sha.equals(current, true)) continue
-            if (current.isBlank()) continue
-            found.add(SourceUpdate(record, sha))
-            bytesById[record.id] = bytes
-        }
-        synchronized(pendingUpdateBytes) {
-            pendingUpdateBytes.clear()
-            pendingUpdateBytes.putAll(bytesById)
-        }
-        _pendingSourceUpdates.value = found
-        found
-    }
-
-    /** Applies confirmed gateway updates and reloads the active gateway. */
-    suspend fun applyPendingSourceUpdates(): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val updates = _pendingSourceUpdates.value
-            if (updates.isEmpty()) return@runCatching 0
-            val appliedIds = HashSet<String>()
-            var applied = 0
-            for (update in updates) {
-                val bytes = synchronized(pendingUpdateBytes) { pendingUpdateBytes[update.record.id] }
-                    ?: continue
-                val script = String(bytes, Charsets.UTF_8)
-                validateLocalScript(update.record, script)
-                replaceLocalScript(update.record.id, script, update.sha256, update.record.packageUrl)
-                appliedIds.add(update.record.id)
-                applied++
+            try {
+                if (updateLocalJsSource(record)) updated.add(record.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep the cached script when the update check is offline or invalid.
             }
-            _pendingSourceUpdates.value = emptyList()
-            synchronized(pendingUpdateBytes) { pendingUpdateBytes.clear() }
+        }
+        if (updated.isNotEmpty()) {
             val activeId = _activeRecord.value?.id
-            if (activeId != null && activeId in appliedIds) {
-                select(activeId, persist = false)
+            if (activeId != null && activeId in updated &&
+                cn.freeplayer.mini.core.player.PlaybackBridge.player?.isPlaying != true
+            ) {
+                runCatching { reloadActive() }
             }
-            applied
         }
+        updated
     }
 
     private suspend fun uniqueSourceId(candidate: String): String =
@@ -699,46 +775,121 @@ class SourceRegistry(
 
     private var recommendedCache: List<RecommendedSource> = emptyList()
     private var recommendedAtMs: Long = 0L
+    private val recommendedMutex = Mutex()
+    @Volatile private var recommendedDiskLoaded = false
+    private val recommendedFile: File get() = File(context.filesDir, "recommended_sources.json")
+
+    /** Memory or on-disk snapshot; safe to show while a stale-while-revalidate fetch runs. */
+    suspend fun cachedRecommended(): List<RecommendedSource>? = withContext(Dispatchers.IO) {
+        if (recommendedCache.isNotEmpty()) return@withContext recommendedCache
+        loadRecommendedDisk().takeIf { it.isNotEmpty() }
+    }
+
+    private fun loadRecommendedDisk(): List<RecommendedSource> {
+        if (recommendedDiskLoaded) return recommendedCache
+        recommendedDiskLoaded = true
+        val payload = runCatching {
+            val file = recommendedFile
+            if (!file.isFile || file.length() > 512 * 1024) return@runCatching null
+            JSONObject(file.readText(Charsets.UTF_8))
+        }.getOrNull() ?: return emptyList()
+        val savedAt = payload.optLong("saved_at", 0L)
+        val array = payload.optJSONArray("sources") ?: return emptyList()
+        val out = parseRecommended(array)
+        if (out.isNotEmpty()) {
+            recommendedCache = out
+            recommendedAtMs = savedAt
+        }
+        return out
+    }
+
+    private fun saveRecommendedDisk(list: List<RecommendedSource>, savedAt: Long) {
+        runCatching {
+            val array = org.json.JSONArray()
+            list.forEach { source ->
+                array.put(JSONObject().apply {
+                    put("id", source.id)
+                    put("kind", source.kind)
+                    put("name", source.name)
+                    put("url", source.url)
+                    put("package_url", source.packageUrl)
+                    put("package_sha256", source.packageSha256)
+                    put("package_version", source.packageVersion)
+                    put("summary", source.summary)
+                    put("description", source.description)
+                })
+            }
+            val payload = JSONObject().put("saved_at", savedAt).put("sources", array)
+            val file = recommendedFile
+            val temp = File(file.parentFile, file.name + ".tmp")
+            temp.writeText(payload.toString(), Charsets.UTF_8)
+            if (!temp.renameTo(file)) {
+                file.writeText(payload.toString(), Charsets.UTF_8)
+                temp.delete()
+            }
+            recommendedDiskLoaded = true
+        }
+    }
+
+    private fun parseRecommended(array: org.json.JSONArray): List<RecommendedSource> {
+        val out = ArrayList<RecommendedSource>()
+        for (i in 0 until array.length()) {
+            val row = array.optJSONObject(i) ?: continue
+            // The retired full Hongguo local-core recommendation must not
+            // appear as a dead install button in the official catalog.
+            if (row.optString("kind") == "gateway") continue
+            out.add(
+                RecommendedSource(
+                    id = row.optString("id"),
+                    kind = row.optString("kind"),
+                    name = row.optString("name"),
+                    url = row.optString("url"),
+                    packageUrl = row.optString("package_url"),
+                    packageSha256 = row.optString("package_sha256"),
+                    packageVersion = row.optString("package_version"),
+                    summary = row.optString("summary"),
+                    description = row.optString("description"),
+                )
+            )
+        }
+        return out
+    }
 
     suspend fun fetchRecommended(force: Boolean = false): Result<List<RecommendedSource>> = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        if (!force && recommendedCache.isNotEmpty() && now - recommendedAtMs < 12 * 60 * 60 * 1000L) {
-            return@withContext Result.success(recommendedCache)
-        }
-        runCatching {
-            val request = Request.Builder()
-                .url(BuildConfig.RECOMMENDED_SOURCES_URL)
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            http.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) throw SourceException("HTTP ${response.code}")
-                val text = response.body?.string().orEmpty()
-                val root = JSONObject(text)
-                val array = root.optJSONArray("sources") ?: root.optJSONObject("data")?.optJSONArray("sources")
-                    ?: throw SourceException("推荐源格式不正确")
-                val out = ArrayList<RecommendedSource>()
-                for (i in 0 until array.length()) {
-                    val row = array.optJSONObject(i) ?: continue
-                    out.add(
-                        RecommendedSource(
-                            id = row.optString("id"),
-                            kind = row.optString("kind"),
-                            name = row.optString("name"),
-                            url = row.optString("url"),
-                            packageUrl = row.optString("package_url"),
-                            packageSha256 = row.optString("package_sha256"),
-                            packageVersion = row.optString("package_version"),
-                            summary = row.optString("summary"),
-                            description = row.optString("description"),
-                        )
-                    )
+        recommendedMutex.withLock {
+            val now = System.currentTimeMillis()
+            if (!force) {
+                if (recommendedCache.isEmpty()) loadRecommendedDisk()
+                if (recommendedCache.isNotEmpty() && now - recommendedAtMs in 0..12 * 60 * 60 * 1000L) {
+                    return@withLock Result.success(recommendedCache)
                 }
-                out
             }
-        }.onSuccess {
-            recommendedCache = it
-            recommendedAtMs = now
+            runCatching {
+                val request = Request.Builder()
+                    .url(BuildConfig.RECOMMENDED_SOURCES_URL)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                packageClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw SourceException("HTTP ${response.code}")
+                    val body = response.body ?: throw SourceException("推荐源为空")
+                    val bytes = try {
+                        body.readBytesBounded(2L * 1024 * 1024)
+                    } catch (_: BodyTooLargeException) {
+                        throw SourceException("推荐源数据过大")
+                    }
+                    val text = String(bytes, Charsets.UTF_8)
+                    if (text.length > 512 * 1024) throw SourceException("推荐源数据过大")
+                    val root = JSONObject(text)
+                    val array = root.optJSONArray("sources") ?: root.optJSONObject("data")?.optJSONArray("sources")
+                        ?: throw SourceException("推荐源格式不正确")
+                    parseRecommended(array)
+                }
+            }.onSuccess {
+                recommendedCache = it
+                recommendedAtMs = now
+                saveRecommendedDisk(it, now)
+            }
         }
     }
 
@@ -760,30 +911,58 @@ class SourceRegistry(
 
     suspend fun checkJsUpdate(record: SourceRecord): Boolean = withContext(Dispatchers.IO) {
         if (record.kind != SourceKind.LOCAL_JS || record.packageUrl.isEmpty()) return@withContext false
+        val currentSha = currentScriptSha(record)
+        val announcedSha = fetchSidecarSha(record.packageUrl)
+        if (announcedSha != null) {
+            return@withContext currentSha == null || !announcedSha.equals(currentSha, true)
+        }
         runCatching {
             val bytes = download(record.packageUrl)
             val hash = sha256(bytes)
-            !hash.equals(currentScriptSha(record), true)
+            currentSha == null || !hash.equals(currentSha, true)
         }.getOrDefault(false)
+    }
+
+    /** `<script>.sha256` beside the script; query/fragment, if any, are preserved. */
+    private fun sidecarUrl(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return null
+        val cut = trimmed.indexOfFirst { it == '?' || it == '#' }
+            .let { if (it < 0) trimmed.length else it }
+        if (cut == 0) return null
+        return trimmed.substring(0, cut) + ".sha256" + trimmed.substring(cut)
+    }
+
+    /** Reads a sha256sum-style or bare-hex sidecar. Returns null when absent/invalid. */
+    private fun fetchSidecarSha(url: String): String? {
+        val sidecar = sidecarUrl(url) ?: return null
+        val parsed = sidecar.toHttpUrlOrNull() ?: return null
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+        if (!BuildConfig.DEBUG && (parsed.scheme != "https" || parsed.port != 443)) return null
+        return try {
+            val request = Request.Builder().url(parsed).header("Accept", "text/plain, */*").get().build()
+            packageClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body ?: return null
+                val bytes = body.readBytesBounded(8L * 1024)
+                parseSha256Sidecar(String(bytes, Charsets.UTF_8))
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun loadScript(record: SourceRecord): String = withContext(Dispatchers.IO) {
         record.jsPath.takeIf { it.isNotEmpty() }?.let { path ->
             val file = File(path)
-            if (file.exists()) return@withContext file.readText()
+            if (file.isFile) return@withContext file.readText()
         }
         if (record.jsAsset.isNotEmpty()) {
             runCatching {
                 return@withContext context.assets.open(record.jsAsset).bufferedReader().use { it.readText() }
             }
         }
-        if (record.packageUrl.isNotBlank()) {
-            val script = String(download(record.packageUrl), Charsets.UTF_8)
-            val saved = runCatching { writeOwnedScript(script) }.getOrNull()
-            if (saved != null) runCatching { store.updatePath(record.id, saved.absolutePath) }
-            return@withContext script
-        }
-        throw SourceException("本地 JS 源文件缺失")
+        throw SourceException("本地 JS 源文件缺失，请在内容源重新下载")
     }
 
     private fun persistUpdated(updated: SourceRecord, ownerGeneration: Int) {
@@ -811,12 +990,26 @@ class SourceRegistry(
         error is SourceException && error.kind == SourceException.Kind.UNSUPPORTED
 
     private fun download(url: String): ByteArray {
-        val request = Request.Builder().url(url).header("Accept", "application/octet-stream").get().build()
-        http.newCall(request).execute().use { response ->
+        val parsed = url.trim().toHttpUrlOrNull()
+            ?: throw SourceException("源地址无效")
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            throw SourceException("源地址无效")
+        }
+        if (!BuildConfig.DEBUG && parsed.scheme != "https") {
+            throw SourceException("源地址必须使用 HTTPS")
+        }
+        if (!BuildConfig.DEBUG && parsed.port != 443) {
+            throw SourceException("源地址端口不受信任")
+        }
+        val request = Request.Builder().url(parsed).header("Accept", "application/octet-stream").get().build()
+        packageClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw SourceException("HTTP ${response.code}")
             val body = response.body ?: throw SourceException("下载为空")
-            if (body.contentLength() > 4L * 1024 * 1024) throw SourceException("源包过大")
-            return body.bytes()
+            return try {
+                body.readBytesBounded(4L * 1024 * 1024)
+            } catch (_: BodyTooLargeException) {
+                throw SourceException("源包过大")
+            }
         }
     }
 
@@ -830,6 +1023,7 @@ class SourceRegistry(
 
     companion object {
         val KEY_CAPS = listOf(Cap.DANMAKU, Cap.COMMENTS, Cap.LIKE, Cap.FAVORITE, Cap.FOLLOW, Cap.RESERVE, Cap.AUTH)
+        private val SHA256_HEX = Regex("[0-9a-fA-F]{64}")
     }
 }
 
@@ -840,6 +1034,12 @@ class SourceRegistry(
  * "ReferenceError: __FP_SOURCE is not defined" and would bypass the host's
  * origin/header policy.
  */
+/** Accept a bare 64-hex digest or the first digest in `sha256sum` style output. */
+internal fun parseSha256Sidecar(text: String): String? =
+    SHA256_SIDECAR.find(text)?.value?.lowercase()
+
+private val SHA256_SIDECAR = Regex("(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+
 internal fun isHongguoV2Recommendation(source: RecommendedSource): Boolean {
     if (source.kind.isNotBlank() && source.kind != "local-js") return false
     val packageUrl = source.packageUrl.trim()
@@ -858,10 +1058,10 @@ internal fun isHongguoV2Script(script: String): Boolean =
 /** Restore the explicitly chosen installed source; never invent a default source. */
 internal fun startupSource(id: String, chosen: Boolean, records: List<SourceRecord>): String? {
     if (!chosen) return null
-    val installed = records.filter { it.enabled && !it.builtin }
+    val installed = records.filter { it.enabled && !it.builtin && !it.isGateway }
     val saved = installed.firstOrNull { it.id == id }
     if (saved != null) return saved.id
-    return installed.firstOrNull { !it.isGateway }?.id
+    return installed.firstOrNull()?.id
 }
 
 /** A record path is untrusted; only previously imported direct child scripts may be deleted. */

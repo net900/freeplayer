@@ -26,6 +26,88 @@ const DEVICE_ATTRIBUTES: &str = "E:BranchReadinessLevel=CBB&amp;CurrentBranch=ni
 const INSTALLED_IDS: &str = "1,2,3,11,19,544,549,2359974,2359977,5169044,8788830,23110993,23110994,54341900,54343656,59830006,59830007,59830008,60484010,62450018,62450019,62450020,66027979,66053150,97657898,98822896,98959022,98959023,98959024,98959025,98959026,104433538,104900364,105489019,117765322,129905029,130040031,132387090,132393049,133399034,138537048,140377312,143747671,158941041,158941042,158941043,158941044,159123858,159130928,164836897,164847386,164848327,164852241,164852246,164852252,164852253";
 /// Package selection uses the Windows build the FE3 attributes advertise.
 const OS_BUILD: u16 = 22621;
+const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FE3_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn safe_package_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.len() > 180
+        || trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || trimmed.chars().any(char::is_control)
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(' ')
+    {
+        return None;
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn valid_package_digest(raw: &str) -> bool {
+    raw.len() >= 16
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+async fn read_limited(
+    response: reqwest::Response,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut response = response;
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("{label}过大"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("读取{label}失败：{error}"))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(format!("{label}过大"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
@@ -50,6 +132,40 @@ struct UpdateFile {
     update_id: String,
     revision: String,
     url: String,
+}
+
+/// Removes the per-process download directory on every exit path (success,
+/// error, or early return) so a failed install cannot leave an appxbundle in
+/// `%TEMP%`.
+struct TempDir {
+    path: PathBuf,
+    cleaned: bool,
+}
+
+impl TempDir {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cleaned: false,
+        }
+    }
+
+    fn remove(&mut self) {
+        if !self.cleaned {
+            let _ = std::fs::remove_dir_all(&self.path);
+            self.cleaned = true;
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("freeplayer2-hevc-{}", std::process::id()))
 }
 
 /// Downloads and deploys the extension. `progress` is 0..=100.
@@ -94,10 +210,14 @@ pub async fn install(progress: &mut (dyn FnMut(u32) + Send)) -> Result<Outcome, 
     let mut file = chosen.ok_or_else(|| "微软商店目录里没有适合本机的 HEVC 包".to_string())?;
     file.url = fe3_file_url(&client, &file.update_id, &file.revision, &file.digest).await?;
     progress(30);
+    let mut temp = TempDir::new(temp_dir());
     let path = download(&client, &file, progress).await?;
     progress(95);
-    deploy(&path)?;
-    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+    let deploy_path = path.clone();
+    tokio::task::spawn_blocking(move || deploy(&deploy_path))
+        .await
+        .map_err(|error| format!("安装任务失败：{error}"))??;
+    temp.remove();
     fp_playback::refresh_decoder_cache();
     for _ in 0..10 {
         if fp_playback::probe_hevc_decoder() {
@@ -121,10 +241,9 @@ async fn store_catalog(client: &reqwest::Client) -> Result<(String, Vec<CatalogP
     if !response.status().is_success() {
         return Err(format!("读取微软商店目录失败：HTTP {}", response.status()));
     }
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("微软商店目录格式错误：{error}"))?;
+    let bytes = read_limited(response, MAX_CATALOG_BYTES, "微软商店目录").await?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|error| format!("微软商店目录格式错误：{error}"))?;
     let skus = value
         .get("Product")
         .and_then(|product| product.get("DisplaySkuAvailabilities"))
@@ -256,15 +375,20 @@ async fn fe3_files(
         };
         let xml = element_text(&inner, "Xml");
         for (file_attrs, _) in elements(&xml, "File") {
-            let name = attribute(&file_attrs, "InstallerSpecificIdentifier");
-            if name.is_empty() {
+            let Some(name) =
+                safe_package_name(&attribute(&file_attrs, "InstallerSpecificIdentifier"))
+            else {
+                continue;
+            };
+            let digest = attribute(&file_attrs, "Digest");
+            if !valid_package_digest(&digest) {
                 continue;
             }
             files.insert(
                 name.clone(),
                 UpdateFile {
                     name,
-                    digest: attribute(&file_attrs, "Digest"),
+                    digest,
                     size: attribute(&file_attrs, "Size").parse().unwrap_or(0),
                     update_id: update_id.clone(),
                     revision: revision.clone(),
@@ -320,13 +444,7 @@ async fn fe3_call(
     if !response.status().is_success() {
         return Err(format!("微软更新服务返回 HTTP {}", response.status()));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("读取微软更新服务响应失败：{error}"))?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("微软更新服务响应过大".to_string());
-    }
+    let bytes = read_limited(response, MAX_FE3_BYTES, "微软更新服务响应").await?;
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -335,9 +453,17 @@ async fn download(
     file: &UpdateFile,
     progress: &mut (dyn FnMut(u32) + Send),
 ) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("freeplayer2-hevc-{}", std::process::id()));
+    let dir = temp_dir();
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     std::fs::create_dir_all(&dir).map_err(|error| format!("创建临时目录失败：{error}"))?;
-    let path = dir.join(format!("{}.appxbundle", file.name));
+    let name = safe_package_name(&file.name).ok_or_else(|| "HEVC 扩展文件名无效".to_string())?;
+    if file.size < 0 || file.size as u64 > MAX_PACKAGE_BYTES || !valid_package_digest(&file.digest)
+    {
+        return Err("HEVC 扩展信息无效".to_string());
+    }
+    let path = dir.join(format!("{name}.appxbundle"));
     let response = client
         .get(&file.url)
         .send()
@@ -346,10 +472,21 @@ async fn download(
     if !response.status().is_success() {
         return Err(format!("下载 HEVC 扩展失败：HTTP {}", response.status()));
     }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PACKAGE_BYTES)
+    {
+        return Err("HEVC 扩展过大".to_string());
+    }
     let total = if file.size > 0 {
         file.size as u64
     } else {
         response.content_length().unwrap_or(0)
+    };
+    let max_received = if file.size > 0 {
+        file.size as u64
+    } else {
+        MAX_PACKAGE_BYTES
     };
     let mut output =
         std::fs::File::create(&path).map_err(|error| format!("写入 HEVC 扩展失败：{error}"))?;
@@ -361,11 +498,17 @@ async fn download(
         .await
         .map_err(|error| format!("下载 HEVC 扩展中断：{error}"))?
     {
+        let next = received.saturating_add(chunk.len() as u64);
+        if next > max_received {
+            drop(output);
+            let _ = std::fs::remove_file(&path);
+            return Err("HEVC 扩展过大".to_string());
+        }
         output
             .write_all(&chunk)
             .map_err(|error| format!("写入 HEVC 扩展失败：{error}"))?;
         hasher.update(&chunk);
-        received += chunk.len() as u64;
+        received = next;
         let done = received
             .saturating_mul(60)
             .checked_div(total)
@@ -385,7 +528,7 @@ async fn download(
         ));
     }
     let digest = base64(&hasher.finalize()[..]);
-    if !file.digest.is_empty() && digest != file.digest {
+    if !valid_package_digest(&file.digest) || digest != file.digest {
         let _ = std::fs::remove_file(&path);
         return Err("HEVC 扩展校验失败：SHA-1 不匹配".to_string());
     }
@@ -729,5 +872,27 @@ mod tests {
                     "Microsoft.HEVCVideoExtensions_2.4.149.0_neutral_~_8wekyb3d8bbwe"
                 )
         );
+    }
+
+    #[test]
+    fn temp_dir_guard_cleans_failed_install_artifacts() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fp-hevc-test-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.appxbundle"), b"partial").unwrap();
+        {
+            let _guard = TempDir::new(dir.clone());
+        }
+        assert!(!dir.exists());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.appxbundle"), b"partial").unwrap();
+        let mut guard = TempDir::new(dir.clone());
+        guard.remove();
+        assert!(!dir.exists());
+        drop(guard);
     }
 }

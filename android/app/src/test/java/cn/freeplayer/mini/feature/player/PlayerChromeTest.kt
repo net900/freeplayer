@@ -90,6 +90,13 @@ class PlayerChromeTest {
         try { assertTrue(dispatchTouchEvent(event)) } finally { event.recycle() }
     }
 
+    @Test fun aspectModesApplyZoomAndStretchRegardlessOfOrientation() {
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM, playerAspectResizeMode("zoom"))
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL, playerAspectResizeMode("fill"))
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT, playerAspectResizeMode("fit"))
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT, playerAspectResizeMode(""))
+    }
+
     @Test fun phoneBackAlwaysLeavesVisiblePlaybackWithoutWaitingForMedia() = withPlayer {
         onBackPressedDispatcher.onBackPressed()
         assertTrue(isFinishing)
@@ -178,6 +185,26 @@ class PlayerChromeTest {
         assertTrue(!isFinishing && seek.isShown)
         onBackPressedDispatcher.onBackPressed()
         assertTrue(isFinishing)
+    }
+
+    @Test fun activeScrubBlocksAutoHideAndKeepsChromeMounted() = withPlayer { root ->
+        val seek = root.descendants.filterIsInstance<FpSeekBar>().single()
+        val bottom = seek.parent as LinearLayout
+        seek.durationMs = 600_000L
+        root.layoutAt(320, 640)
+        val bounds = root.bounds(seek)
+        val y = bounds.exactCenterY()
+        root.touch(MotionEvent.ACTION_DOWN, bounds.left + 1f, y)
+        root.touch(MotionEvent.ACTION_MOVE, bounds.exactCenterX(), y)
+        assertTrue(seek.dragging)
+        // A pending auto-hide firing mid-drag must leave bottom chrome visible.
+        ReflectionHelpers.callInstanceMethod<Unit>(this, "hideControls")
+        assertTrue(bottom.isShown)
+        root.layoutAt(320, 640)
+        assertTrue(bottom.isShown)
+        root.touch(MotionEvent.ACTION_UP, bounds.exactCenterX(), y)
+        assertFalse(seek.dragging)
+        assertTrue(bottom.isShown)
     }
 
     @Test fun cleanScreenStopsEdgeHitTestingBeforeTheFadeCompletes() = withPlayer { root ->

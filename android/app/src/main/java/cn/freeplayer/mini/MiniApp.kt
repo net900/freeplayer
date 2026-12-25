@@ -3,9 +3,13 @@ package cn.freeplayer.mini
 import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import cn.freeplayer.mini.core.CrashLogger
+import cn.freeplayer.mini.core.StartupTrace
+import cn.freeplayer.mini.core.source.RhinoSnapshotCache
 import coil.request.CachePolicy
+import java.io.File
 
 class MiniApp : Application(), ImageLoaderFactory {
 
@@ -13,9 +17,12 @@ class MiniApp : Application(), ImageLoaderFactory {
         private set
 
     override fun onCreate() {
+        StartupTrace.markOnce("app_create_start")
         super.onCreate()
+        RhinoSnapshotCache.configure(File(filesDir, "js_snapshots"))
         CrashLogger.install(this)
         container = AppContainer(this)
+        StartupTrace.markOnce("app_create_end")
     }
 
     override fun newImageLoader(): ImageLoader =
@@ -28,7 +35,15 @@ class MiniApp : Application(), ImageLoaderFactory {
                     .maxSizePercent(0.16)
                     .build()
             }
-            .diskCachePolicy(CachePolicy.DISABLED)
+            // Covers and hero art survive process restarts in a bounded disk
+            // cache instead of being re-downloaded on every cold start.
+            .diskCache(
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "image_cache"))
+                    .maxSizeBytes(160L * 1024 * 1024)
+                    .build(),
+            )
+            .diskCachePolicy(CachePolicy.ENABLED)
             .memoryCachePolicy(CachePolicy.ENABLED)
             .respectCacheHeaders(false)
             .build()

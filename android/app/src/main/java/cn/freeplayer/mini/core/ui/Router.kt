@@ -3,6 +3,7 @@ package cn.freeplayer.mini.core.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import androidx.core.net.toUri
 import cn.freeplayer.mini.MainActivity
 import cn.freeplayer.mini.MiniApp
 import cn.freeplayer.mini.core.download.OfflineItem
@@ -213,6 +214,12 @@ object Router {
         start(context, Intent(context, AddSourceActivity::class.java))
     }
 
+    /** Open source switching directly on the official recommendation catalog. */
+    fun openOfficialSources(context: Context) {
+        start(context, Intent(context, AddSourceActivity::class.java)
+            .putExtra(AddSourceActivity.EXTRA_OFFICIAL, true))
+    }
+
     fun loginIntent(context: Context, preferredMethod: String = ""): Intent =
         Intent(context, LoginActivity::class.java).putExtra(EXTRA_METHOD, preferredMethod)
 
@@ -231,8 +238,11 @@ object Router {
     }
 
     fun openUrl(context: Context, url: String) {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return
         runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            val intent = Intent(Intent.ACTION_VIEW, trimmed.toUri())
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
         }

@@ -155,6 +155,7 @@
     <string name="player_replay">重播</string>
     <string name="player_error">播放失败</string>
     <string name="player_error_decode">当前设备无法解码此视频</string>
+    <string name="player_error_decode_lines">%1$s\n%2$s</string>
     <string name="speed_hold_hint">2× 倍速 · 上滑/下滑锁定 2×</string>
     <string name="speed_locked_hint">2× 已锁定 · 上滑/下滑解锁</string>
     <string name="speed_release_lock">松开锁定 2×</string>
@@ -222,18 +223,17 @@
     <string name="background_playing">正在后台播放</string>
     <string name="background_channel">播放</string>
     <string name="background_channel_desc">后台播放与锁屏控制</string>
-    <string name="player_software_decode">当前设备硬解不支持该编码，已切换软件解码</string>
     <string name="player_login_free_switch">当前清晰度需要登录，已切换免登录清晰度</string>
-    <string name="decoder_download_title">需要软件解码组件</string>
-    <string name="decoder_download_message">此视频使用 10-bit H.264，当前设备硬解不支持。需要下载约 2.5 MB 软解组件（仅一次，SHA-256 校验后加载）。</string>
-    <string name="decoder_download_action">下载</string>
+    <string name="player_software_decode">当前设备硬解不支持该编码，已切换按需软解组件</string>
+    <string name="decoder_download_title">需要按需软解组件</string>
+    <string name="decoder_download_message">此视频编码当前设备硬解不支持。软解组件不随安装包内置，需要时下载约 2.5 MB（仅一次，SHA-256 校验后加载）。</string>
+    <string name="decoder_download_action">下载软解组件</string>
     <string name="decoder_downloading">正在下载软解组件…</string>
-    <string name="decoder_download_ok">软解组件已就绪</string>
+    <string name="decoder_download_ok">软解组件已就绪，正在切换解码</string>
     <string name="decoder_download_failed">软解组件下载失败</string>
-    <string name="player_error_decode_hint">已尝试全部清晰度；该片源编码当前设备不支持，请换源或换设备</string>
+    <string name="player_error_decode_hint">已尝试全部清晰度；可下载按需软解组件重试，或换源/换设备</string>
     <string name="player_error_network">网络中断，播放已暂停</string>
     <string name="player_external">外部播放器</string>
-    <string name="player_transcode">请求转码</string>
     <string name="player_switch_quality_failed">切换清晰度失败</string>
     <string name="player_no_quality">源只提供一个清晰度</string>
     <string name="player_speed_value">%1$s×</string>
@@ -336,6 +336,11 @@
     <!-- 资料库 -->
     <string name="library_title">我的</string>
     <string name="library_history">观看历史</string>
+    <string name="library_history_all">全部</string>
+    <string name="library_history_unfinished">未看完</string>
+    <string name="library_history_finished">已看完</string>
+    <string name="library_history_summary">已看完 %1$d 部 · 共 %2$d 集</string>
+    <string name="library_history_summary_no_total">已看完 %1$d 部 / 共 %2$d 部</string>
     <string name="library_favorites">收藏 / 点赞</string>
     <string name="library_follow">追更 / 预约</string>
     <string name="library_downloads">下载</string>
@@ -530,6 +535,9 @@
     <string name="download_empty_message">在详情页下载整部剧，或在播放器更多菜单下载本集。下载完成后可离线播放。</string>
     <string name="download_this_episode">下载本集</string>
     <string name="download_whole_series">下载全集</string>
+    <string name="download_select_episodes">选择下载集数</string>
+    <string name="download_selected_count">已选 %1$d / %2$d 集</string>
+    <string name="download_select_episodes_empty">请至少选择一集</string>
     <string name="download_quality_title">选择下载画质</string>
     <string name="download_series_confirm">下载全部 %1$d 集？会占用较多存储空间，下载过程中请保持网络连接。</string>
     <string name="download_series_started">已开始加入下载队列</string>
@@ -562,4 +570,12 @@
     <string name="download_library_entry">离线下载</string>
     <string name="download_library_summary">%1$d 个任务 · %2$s</string>
     <string name="download_offline_play">离线播放</string>
+
+    <string name="feed_liked">已点赞</string>
+    <string name="feed_unliked">已取消点赞</string>
+    <string name="feed_favorited">已收藏</string>
+    <string name="feed_unfavorited">已取消收藏</string>
+    <string name="login_required_action">登录后才能操作</string>
+    <string name="action_failed">操作失败</string>
+    <string name="player_decode_failed_refreshing">当前清晰度解码失败，正在重新获取播放地址…</string>
 </resources>

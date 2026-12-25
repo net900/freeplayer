@@ -9,6 +9,7 @@
 //! memory limit and no host functions.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Read;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,8 +21,8 @@ use fp_protocol::{
     Item, ItemPage, ItemStats, MediaPlan, PlayRequest, RankMeta, SourceManifest, SpError, Stream,
     SuggestResult, UIManifest,
 };
-use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, RANGE};
+use reqwest::header::{HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, RANGE};
+use reqwest::redirect::{Action, Attempt, Policy};
 use rquickjs::{Context, Runtime};
 use serde_json::{json, Value};
 use url::Url;
@@ -33,6 +34,128 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MEMORY: usize = 128 << 20;
 const MAX_STACK: usize = 1 << 20;
 const MAX_DETAIL_CACHE: usize = 12;
+/// V1 scripts and every value crossing the QuickJS bridge are bounded so a
+/// source cannot make the host allocate unbounded memory.
+const MAX_V1_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EVAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+
+/// Normalizes category selector values without dropping arbitrary groups.
+/// Legacy V1 aliases stay available alongside canonical V2 keys.
+pub(crate) fn normalize_category_filters(
+    filters: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (key, value) in filters {
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        out.insert(key.to_string(), value.to_string());
+    }
+    for (alias, canonical) in [
+        ("theme", "category_dim_theme"),
+        ("role", "category_dim_role"),
+        ("epoch", "category_dim_epoch"),
+        ("online", "online_time"),
+    ] {
+        let value = out.get(canonical).or_else(|| out.get(alias)).cloned();
+        if let Some(value) = value {
+            out.insert(alias.to_string(), value.clone());
+            out.insert(canonical.to_string(), value);
+        }
+    }
+    out
+}
+
+/// Scene used by the red-fruit selector panel for the active genre/content
+/// type. Mirrors `shortFilterScene` in the V2 source contract.
+pub(crate) fn category_scene(filters: &BTreeMap<String, String>, tag: &str) -> &'static str {
+    let raw = filters
+        .get("content_type")
+        .or_else(|| filters.get("genre"))
+        .map(String::as_str)
+        .unwrap_or(tag);
+    let first = raw.split(',').next().unwrap_or("").trim();
+    match first {
+        "comic_series" | "漫剧" => "comic_series",
+        "ai_series" | "AI剧" | "ai剧" => "ai_series",
+        _ => "default",
+    }
+}
+
+fn v1_json_argument(raw: &str) -> String {
+    let escaped = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    let mut out = String::with_capacity(escaped.len() + 12);
+    out.push_str("JSON.parse(");
+    out.push_str(&escaped);
+    out.push(')');
+    out
+}
+
+/// Same-host redirects only, no HTTPS downgrade and no port hopping. Source
+/// headers can carry tokens, so a cross-origin redirect must never see them.
+fn redirect_action(attempt: Attempt<'_>) -> Action {
+    if attempt.previous().len() >= MAX_REDIRECTS {
+        return attempt.error("too many redirects");
+    }
+    let Some(previous) = attempt.previous().last() else {
+        return attempt.follow();
+    };
+    let next = attempt.url();
+    if !matches!(next.scheme(), "http" | "https")
+        || next.host_str().is_none()
+        || !next.username().is_empty()
+        || next.password().is_some()
+    {
+        return attempt.error("unsafe redirect target");
+    }
+    let same_host = previous
+        .host_str()
+        .zip(next.host_str())
+        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+    if !same_host || (previous.scheme() == "https" && next.scheme() == "http") {
+        return attempt.error("cross-origin redirect is not allowed");
+    }
+    let previous_port = previous.port_or_known_default();
+    let next_port = next.port_or_known_default();
+    let upgrade = previous.scheme() == "http"
+        && next.scheme() == "https"
+        && previous_port == Some(80)
+        && next_port == Some(443);
+    if previous_port != next_port && !upgrade {
+        return attempt.error("redirect port change is not allowed");
+    }
+    attempt.follow()
+}
+
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Some(Duration::from_secs(20)))
+        .redirect(Policy::custom(redirect_action))
+}
+
+fn valid_request_headers(headers: &BTreeMap<String, String>) -> bool {
+    let total: usize = headers
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
+    total <= MAX_HEADER_BYTES
+        && headers.iter().all(|(key, value)| {
+            HeaderName::from_bytes(key.as_bytes()).is_ok()
+                && HeaderValue::from_str(value).is_ok()
+                && !key.bytes().any(|byte| byte <= b' ' || byte >= 0x7f)
+        })
+}
+
+fn http_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then_some(url)
+}
 
 const VIDEO_USER_AGENT: &str = "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; \
 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 \
@@ -133,9 +256,16 @@ impl LocalJsWorker {
         let wait = expires_at
             .map(|at| at.saturating_duration_since(Instant::now()))
             .unwrap_or(self.timeout + Duration::from_secs(5));
-        reply_rx
+        let result = reply_rx
             .recv_timeout(wait)
-            .map_err(|_| "本地源执行超时".to_string())?
+            .map_err(|_| "本地源执行超时".to_string())?;
+        result.and_then(|text| {
+            if text.len() > MAX_EVAL_BYTES {
+                Err("本地源返回数据过大".to_string())
+            } else {
+                Ok(text)
+            }
+        })
     }
 }
 
@@ -332,7 +462,13 @@ fn eval_json_until(
         Err(_) => Err(caught_message(&ctx)),
     });
     *deadline.lock().unwrap_or_else(|error| error.into_inner()) = None;
-    result
+    result.and_then(|text| {
+        if text.len() > MAX_EVAL_BYTES {
+            Err("本地源返回数据过大".to_string())
+        } else {
+            Ok(text)
+        }
+    })
 }
 
 // --------------------------------------------------------------------- source
@@ -359,8 +495,22 @@ pub struct LocalSource {
 
 impl LocalSource {
     pub async fn load_file(path: impl AsRef<std::path::Path>) -> Result<Self, SpError> {
-        let source = std::fs::read_to_string(path)
-            .map_err(|error| sp(error_code::BAD_REQUEST, error.to_string()))?;
+        let path = path.as_ref();
+        let io_error = |error: std::io::Error| sp(error_code::BAD_REQUEST, error.to_string());
+        let metadata = std::fs::metadata(path).map_err(io_error)?;
+        if !metadata.is_file() || metadata.len() > MAX_V1_SCRIPT_BYTES as u64 {
+            return Err(sp(error_code::BAD_REQUEST, "本地源脚本过大或不是文件"));
+        }
+        let file = std::fs::File::open(path).map_err(io_error)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_V1_SCRIPT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() > MAX_V1_SCRIPT_BYTES {
+            return Err(sp(error_code::BAD_REQUEST, "本地源脚本过大"));
+        }
+        let source = String::from_utf8(bytes)
+            .map_err(|_| sp(error_code::BAD_REQUEST, "本地源脚本不是有效的 UTF-8"))?;
         Self::load_source(&source).await
     }
 
@@ -372,6 +522,9 @@ impl LocalSource {
         source: &str,
         timeout: Duration,
     ) -> Result<Self, SpError> {
+        if source.len() > MAX_V1_SCRIPT_BYTES {
+            return Err(sp(error_code::BAD_REQUEST, "本地源脚本过大"));
+        }
         let (worker, ready) = LocalJsWorker::start(source, timeout)?;
         let meta: Value = serde_json::from_str(&ready.meta)
             .map_err(|_| sp(error_code::UPSTREAM_FAILED, "本地源缺少 __FP_SOURCE"))?;
@@ -408,10 +561,11 @@ impl LocalSource {
                 }
             }
         }
+        if !headers.is_empty() && !valid_request_headers(&headers) {
+            return Err(sp(error_code::UPSTREAM_FAILED, "本地源请求头无效"));
+        }
 
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Some(Duration::from_secs(20)))
+        let http = http_client_builder()
             .build()
             .map_err(|error| sp(error_code::UPSTREAM_FAILED, error.to_string()))?;
         let hls = HlsProxy::start().await.map_err(|error| {
@@ -487,7 +641,10 @@ impl LocalSource {
     async fn call(&self, name: &str, args: &[Value]) -> Result<Option<Value>, SpError> {
         let encoded = args
             .iter()
-            .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))
+            .map(|value| {
+                let raw = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+                v1_json_argument(&raw)
+            })
             .collect::<Vec<_>>()
             .join(",");
         let value = self
@@ -509,7 +666,8 @@ impl LocalSource {
     }
 
     async fn url_for(&self, name: &str, context: &Value) -> Result<Url, SpError> {
-        let encoded = serde_json::to_string(context).unwrap_or_else(|_| "{}".to_string());
+        let encoded =
+            v1_json_argument(&serde_json::to_string(context).unwrap_or_else(|_| "{}".to_string()));
         let value = self
             .json_expr(format!("__FP_SOURCE.urls.{name}({encoded})"))
             .await?;
@@ -517,13 +675,13 @@ impl LocalSource {
             .as_str()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| sp(error_code::NOT_FOUND, format!("本地源没有生成 {name} 地址")))?;
-        let base = Url::parse(&self.upstream)
-            .map_err(|_| sp(error_code::UPSTREAM_FAILED, "本地源没有配置上游地址"))?;
-        if base.host_str().map(str::is_empty).unwrap_or(true) {
-            return Err(sp(error_code::UPSTREAM_FAILED, "本地源没有配置上游地址"));
-        }
-        base.join(relative)
-            .map_err(|error| sp(error_code::UPSTREAM_FAILED, error.to_string()))
+        let base = http_url(&self.upstream)
+            .ok_or_else(|| sp(error_code::UPSTREAM_FAILED, "本地源没有配置上游地址"))?;
+        let url = base
+            .join(relative)
+            .map_err(|error| sp(error_code::UPSTREAM_FAILED, error.to_string()))?;
+        http_url(url.as_str())
+            .ok_or_else(|| sp(error_code::UPSTREAM_FAILED, "本地源生成的上游地址无效"))
     }
 
     // -------------------------------------------------------------- HTTP
@@ -541,7 +699,7 @@ impl LocalSource {
         let value = self
             .json_expr(format!(
                 "__FP_SOURCE.headers({})",
-                serde_json::to_string(&context).unwrap()
+                v1_json_argument(&serde_json::to_string(&context).unwrap())
             ))
             .await?;
         let Some(map) = value.as_object() else {
@@ -552,6 +710,9 @@ impl LocalSource {
             if !value.is_null() {
                 headers.insert(key.clone(), text_of(value));
             }
+        }
+        if !headers.is_empty() && !valid_request_headers(&headers) {
+            return Err(sp(error_code::UPSTREAM_FAILED, "本地源请求头无效"));
         }
         Ok(headers)
     }
@@ -579,25 +740,37 @@ impl LocalSource {
         for (key, value) in headers {
             request = request.header(key, value);
         }
-        let response = request.send().await.map_err(|error| {
+        let mut response = request.send().await.map_err(|error| {
             sp(
                 error_code::UPSTREAM_FAILED,
-                format!("上游请求失败：{error}"),
+                format!("上游请求失败：{}", error.without_url()),
             )
         })?;
         let status = response.status().as_u16();
-        if !(200..400).contains(&status) {
+        if !(200..300).contains(&status) {
             return Err(sp(
                 error_code::UPSTREAM_FAILED,
                 format!("上游返回 {status}"),
             ));
         }
-        let bytes = response.bytes().await.map_err(|error| {
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_HTTP_RESPONSE_BYTES as u64)
+        {
+            return Err(sp(error_code::UPSTREAM_FAILED, "上游响应过大"));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
             sp(
                 error_code::UPSTREAM_FAILED,
-                format!("上游读取失败：{error}"),
+                format!("上游读取失败：{}", error.without_url()),
             )
-        })?;
+        })? {
+            if chunk.len() > MAX_HTTP_RESPONSE_BYTES - bytes.len() {
+                return Err(sp(error_code::UPSTREAM_FAILED, "上游响应过大"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -613,7 +786,7 @@ impl LocalSource {
     }
 
     async fn valid_playlist(&self, url: &str, headers: &BTreeMap<String, String>) -> bool {
-        let Ok(parsed) = Url::parse(url) else {
+        let Some(parsed) = http_url(url) else {
             return false;
         };
         match self.fetch_text(&parsed, Some(headers), "play").await {
@@ -688,32 +861,56 @@ impl LocalSource {
         self.list(url, context, "new").await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// V1 category listing with every selector group in `filters`. Existing
+    /// V1 context keys (`genre`, `area`, `role`, `year`, `sort`, `gender`)
+    /// are still emitted from the canonical values so older source scripts
+    /// keep working.
     pub async fn category(
         &self,
         tag: &str,
-        genre: &str,
-        theme: &str,
-        role: &str,
-        epoch: &str,
-        sort: &str,
-        gender: &str,
-        online_time: &str,
+        filters: &BTreeMap<String, String>,
         cursor: &str,
         limit: i64,
     ) -> Result<ItemPage, SpError> {
-        let context = json!({
-            "type": tag,
-            "genre": genre,
-            "area": theme,
-            "role": role,
-            "year": if !epoch.is_empty() { epoch } else { online_time },
-            "sort": sort,
-            "gender": gender,
-            "cursor": cursor,
-            "page": page(cursor),
-            "limit": limit,
-        });
+        let normalized = normalize_category_filters(filters);
+        let mut context = serde_json::Map::new();
+        context.insert("type".to_string(), json!(tag));
+        context.insert("cursor".to_string(), json!(cursor));
+        context.insert("page".to_string(), json!(page(cursor)));
+        context.insert("limit".to_string(), json!(limit));
+        for (key, value) in &normalized {
+            context.insert(key.clone(), json!(value));
+        }
+        let value = |key: &str| normalized.get(key).map(String::as_str).unwrap_or("");
+        let theme = if !value("category_dim_theme").is_empty() {
+            value("category_dim_theme")
+        } else {
+            value("theme")
+        };
+        let role = if !value("category_dim_role").is_empty() {
+            value("category_dim_role")
+        } else {
+            value("role")
+        };
+        let epoch = if !value("category_dim_epoch").is_empty() {
+            value("category_dim_epoch")
+        } else {
+            value("epoch")
+        };
+        let online = value("online_time");
+        context.insert("area".to_string(), json!(theme));
+        context.insert("role".to_string(), json!(role));
+        context.insert(
+            "year".to_string(),
+            json!(if !epoch.is_empty() { epoch } else { online }),
+        );
+        for legacy in ["genre", "sort", "gender"] {
+            if let Some(value) = normalized.get(legacy) {
+                context.insert(legacy.to_string(), json!(value));
+            }
+        }
+        context.insert("scene".to_string(), json!(category_scene(&normalized, tag)));
+        let context = Value::Object(context);
         let url = self.url_for("category", &context).await?;
         self.list(url, context, "category").await
     }
@@ -735,17 +932,43 @@ impl LocalSource {
         }
     }
 
-    pub async fn category_meta(&self, tag: &str) -> Result<Vec<FilterGroup>, SpError> {
+    /// V1 category panels keyed by the active tag and filter selection so
+    /// switching genre/content_type refreshes dependent rows.
+    pub async fn category_meta(
+        &self,
+        tag: &str,
+        filters: &BTreeMap<String, String>,
+    ) -> Result<Vec<FilterGroup>, SpError> {
+        let normalized = normalize_category_filters(filters);
+        let scene = category_scene(&normalized, tag);
+        let cache_key = format!(
+            "{}|{}|{}",
+            tag,
+            scene,
+            serde_json::to_string(&normalized).unwrap_or_default()
+        );
         if let Some(cached) = self
             .filter_cache
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(tag)
+            .get(&cache_key)
             .cloned()
         {
             return Ok(cached);
         }
-        let context = json!({"type": tag});
+        let mut context = serde_json::Map::new();
+        context.insert("type".to_string(), json!(tag));
+        if !tag.is_empty() {
+            context.insert("tag".to_string(), json!(tag));
+        }
+        for (key, value) in &normalized {
+            context.insert(key.clone(), json!(value));
+        }
+        if !normalized.contains_key("genre") && !tag.is_empty() {
+            context.insert("genre".to_string(), json!(tag));
+        }
+        context.insert("scene".to_string(), json!(scene));
+        let context = Value::Object(context);
         let url = self.url_for("categoryMeta", &context).await?;
         let html = self.fetch_text(&url, None, "categoryMeta").await?;
         let parsed = self
@@ -758,7 +981,7 @@ impl LocalSource {
         self.filter_cache
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(tag.to_string(), groups.clone());
+            .insert(cache_key, groups.clone());
         Ok(groups)
     }
 
@@ -879,10 +1102,10 @@ impl LocalSource {
     /// A `direct_media` source may let the player fetch the m3u8/CDN itself;
     /// probe the host once (plain Range request, no custom headers) and cache it.
     async fn direct_playable(&self, url: &str) -> bool {
-        let host = Url::parse(url)
-            .ok()
-            .and_then(|parsed| parsed.host_str().map(str::to_string))
-            .unwrap_or_default();
+        let Some(parsed) = http_url(url) else {
+            return false;
+        };
+        let host = parsed.host_str().map(str::to_string).unwrap_or_default();
         if host.is_empty() {
             return false;
         }
@@ -918,25 +1141,56 @@ impl LocalSource {
 
         let mut sid = String::new();
         let mut nid = String::new();
-        if let Ok(pattern) = Regex::new(r"^(\d+)-(\d+)-(\d+)$") {
-            if let Some(captures) = pattern.captures(&request.episode_id) {
-                sid = captures[2].to_string();
-                nid = captures[3].to_string();
+        // Episode ids are opaque `{item_id}-{sid}-{nid}` strings; match the
+        // detail rows instead of assuming numeric ids.
+        if !request.episode_id.is_empty() {
+            'match_episode: for line in &lines {
+                let line_sid = str_or(line.get("sid"));
+                for raw in fp_protocol::list_or(line.get("episodes")) {
+                    let row_nid = str_or(raw.get("nid"));
+                    if format!("{}-{}-{}", request.item_id, line_sid, row_nid) == request.episode_id
+                    {
+                        sid = line_sid;
+                        nid = row_nid;
+                        break 'match_episode;
+                    }
+                }
+            }
+        }
+        if sid.is_empty() {
+            if let Some(rest) = request
+                .episode_id
+                .strip_prefix(&format!("{}-", request.item_id))
+            {
+                if let Some((line_sid, row_nid)) = rest.split_once('-') {
+                    sid = line_sid.to_string();
+                    nid = row_nid.to_string();
+                }
             }
         }
 
         let mut selected: Option<Value> = None;
         for line in &lines {
-            if !request.quality.is_empty()
-                && request.quality != "auto"
-                && str_or(line.get("name")) == request.quality
-            {
+            if !sid.is_empty() && str_or(line.get("sid")) == sid {
                 selected = Some(line.clone());
                 break;
             }
-            if !sid.is_empty() && str_or(line.get("sid")) == sid {
+            if !nid.is_empty()
+                && fp_protocol::list_or(line.get("episodes"))
+                    .iter()
+                    .any(|episode| str_or(episode.get("nid")) == nid)
+            {
                 selected = Some(line.clone());
             }
+        }
+        if selected.is_none()
+            && !request.quality.is_empty()
+            && !request.quality.eq_ignore_ascii_case("auto")
+        {
+            selected = lines
+                .iter()
+                .find(|line| str_or(line.get("name")) == request.quality)
+                .cloned();
         }
         let selected = selected
             .or_else(|| primary_line(&lines).cloned())
@@ -1005,7 +1259,7 @@ impl LocalSource {
                 let mut streams = Vec::new();
                 for (index, variant) in variants.iter().enumerate() {
                     let upstream = str_or(variant.get("url"));
-                    if upstream.is_empty() {
+                    if upstream.is_empty() || http_url(&upstream).is_none() {
                         continue;
                     }
                     let is_hls = upstream.to_lowercase().contains(".m3u8");

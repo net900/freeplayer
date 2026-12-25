@@ -8,13 +8,13 @@ import org.junit.Test
 
 class OfflineKeysTest {
 
-    private fun stream(height: Int, id: String = "s$height") = Stream(
+    private fun stream(height: Int, id: String = "s$height", codec: String = "avc") = Stream(
         id = id,
         quality = "${height}P",
         height = height,
         width = height * 16 / 9,
         bandwidth = 0,
-        codec = "avc",
+        codec = codec,
         container = "mp4",
         url = "https://example.com/$height.m3u8",
         mimeType = "application/x-mpegURL",
@@ -36,6 +36,15 @@ class OfflineKeysTest {
             OfflineKeys.key("s", "i", "e", stream(720)),
             OfflineKeys.key("s", "i", "e", stream(1080)),
         )
+    }
+
+    @Test
+    fun sameHeightDifferentCodecDoesNotCollide() {
+        val avc = stream(1080, id = "a", codec = "avc1.640028")
+        val hevc = stream(1080, id = "h", codec = "hevc")
+        assertNotEquals(OfflineKeys.key("s", "i", "e", avc), OfflineKeys.key("s", "i", "e", hevc))
+        // Legacy H.264 downloads keep their existing key after upgrading.
+        assertEquals("s|i|e|1080P", OfflineKeys.key("s", "i", "e", avc))
     }
 
     @Test

@@ -84,6 +84,7 @@ class ListActivity : BaseActivity() {
 
     // category
     private var categoryTag: String = ""
+    private var lastCategorySceneKey: String = ""
     private var categoryGroups: List<FilterGroup> = emptyList()
     private var categoryMetaLoading: Boolean = false
     private var categoryMetaError: String? = null
@@ -197,6 +198,13 @@ class ListActivity : BaseActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         ))
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, maxOf(nav.bottom, ime))
+            insets
+        }
         return root
     }
 
@@ -244,6 +252,7 @@ class ListActivity : BaseActivity() {
         categoryMetaLoading = false
         categoryMetaError = null
         categoryTag = extraTag
+        lastCategorySceneKey = categorySceneKey()
 
         openSheet?.dismiss()
         openSheet = null
@@ -259,7 +268,12 @@ class ListActivity : BaseActivity() {
         }
         showLoadingState()
         when (mode) {
-            Router.MODE_RANK -> if (source.hasRankMeta) startRankMeta(source) else load(reset = true)
+            Router.MODE_RANK -> {
+                // Rank metadata only drives the filter panel; load the first
+                // page immediately and refresh controls when metadata arrives.
+                if (source.hasRankMeta) startRankMeta(source)
+                load(reset = true)
+            }
             Router.MODE_NEW -> load(reset = true)
             Router.MODE_CATEGORY -> {
                 startCategoryMeta(source)
@@ -304,7 +318,6 @@ class ListActivity : BaseActivity() {
             showUnsupportedState()
             return
         }
-        if (mode == Router.MODE_RANK && rankMetaLoading) return
         if (loading && !reset) return
         if (!reset && (loadingMore || endReached || nextCursor.isEmpty())) return
 
@@ -441,8 +454,10 @@ class ListActivity : BaseActivity() {
             showUnsupportedState()
             return
         }
-        if (mode == Router.MODE_RANK && rankMetaError != null) startRankMeta(source, fromSwipe = true)
-        else load(reset = true, fromSwipe = true)
+        if (mode == Router.MODE_RANK && rankMetaError != null) {
+            startRankMeta(source, fromSwipe = true)
+            load(reset = true, fromSwipe = true)
+        } else load(reset = true, fromSwipe = true)
     }
 
     private fun retry() {
@@ -451,29 +466,31 @@ class ListActivity : BaseActivity() {
             lifecycleScope.launch { container.sources.reloadActive() }
             return
         }
-        if (mode == Router.MODE_RANK && rankMetaError != null) startRankMeta(source)
-        else load(reset = true)
+        if (mode == Router.MODE_RANK && rankMetaError != null) {
+            startRankMeta(source)
+            load(reset = true)
+        } else load(reset = true)
     }
 
     // ------------------------------------------------------------- meta/filter
 
-    private fun startRankMeta(source: SourceAdapter, fromSwipe: Boolean = false) {
+    private fun startRankMeta(source: SourceAdapter, fromSwipe: Boolean = false, scopeChanged: Boolean = false) {
         if (!source.hasRankMeta) return
         metaJob?.cancel()
-        loadJob?.cancel()
-        loadToken++
         rankMetaLoading = true
         val selection = rank
+        val before = selection.query()
         val type = selection.type
         val sub = selection.sub
-        if (!fromSwipe) showLoadingState()
         metaJob = lifecycleScope.launch {
+            var changed = false
             try {
                 val meta = withContext(Dispatchers.IO) { source.rankMeta(type, sub) }
                 ensureActive()
                 if (source !== boundAdapter || rank !== selection) return@launch
                 selection.apply(meta)
                 rankMetaError = null
+                changed = selection.query() != before
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -483,22 +500,43 @@ class ListActivity : BaseActivity() {
             }
             rankMetaLoading = false
             renderFilters()
-            load(reset = true, fromSwipe = fromSwipe)
+            // The initial page was already requested with the pre-meta query;
+            // reload when metadata changes defaults, and always after a user
+            // scope change because the selection was mutated before this task
+            // captured its baseline query.
+            if (changed || scopeChanged) load(reset = true, fromSwipe = fromSwipe)
         }
     }
 
-    private fun startCategoryMeta(source: SourceAdapter) {
+    private fun startCategoryMeta(source: SourceAdapter, reloadResults: Boolean = false) {
         metaJob?.cancel()
+        if (reloadResults) {
+            loadJob?.cancel()
+            loadToken++
+            loading = false
+            loadingMore = false
+            swipe.isRefreshing = false
+        }
         categoryMetaLoading = true
         categoryMetaError = null
+        val beforeParams = categoryParams()
         renderFilters()
+        val params = categoryParams()
         metaJob = lifecycleScope.launch {
+            var changed = false
             try {
-                val groups = source.categoryMeta(categoryTag)
+                val groups = source.categoryMeta(categoryTag, params)
                 if (source !== boundAdapter) return@launch
                 categoryGroups = groups
+                // A new genre/content panel can drop rows or options; keep only
+                // selections that still exist in the freshly returned panel.
+                val normalized = DiscoverFilterValues.normalized(groups, categoryFilters)
+                categoryFilters.clear()
+                categoryFilters.putAll(normalized)
+                lastCategorySceneKey = categorySceneKey()
                 categoryMetaLoading = false
                 categoryMetaError = null
+                changed = categoryParams() != beforeParams
                 renderFilters()
             } catch (e: CancellationException) {
                 throw e
@@ -513,6 +551,30 @@ class ListActivity : BaseActivity() {
                 }
                 renderFilters()
             }
+            // Results were already requested alongside metadata; only reload
+            // when the returned panel normalized the selected filters.
+            if (reloadResults || changed) load(reset = true)
+        }
+    }
+
+    /** Panel families are keyed by genre/content_type/tag, not by every filter chip. */
+    private fun categorySceneKey(
+        selection: Map<String, Set<String>> = categoryFilters,
+    ): String {
+        fun joined(key: String) = selection[key].orEmpty().filter { it.isNotEmpty() }.sorted().joinToString(",")
+        return listOf("g=" + joined("genre"), "c=" + joined("content_type"), "t=" + categoryTag.trim()).joinToString("|")
+    }
+
+    /** Apply filter edits; reload meta first when the genre/content_type scene changed. */
+    private fun applyCategorySelectionChange() {
+        val sceneChanged = mode == Router.MODE_CATEGORY && categorySceneKey() != lastCategorySceneKey
+        val source = boundAdapter
+        renderFilters()
+        if (sceneChanged && source != null) {
+            startCategoryMeta(source, reloadResults = false)
+            load(reset = true)
+        } else {
+            load(reset = true)
         }
     }
 
@@ -563,7 +625,7 @@ class ListActivity : BaseActivity() {
         val source = boundAdapter ?: return
         filterArea.addRankControls(rank, focused, ::filterRowParams) { scopeChanged ->
             if (scopeChanged && source.usesHongguoRank && source.hasRankMeta) {
-                startRankMeta(source)
+                startRankMeta(source, scopeChanged = true)
             } else {
                 renderFilters()
                 load(reset = true)
@@ -604,8 +666,7 @@ class ListActivity : BaseActivity() {
             minimumHeight = Ui.dp(this@ListActivity, 48)
             setOnClickListener {
                 selectionMap().clear()
-                renderFilters()
-                load(reset = true)
+                applyCategorySelectionChange()
             }
         }
         clearButton = clear
@@ -636,9 +697,8 @@ class ListActivity : BaseActivity() {
             val entry = activeEntries.getOrNull(index)
             if (entry != null) {
                 selectionMap()[entry.groupKey]?.remove(entry.optionId)
-                renderFilters()
                 if (isTv) filterButton?.post { filterButton?.requestFocus() }
-                load(reset = true)
+                applyCategorySelectionChange()
             }
         }
     }
@@ -654,7 +714,7 @@ class ListActivity : BaseActivity() {
 
     private fun addMetaErrorRow(rank: Boolean) {
         val button = FpButton(this, getString(R.string.discover_filter_meta_failed), ButtonStyle.GHOST).apply {
-            minimumHeight = Ui.dp(this@ListActivity, 38)
+            minimumHeight = Ui.dp(this@ListActivity, 48)
             setOnClickListener {
                 val source = boundAdapter
                 if (source != null) {
@@ -666,8 +726,8 @@ class ListActivity : BaseActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply {
-            leftMargin = Ui.dp(this@ListActivity, 16)
-            rightMargin = Ui.dp(this@ListActivity, 16)
+            leftMargin = Ui.dp(this@ListActivity, if (isTv) 48 else 16)
+            rightMargin = Ui.dp(this@ListActivity, if (isTv) 48 else 16)
             topMargin = Ui.dp(this@ListActivity, 2)
             bottomMargin = Ui.dp(this@ListActivity, 2)
         })
@@ -682,8 +742,7 @@ class ListActivity : BaseActivity() {
             target.clear()
             target.putAll(normalized)
             openSheet = null
-            renderFilters()
-            load(reset = true)
+            applyCategorySelectionChange()
         }
         openSheet = sheet
         sheet.setOnDismissListener {

@@ -58,23 +58,38 @@ class SourceStore(private val db: Db) {
     }
 
     private fun read(cursor: Cursor): SourceRecord {
-        fun str(name: String) = cursor.getString(cursor.getColumnIndexOrThrow(name)) ?: ""
-        val kind = runCatching { SourceKind.valueOf(str("kind")) }.getOrDefault(SourceKind.PROTOCOL)
+        // Resolve every column once per row instead of 14 name lookups.
+        val idIndex = cursor.getColumnIndexOrThrow("id")
+        val nameIndex = cursor.getColumnIndexOrThrow("name")
+        val kindIndex = cursor.getColumnIndexOrThrow("kind")
+        val baseUrlIndex = cursor.getColumnIndexOrThrow("base_url")
+        val jsAssetIndex = cursor.getColumnIndexOrThrow("js_asset")
+        val jsPathIndex = cursor.getColumnIndexOrThrow("js_path")
+        val packageUrlIndex = cursor.getColumnIndexOrThrow("package_url")
+        val packageShaIndex = cursor.getColumnIndexOrThrow("package_sha256")
+        val packageVersionIndex = cursor.getColumnIndexOrThrow("package_version")
+        val builtinIndex = cursor.getColumnIndexOrThrow("builtin")
+        val enabledIndex = cursor.getColumnIndexOrThrow("enabled")
+        val orderIndex = cursor.getColumnIndexOrThrow("sort")
+        val manifestIndex = cursor.getColumnIndexOrThrow("manifest_json")
+        val credentialIndex = cursor.getColumnIndexOrThrow("credential_json")
+        fun str(index: Int) = cursor.getString(index) ?: ""
+        val kind = runCatching { SourceKind.valueOf(str(kindIndex)) }.getOrDefault(SourceKind.PROTOCOL)
         return SourceRecord(
-            id = str("id"),
-            name = str("name"),
+            id = str(idIndex),
+            name = str(nameIndex),
             kind = kind,
-            baseUrl = str("base_url"),
-            jsAsset = str("js_asset"),
-            jsPath = str("js_path"),
-            packageUrl = str("package_url"),
-            packageSha256 = str("package_sha256"),
-            packageVersion = str("package_version"),
-            builtin = cursor.getInt(cursor.getColumnIndexOrThrow("builtin")) != 0,
-            enabled = cursor.getInt(cursor.getColumnIndexOrThrow("enabled")) != 0,
-            order = cursor.getInt(cursor.getColumnIndexOrThrow("sort")),
-            manifestJson = str("manifest_json"),
-            credentialJson = str("credential_json"),
+            baseUrl = str(baseUrlIndex),
+            jsAsset = str(jsAssetIndex),
+            jsPath = str(jsPathIndex),
+            packageUrl = str(packageUrlIndex),
+            packageSha256 = str(packageShaIndex),
+            packageVersion = str(packageVersionIndex),
+            builtin = cursor.getInt(builtinIndex) != 0,
+            enabled = cursor.getInt(enabledIndex) != 0,
+            order = cursor.getInt(orderIndex),
+            manifestJson = str(manifestIndex),
+            credentialJson = str(credentialIndex),
         )
     }
 

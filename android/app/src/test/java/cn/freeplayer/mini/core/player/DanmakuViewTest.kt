@@ -74,6 +74,85 @@ class DanmakuViewTest {
         assertTrue(view.currentTimeMs() > paused)
     }
 
+    @Test
+    fun playbackRateScalesInterpolatedClock() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val view = DanmakuView(context)
+        view.setLines(listOf(DanmakuLine("1", 0.0, "line", "#FFFFFF", "scroll", 0, false, "")), 60_000)
+        view.setTime(0, 2f)
+        view.setPlaying(true)
+        ShadowSystemClock.advanceBy(Duration.ofMillis(500))
+        assertTrue(view.currentTimeMs() in 990L..1010L)
+        // A tiny callback jitter keeps the smooth interpolated clock.
+        view.setTime(900, 2f)
+        assertTrue(view.currentTimeMs() in 990L..1010L)
+        // A larger drift resynchronises to the player's 2x media position.
+        view.setTime(600, 2f)
+        assertTrue(view.currentTimeMs() in 590L..610L)
+    }
+
+    @Test
+    fun seekCarriesVisibleCommentsWithoutReplayingSkippedOnes() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val view = DanmakuView(context)
+        view.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, 1080, 1920)
+        view.setLines(
+            listOf(
+                DanmakuLine("1", 0.0, "visible", "#FFFFFF", "scroll", 0, false, ""),
+                DanmakuLine("2", 5.0, "skipped", "#FFFFFF", "scroll", 0, false, ""),
+            ),
+            60_000,
+        )
+        view.setPlaying(true)
+        view.setTime(1000)
+        val bitmap = Bitmap.createBitmap(1080, 1920, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bitmap))
+        assertTrue(activeIds(view).contains("1"))
+        // Seeking forward past the second line keeps the on-screen line and
+        // does not dump the skipped comment mid-screen.
+        view.setTime(10_000)
+        view.draw(Canvas(bitmap))
+        assertTrue(activeIds(view).contains("1"))
+        assertTrue(!activeIds(view).contains("2"))
+        view.setPlaying(false)
+    }
+
+    @Test
+    fun fullAreaUsesMoreThanLegacy24LanesOnTallScreens() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val view = DanmakuView(context)
+        view.fontSp = 15
+        view.areaPercent = 100
+        view.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(2400, android.view.View.MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, 1080, 2400)
+        val lines = (1..80).map { i -> DanmakuLine("id$i", 0.0, "line-$i", "#FFFFFF", "scroll", 0, false, "") }
+        view.setLines(lines, 60_000)
+        view.setTime(0)
+        view.setPlaying(true)
+        val bitmap = Bitmap.createBitmap(1080, 2400, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bitmap))
+        val lanes = activeLanes(view)
+        assertTrue(lanes.isNotEmpty())
+        assertTrue("expected lanes beyond the old 24 cap, got max=${lanes.max()}", lanes.max() >= 24)
+        view.setPlaying(false)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun activeLanes(view: DanmakuView): List<Int> {
+        val activeField = DanmakuView::class.java.getDeclaredField("active").apply { isAccessible = true }
+        val active = activeField.get(view) as List<Any>
+        return active.map { entry ->
+            entry.javaClass.getDeclaredField("lane").apply { isAccessible = true }.getInt(entry)
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun activeIds(view: DanmakuView): List<String> {
         val activeField = DanmakuView::class.java.getDeclaredField("active").apply { isAccessible = true }

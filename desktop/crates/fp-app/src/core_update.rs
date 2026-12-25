@@ -7,7 +7,7 @@
 //! it is downloaded as `.next` and promoted on the next launch, because Windows
 //! cannot replace a mapped module.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,8 +25,25 @@ pub const RECOMMENDED_ENDPOINT: &str = "https://freeplayer.8a5.cn/api/sources?fe
 
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30 * 60);
 const MANIFEST_LIMIT: usize = 64 * 1024;
+const DESCRIPTOR_LIMIT: u64 = 64 * 1024;
+const MAX_CORE_BYTES: u64 = 512 * 1024 * 1024;
 const DLL_NAME: &str = "freeplayer_core.dll";
 const DESCRIPTOR_NAME: &str = "freeplayer_core.json";
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn safe_download_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !url.host_str().is_some_and(|host| host.is_empty())
+}
 
 /// One staging download at a time: the startup check and the in-app periodic
 /// check can overlap and must not write the same `.next` file.
@@ -57,9 +74,19 @@ impl CoreManifest {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if url.is_empty() {
+        if url.is_empty() || !safe_download_url(&url) {
             return None;
         }
+        let mirror = map
+            .get("mirror")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mirror = if safe_download_url(&mirror) {
+            mirror
+        } else {
+            String::new()
+        };
         Some(Self {
             version: map
                 .get("version")
@@ -67,11 +94,7 @@ impl CoreManifest {
                 .unwrap_or("")
                 .to_string(),
             url,
-            mirror: map
-                .get("mirror")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            mirror,
             sha256: map
                 .get("sha256")
                 .and_then(Value::as_str)
@@ -216,12 +239,23 @@ pub async fn check(client: &reqwest::Client) -> Result<CoreManifest, String> {
     if !response.status().is_success() {
         return Err(format!("检查核心更新失败：HTTP {}", response.status()));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("读取核心清单失败：{error}"))?;
-    if bytes.len() > MANIFEST_LIMIT {
+    let mut response = response;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MANIFEST_LIMIT as u64)
+    {
         return Err("核心清单过大".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("读取核心清单失败：{error}"))?
+    {
+        if chunk.len() > MANIFEST_LIMIT - bytes.len() {
+            return Err("核心清单过大".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&bytes);
     let value: Value =
@@ -240,7 +274,11 @@ pub async fn ensure_core(
     allow_background_stage: bool,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<CoreState, String> {
-    promote_staged(app_dir);
+    // A mapped core (background update while running) cannot be replaced on
+    // disk; attempting the rename would only stall the check for seconds.
+    if !allow_background_stage {
+        promote_staged(app_dir);
+    }
     let target = core_path(app_dir);
     let current = sha256_file(&target);
     let descriptor = read_descriptor(app_dir);
@@ -251,12 +289,15 @@ pub async fn ensure_core(
             return Ok(state_for(app_dir, false, false));
         }
     }
-    let manifest = match check(client).await {
-        Ok(manifest) => manifest,
-        Err(_) => return Ok(state_for(app_dir, false, false)),
-    };
+    // Surface check failures: startup/automatic callers already fall back to
+    // the installed core silently, while a manual "check update" should report
+    // the failure instead of claiming the core is merely running.
+    let manifest = check(client).await?;
     if manifest.sha256.is_empty() {
         return Ok(state_for(app_dir, false, false));
+    }
+    if !valid_sha256(&manifest.sha256) {
+        return Err("核心清单缺少有效的 SHA-256".to_string());
     }
     if current.as_deref() == Some(manifest.sha256.as_str()) {
         // A stale staged copy is no longer useful; leaving it would show a
@@ -289,19 +330,14 @@ pub async fn ensure_core(
                 });
             }
             let _ = std::fs::remove_file(&part);
-            if target.is_file() {
-                return Ok(state_for(app_dir, false, false));
-            }
             Err("核心下载完成但无法替换旧文件（程序正在使用）".to_string())
         }
         Err(error) => {
             let _ = std::fs::remove_file(&part);
             write_failure(app_dir, &manifest);
-            if target.is_file() {
-                Ok(state_for(app_dir, false, false))
-            } else {
-                Err(error)
-            }
+            // The installed core stays usable, but report the failure so a
+            // manual check does not claim the update succeeded.
+            Err(error)
         }
     }
 }
@@ -339,6 +375,7 @@ fn stage_in_background(client: reqwest::Client, app_dir: PathBuf, manifest: Core
         runtime.block_on(async move {
             let target = core_path(&app_dir);
             let staged = target.with_extension("dll.next");
+            let part = target.with_extension("dll.next.part");
             if let Ok(existing) = std::fs::read(&staged) {
                 if sha256_hex(&existing) == manifest.sha256 {
                     // The download finished but the descriptor write was lost
@@ -349,11 +386,21 @@ fn stage_in_background(client: reqwest::Client, app_dir: PathBuf, manifest: Core
                 }
                 let _ = std::fs::remove_file(&staged);
             }
-            if download(&client, &manifest, &staged, &mut |_, _| {})
+            let _ = std::fs::remove_file(&part);
+            let downloaded = download(&client, &manifest, &part, &mut |_, _| {})
                 .await
-                .is_ok()
-            {
-                record_staged(&app_dir, &manifest);
+                .is_ok();
+            if downloaded {
+                let _ = std::fs::remove_file(&staged);
+                if std::fs::rename(&part, &staged).is_ok() {
+                    record_staged(&app_dir, &manifest);
+                } else {
+                    let _ = std::fs::remove_file(&part);
+                }
+            } else {
+                // Never leave a partial `.next` behind: staged_info only trusts
+                // the descriptor written after this rename.
+                let _ = std::fs::remove_file(&part);
             }
         });
     });
@@ -419,7 +466,7 @@ async fn download(
     }
     let mut last_error = String::new();
     for url in [manifest.url.as_str(), manifest.mirror.as_str()] {
-        if url.is_empty() {
+        if url.is_empty() || !safe_download_url(url) {
             continue;
         }
         match download_one(client, url, manifest, dest, progress).await {
@@ -457,6 +504,14 @@ async fn download_one(
     } else {
         response.content_length().unwrap_or(0)
     };
+    if total > MAX_CORE_BYTES || manifest.size > MAX_CORE_BYTES {
+        return Err("核心文件过大".to_string());
+    }
+    let max_received = if manifest.size > 0 {
+        manifest.size
+    } else {
+        MAX_CORE_BYTES
+    };
     let mut file = std::fs::File::create(dest).map_err(|error| format!("写入核心失败：{error}"))?;
     let mut hasher = Sha256::new();
     let mut received = 0u64;
@@ -466,10 +521,14 @@ async fn download_one(
         .await
         .map_err(|error| format!("下载核心中断：{error}"))?
     {
+        let next = received.saturating_add(chunk.len() as u64);
+        if next > max_received {
+            return Err("核心文件过大".to_string());
+        }
         file.write_all(&chunk)
             .map_err(|error| format!("写入核心失败：{error}"))?;
         hasher.update(&chunk);
-        received += chunk.len() as u64;
+        received = next;
         progress(received, total);
     }
     file.flush()
@@ -482,7 +541,7 @@ async fn download_one(
         ));
     }
     let digest = hex(&hasher.finalize());
-    if !manifest.sha256.is_empty() && digest != manifest.sha256 {
+    if !valid_sha256(&manifest.sha256) || digest != manifest.sha256 {
         return Err("核心校验失败：SHA-256 不匹配".to_string());
     }
     Ok(())
@@ -502,7 +561,20 @@ fn replace_file(source: &Path, target: &Path) -> bool {
 }
 
 fn read_descriptor(app_dir: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(descriptor_path(app_dir)).ok()?;
+    let path = descriptor_path(app_dir);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > DESCRIPTOR_LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(DESCRIPTOR_LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > DESCRIPTOR_LIMIT {
+        return None;
+    }
     serde_json::from_str(&text).ok()
 }
 
@@ -523,7 +595,16 @@ fn write_descriptor_value(app_dir: &Path, value: &Value) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, value.to_string());
+    // Write beside the descriptor and replace atomically-like so a crash or
+    // full disk cannot leave a truncated JSON file.
+    let part = path.with_extension("json.tmp");
+    if std::fs::write(&part, value.to_string()).is_ok() {
+        if std::fs::rename(&part, &path).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    } else {
+        let _ = std::fs::remove_file(&part);
+    }
 }
 
 fn write_failure(app_dir: &Path, manifest: &CoreManifest) {
@@ -682,6 +763,25 @@ mod tests {
         )
         .unwrap();
         assert!(staged_info(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn descriptor_write_is_atomic_and_leaves_no_temp() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fp-core-desc-{stamp}"));
+        write_descriptor_value(&dir, &json!({"version": "1"}));
+        assert_eq!(
+            read_descriptor(&dir).and_then(|value| value
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_string)),
+            Some("1".to_string())
+        );
+        assert!(!descriptor_path(&dir).with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

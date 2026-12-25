@@ -54,7 +54,7 @@ class PlayerPipTest {
         }
     }
 
-    @Test fun enteringAfterPauseStartsBufferingMediaAndRepeatedCallbackDoesNotUndoUserPause() {
+    @Test fun enteringPipAfterPauseKeepsPauseAndRepeatedCallbackIsIdempotent() {
         val app = ApplicationProvider.getApplicationContext<MiniApp>()
         val intent = Intent(app, PlayerActivity::class.java).putExtra(Router.EXTRA_DOWNLOAD_ID, "isolated-pip-test")
         val controller = Robolectric.buildActivity(PlayerActivity::class.java, intent).setup()
@@ -83,10 +83,15 @@ class PlayerPipTest {
             assertFalse(playWhenReady)
             val configuration = activity.resources.configuration
             activity.onPictureInPictureModeChanged(true, configuration)
-            assertTrue(playWhenReady)
+            assertFalse(playWhenReady)
             playWhenReady = false
             activity.onPictureInPictureModeChanged(true, configuration)
             assertFalse(playWhenReady)
+            // A playing player still continues in PiP when no pause was requested.
+            ReflectionHelpers.setField(activity, "pipMode", false)
+            ReflectionHelpers.setField(activity, "userPaused", false)
+            activity.onPictureInPictureModeChanged(true, configuration)
+            assertTrue(playWhenReady)
         } finally {
             ReflectionHelpers.setField(activity, "active", null)
             controller.stop().destroy()

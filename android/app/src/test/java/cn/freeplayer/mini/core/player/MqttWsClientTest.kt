@@ -184,6 +184,20 @@ class MqttWsClientTest {
         }
     }
 
+
+    @Test
+    fun `reader rejects oversized remaining length and resets its buffer`() {
+        val reader = MqttReader()
+        // Fixed header 0x30 + four-byte remaining length claiming 268435455 bytes.
+        val huge = byteArrayOf(0x30, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x7F)
+        assertTrue(reader.feed(huge).isEmpty())
+        // A valid packet after the reset is decoded normally.
+        val publish = MqttCodec.publish("room/state", "ok".toByteArray())
+        val parsed = reader.feed(publish)
+        assertEquals(1, parsed.size)
+        assertEquals("ok", (parsed.single() as MqttMessage.Publish).payload)
+    }
+
     private fun packet(typeAndFlags: Int, body: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(typeAndFlags)

@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -21,6 +23,8 @@ pub enum StoreError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+const MAX_MIGRATION_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS history (
@@ -147,6 +151,45 @@ impl LibraryDb {
         Ok(db)
     }
 
+    /// Opens the database; if the existing file cannot be read (for example a
+    /// corrupt or truncated SQLite file), moves it and its WAL/SHM siblings to
+    /// `*.corrupt-*` backups and starts a fresh database instead of failing
+    /// application startup. The original bytes are preserved for recovery.
+    pub fn open_recovering(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        match Self::open(path) {
+            Ok(db) => Ok(db),
+            Err(error) => {
+                if !path.is_file() {
+                    return Err(error);
+                }
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                let mut moved = false;
+                for candidate in [
+                    path.to_path_buf(),
+                    append_suffix(path, "-wal"),
+                    append_suffix(path, "-shm"),
+                    append_suffix(path, "-journal"),
+                ] {
+                    if !candidate.exists() {
+                        continue;
+                    }
+                    let backup = append_suffix(&candidate, &format!(".corrupt-{stamp}"));
+                    if fs::rename(&candidate, &backup).is_ok() {
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    return Err(error);
+                }
+                Self::open(path)
+            }
+        }
+    }
+
     /// In-memory database for tests; no JSON import.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         Self::from_connection(Connection::open_in_memory()?)
@@ -219,10 +262,12 @@ impl LibraryDb {
         let mut out = BTreeMap::new();
         for row in rows {
             let (episode_id, position, duration, completed) = row?;
-            if position > 0 {
-                out.insert(episode_id, position);
-            } else if completed == 1 {
+            // A completed episode stays "watched" even while it is being
+            // replayed from the beginning; callers use the duration marker.
+            if completed == 1 {
                 out.insert(episode_id, if duration > 0 { duration } else { 6 });
+            } else if position > 0 {
+                out.insert(episode_id, position);
             }
         }
         Ok(out)
@@ -302,6 +347,15 @@ impl LibraryDb {
     }
 
     fn hidden(&self, table: &str) -> Result<BTreeSet<String>, StoreError> {
+        let table = match table {
+            "hidden_favorites" => "hidden_favorites",
+            "hidden_history" => "hidden_history",
+            _ => {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "unknown hidden table",
+                )))
+            }
+        };
         let mut statement = self
             .conn
             .prepare(&format!("SELECT series_key FROM {table}"))?;
@@ -353,6 +407,8 @@ impl LibraryDb {
     }
 
     /// One transaction for a progress tick: history row plus the resume point.
+    /// Replaying an already finished episode keeps both the history row and
+    /// the per-episode row marked completed.
     pub fn record_playback(
         &mut self,
         record: &SeriesRecord,
@@ -363,7 +419,23 @@ impl LibraryDb {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        write_series(&tx, "history", record)?;
+        let prior: Option<(String, bool, i64, i64)> = tx
+            .query_row(
+                "SELECT episode_id, finished, position_sec, duration_sec FROM history \
+                 WHERE series_key = ?1",
+                [&record.series_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let prior_completed = prior.as_ref().is_some_and(|(episode, finished, pos, dur)| {
+            *episode == record.episode_id
+                && (*finished || (*dur > 0 && *pos > 0 && *pos >= dur.saturating_sub(5)))
+        });
+        let mut stored = record.clone();
+        if prior_completed {
+            stored.finished = true;
+        }
+        write_series(&tx, "history", &stored)?;
         tx.execute(
             "DELETE FROM hidden_history WHERE series_key = ?1",
             [&record.series_key],
@@ -375,7 +447,7 @@ impl LibraryDb {
                 &record.episode_id,
                 resume_position_sec,
                 resume_duration_sec,
-                completed,
+                completed || prior_completed,
                 &record.updated_at,
             )?;
         }
@@ -550,13 +622,7 @@ impl LibraryDb {
     /// Returns false when the import failed, so the caller can keep reading
     /// the JSON store for this session.
     pub fn migrate_json(&mut self, db_path: &Path) -> bool {
-        match self.try_migrate_json(db_path) {
-            Ok(()) => {
-                let _ = self.set_meta("migrated", "1");
-                true
-            }
-            Err(_) => false,
-        }
+        self.try_migrate_json(db_path).is_ok()
     }
 
     fn try_migrate_json(&mut self, db_path: &Path) -> Result<(), StoreError> {
@@ -565,9 +631,26 @@ impl LibraryDb {
         }
         let json_path = json_sibling(db_path);
         if !json_path.exists() {
+            self.set_meta("migrated", "1")?;
             return Ok(());
         }
-        let raw = fs::read_to_string(&json_path)?;
+        let metadata = fs::metadata(&json_path)?;
+        if !metadata.is_file() || metadata.len() > MAX_MIGRATION_JSON_BYTES {
+            return Err(StoreError::Io(std::io::Error::other(
+                "library.json is too large or not a file",
+            )));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&json_path)?
+            .take(MAX_MIGRATION_JSON_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_MIGRATION_JSON_BYTES {
+            return Err(StoreError::Io(std::io::Error::other(
+                "library.json is too large",
+            )));
+        }
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| StoreError::Io(std::io::Error::other("library.json is not UTF-8")))?;
         let parsed: Value = serde_json::from_str(&raw)
             .map_err(|_| StoreError::Io(std::io::Error::other("library.json is not JSON")))?;
         let Value::Object(object) = parsed else {
@@ -621,9 +704,21 @@ impl LibraryDb {
                 [format_dart_double(rate)],
             )?;
         }
+        // Mark the import done in the same transaction as the copied rows so a
+        // crash cannot re-import the old JSON over newer database progress.
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('migrated', '1')",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 fn json_sibling(db_path: &Path) -> PathBuf {
@@ -659,6 +754,11 @@ fn query_series(conn: &Connection, sql: &str) -> Result<Vec<SeriesRecord>, Store
 }
 
 fn write_series(conn: &Connection, table: &str, record: &SeriesRecord) -> rusqlite::Result<()> {
+    let table = match table {
+        "history" => "history",
+        "favorites" => "favorites",
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
     conn.execute(
         &format!(
             "INSERT OR REPLACE INTO {table} ( \
@@ -696,9 +796,16 @@ fn write_position(
     updated_at: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO episode_positions ( \
+        "INSERT INTO episode_positions ( \
          series_key,episode_id,position_sec,duration_sec,completed,updated_at \
-         ) VALUES(?,?,?,?,?,?)",
+         ) VALUES(?,?,?,?,?,?) \
+         ON CONFLICT(series_key, episode_id) DO UPDATE SET \
+         position_sec = excluded.position_sec, \
+         duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec \
+                             ELSE episode_positions.duration_sec END, \
+         completed = CASE WHEN episode_positions.completed = 1 OR excluded.completed = 1 \
+                          THEN 1 ELSE 0 END, \
+         updated_at = excluded.updated_at",
         params![
             series_key,
             episode_id,
@@ -869,6 +976,50 @@ mod tests {
         db.record_playback(&row, 42, 100, false).unwrap();
         assert_eq!(db.history().unwrap()[0].position_sec, 42);
         assert_eq!(db.episode_resume("a", "e1").unwrap(), 42);
+    }
+
+    #[test]
+    fn replaying_a_finished_episode_keeps_completed_state() {
+        let mut db = LibraryDb::open_in_memory().unwrap();
+        let mut finished = record("a");
+        finished.position_sec = 100;
+        finished.duration_sec = 100;
+        finished.finished = true;
+        db.record_playback(&finished, 100, 100, true).unwrap();
+        assert_eq!(db.episode_positions("a").unwrap().get("e1"), Some(&100));
+        assert_eq!(db.episode_resume("a", "e1").unwrap(), 0);
+
+        // Replaying from the beginning updates position but never clears done.
+        let mut replay = finished.clone();
+        replay.position_sec = 3;
+        replay.finished = false;
+        replay.updated_at = "2026-01-02T00:00:00.000".to_string();
+        db.record_playback(&replay, 3, 100, false).unwrap();
+        assert_eq!(db.episode_positions("a").unwrap().get("e1"), Some(&100));
+        assert_eq!(db.episode_resume("a", "e1").unwrap(), 0);
+        let row = db.history().unwrap().remove(0);
+        assert!(row.finished);
+        let completed: i64 = db
+            .conn
+            .query_row(
+                "SELECT completed FROM episode_positions WHERE series_key = 'a' AND episode_id = 'e1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(completed, 1);
+    }
+
+    #[test]
+    fn briefly_opening_an_episode_does_not_mark_it_done() {
+        let mut db = LibraryDb::open_in_memory().unwrap();
+        let mut row = record("a");
+        row.position_sec = 3;
+        row.finished = false;
+        db.record_playback(&row, 3, 100, false).unwrap();
+        assert_eq!(db.episode_positions("a").unwrap().get("e1"), Some(&3));
+        assert_eq!(db.episode_resume("a", "e1").unwrap(), 3);
+        assert!(!db.history().unwrap()[0].finished);
     }
 
     #[test]
@@ -1095,5 +1246,27 @@ mod tests {
         let db = LibraryDb::open(&db_path).unwrap();
         assert!(!db.migration_ok());
         assert_eq!(db.meta("migrated").unwrap(), None);
+    }
+
+    #[test]
+    fn corrupt_database_is_backed_up_and_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let garbage = vec![0x5a; 512];
+        fs::write(&db_path, &garbage).unwrap();
+        let db = LibraryDb::open_recovering(&db_path).unwrap();
+        assert!(db.meta("migrated").unwrap().is_some());
+        let backups: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("library.db.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), garbage);
     }
 }

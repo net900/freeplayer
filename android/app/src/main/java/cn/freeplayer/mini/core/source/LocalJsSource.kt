@@ -1,6 +1,7 @@
 package cn.freeplayer.mini.core.source
 
 import androidx.media3.common.MimeTypes
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.AccountUser
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.Episode
@@ -24,10 +25,15 @@ import cn.freeplayer.mini.core.model.int
 import cn.freeplayer.mini.core.model.obj
 import cn.freeplayer.mini.core.model.objects
 import cn.freeplayer.mini.core.model.str
+import cn.freeplayer.mini.core.net.FilteredDns
+import cn.freeplayer.mini.core.net.PrivateNetworks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -36,6 +42,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -43,6 +50,8 @@ import java.io.Closeable
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Local `__FP_SOURCE` script adapter. The script only builds URLs and parses
@@ -53,18 +62,38 @@ class LocalJsSource(
     override val record: SourceRecord,
     script: String,
     http: OkHttpClient,
+    preloadedMeta: JsMeta? = decodeMetaCache(record),
     private val onRecordChanged: (SourceRecord) -> Unit,
 ) : SourceAdapter, Closeable {
 
-    private val js = JsRuntime(script, record.id)
-    private val meta: JsMeta = js.meta
+    private val scriptText = script
+    private val runtimeLock = Any()
+    @Volatile
+    private var jsRuntime: JsRuntime? = null
+    private val meta: JsMeta = if (preloadedMeta != null) {
+        StartupTrace.markOnce("v1_meta_cache_hit")
+        preloadedMeta
+    } else {
+        val startedAt = System.nanoTime()
+        JsRuntime(script, record.id, record.packageSha256).also {
+            jsRuntime = it
+            StartupTrace.markOnce("v1_eager_compile", "ms=${(System.nanoTime() - startedAt) / 1_000_000}")
+        }.meta
+    }
     private var upgradeUrl: String = meta.upstream
+    private val localUpstream: Boolean by lazy {
+        runCatching { upgradeUrl.toHttpUrlOrNull()?.host?.let(PrivateNetworks::isPrivateHost) == true }
+            .getOrDefault(false)
+    }
     private var ui: UIManifest = meta.uiJson?.let(UIManifest::from) ?: UIManifest.EMPTY
     override var account: AccountUser = AccountUser.GUEST
         private set
     private val cookieJar = MemoryCookieJar()
     private val client = http.newBuilder()
         .cookieJar(cookieJar)
+        .dns(FilteredDns { localUpstream })
+        .followRedirects(false)
+        .followSslRedirects(false)
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
     private val detailCache: MutableMap<String, CachedDetail> =
@@ -87,6 +116,33 @@ class LocalJsSource(
                 jsAsset = record.jsAsset,
             )
         )
+    }
+
+    /** Serialized meta snapshot for the validated script SHA-256. */
+    internal fun metaCacheJson(scriptSha: String = record.packageSha256): String? {
+        if (scriptSha.isBlank()) return null
+        return runCatching {
+            JSONObject()
+                .put("v1_cache", 1)
+                .put("script_sha", scriptSha)
+                .put("meta", meta.cacheJson())
+                .toString()
+        }.getOrNull()
+    }
+
+    private suspend fun runtime(): JsRuntime {
+        jsRuntime?.takeIf { !it.isClosed }?.let { return it }
+        return withContext(Dispatchers.IO) {
+            synchronized(runtimeLock) {
+                jsRuntime?.takeIf { !it.isClosed } ?: run {
+                    val startedAt = System.nanoTime()
+                    JsRuntime(scriptText, record.id, record.packageSha256).also {
+                        jsRuntime = it
+                        StartupTrace.markOnce("v1_runtime_compile", "ms=${(System.nanoTime() - startedAt) / 1_000_000}")
+                    }
+                }
+            }
+        }
     }
 
     private fun capabilitiesOf(meta: JsMeta): Set<String> = meta.capabilities
@@ -229,7 +285,11 @@ class LocalJsSource(
     }
 
     // Keep the exact playback URL (including its query) while merging aliases of the same request.
-    private fun directMediaKey(url: String): HttpUrl? = url.toHttpUrlOrNull()?.newBuilder()?.fragment(null)?.build()
+    private fun directMediaKey(url: String): HttpUrl? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if (!allowedTarget(parsed)) return null
+        return parsed.newBuilder().fragment(null).build()
+    }
 
     private fun directMediaMime(mime: String, container: String, url: HttpUrl): String {
         val type = mime.substringBefore(';').trim()
@@ -276,7 +336,7 @@ class LocalJsSource(
 
     override suspend fun rankMeta(type: String, sub: String): RankMeta {
         val ctx = JSONObject().put("type", type.ifEmpty { sub })
-        val raw = js.rankMeta(ctx.toString()) ?: return RankMeta(emptyList(), emptyMap())
+        val raw = runtime().rankMeta(ctx.toString()) ?: return RankMeta(emptyList(), emptyMap())
         return RankMeta.from(JSONObject(raw))
     }
 
@@ -300,8 +360,9 @@ class LocalJsSource(
         return ItemPage.from(parseJson("parseList", text, ctx) ?: JSONObject())
     }
 
-    override suspend fun categoryMeta(tag: String): List<FilterGroup> {
-        val ctx = JSONObject().put("type", tag)
+    override suspend fun categoryMeta(tag: String, params: Map<String, String>): List<FilterGroup> {
+        val ctx = JSONObject().put("type", tag).put("tag", tag)
+            .put("params", JSONObject(params as Map<*, *>))
         val text = fetch("categoryMeta", ctx)
         val raw = parseJson("parseCategoryMeta", text, ctx) ?: return emptyList()
         return raw.arr("groups")?.objects()?.map(FilterGroup::from).orEmpty()
@@ -311,7 +372,10 @@ class LocalJsSource(
         unsupported("reserve")
 
     override fun close() {
-        js.close()
+        synchronized(runtimeLock) {
+            jsRuntime?.close()
+            jsRuntime = null
+        }
     }
 
     // ---------------------------------------------------------------- internals
@@ -353,68 +417,89 @@ class LocalJsSource(
     }
 
     private suspend fun fetch(action: String, ctx: JSONObject): String {
-        val spec = js.url(action, ctx.toString())
+        val runtime = runtime()
+        val spec = runtime.url(action, ctx.toString())
         if (spec.url.isBlank()) {
             throw SourceException(message = "源没有配置 $action 地址", kind = SourceException.Kind.UNSUPPORTED)
         }
         val fullUrl = resolve(spec.url)
         val headerCtx = JSONObject(ctx.toString()).put("url", fullUrl)
-        val scriptHeaders = runCatching { js.headers(headerCtx.toString()) }.getOrDefault(emptyMap())
+        val scriptHeaders = runCatching { runtime.headers(headerCtx.toString()) }.getOrDefault(emptyMap())
         val headers = LinkedHashMap<String, String>()
         headers["User-Agent"] = DEFAULT_UA
         headers["Accept"] = "application/json, text/plain, */*"
         if (upgradeUrl.isNotEmpty()) headers["Referer"] = "$upgradeUrl/"
-        // A source that returns explicit headers wins over safe defaults.
-        scriptHeaders.forEach { (key, value) ->
-            if (key.isNotBlank() && value.isNotBlank() && value.all { it.code in 0x20..0x7e }) {
-                headers[key] = value
-            }
-        }
-        val request = Request.Builder().url(fullUrl)
-        headers.forEach { (key, value) -> runCatching { request.header(key, value) } }
+        // A source that returns explicit headers wins over safe defaults, but
+        // never over hop-by-hop framing headers or unbounded sizes.
+        headers.putAll(safeScriptHeaders(scriptHeaders))
         val method = spec.method?.uppercase() ?: "GET"
-        if (method == "POST") {
-            val body = spec.body ?: ""
-            request.post(body.toRequestBody(JSON_MEDIA))
-        } else {
-            request.get()
-        }
         return withContext(Dispatchers.IO) {
             try {
-                val call = client.newCall(request.build())
-                val response = call.execute()
-                ensureActive()
-                response.use { res ->
-                    if (!res.isSuccessful) {
-                        throw SourceException(
-                            message = "HTTP ${res.code}",
-                            code = res.code,
-                            kind = SourceException.Kind.HTTP,
-                        )
-                    }
-                    val body = res.body ?: return@withContext ""
-                    val length = body.contentLength()
-                    if (length > MAX_BODY) {
-                        throw SourceException(message = "响应过大", kind = SourceException.Kind.PARSE)
-                    }
-                    val bytes = body.byteStream().use { input ->
-                        val out = java.io.ByteArrayOutputStream(if (length > 0) length.toInt() else 32 * 1024)
-                        val chunk = ByteArray(16 * 1024)
-                        var total = 0
-                        while (true) {
-                            val read = input.read(chunk)
-                            if (read <= 0) break
-                            total += read
-                            if (total > MAX_BODY) {
-                                throw SourceException(message = "响应过大", kind = SourceException.Kind.PARSE)
-                            }
-                            out.write(chunk, 0, read)
+                var currentUrl = fullUrl
+                var activeHeaders = headers
+                var hops = 0
+                while (true) {
+                    val request = buildSourceRequest(currentUrl, spec, method, activeHeaders)
+                    val response = awaitSourceCall(client.newCall(request))
+                    ensureActive()
+                    if (response.code in 300..399) {
+                        val location = response.header("Location")
+                        val previous = response.request.url
+                        val code = response.code
+                        response.close()
+                        if (location == null || method == "POST" || ++hops > MAX_REDIRECTS) {
+                            throw SourceException(message = "HTTP $code", code = code, kind = SourceException.Kind.HTTP)
                         }
-                        out.toByteArray()
+                        val next = previous.resolve(location)
+                            ?: throw SourceException(message = "重定向地址无效", kind = SourceException.Kind.PARSE)
+                        if (!allowedTarget(next) || (previous.isHttps && !next.isHttps)) {
+                            throw SourceException(message = "重定向目标不受信任", kind = SourceException.Kind.PARSE)
+                        }
+                        if (!sameOrigin(previous, next)) {
+                            activeHeaders = LinkedHashMap<String, String>().apply {
+                                headers.forEach { (key, value) ->
+                                    if (key.lowercase() in SAFE_REDIRECT_HEADERS) put(key, value)
+                                }
+                            }
+                        }
+                        currentUrl = next.toString()
+                        continue
                     }
-                    val charset = body.contentType()?.charset() ?: Charsets.UTF_8
-                    String(bytes, charset)
+                    val text = response.use { res ->
+                        if (!res.isSuccessful) {
+                            throw SourceException(
+                                message = "HTTP ${res.code}",
+                                code = res.code,
+                                kind = SourceException.Kind.HTTP,
+                            )
+                        }
+                        val body = res.body ?: return@use ""
+                        val length = body.contentLength()
+                        if (length > MAX_BODY) {
+                            throw SourceException(message = "响应过大", kind = SourceException.Kind.PARSE)
+                        }
+                        val bytes = body.byteStream().use { input ->
+                            val out = java.io.ByteArrayOutputStream(if (length > 0) length.toInt() else 32 * 1024)
+                            val chunk = ByteArray(16 * 1024)
+                            var total = 0
+                            while (true) {
+                                val read = input.read(chunk)
+                                if (read <= 0) break
+                                total += read
+                                if (total > MAX_BODY) {
+                                    throw SourceException(message = "响应过大", kind = SourceException.Kind.PARSE)
+                                }
+                                out.write(chunk, 0, read)
+                            }
+                            out.toByteArray()
+                        }
+                        val charset = body.contentType()?.charset() ?: Charsets.UTF_8
+                        String(bytes, charset)
+                    }
+                    return@withContext text
                 }
+                @Suppress("UNREACHABLE_CODE")
+                ""
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SourceException) {
@@ -429,19 +514,104 @@ class LocalJsSource(
         }
     }
 
+    private fun buildSourceRequest(
+        url: String,
+        spec: JsRequest,
+        method: String,
+        headers: Map<String, String>,
+    ): Request {
+        val parsed = url.toHttpUrlOrNull()
+            ?: throw SourceException(message = "源地址无效", kind = SourceException.Kind.PARSE)
+        if (!allowedTarget(parsed)) {
+            throw SourceException(message = "源地址不受信任", kind = SourceException.Kind.PARSE)
+        }
+        return try {
+            Request.Builder().url(parsed).apply {
+                headers.forEach { (key, value) -> runCatching { header(key, value) } }
+                if (method == "POST") {
+                    post((spec.body ?: "").toRequestBody(JSON_MEDIA))
+                } else {
+                    get()
+                }
+            }.build()
+        } catch (e: IllegalArgumentException) {
+            throw SourceException(message = "源请求无效", kind = SourceException.Kind.PARSE, cause = e)
+        }
+    }
+
+    private fun allowedTarget(url: HttpUrl): Boolean = PrivateNetworks.allowed(url, localUpstream)
+
+    private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+        a.scheme == b.scheme && a.host == b.host && a.port == b.port
+
+    private suspend fun awaitSourceCall(call: Call): Response = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (continuation.isActive) continuation.resume(response) else response.close()
+            }
+        })
+    }
+
     private suspend fun parseJson(function: String, text: String, ctx: JSONObject): JSONObject? {
-        val raw = js.parse(function, text, ctx.toString()) ?: return null
+        val raw = runtime().parse(function, text, ctx.toString()) ?: return null
         return runCatching { JSONObject(raw) }.getOrElse {
             throw SourceException(message = "JS 解析结果不是对象", kind = SourceException.Kind.PARSE, cause = it)
         }
     }
 
     private fun resolve(path: String): String {
-        if (path.startsWith("http://") || path.startsWith("https://")) return path
-        if (upgradeUrl.isEmpty()) {
-            throw SourceException(message = "源没有 upstream", kind = SourceException.Kind.JS)
+        val raw = path.trim()
+        if (raw.isEmpty() || raw.length > MAX_URL_CHARS) {
+            throw SourceException(message = "源地址无效", kind = SourceException.Kind.PARSE)
         }
-        return if (path.startsWith("/")) upgradeUrl + path else "$upgradeUrl/$path"
+        val absolute = if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            raw
+        } else {
+            if (upgradeUrl.isEmpty()) {
+                throw SourceException(message = "源没有 upstream", kind = SourceException.Kind.JS)
+            }
+            val base = upgradeUrl.trim().trimEnd('/')
+            if (base.length > MAX_URL_CHARS) {
+                throw SourceException(message = "源 upstream 无效", kind = SourceException.Kind.JS)
+            }
+            if (raw.startsWith("/")) base + raw else "$base/$raw"
+        }
+        if (absolute.length > MAX_URL_CHARS) {
+            throw SourceException(message = "源地址过长", kind = SourceException.Kind.PARSE)
+        }
+        val parsed = absolute.toHttpUrlOrNull()
+            ?: throw SourceException(message = "源地址无效", kind = SourceException.Kind.PARSE)
+        if (!allowedTarget(parsed)) {
+            throw SourceException(message = "源地址不受信任", kind = SourceException.Kind.PARSE)
+        }
+        val upstreamScheme = upgradeUrl.toHttpUrlOrNull()?.scheme
+        if (upstreamScheme == "https" && parsed.scheme != "https") {
+            throw SourceException(message = "源地址不允许降级到 HTTP", kind = SourceException.Kind.PARSE)
+        }
+        return parsed.toString()
+    }
+
+    private fun safeScriptHeaders(scriptHeaders: Map<String, String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        var total = 0
+        for ((rawKey, rawValue) in scriptHeaders) {
+            if (out.size >= MAX_SCRIPT_HEADERS) break
+            val key = rawKey.trim()
+            val value = rawValue.trim()
+            if (key.isEmpty() || key.length > MAX_HEADER_NAME_CHARS || !HEADER_NAME.matches(key)) continue
+            if (value.isEmpty() || value.length > MAX_HEADER_VALUE_CHARS) continue
+            if (value.any { it.code !in 0x20..0x7e }) continue
+            if (key.lowercase() in FORBIDDEN_HEADERS) continue
+            total += key.length + value.length
+            if (total > MAX_HEADER_TOTAL_CHARS) break
+            out[key] = value
+        }
+        return out
     }
 
     private data class CachedDetail(val item: Item, val episodes: List<Episode>, val at: Long)
@@ -450,6 +620,9 @@ class LocalJsSource(
         private val store = LinkedHashMap<String, MutableList<Cookie>>()
         @Synchronized
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (!store.containsKey(url.host) && store.size >= 64) {
+                store.keys.firstOrNull()?.let(store::remove)
+            }
             val list = store.getOrPut(url.host) { mutableListOf() }
             cookies.forEach { cookie ->
                 list.removeAll { it.name == cookie.name && it.path == cookie.path }
@@ -463,15 +636,57 @@ class LocalJsSource(
             val now = System.currentTimeMillis()
             val list = store[url.host] ?: return emptyList()
             list.removeAll { it.expiresAt < now }
-            return list
+            return list.filter { it.matches(url) }
         }
     }
 
     companion object {
         private const val DETAIL_TTL_MS = 5 * 60 * 1000L
         private const val MAX_BODY = 8 * 1024 * 1024
+        private const val MAX_URL_CHARS = 8 * 1024
+        private const val MAX_REDIRECTS = 3
+        private val SAFE_REDIRECT_HEADERS = setOf(
+            "user-agent", "accept", "accept-encoding", "accept-language",
+        )
+        private const val MAX_SCRIPT_HEADERS = 64
+        private const val MAX_HEADER_NAME_CHARS = 128
+        private const val MAX_HEADER_VALUE_CHARS = 4 * 1024
+        private const val MAX_HEADER_TOTAL_CHARS = 16 * 1024
+        private val HEADER_NAME = Regex("[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+        private val FORBIDDEN_HEADERS = setOf(
+            "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+            "proxy-connection", "upgrade", "te", "trailer", "expect",
+        )
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        private fun JsMeta.cacheJson(): JSONObject = JSONObject().apply {
+            put("api", api)
+            put("id", id)
+            put("name", name)
+            put("version", version)
+            put("description", description)
+            put("upstream", upstream)
+            put("direct_media", directMedia)
+            put("capabilities", JSONArray(capabilities.toList()))
+            put("has_hero", Cap.HERO in capabilities)
+            brandJson?.let { put("brand", JSONObject(it.toString())) }
+            uiJson?.let { put("ui", JSONObject(it.toString())) }
+            authJson?.let { put("auth", JSONObject(it.toString())) }
+        }
+
+        /** Restore validated V1 metadata for the exact script SHA without running Rhino. */
+        fun decodeMetaCache(record: SourceRecord): JsMeta? {
+            if (record.manifestJson.isBlank() || record.packageSha256.isBlank()) return null
+            return runCatching {
+                val root = JSONObject(record.manifestJson)
+                if (root.optInt("v1_cache") != 1) return@runCatching null
+                if (!root.optString("script_sha").equals(record.packageSha256, ignoreCase = true)) return@runCatching null
+                val metaJson = root.optJSONObject("meta") ?: return@runCatching null
+                val meta = JsMeta.from(metaJson)
+                if (meta.id.isBlank() || meta.name.isBlank()) null else meta
+            }.getOrNull()
+        }
     }
 }

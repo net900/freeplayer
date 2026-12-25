@@ -46,6 +46,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.combine
 
+/** A blank or repeated cursor cannot make progress and must terminate paging. */
+internal fun commentHasMore(hasMore: Boolean, next: String, requestCursor: String): Boolean =
+    hasMore && next.isNotBlank() && next != requestCursor
+
 /**
  * Comments sheet shared by feed, detail and player. Loads paginated comments,
  * supports send/reply/like/delete, and asks for login only when the source
@@ -74,10 +78,11 @@ class CommentsSheet : DialogFragment() {
     }
 
     private fun launchLogin() {
+        if (!isAdded) return
         pendingDraft = input.text?.toString().orEmpty()
         pendingReply = replyToComment
         loginPending = true
-        launchLogin()
+        loginLauncher.launch(Router.loginIntent(requireContext()))
     }
 
     /** Restore the composer after the login screen returns without dismissing the sheet. */
@@ -147,7 +152,10 @@ class CommentsSheet : DialogFragment() {
                 setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 6), Ui.dp(ctx, 12), Ui.dp(ctx, 2))
             }
             fun tab(label: Int, action: () -> Unit): TextView = Ui.text(ctx, getString(label), 13f, palette.textDim, bold = true).apply {
-                setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 6), Ui.dp(ctx, 12), Ui.dp(ctx, 6))
+                setPadding(Ui.dp(ctx, 14), 0, Ui.dp(ctx, 14), 0)
+                minimumHeight = Ui.dp(ctx, 48)
+                minimumWidth = Ui.dp(ctx, 48)
+                gravity = Gravity.CENTER
                 isFocusable = true
                 isClickable = true
                 setOnClickListener { action() }
@@ -160,7 +168,15 @@ class CommentsSheet : DialogFragment() {
             tabs.addView(rv, Ui.lp())
             content.addView(tabs)
         }
-        val height = minOf(Ui.dp(ctx, 460), (resources.displayMetrics.heightPixels * 0.58f).toInt())
+        val screenHeight = resources.displayMetrics.heightPixels
+        val sheetLimit = (screenHeight * 0.86f).toInt()
+        // Leave room for header/tabs/composer even in landscape or at 135% font;
+        // the old fixed 58% height could push the send row below the sheet cap.
+        val height = minOf(
+            Ui.dp(ctx, 460),
+            (screenHeight * 0.58f).toInt(),
+            (sheetLimit - Ui.dp(ctx, 220)).coerceAtLeast(Ui.dp(ctx, 96)),
+        )
         val listFrame = FrameLayout(ctx)
         val recycler = RecyclerView(ctx).apply {
             layoutManager = LinearLayoutManager(ctx)
@@ -184,7 +200,7 @@ class CommentsSheet : DialogFragment() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(Ui.dp(ctx, 16), Ui.dp(ctx, 8), Ui.dp(ctx, 12), Ui.dp(ctx, 16))
         }
-        input = EditText(ctx).apply {
+        input = EditText(Ui.editorContext(ctx)).apply {
             hint = getString(R.string.comment_hint)
             setHintTextColor(palette.textFaint)
             setTextColor(palette.text)
@@ -326,16 +342,25 @@ class CommentsSheet : DialogFragment() {
                 result.onSuccess { page ->
                     if (token != loadToken) return@onSuccess
                     cursor = page.next
-                    hasMore = page.hasMore || page.next.isNotEmpty()
+                    hasMore = commentHasMore(page.hasMore, page.next, requestCursor)
+                    parentFragmentManager.setFragmentResult(
+                        RESULT_TOTAL,
+                        Bundle().apply {
+                            putString(RESULT_ITEM_ID, itemId)
+                            putString(RESULT_KIND, requestKind)
+                            putLong(RESULT_COUNT, maxOf(page.total.toLong(), page.items.size.toLong()))
+                        },
+                    )
                     if (requestKind == "review" && page.score.isNotBlank()) {
                         reviewScore = page.score
                         reviewScoreCount = page.scoreCount
                         renderRating()
                     }
+                    val incoming = page.items.filter { it.id.isNotBlank() }.distinctBy { it.id }
                     val merged = if (reset) {
-                        page.items
+                        incoming
                     } else {
-                        (allComments + page.items).distinctBy { it.id }
+                        (allComments + incoming).distinctBy { it.id }
                     }
                     allComments = merged
                     publishRows()
@@ -371,17 +396,26 @@ class CommentsSheet : DialogFragment() {
     }
 
     private fun updateTabs() {
-        val palette = Tokens.palette(requireContext())
+        val ctx = requireContext()
+        val palette = Tokens.palette(ctx)
+        fun pill(fill: Int, stroke: Int? = null) = Ui.rounded(ctx, fill, 99f).apply {
+            if (stroke != null) setStroke(Ui.dp(ctx, 2), stroke)
+        }
         fun style(view: TextView?, selected: Boolean) {
             val tv = view ?: return
+            tv.isSelected = selected
             tv.setTextColor(if (selected) palette.accent else palette.textDim)
             tv.setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-            tv.background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = Ui.dp(requireContext(), 99).toFloat()
-                setColor(if (selected) android.graphics.Color.argb(
-                    32, android.graphics.Color.red(palette.accent),
-                    android.graphics.Color.green(palette.accent), android.graphics.Color.blue(palette.accent)
-                ) else android.graphics.Color.TRANSPARENT)
+            tv.background = if (selected) {
+                android.graphics.drawable.StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_pressed),
+                        pill(Ui.withAlpha(palette.accent, 0x3A)))
+                    addState(intArrayOf(android.R.attr.state_focused),
+                        pill(Ui.withAlpha(palette.accent, 0x28), palette.accent))
+                    addState(intArrayOf(), pill(Ui.withAlpha(palette.accent, 0x20)))
+                }
+            } else {
+                Ui.controlSurface(ctx, android.graphics.Color.TRANSPARENT, 99f, palette)
             }
         }
         style(episodeTab, kind != "review")
@@ -656,6 +690,10 @@ class CommentsSheet : DialogFragment() {
     }
 
     companion object {
+        internal const val RESULT_TOTAL = "comments_total"
+        internal const val RESULT_ITEM_ID = "item_id"
+        internal const val RESULT_KIND = "kind"
+        internal const val RESULT_COUNT = "count"
         private const val ARG_SOURCE_ID = "source_id"
         private const val ARG_ITEM_ID = "item_id"
         private const val ARG_EPISODE_ID = "episode_id"
@@ -853,7 +891,7 @@ private class CommentsAdapter(
         )
         holder.like.isSelected = comment.liked
         holder.like.contentDescription = context.getString(if (comment.liked) R.string.detail_liked else R.string.comment_like)
-        holder.likeCount.text = if (comment.likeCount > 0) compact(comment.likeCount) else ""
+        holder.likeCount.text = if (comment.likeCount > 0) compact(context, comment.likeCount) else ""
         holder.replies.visibility = if (canReply && comment.replyCount > 0) View.VISIBLE else View.GONE
         holder.replies.text = if (comment.replyCount > 0) {
             context.getString(R.string.comment_replies, comment.replyCount)
@@ -905,7 +943,10 @@ private class CommentsAdapter(
                     oldItem.comment.likeCount == newItem.comment.likeCount &&
                     oldItem.comment.liked == newItem.comment.liked &&
                     oldItem.comment.replyCount == newItem.comment.replyCount &&
-                    oldItem.comment.images == newItem.comment.images &&
+                    oldItem.comment.images.size == newItem.comment.images.size &&
+                    oldItem.comment.images.indices.all {
+                        oldItem.comment.images[it] == newItem.comment.images[it]
+                    } &&
                     oldItem.comment.isMine == newItem.comment.isMine &&
                     oldItem.comment.isReply == newItem.comment.isReply &&
                     oldItem.depth == newItem.depth &&
@@ -913,8 +954,9 @@ private class CommentsAdapter(
                     oldItem.replyParent?.id == newItem.replyParent?.id
         }
 
-        private fun compact(value: Long): String = when {
-            value >= 10_000 -> String.format(java.util.Locale.getDefault(), "%.1f万", value / 10_000.0)
+        private fun compact(context: android.content.Context, value: Long): String = when {
+            value >= 100_000_000 -> context.getString(R.string.gallery_count_large, value / 100_000_000.0)
+            value >= 10_000 -> context.getString(R.string.gallery_count_medium, value / 10_000.0)
             else -> value.toString()
         }
 

@@ -2,6 +2,7 @@ package cn.freeplayer.mini.core.source
 
 import androidx.media3.common.MimeTypes
 import cn.freeplayer.mini.core.model.Cap
+import cn.freeplayer.mini.core.net.PrivateNetworks
 import cn.freeplayer.mini.core.model.PlayRequest
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.player.playAccessStatus
@@ -237,5 +238,53 @@ class LocalJsSourceHttpTest {
         assertTrue(error.isRetryablePlaybackFailure())
         assertEquals("https://cdn.test/fresh", adapter.play(request.copy(skipWarm = true)).bestStream?.url)
         assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun scriptHeadersCannotOverrideFramingAndMalformedUrlBecomesSourceError() = runBlocking {
+        val base = server.url("/").toString().trimEnd('/')
+        val script = """var __FP_SOURCE = {api:1,id:'demo',name:'Demo',upstream:'$base',
+            capabilities:['feed'],
+            urls:{feed:function(){return '/feed';}},
+            headers:function(){return {'X-Safe':'ok','Connection':'close','Host':'evil.test',
+                'Content-Length':'999','Transfer-Encoding':'chunked','Upgrade':'websocket','X-Long':'${"a".repeat(5000)}'};},
+            parseList:function(){return {items:[]};}};"""
+        LocalJsSource(adapter.record, script, OkHttpClient()) {}.use { source ->
+            server.enqueue(MockResponse().setBody("{}"))
+            source.feed("home", "", 10, true)
+            val request = server.takeRequest()
+            assertEquals("ok", request.getHeader("X-Safe"))
+            assertEquals(null, request.getHeader("X-Long"))
+            assertTrue(request.requestUrl?.host != "evil.test")
+            assertTrue(request.getHeader("Host")?.contains("evil") != true)
+            assertTrue(request.getHeader("Connection") != "close")
+        }
+        val bad = """var __FP_SOURCE = {api:1,id:'demo',name:'Demo',capabilities:['feed'],
+            urls:{feed:function(){return 'http://';}},parseList:function(){return {items:[]};}};"""
+        LocalJsSource(adapter.record, bad, OkHttpClient()) {}.use { source ->
+            val error = runCatching { source.feed("home", "", 10, true) }.exceptionOrNull() as SourceException
+            assertEquals(SourceException.Kind.PARSE, error.kind)
+        }
+    }
+
+    @Test
+    fun publicScriptCannotTargetLoopbackOrPrivateNetworks() = runBlocking {
+        val port = server.port
+        val script = """var __FP_SOURCE = {api:1,id:'demo',name:'Demo',upstream:'https://example.invalid',
+            capabilities:['feed'],urls:{feed:function(){return 'http://127.0.0.1:$port/secret';}},
+            parseList:function(){return {items:[]};}};"""
+        LocalJsSource(adapter.record, script, OkHttpClient()) {}.use { source ->
+            val error = runCatching { source.feed("home", "", 10, true) }.exceptionOrNull() as SourceException
+            assertEquals(SourceException.Kind.PARSE, error.kind)
+        }
+        assertEquals(0, server.requestCount)
+        assertTrue(PrivateNetworks.isPrivateHost("127.0.0.1"))
+        assertTrue(PrivateNetworks.isPrivateHost("10.1.2.3"))
+        assertTrue(PrivateNetworks.isPrivateHost("169.254.169.254"))
+        assertTrue(PrivateNetworks.isPrivateHost("100.64.0.1"))
+        assertTrue(PrivateNetworks.isPrivateHost("::1"))
+        assertTrue(PrivateNetworks.isPrivateHost("localhost"))
+        assertTrue(PrivateNetworks.isPrivateHost("printer.local"))
+        assertTrue(!PrivateNetworks.isPrivateHost("example.com"))
     }
 }

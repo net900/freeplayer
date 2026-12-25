@@ -13,6 +13,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.PlayerView
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.PlayRequest
@@ -99,6 +100,8 @@ class FeedPlaybackController(
     /** Data-saver mode: current card waits for an explicit tap. */
     private var manualPaused = false
     private var manualRequested = false
+    private var unmeteredCheckedAt: Long? = null
+    private var unmeteredValue = true
 
     fun setItems(newItems: List<Item>, currentPosition: Int = 0, startPlayback: Boolean = true) {
         val source = adapterProvider()
@@ -191,6 +194,7 @@ class FeedPlaybackController(
     private fun settleFirstPlan(position: Int) {
         if (!firstPlanPending || position != current) return
         firstPlanPending = false
+        StartupTrace.markOnce("first_plan_settled", "position=$position")
         fillPreloadWindow(position)
         listener.onInitialPlanSettled()
     }
@@ -294,7 +298,8 @@ class FeedPlaybackController(
             }
             return
         }
-        if (slot.player.isPlaying) {
+        if (slot.playIntent.requested) {
+            // Toggle intent, not isPlaying: buffering reports isPlaying=false.
             slot.playIntent.requested = false
             applyPlayIntent(slot)
             listener.onPlayingChanged(current, false)
@@ -331,9 +336,12 @@ class FeedPlaybackController(
         if (dataSaverActive()) manualRequested = true
         if (trackedPosition != position) beginTracking(position, warm = null)
         tracker.onRetry()
+        val resume = slots[position]?.player?.currentPosition?.takeIf { it > 0L }
+            ?: attempts[position]?.resumeMs
+            ?: 0L
         attempts.remove(position)?.let { planCache.refresh(it.key) }
         slots.remove(position)?.let(::releaseSlot)
-        ensureSlot(position)
+        ensureSlot(position, resumeMs = resume)
         startTicker()
     }
 
@@ -357,6 +365,38 @@ class FeedPlaybackController(
         releaseSlotsExcept(IntRange.EMPTY)
     }
 
+    /**
+     * Signed media URLs can be bound to the requesting IP. When the default
+     * network changes, drop every cached/prepared plan and re-resolve the
+     * current card from its last position instead of reusing dead URLs.
+     */
+    fun onNetworkChanged() {
+        if (released) return
+        unmeteredCheckedAt = null
+        planCache.clear()
+        if (!selectionStarted || items.isEmpty()) return
+        val position = slots[current]?.player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        windowShift?.cancel()
+        cancelSettling()
+        endTracking()
+        attempts.clear()
+        releaseSlotsExcept(IntRange.EMPTY)
+        if (dataSaverActive()) {
+            manualPaused = true
+            manualRequested = false
+            selectionStarted = true
+            listener.onPlayingChanged(current, false)
+            listener.onSlotState(current, SlotState.PAUSED)
+            return
+        }
+        if (current !in items.indices) return
+        manualPaused = false
+        beginTracking(current, null)
+        ensureSlot(current, resumeMs = position)
+        fillPreloadWindow(current)
+        startTicker()
+    }
+
     fun release() {
         released = true
         releaseSlots()
@@ -372,7 +412,17 @@ class FeedPlaybackController(
     private fun canPreload(): Boolean {
         val prefs = settings.settings.value
         return prefs.preload && !dataSaverActive() &&
-            (!prefs.wifiOnlyPreload || NetworkState.isUnmetered(context))
+            (!prefs.wifiOnlyPreload || unmeteredNow())
+    }
+
+    /** The 500ms ticker must not hit ConnectivityManager twice per tick. */
+    private fun unmeteredNow(): Boolean {
+        val now = System.currentTimeMillis()
+        val checkedAt = unmeteredCheckedAt
+        if (checkedAt != null && now - checkedAt in 0 until NETWORK_CHECK_MS) return unmeteredValue
+        unmeteredCheckedAt = now
+        unmeteredValue = runCatching { NetworkState.isUnmetered(context) }.getOrDefault(false)
+        return unmeteredValue
     }
 
     private fun valid(position: Int, attempt: Attempt): Boolean {
@@ -381,7 +431,7 @@ class FeedPlaybackController(
         else position in current + 1..current + lookAhead.plans(canPreload())
     }
 
-    private fun ensureSlot(position: Int) {
+    private fun ensureSlot(position: Int, resumeMs: Long = 0L) {
         val item = items.getOrNull(position) ?: return
         val adapter = adapterProvider() ?: run {
             if (position == current) listener.onSlotState(position, SlotState.ERROR, "内容源未就绪")
@@ -392,7 +442,9 @@ class FeedPlaybackController(
         val previous = attempts[position]
         val attempt = if (previous != null && previous.adapter === adapter && previous.key == key) previous else {
             slots.remove(position)?.let(::releaseSlot)
-            Attempt(adapter, key).also { attempts[position] = it }
+            Attempt(adapter, key).apply {
+                if (resumeMs > 0L) this.resumeMs = resumeMs
+            }.also { attempts[position] = it }
         }
         if (attempt.pending) return
         if (attempt.error.isNotEmpty()) {
@@ -525,7 +577,9 @@ class FeedPlaybackController(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (!live()) return
-                fail(position, attempt, error.friendlyMessage(), error.isRetryablePlaybackFailure(), error.errorCode)
+                // Any playback error re-resolves a fresh plan once; never keep
+                // using the signed stream that just failed.
+                fail(position, attempt, error.friendlyMessage(), retryable = true, error.errorCode)
             }
         })
         views[position]?.takeIf { items.getOrNull(position)?.sameFeedCard(it.item) == true }?.let { attach(slot, it.view) }
@@ -547,7 +601,7 @@ class FeedPlaybackController(
             if (slot.active && slot.ready) attempt.resumeMs = slot.player.currentPosition
             slot.ready = false
             detach(slot)
-            planCache.invalidate(attempt.key, slot.cached)
+            planCache.refresh(attempt.key)
         }
         // Never retry speculative work. Promotion handles this failure once,
         // and repeated page append/selection callbacks cannot restart it.
@@ -587,19 +641,8 @@ class FeedPlaybackController(
         val plan = adapter.play(request)
         val stream = environment.chooseStream(plan, maxHeight)
             ?: throw SourceException("源没有返回可播放清晰度")
-        if (plan.directPlayback == null && !environment.isCodecSupported(stream.codec)) {
-            // Preserve the original stream if optional transcoding is unavailable.
-            val remux = try {
-                adapter.play(request.copy(transcode = true))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (remux != null) {
-                environment.chooseStream(remux, maxHeight)?.let { return FeedPlan(remux, it, episodeId) }
-            }
-        }
+        // Hardware decoding only: unsupported codecs are reported by the
+        // player instead of requesting an FFmpeg/transcode fallback.
         return FeedPlan(plan, stream, episodeId)
     }
 
@@ -625,6 +668,7 @@ class FeedPlaybackController(
     private fun publishFirstFrame(slot: Slot) {
         val view = slot.frame.view ?: return
         if (!slot.frame.rendered || views[slot.position]?.view !== view || view.player !== slot.player) return
+        if (slot.position == 0) StartupTrace.markOnce("first_frame", "position=0")
         listener.onFirstFrameChanged(slot.position, view, rendered = true)
         if (trackedPosition == slot.position) tracker.onFirstFrame()
     }
@@ -758,8 +802,13 @@ class FeedPlaybackController(
         }
     }
 
-    private fun dataSaverActive(): Boolean = settings.dataSaverActive()
+    private fun dataSaverActive(): Boolean {
+        val prefs = settings.settings.value
+        return prefs.dataSaver || (!prefs.dataSaverUserSet && !unmeteredNow())
+    }
 }
+
+private const val NETWORK_CHECK_MS = 2_000L
 
 private fun Item.sameFeedCard(other: Item): Boolean = id == other.id && extraString("vid") == other.extraString("vid")
 

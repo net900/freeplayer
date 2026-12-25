@@ -15,16 +15,21 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.model.SourceRecord
 import cn.freeplayer.mini.core.source.RecommendedSource
+import cn.freeplayer.mini.core.source.hasNewerBuildThan
+import cn.freeplayer.mini.core.source.installedRecord
 import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FpButton
+import cn.freeplayer.mini.core.ui.widget.FpDialog
 import cn.freeplayer.mini.core.ui.widget.FpToast
 import cn.freeplayer.mini.core.ui.widget.PageTopBar
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +61,8 @@ class AddSourceActivity : BaseActivity() {
     private var recommendedLoading = false
     private var recommendedError = ""
     private var recommended: List<RecommendedSource> = emptyList()
+    private var installedRecords: List<SourceRecord> = emptyList()
+    private var activeId = ""
     private var installingId = ""
 
     private val pickJs = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -84,12 +91,31 @@ class AddSourceActivity : BaseActivity() {
         root.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
         buildContent(content)
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val nav = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets).getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            content.setPadding(0, 0, 0, Ui.dp(this@AddSourceActivity, 28) + nav)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, 0)
+            content.setPadding(0, 0, 0, Ui.dp(this@AddSourceActivity, 28) + maxOf(nav.bottom, ime))
             insets
         }
         root.requestApplyInsets()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    container.sources.sources.collect { list ->
+                        installedRecords = list
+                        renderRecommended()
+                    }
+                }
+                launch {
+                    container.sources.active.collect { adapter ->
+                        activeId = adapter?.record?.id.orEmpty()
+                        renderRecommended()
+                    }
+                }
+            }
+        }
         if (intent.getBooleanExtra(EXTRA_OFFICIAL, false)) showMode(2)
     }
 
@@ -387,12 +413,20 @@ class AddSourceActivity : BaseActivity() {
         recommendedError = ""
         renderRecommended()
         lifecycleScope.launch {
+            if (recommended.isEmpty()) {
+                val cached = container.sources.cachedRecommended()
+                if (!cached.isNullOrEmpty()) {
+                    recommended = cached
+                    recommendedLoading = false
+                    renderRecommended()
+                }
+            }
             val result = container.sources.fetchRecommended()
             result.onSuccess {
                 recommended = it
                 recommendedError = ""
             }.onFailure {
-                recommendedError = it.message ?: getString(R.string.state_error)
+                if (recommended.isEmpty()) recommendedError = it.message ?: getString(R.string.state_error)
             }
             recommendedLoading = false
             renderRecommended()
@@ -400,6 +434,7 @@ class AddSourceActivity : BaseActivity() {
     }
 
     private fun renderRecommended() {
+        if (!::recommendedHost.isInitialized) return
         recommendedHost.removeAllViews()
         if (recommendedLoading) {
             recommendedHost.addView(recommendedText(getString(R.string.src_recommended_loading), Tokens.palette(this).textDim))
@@ -409,7 +444,7 @@ class AddSourceActivity : BaseActivity() {
             recommendedHost.addView(
                 recommendedText(
                     getString(R.string.src_recommended_failed, recommendedError),
-                    Tokens.palette(this).danger,
+                    Tokens.palette(this).dangerText,
                 ),
             )
             val retryWrap = LinearLayout(this).apply {
@@ -444,6 +479,9 @@ class AddSourceActivity : BaseActivity() {
 
     private fun recommendedRow(source: RecommendedSource): LinearLayout {
         val palette = Tokens.palette(this)
+        val installed = source.installedRecord(installedRecords, activeId)
+        val active = installed != null && installed.id == activeId
+        val newer = installed != null && source.hasNewerBuildThan(installed)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(Ui.dp(this@AddSourceActivity, 14), Ui.dp(this@AddSourceActivity, 12), Ui.dp(this@AddSourceActivity, 14), Ui.dp(this@AddSourceActivity, 12))
@@ -489,17 +527,60 @@ class AddSourceActivity : BaseActivity() {
                 },
             )
         }
-        val install = FpButton(this, getString(R.string.src_install_and_use), ButtonStyle.SECONDARY).apply {
-            minimumHeight = Ui.dp(this@AddSourceActivity, 40)
-            setOnClickListener { installRecommended(source) }
+        if (installed != null) {
+            row.addView(
+                Ui.text(
+                    this,
+                    getString(if (active) R.string.src_badge_active else R.string.src_installed_badge),
+                    if (isTv) 14f else 12f,
+                    palette.accent,
+                    bold = true,
+                    maxLines = 1,
+                ),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = Ui.dp(this@AddSourceActivity, 6)
+                },
+            )
         }
         val identity = recommendedIdentity(source)
-        if (identity == installingId && installingId.isNotEmpty()) {
-            install.setLoading(true)
-        } else {
-            install.isEnabled = !busy && installingId.isEmpty()
+        val busyHere = identity == installingId && installingId.isNotEmpty()
+        val anyBusy = busy || installingId.isNotEmpty()
+        val actions = ChipFlowLayout(this)
+        if (installed == null) {
+            val install = FpButton(this, getString(R.string.src_install_and_use), ButtonStyle.SECONDARY).apply {
+                minimumHeight = Ui.dp(this@AddSourceActivity, 44)
+                if (busyHere) setLoading(true) else isEnabled = !anyBusy
+                setOnClickListener { installRecommended(source, null) }
+            }
+            actions.addView(install)
+        } else if (newer) {
+            val update = FpButton(
+                this,
+                getString(if (active) R.string.src_update else R.string.src_update_and_use),
+                ButtonStyle.PRIMARY,
+            ).apply {
+                minimumHeight = Ui.dp(this@AddSourceActivity, 44)
+                if (busyHere) setLoading(true) else isEnabled = !anyBusy
+                setOnClickListener { installRecommended(source, installed, switchAfter = !active) }
+            }
+            actions.addView(update)
+        } else if (!active) {
+            val use = FpButton(this, getString(R.string.src_use), ButtonStyle.PRIMARY).apply {
+                minimumHeight = Ui.dp(this@AddSourceActivity, 44)
+                isEnabled = !anyBusy
+                setOnClickListener { lifecycleScope.launch { switchAndFinish(installed) } }
+            }
+            actions.addView(use)
         }
-        row.addView(install, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        if (installed != null) {
+            val uninstall = FpButton(this, getString(R.string.src_delete), ButtonStyle.GHOST).apply {
+                minimumHeight = Ui.dp(this@AddSourceActivity, 44)
+                isEnabled = !anyBusy
+                setOnClickListener { confirmUninstall(source, installed) }
+            }
+            actions.addView(uninstall)
+        }
+        row.addView(actions, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = Ui.dp(this@AddSourceActivity, 8)
         })
         return row
@@ -508,18 +589,32 @@ class AddSourceActivity : BaseActivity() {
     private fun recommendedIdentity(source: RecommendedSource): String =
         source.id.ifBlank { source.packageUrl.ifBlank { source.name } }
 
-    private fun installRecommended(source: RecommendedSource) {
+    private fun installRecommended(
+        source: RecommendedSource,
+        updateOnly: SourceRecord?,
+        switchAfter: Boolean = true,
+    ) {
         if (busy || installingId.isNotEmpty()) return
         installingId = recommendedIdentity(source)
         busy = true
         renderRecommended()
         lifecycleScope.launch {
-            val result = container.sources.installRecommended(source)
+            val result = container.sources.installRecommended(source, updateOnly = updateOnly)
             result.onSuccess { record ->
-                switchAndFinish(record)
                 installingId = ""
                 busy = false
-                if (!isFinishing) renderRecommended()
+                if (!switchAfter && updateOnly != null &&
+                    container.sources.active.value?.record?.id == record.id
+                ) {
+                    runCatching { container.sources.reloadActive() }
+                    FpToast.show(this@AddSourceActivity, getString(R.string.src_update_done))
+                    renderRecommended()
+                } else {
+                    switchAndFinish(record)
+                    installingId = ""
+                    busy = false
+                    if (!isFinishing) renderRecommended()
+                }
             }.onFailure { error ->
                 installingId = ""
                 busy = false
@@ -528,6 +623,36 @@ class AddSourceActivity : BaseActivity() {
                     this@AddSourceActivity,
                     getString(R.string.src_install_failed, error.message ?: getString(R.string.error_unknown)),
                 )
+            }
+        }
+    }
+
+    private fun confirmUninstall(source: RecommendedSource, installed: SourceRecord) {
+        if (busy || installingId.isNotEmpty()) return
+        FpDialog.confirm(
+            this,
+            getString(R.string.src_delete),
+            getString(R.string.src_delete_confirm, installed.name),
+            getString(R.string.src_delete),
+            danger = true,
+        ) {
+            if (busy || installingId.isNotEmpty()) return@confirm
+            installingId = recommendedIdentity(source)
+            busy = true
+            renderRecommended()
+            lifecycleScope.launch {
+                val result = container.sources.deleteSource(installed.id)
+                installingId = ""
+                busy = false
+                result.onSuccess {
+                    FpToast.show(this@AddSourceActivity, getString(R.string.src_delete_done, installed.name))
+                }.onFailure { error ->
+                    FpToast.show(
+                        this@AddSourceActivity,
+                        getString(R.string.src_delete_failed, error.message ?: getString(R.string.error_unknown)),
+                    )
+                }
+                if (!isFinishing) renderRecommended()
             }
         }
     }

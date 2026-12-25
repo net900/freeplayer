@@ -3,6 +3,10 @@ package cn.freeplayer.mini.core.model
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Unix seconds (10 digits) and milliseconds (13 digits) both appear in source payloads. */
+internal fun normalizeEpochMs(raw: Long): Long =
+    if (raw in 1_000_000_000L..99_999_999_999L) raw * 1000L else raw
+
 /** Safe JSON readers shared by every DTO. Missing/null/wrong types never throw. */
 internal fun JSONObject.str(key: String, def: String = ""): String {
     if (!has(key) || isNull(key)) return def

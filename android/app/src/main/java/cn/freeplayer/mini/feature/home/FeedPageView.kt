@@ -155,6 +155,7 @@ class FeedPageView(context: Context) : FrameLayout(context) {
     private var item: Item? = null
     var itemId: String = ""
         private set
+    private var pageCapabilities: Set<String> = emptySet()
     private var position = 0
     private var current = false
     private var playbackReady = false
@@ -340,6 +341,7 @@ class FeedPageView(context: Context) : FrameLayout(context) {
         chrome.addView(errorBox, Ui.frameLp(Ui.dp(context, if (short) 210 else 248), gravity = Gravity.CENTER))
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun setupGestures() {
         gestureLayer.contentDescription = context.getString(R.string.fp_home_toggle)
         gestureLayer.setOnClickListener { if (current) actions?.onTogglePlay(position) }
@@ -453,14 +455,11 @@ class FeedPageView(context: Context) : FrameLayout(context) {
         this.itemId = item.id
         this.position = position
         this.actions = actions
+        pageCapabilities = capabilities
         val playable = Cap.PLAY in capabilities
         title.text = item.title
         val hasDetail = Cap.DETAIL in capabilities
-        title.contentDescription = when {
-            hasDetail -> context.getString(R.string.fp_home_item_details, item.title)
-            playable -> context.getString(R.string.fp_feed_play_title, item.title)
-            else -> item.title
-        }
+        title.contentDescription = titleDescription(item, playable, hasDetail)
         watch.text = feedWatchLabel(context, item)
         watch.visibility = if (playable) VISIBLE else GONE
         title.setOnClickListener(when {
@@ -498,6 +497,39 @@ class FeedPageView(context: Context) : FrameLayout(context) {
         setLoading(playable)
         setProgress(0, 0)
         setCurrent(current)
+    }
+
+    /** Metadata refresh for the same card: keep the player, position and loading state. */
+    fun updateItem(item: Item) {
+        if (this.item === item) return
+        val previousId = this.itemId
+        this.item = item
+        this.itemId = item.id
+        if (previousId != item.id) return
+        if (title.text.toString() != item.title) {
+            title.text = item.title
+            title.contentDescription = titleDescription(
+                item,
+                Cap.PLAY in pageCapabilities,
+                Cap.DETAIL in pageCapabilities,
+            )
+        }
+        val watchLabel = feedWatchLabel(context, item)
+        if (watch.text.toString() != watchLabel) watch.text = watchLabel
+        val description = item.description.ifBlank { item.extraString("description") }.trim()
+        if (synopsis.text.toString() != description) {
+            synopsis.text = description
+            val show = description.isNotBlank() && description != item.title
+            synopsisViewport.visibility = if (show) VISIBLE else GONE
+            if (!show) expand.visibility = GONE
+        }
+        if (!localLike) setCounts(FeedCounts.inline(item))
+    }
+
+    private fun titleDescription(item: Item, playable: Boolean, hasDetail: Boolean): String = when {
+        hasDetail -> context.getString(R.string.fp_home_item_details, item.title)
+        playable -> context.getString(R.string.fp_feed_play_title, item.title)
+        else -> item.title
     }
 
     fun setCurrent(selected: Boolean) {
@@ -635,7 +667,9 @@ class FeedPageView(context: Context) : FrameLayout(context) {
         if (localLike) likeButton.setLabel(context.getString(R.string.fp_feed_local_like))
         else likeButton.setCount(actual.likes)
         favoriteButton.setCount(actual.favorites)
-        commentButton.setCount(actual.comments)
+        // A zero here is usually a missing detail-payload metric, not proof the
+        // item has no comments; hide it instead of contradicting the sheet.
+        commentButton.setCount(actual.comments?.takeIf { it > 0 })
     }
 
     fun setLiked(value: Boolean) = likeButton.setActive(value, if (value) FpIcons.favorite else FpIcons.favorite_border)

@@ -29,15 +29,20 @@ pub struct Mp4Demuxer {
 
 impl Mp4Demuxer {
     pub fn open(src: Box<dyn MediaSource>) -> Result<Self> {
-        Self::open_impl(src, false)
+        Self::open_impl(src, 0)
     }
 
     /// Strict progressive MP4 entry point for unprotected H.264 playback.
     pub fn open_clear_h264(src: Box<dyn MediaSource>) -> Result<Self> {
-        Self::open_impl(src, true)
+        Self::open_impl(src, 1)
     }
 
-    fn open_impl(src: Box<dyn MediaSource>, clear_h264: bool) -> Result<Self> {
+    /// Strict progressive MP4 entry point for clear H.264/HEVC V2 direct plans.
+    pub fn open_clear(src: Box<dyn MediaSource>) -> Result<Self> {
+        Self::open_impl(src, 2)
+    }
+
+    fn open_impl(src: Box<dyn MediaSource>, clear: u8) -> Result<Self> {
         if !src.is_seekable() {
             return Err(Error::Unsupported("MP4 from a non-seekable source"));
         }
@@ -175,14 +180,19 @@ impl Mp4Demuxer {
                 // VisualSampleEntry: 78 bytes of fields before its child boxes.
                 visual_colour(entry.get(78..).unwrap_or_default(), &mut info);
             }
-            if clear_h264 {
+            if clear != 0 {
                 let fourcc = sample_entry_fourcc(&moov, track.track_id);
+                let clear_video = match (clear, &info.codec, fourcc.as_ref()) {
+                    (1, Codec::H264, Some(b"avc1" | b"avc3")) => true,
+                    (2, Codec::H264, Some(b"avc1" | b"avc3")) => true,
+                    (2, Codec::Hevc, Some(b"hvc1" | b"hev1")) => true,
+                    _ => false,
+                };
                 if matches!(fourcc.as_ref(), Some(b"encv" | b"enca" | b"enct" | b"encs"))
-                    || (info.kind == StreamKind::Video && (info.codec != Codec::H264
-                        || !matches!(fourcc.as_ref(), Some(b"avc1" | b"avc3"))))
+                    || (info.kind == StreamKind::Video && !clear_video)
                     || (info.kind == StreamKind::Audio && matches!(info.codec, Codec::Other(_)))
                 {
-                    return Err(Error::Unsupported("direct MP4 must have clear H.264 video and clear audio"));
+                    return Err(Error::Unsupported("direct MP4 must have clear H.264/HEVC video and clear audio"));
                 }
             }
             let track_samples = track.samples.iter().map(|s| SampleRef {
@@ -209,8 +219,8 @@ impl Mp4Demuxer {
         }
         let samples = interleave_by_time(samples);
         let video_track = streams.iter().find(|s| s.kind == StreamKind::Video).map(|s| s.id);
-        if clear_h264 && video_track.is_none() {
-            return Err(Error::Unsupported("direct MP4 has no H.264 video track"));
+        if clear != 0 && video_track.is_none() {
+            return Err(Error::Unsupported("direct MP4 has no clear video track"));
         }
         Ok(Self { src, streams, samples, cursor: 0, video_track, metadata: (!meta.is_empty()).then_some(meta) })
     }

@@ -74,7 +74,7 @@ class FpSeekBar(context: Context) : View(context) {
     init {
         isFocusable = false
         if (android.os.Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false)
-        minimumHeight = (44 * dp).toInt()
+        minimumHeight = (48 * dp).toInt()
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         setOnFocusChangeListener { _, _ -> invalidate() }
     }
@@ -100,6 +100,11 @@ class FpSeekBar(context: Context) : View(context) {
         if (engaged) canvas.drawCircle(thumb, cy, 12f * dp, halo)
         if (dragging) canvas.drawCircle(current, cy, 3f * dp, thumbPaint)
         canvas.drawCircle(thumb, cy, (if (engaged) 7f else 4f) * dp, thumbPaint)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

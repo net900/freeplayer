@@ -1,0 +1,1120 @@
+import SwiftUI
+import UIKit
+import ImageIO
+
+extension Color {
+    init(hex: UInt32, alpha: Double = 1) {
+        let red = Double((hex >> 16) & 0xFF) / 255
+        let green = Double((hex >> 8) & 0xFF) / 255
+        let blue = Double(hex & 0xFF) / 255
+        self.init(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
+    }
+}
+
+extension UIColor {
+    convenience init(hex: UInt32, alpha: CGFloat = 1) {
+        let red = CGFloat((hex >> 16) & 0xFF) / 255
+        let green = CGFloat((hex >> 8) & 0xFF) / 255
+        let blue = CGFloat(hex & 0xFF) / 255
+        self.init(red: red, green: green, blue: blue, alpha: alpha)
+    }
+}
+
+/// Ink-blue canvas and warm lettering; playback stays dark in either app theme.
+enum FpColor {
+    static let bg = dynamic(dark: 0x0B0F17, light: 0xF7F4EF)
+    static let surfaceRaised = dynamic(dark: 0x171D28, light: 0xECE6DC)
+    static let text = dynamic(dark: 0xF8F3EA, light: 0x24211F)
+    static let text2 = dynamic(dark: 0xC5C0B7, light: 0x514841)
+    static let text3 = dynamic(dark: 0xADA294, light: 0x655B50)
+    static let accent = dynamic(dark: 0xE9C18E, light: 0x76562E)
+    static let onAccent = dynamic(dark: 0x211A13, light: 0xFFFFFF)
+    /// Error/destructive copy. Both values clear 4.5:1 on `bg` and `surfaceRaised`.
+    static let danger = dynamic(dark: 0xFF8A8A, light: 0xA92B3A)
+    static let divider = dynamic(dark: 0x30323A, light: 0xDAD1C5)
+    static let cinemaBg = Color(hex: 0x0B0F17)
+    static let cinemaPanel = Color(hex: 0x141A25)
+    static let cinemaText = Color(hex: 0xF8F3EA)
+    static let cinemaText2 = Color(hex: 0xC5C0B7)
+    static let cinemaAccent = Color(hex: 0xE9C18E)
+
+    static func dynamic(dark: UInt32, light: UInt32, alpha: Double = 1) -> Color {
+        Color(uiColor: UIColor { traits in
+            UIColor(hex: traits.userInterfaceStyle == .dark ? dark : light, alpha: CGFloat(alpha))
+        })
+    }
+}
+
+/// Static top light: cool blue across the canvas, a faint sand edge at the right.
+/// No animation, artwork sampling or backdrop blur.
+struct FpInkAtmosphere: View {
+    var body: some View {
+        ZStack(alignment: .top) {
+            LinearGradient(stops: [
+                .init(color: Color(hex: 0x172333), location: 0),
+                .init(color: Color(hex: 0x101925), location: 0.42),
+                .init(color: .clear, location: 1)
+            ], startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: [FpColor.cinemaAccent.opacity(0.085), .clear],
+                           center: .topTrailing, startRadius: 4, endRadius: 235)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct FpCanvas: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        FpColor.bg.overlay(alignment: .top) {
+            if scheme == .dark { FpInkAtmosphere().frame(height: 350) }
+        }
+        .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+extension View {
+    /// Only applied to text and symbols, never to the player layer or artwork.
+    func fpMediaShadow() -> some View {
+        shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
+    }
+
+    func fpSelection(_ selected: Bool) -> some View {
+        overlay(alignment: .bottom) {
+            Capsule().fill(FpColor.accent).frame(width: selected ? 22 : 0, height: 3).padding(.bottom, 4)
+        }
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+
+struct FpSourceButton: View {
+    let name: String
+    var tint: Color = .white
+    let action: () -> Void
+
+    private var displayName: String { name.isEmpty ? "内容源" : name }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(displayName).fpFont(.title).lineLimit(1)
+                Image(systemName: FpIcons.chevronDown).font(.system(size: 11, weight: .bold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(tint)
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel("切换内容源，当前为\(displayName)")
+    }
+}
+
+enum FpSpacing {
+    static let x1: CGFloat = 4
+    static let x2: CGFloat = 8
+    static let x3: CGFloat = 12
+    static let x4: CGFloat = 16
+    static let x5: CGFloat = 20
+    static let x6: CGFloat = 24
+    static let x8: CGFloat = 32
+    static let x12: CGFloat = 48
+}
+
+enum FpTouch {
+    static let min: CGFloat = 48
+    static let icon: CGFloat = 44
+    static let tabHeight: CGFloat = 44
+    static let bottomNav: CGFloat = 56
+}
+
+enum FpRadius {
+    static let sm: CGFloat = 8
+    static let md: CGFloat = 10
+    static let lg: CGFloat = 12
+    static let sheet: CGFloat = 16
+}
+
+enum FpMotion {
+    static let micro: Double = 0.12
+    static let quick: Double = 0.18
+    static let sheet: Double = 0.24
+    static let page: Double = 0.24
+    static let dialog: Double = 0.20
+    static let fragment: Double = 0.20
+    static let skeleton: Double = 1.2
+
+    static func animation(_ duration: Double, reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: duration)
+    }
+}
+
+struct FpTextStyle {
+    let size: CGFloat
+    let weight: Font.Weight
+    let lineSpacing: CGFloat
+    let tracking: CGFloat
+    let uiStyle: UIFont.TextStyle
+    var design: Font.Design = .default
+
+    static let marquee = FpTextStyle(size: 36, weight: .bold, lineSpacing: 2, tracking: -0.7, uiStyle: .largeTitle)
+    static let display = FpTextStyle(size: 29, weight: .bold, lineSpacing: 4, tracking: -0.2, uiStyle: .title1)
+    static let section = FpTextStyle(size: 22, weight: .bold, lineSpacing: 3, tracking: -0.1, uiStyle: .title2)
+    static let title = FpTextStyle(size: 17, weight: .semibold, lineSpacing: 5, tracking: 0, uiStyle: .headline)
+    static let body = FpTextStyle(size: 15, weight: .regular, lineSpacing: 4, tracking: 0, uiStyle: .body)
+    static let micro = FpTextStyle(size: 12, weight: .semibold, lineSpacing: 2, tracking: 0.2, uiStyle: .caption2)
+}
+
+private struct FpFontScaleKey: EnvironmentKey {
+    static let defaultValue: Double = 1.0
+}
+
+extension EnvironmentValues {
+    var fpFontScale: Double {
+        get { self[FpFontScaleKey.self] }
+        set { self[FpFontScaleKey.self] = newValue }
+    }
+}
+
+private struct FpFontModifier: ViewModifier {
+    let style: FpTextStyle
+    @Environment(\.fpFontScale) private var scale
+
+    func body(content: Content) -> some View {
+        let metrics = UIFontMetrics(forTextStyle: style.uiStyle)
+        let scaled = metrics.scaledValue(for: style.size)
+        let clamped = min(style.size * 1.6, max(style.size * 0.85, scaled * CGFloat(scale)))
+        return content
+            .font(.system(size: clamped, weight: style.weight, design: style.design))
+            .tracking(style.tracking)
+            .lineSpacing(style.lineSpacing)
+    }
+}
+
+extension View {
+    func fpFont(_ style: FpTextStyle) -> some View {
+        modifier(FpFontModifier(style: style))
+    }
+
+    /// Shared field surface: 48 pt minimum target, raised fill and a hairline border
+    /// so text inputs stay visible on both the sand light and ink dark canvases.
+    func fpInputField(minHeight: CGFloat = 48) -> some View {
+        self.padding(.horizontal, FpSpacing.x3)
+            .frame(minHeight: minHeight)
+            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+enum FpIcons {
+    static let home = "house"
+    static let discover = "safari"
+    static let library = "person"
+    static let search = "magnifyingglass"
+    static let heart = "heart"
+    static let heartFill = "heart.fill"
+    static let bookmark = "bookmark"
+    static let bookmarkFill = "bookmark.fill"
+    static let comment = "bubble.left"
+    static let play = "play"
+    static let playFill = "play.fill"
+    static let pause = "pause"
+    static let previous = "backward.end"
+    static let next = "forward.end"
+    static let rewind = "gobackward.10"
+    static let forward = "goforward.10"
+    static let speed = "speedometer"
+    static let quality = "4k.tv"
+    static let list = "list.bullet"
+    static let fullscreen = "arrow.up.left.and.arrow.down.right"
+    static let fullscreenExit = "arrow.down.right.and.arrow.up.left"
+    static let more = "ellipsis"
+    static let settings = "gearshape"
+    static let back = "chevron.left"
+    static let close = "xmark"
+    static let volume = "speaker.wave.2"
+    static let danmaku = "text.bubble"
+    static let rank = "chart.bar"
+    static let rankFill = "chart.bar.fill"
+    static let category = "square.grid.2x2"
+    static let new = "bolt"
+    static let calendar = "calendar"
+    static let retry = "arrow.clockwise"
+    static let download = "arrow.down"
+    static let bell = "bell"
+    static let bellFill = "bell.fill"
+    static let star = "star"
+    static let warning = "exclamationmark.triangle"
+    static let empty = "tray"
+    static let chevronRight = "chevron.right"
+    static let chevronDown = "chevron.down"
+    static let check = "checkmark"
+    static let checkCircleFill = "checkmark.circle.fill"
+    static let square = "square"
+    static let checkSquare = "checkmark.square"
+    static let plus = "plus"
+    static let copy = "doc.on.doc"
+    static let importFile = "doc.badge.plus"
+    static let filter = "line.3.horizontal.decrease"
+    static let info = "info.circle"
+    static let series = "rectangle.stack"
+    static let network = "network"
+    static let localSource = "play.rectangle.on.rectangle"
+    static let server = "server.rack"
+    static let qr = "qrcode"
+    static let unlock = "lock.open"
+    static let pip = "pip.enter"
+    static let pipExit = "pip.exit"
+    static let scope = "scope"
+    static let searchShortcut = "arrow.up.left"
+    static let sun = "sun.max"
+    static let save = "square.and.arrow.down"
+    static let circle = "circle"
+    static let app = "play.rectangle.fill"
+    static let tv = "tv"
+    static let wifi = "wifi"
+    static let lock = "lock"
+    static let external = "arrow.up.right.square"
+}
+
+struct FpPrimaryButtonStyle: ButtonStyle {
+    var compact = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .fpFont(.title)
+            .foregroundStyle(FpColor.text)
+            .padding(.horizontal, compact ? 6 : 10)
+            .frame(minHeight: compact ? 44 : 50).contentShape(Rectangle())
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.55 : 1)
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+struct FpSecondaryButtonStyle: ButtonStyle {
+    var compact = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(FpColor.text2)
+            .padding(.horizontal, compact ? 6 : 10)
+            .frame(minHeight: compact ? 44 : 50).contentShape(Rectangle())
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.55 : 1)
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+struct FpCardButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.74 : 1)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.968 : 1)
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
+            .hoverEffect(.highlight)
+    }
+}
+
+struct FpGhostButtonStyle: ButtonStyle {
+    var destructive = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .fpFont(.title)
+            .foregroundStyle(destructive ? FpColor.danger : FpColor.text)
+            .padding(.horizontal, FpSpacing.x2)
+            .frame(minHeight: 44).contentShape(Rectangle())
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.55 : 1)
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
+struct FpMarkedIcon: View {
+    let name: String
+    let selected: Bool
+
+    var body: some View {
+        Image(systemName: name)
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: FpIcons.check).font(.system(size: 10, weight: .bold))
+                        .offset(x: 9, y: -4).accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+struct FpIconButton: View {
+    let icon: String
+    var label: String
+    var size: CGFloat = 44
+    var tint: Color = FpColor.text
+    var selected = false
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            FpMarkedIcon(name: icon, selected: selected)
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(selected ? FpColor.accent : tint)
+                .frame(width: max(44, size), height: max(44, size))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct FpBadge: View {
+    let text: String
+    var color: Color = FpColor.text2
+
+    var body: some View {
+        Text(text)
+            .fpFont(.micro)
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .frame(minHeight: 22)
+    }
+}
+
+struct FpChip: View {
+    let text: String
+    var selected = false
+    var icon: String? = nil
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: FpSpacing.x1) {
+                if let icon {
+                    Image(systemName: icon).font(.system(size: 14, weight: .semibold))
+                }
+                Text(text).fpFont(.body).fontWeight(selected ? .bold : .regular)
+            }
+            .foregroundStyle(selected ? FpColor.accent : FpColor.text3)
+            .padding(.horizontal, FpSpacing.x2)
+            .frame(minWidth: 44, minHeight: 44).fpSelection(selected)
+        }
+        .buttonStyle(FpCardButtonStyle())
+    }
+}
+
+struct FpTabRow: View {
+    let titles: [String]
+    @Binding var selected: Int
+    var scrollable = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: FpSpacing.x4) {
+                    ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+                        Button { selected = index } label: {
+                            Text(title).fpFont(.title).fontWeight(index == selected ? .bold : .regular)
+                                .foregroundStyle(index == selected ? FpColor.text : FpColor.text3)
+                                .frame(minWidth: 44, minHeight: FpTouch.tabHeight).fpSelection(index == selected)
+                        }.buttonStyle(FpCardButtonStyle()).id(index)
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: selected)
+            }
+            .scrollDisabled(!scrollable)
+            .onAppear { if scrollable { proxy.scrollTo(selected, anchor: .center) } }
+            .onChange(of: selected) { index in
+                guard scrollable else { return }
+                withAnimation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(index, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+struct FpSegmented<T: Hashable>: View {
+    let items: [(value: T, label: String)]
+    @Binding var selection: T
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                Button {
+                    selection = item.value
+                } label: {
+                    Text(item.label)
+                        .fpFont(.body).fontWeight(selection == item.value ? .bold : .regular)
+                        .foregroundStyle(selection == item.value ? FpColor.accent : FpColor.text3)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .fpSelection(selection == item.value)
+                }
+                .buttonStyle(FpCardButtonStyle())
+            }
+        }
+    }
+}
+
+struct FpToggle: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(title, isOn: $isOn).labelsHidden().tint(FpColor.accent)
+            .frame(minHeight: 44).accessibilityLabel(title)
+    }
+}
+
+struct FpSettingRow<Content: View>: View {
+    let title: String
+    var subtitle: String = ""
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(alignment: .center, spacing: FpSpacing.x3) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).fpFont(.title).fontWeight(.medium)
+                    .foregroundStyle(FpColor.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !subtitle.isEmpty {
+                    Text(subtitle).fpFont(.body).foregroundStyle(FpColor.text2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: FpSpacing.x2)
+            content
+        }
+        .padding(.vertical, FpSpacing.x3)
+        .frame(minHeight: 56)
+    }
+}
+
+struct FpStateView: View {
+    var icon = FpIcons.empty
+    let title: String
+    var message = ""
+    var actionTitle = ""
+    var action: (() -> Void)? = nil
+    var secondaryTitle = ""
+    var secondaryAction: (() -> Void)? = nil
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(spacing: FpSpacing.x3) {
+            Image(systemName: icon)
+                .font(.system(size: 42, weight: .medium))
+                .foregroundStyle(FpColor.text)
+                .accessibilityHidden(true)
+            Text(title)
+                .fpFont(.title)
+                .foregroundStyle(FpColor.text)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            if !message.isEmpty {
+                Text(message)
+                    .fpFont(.body)
+                    .foregroundStyle(FpColor.text2)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let action, !actionTitle.isEmpty {
+                Button(action: action) { Text(actionTitle) }
+                    .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                    .padding(.top, FpSpacing.x1)
+            }
+            if let secondaryAction, !secondaryTitle.isEmpty {
+                Button(action: secondaryAction) { Text(secondaryTitle) }
+                    .buttonStyle(FpGhostButtonStyle())
+            }
+        }
+        .padding(FpSpacing.x8)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct FpSkeleton: View {
+    var height: CGFloat = 16
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: min(FpRadius.sm, height / 2), style: .continuous)
+            .fill(FpColor.surfaceRaised)
+            .frame(height: height)
+            .opacity(reduceMotion ? 1 : (pulse ? 0.55 : 1))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(FpMotion.animation(FpMotion.skeleton, reduceMotion: reduceMotion)?.repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+struct FpInlineError: View {
+    let message: String
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: FpSpacing.x2) {
+            Image(systemName: FpIcons.warning)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(FpColor.danger)
+                .accessibilityHidden(true)
+            Text(message).fpFont(.body).foregroundStyle(FpColor.danger)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: FpSpacing.x2)
+            Button("重试", action: retry).buttonStyle(FpGhostButtonStyle())
+        }
+        .padding(.horizontal, FpSpacing.x4)
+    }
+}
+
+struct FpOfflineBar: View {
+    var body: some View {
+        HStack(spacing: FpSpacing.x1) {
+            Image(systemName: FpIcons.wifi).font(.system(size: 12)).accessibilityHidden(true)
+            Text("当前离线，展示本地内容").fpFont(.micro).lineLimit(1)
+        }
+        .foregroundStyle(FpColor.text2)
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, FpSpacing.x1)
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 32)
+        .background(FpColor.surfaceRaised)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(FpColor.divider).frame(height: 1).accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("当前离线，展示本地内容")
+    }
+}
+
+struct FpLoadingView: View {
+    var text = "加载中…"
+
+    var body: some View {
+        HStack(spacing: FpSpacing.x2) {
+            ProgressView().tint(FpColor.accent)
+            Text(text).fpFont(.body).foregroundStyle(FpColor.text2)
+        }
+        .padding(FpSpacing.x3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(text)
+    }
+}
+
+/// Decode at display size off the main actor. Buckets avoid repeated requests as layout settles.
+enum FpArtwork {
+    static func clear() { cache.removeAllObjects() }
+
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    // Artwork survives launches in the bounded shared URLCache even when a CDN
+    // omits long cache headers; in-flight requests for the same bucket are
+    // shared so grids/feed cards do not download the same cover twice.
+    private actor Inflight {
+        private var tasks: [String: Task<UIImage?, Never>] = [:]
+
+        func image(key: String, url: URL, pixels: Int) async -> UIImage? {
+            if let existing = tasks[key] { return await existing.value }
+            let task = Task.detached(priority: .utility) {
+                await FpArtwork.fetch(url: url, key: key, pixels: pixels)
+            }
+            tasks[key] = task
+            let value = await task.value
+            tasks.removeValue(forKey: key)
+            return value
+        }
+    }
+
+    private static let inflight = Inflight()
+
+    /// Only fetch HTTP(S) artwork without embedded credentials or excessive length.
+    static func validURL(_ path: String) -> URL? {
+        guard !path.isEmpty, path.utf8.count <= 8192, let url = URL(string: path),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+              !HostPolicy.isPrivate(host) else { return nil }
+        return url
+    }
+
+    static func load(_ path: String, pixels: Int) async -> UIImage? {
+        guard pixels > 0, let url = validURL(path) else { return nil }
+        let key = "\(pixels):\(path)"
+        if let image = cache.object(forKey: key as NSString) { return image }
+        let image = await inflight.image(key: key, url: url, pixels: pixels)
+        guard !Task.isCancelled else { return nil }
+        return image
+    }
+
+    fileprivate static func fetch(url: URL, key: String, pixels: Int) async -> UIImage? {
+        let maxBytes = 12 * 1024 * 1024
+        guard let result = try? await BoundedHTTPFetcher.shared.fetch(url, limit: maxBytes, timeout: 20) else {
+            return nil
+        }
+        let (data, http) = result
+        guard (200...299).contains(http.statusCode), !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixels
+        ]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let image = UIImage(cgImage: thumb)
+        cache.setObject(image, forKey: key as NSString, cost: thumb.bytesPerRow * thumb.height)
+        return image
+    }
+}
+
+struct FpRemoteImage: View {
+    let url: String
+    var ratio: CGFloat = 3.0 / 4.0
+    var fallbackTitle: String = ""
+
+    var body: some View {
+        Color.clear.aspectRatio(ratio, contentMode: .fit)
+            .overlay(FpFillImage(url: url, fallbackTitle: fallbackTitle))
+            .clipped()
+    }
+}
+
+struct FpFillImage: View {
+    let url: String
+    var fallbackTitle: String = ""
+    var onInvalidBanner: (() -> Void)? = nil
+    var contentMode: ContentMode = .fill
+    // A hero may zoom slightly to fill its stage, never enough to turn landscape art into a crop of its center.
+    var maximumCropScale: CGFloat? = nil
+    @Environment(\.displayScale) private var scale
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        GeometryReader { geo in
+            let side = max(geo.size.width, geo.size.height)
+            let pixels = min(1536, Int(ceil(side * scale / 128)) * 128)
+            ZStack {
+                if let thumbnail {
+                    if let maximumCropScale {
+                        let x = geo.size.width / thumbnail.size.width
+                        let y = geo.size.height / thumbnail.size.height
+                        let zoom = min(max(x, y), min(x, y) * maximumCropScale)
+                        Image(uiImage: thumbnail).resizable()
+                            .frame(width: thumbnail.size.width * zoom, height: thumbnail.size.height * zoom)
+                    } else {
+                        Image(uiImage: thumbnail).resizable().aspectRatio(contentMode: contentMode)
+                    }
+                } else if onInvalidBanner == nil {
+                    FpColor.surfaceRaised
+                    if let first = fallbackTitle.first {
+                        Text(String(first)).fpFont(.display).foregroundStyle(FpColor.text3)
+                    }
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+            .task(id: "\(pixels):\(url)") {
+                thumbnail = nil
+                let result = await FpArtwork.load(url, pixels: pixels)
+                guard !Task.isCancelled, pixels > 0 else { return }
+                if let onInvalidBanner {
+                    guard let result else { return }
+                    guard result.size.width > result.size.height else {
+                        onInvalidBanner()
+                        return
+                    }
+                }
+                thumbnail = result
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+struct FpPosterCard: View {
+    let item: Item
+    var subtitle: String = ""
+    var width: CGFloat? = 116
+    var showBadge = true
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: FpSpacing.x1) {
+                FpRemoteImage(url: item.cover, ratio: 3.0 / 4.0,
+                              fallbackTitle: item.title)
+                    .overlay(alignment: .top) {
+                        if showBadge, !badgeText.isEmpty {
+                            LinearGradient(colors: [.black.opacity(0.5), .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 44).allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if showBadge, !badgeText.isEmpty {
+                            Text(badgeText)
+                                .fpFont(.micro)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .lineLimit(1).frame(minHeight: 21)
+                                .fpMediaShadow()
+                                .padding(6)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                Text(item.title)
+                    .fpFont(.body).fontWeight(.semibold)
+                    .foregroundStyle(FpColor.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                let sub = subtitleText
+                if !sub.isEmpty {
+                    Text(sub)
+                        .fpFont(.micro).fontWeight(.regular)
+                        .foregroundStyle(FpColor.text3)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: width)
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel(accessibleLabel)
+    }
+
+    private var subtitleText: String {
+        subtitle.isEmpty ? item.displaySubtitle : subtitle
+    }
+
+    private var accessibleLabel: String {
+        [item.title, subtitleText, badgeText].filter { !$0.isEmpty }.joined(separator: "，")
+    }
+
+    private var badgeText: String {
+        if let badge = item.badges.first, !badge.isEmpty { return badge }
+        if item.episodeCount > 0 { return "全 \(item.episodeCount) 集" }
+        return item.scoreText.isEmpty ? "" : item.scoreText
+    }
+}
+
+struct FpActionRailButton: View {
+    let icon: String
+    var label: String
+    var count: String = ""
+    var active = false
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                FpMarkedIcon(name: icon, selected: active)
+                    .font(.system(size: 26, weight: .regular))
+                    .foregroundStyle(active ? FpColor.cinemaAccent : .white)
+                    .frame(width: 44, height: 36)
+                if !count.isEmpty {
+                    Text(count)
+                        .fpFont(.micro)
+                        .foregroundStyle(.white.opacity(0.9))
+
+                }
+            }
+            .frame(minWidth: 48, minHeight: 48)
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel(label)
+        .accessibilityValue(count)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+/// The only fade is a functional contrast mask over moving media. It disappears with its controls.
+struct FpMediaScrim: View {
+    var body: some View {
+        LinearGradient(stops: [
+            .init(color: .black.opacity(0.36), location: 0),
+            .init(color: .clear, location: 0.24),
+            .init(color: .clear, location: 0.62),
+            .init(color: .black.opacity(0.48), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct FpProgressLine: View {
+    let progress: Double
+    var tint: Color = .white
+    var thickness: CGFloat = 1
+    var body: some View {
+        GeometryReader { geo in
+            tint.opacity(0.24)
+                .overlay(alignment: .leading) {
+                    tint.frame(width: geo.size.width * CGFloat(min(1, max(0, progress))))
+                }
+        }
+        .frame(height: thickness).allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct FpSeekBar: View {
+    var progress: Double
+    var buffered: Double = 0
+    var accent: Color = FpColor.accent
+    var onScrub: ((Double) -> Void)? = nil
+    var onCommit: ((Double) -> Void)? = nil
+
+    var onCancel: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var dragging = false
+    @State private var dragValue: Double = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            let value = dragging ? dragValue : min(1, max(0, progress))
+            let width = geo.size.width
+            let thickness: CGFloat = dragging ? 5 : 3
+            let thumb: CGFloat = dragging ? 15 : 9
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.24)).frame(height: thickness)
+                Capsule().fill(Color.white.opacity(0.45))
+                    .frame(width: width * CGFloat(min(1, max(0, buffered))), height: thickness)
+                Capsule().fill(accent)
+                    .frame(width: width * CGFloat(value), height: thickness)
+                Circle().fill(dragging ? Color.white : accent)
+                    .frame(width: thumb, height: thumb)
+                    .offset(x: max(0, min(width - thumb, width * CGFloat(value) - thumb / 2)))
+            }
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: dragging)
+            .frame(maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($dragging) { _, active, _ in active = true }
+                    .onChanged { gesture in
+                        dragValue = Double(min(1, max(0, gesture.location.x / max(1, width))))
+                        onScrub?(dragValue)
+                    }
+                    .onEnded { gesture in
+                        let final = Double(min(1, max(0, gesture.location.x / max(1, width))))
+                        onCommit?(final)
+                    }
+            )
+        }
+        .frame(height: 44)
+        .onChange(of: dragging) { active in if !active { onCancel?() } }
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityHint("上下轻扫调整播放进度")
+        .accessibilityAdjustableAction { direction in
+            onCommit?(min(1, max(0, progress + (direction == .increment ? 0.05 : -0.05))))
+        }
+        .accessibilityValue("\(Int(min(1, max(0, progress)) * 100))%")
+    }
+}
+
+extension FpTopBar where Actions == EmptyView {
+    init(title: String, subtitle: String = "", onBack: (() -> Void)? = nil) {
+        self.init(title: title, subtitle: subtitle, onBack: onBack, actions: { EmptyView() })
+    }
+}
+
+struct FpTopBar<Actions: View>: View {
+    let title: String
+    var subtitle: String = ""
+    var onBack: (() -> Void)? = nil
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        HStack(spacing: FpSpacing.x2) {
+            if let onBack {
+                Button(action: onBack) {
+                    Image(systemName: FpIcons.back)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(FpColor.text)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("返回")
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).fpFont(onBack == nil ? .section : .title).foregroundStyle(FpColor.text).lineLimit(1)
+                    .accessibilityAddTraits(title.isEmpty ? [] : .isHeader)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .fpFont(.micro)
+                        .fontWeight(.medium)
+                        .tracking(0.18)
+                        .foregroundStyle(FpColor.text3)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            actions
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .frame(minHeight: 56)
+    }
+}
+
+struct FpToastView: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: FpSpacing.x2) {
+            Text(message)
+                .fpFont(.body)
+                .foregroundStyle(FpColor.text)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, 10)
+        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                .strokeBorder(FpColor.divider, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.24), radius: 10, x: 0, y: 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+final class ToastCenter: ObservableObject {
+    @Published private(set) var message: String = ""
+    private var task: Task<Void, Never>?
+
+    func show(_ text: String) {
+        guard !text.isEmpty else { return }
+        message = text
+        UIAccessibility.post(notification: .announcement, argument: text)
+        task?.cancel()
+        task = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.message = "" }
+        }
+    }
+}
+
+struct FpToastOverlay: View {
+    @ObservedObject var center: ToastCenter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack {
+            Spacer()
+            if !center.message.isEmpty {
+                FpToastView(message: center.message)
+                    .padding(.horizontal, FpSpacing.x4)
+                    .padding(.bottom, FpTouch.bottomNav + FpSpacing.x8)
+                    .transition(.opacity)
+            }
+        }
+        .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: center.message)
+        .allowsHitTesting(false)
+    }
+}
+
+struct FpSectionHeader: View {
+    let title: String
+    var actionTitle: String = ""
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(alignment: .center) {
+            Text(title).fpFont(.title).foregroundStyle(FpColor.text).accessibilityAddTraits(.isHeader)
+            Spacer()
+            if let action, !actionTitle.isEmpty {
+                Button(action: action) {
+                    HStack(spacing: 4) {
+                        Text(actionTitle).fpFont(.body)
+                        Image(systemName: FpIcons.chevronRight).font(.system(size: 11, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(FpColor.accent)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+            }
+        }
+        .padding(.horizontal, FpSpacing.x4)
+    }
+}
+
+struct FpSheetHeader: View {
+    let title: String
+    var subtitle: String = ""
+    var onClose: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: FpSpacing.x2) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).fpFont(.section).foregroundStyle(FpColor.text).lineLimit(2).accessibilityAddTraits(.isHeader)
+                    if !subtitle.isEmpty {
+                        Text(subtitle).fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                    }
+                }
+                Spacer()
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: FpIcons.close)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(FpColor.text2)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("关闭")
+                }
+            }
+            .padding(.horizontal, FpSpacing.x4)
+        }
+        .padding(.top, FpSpacing.x2)
+    }
+}
+
+/// Row-style button: press feedback without moving the whole row.
+struct FpButtonRowStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.99 : 1)
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.78 : 1)
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
+            .hoverEffect(.highlight)
+    }
+}

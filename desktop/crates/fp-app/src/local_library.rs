@@ -90,8 +90,8 @@ pub(crate) fn list<R>(
 }
 
 pub(crate) fn line(ui: &Ui, text: &str, font: FontId, color: egui::Color32, rect: Rect) {
-    let mut job =
-        egui::text::LayoutJob::simple(text.to_owned(), font, color, rect.width().max(0.0));
+    let fitted = design::ellipsize_font(ui, text, font.clone(), rect.width().max(0.0));
+    let mut job = egui::text::LayoutJob::simple(fitted, font, color, rect.width().max(0.0));
     job.break_on_newline = false;
     job.wrap.max_rows = 1;
     let painter = ui.painter();

@@ -3,6 +3,7 @@ package cn.freeplayer.mini.core.ui
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -13,6 +14,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import cn.freeplayer.mini.MiniApp
+import cn.freeplayer.mini.R
 
 /**
  * Applies the user font scale before inflation, keeps system bars consistent
@@ -28,12 +30,17 @@ open class BaseActivity : FragmentActivity() {
 
     private var appliedFontScale = 100
     private var appliedTheme = "dark"
+    private var appliedNight = Configuration.UI_MODE_NIGHT_UNDEFINED
+
+    private fun currentNight(): Int = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
 
     override fun attachBaseContext(newBase: Context) {
         val prefs = newBase.getSharedPreferences("fp_settings", Context.MODE_PRIVATE)
-        val scale = prefs.getInt("font_scale", 100).coerceIn(85, 135) / 100f
         val config = Configuration(newBase.resources.configuration)
-        config.fontScale = scale
+        config.fontScale = combinedFontScale(
+            newBase.resources.configuration.fontScale,
+            prefs.getInt("font_scale", 100),
+        )
         super.attachBaseContext(newBase.createConfigurationContext(config))
     }
 
@@ -69,9 +76,16 @@ open class BaseActivity : FragmentActivity() {
         val prefs = getSharedPreferences("fp_settings", Context.MODE_PRIVATE)
         appliedFontScale = prefs.getInt("font_scale", 100)
         appliedTheme = prefs.getString("theme_mode", "dark") ?: "dark"
+        appliedNight = currentNight()
         WindowCompat.setDecorFitsSystemWindows(window, true)
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         applyBars()
+        val windowBg = android.util.TypedValue()
+        theme.resolveAttribute(android.R.attr.windowBackground, windowBg, true)
+        if (windowBg.resourceId != R.color.fp_black) {
+            window.setBackgroundDrawable(ColorDrawable(Tokens.palette(this).bg))
+        }
+        if (!Ui.motionEnabled(this)) window.setWindowAnimations(0)
         when {
             // Tablets must stay resizable and follow the user's rotation. A
             // runtime portrait lock here makes Android 12L+ paint the app in a
@@ -153,13 +167,36 @@ open class BaseActivity : FragmentActivity() {
 
     protected fun recreateForSettings() = recreate()
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Activities opt into uiMode configChanges; without this an open page
+        // keeps old palette views while dialogs/system bars use the new theme.
+        if (appliedTheme == "system") {
+            val night = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            if (appliedNight != Configuration.UI_MODE_NIGHT_UNDEFINED && night != appliedNight) {
+                appliedNight = night
+                recreate()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val prefs = getSharedPreferences("fp_settings", Context.MODE_PRIVATE)
         val scale = prefs.getInt("font_scale", 100)
         val theme = prefs.getString("theme_mode", "dark") ?: "dark"
-        if (scale != appliedFontScale || theme != appliedTheme) {
+        val night = currentNight()
+        if (scale != appliedFontScale || theme != appliedTheme ||
+            (theme == "system" && appliedNight != Configuration.UI_MODE_NIGHT_UNDEFINED && night != appliedNight)
+        ) {
             recreate()
         }
     }
+}
+
+/** Preserve the system accessibility font scale and apply the app multiplier on top. */
+internal fun combinedFontScale(systemScale: Float, preferencePercent: Int): Float {
+    val system = if (systemScale.isFinite() && systemScale > 0f) systemScale else 1f
+    val app = preferencePercent.coerceIn(85, 135) / 100f
+    return (system * app).coerceIn(0.5f, 3f)
 }

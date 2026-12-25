@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -22,6 +24,8 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private const val JSON = "application/json; charset=utf-8"
 private const val MAX_BODY = 8 * 1024 * 1024
@@ -42,7 +46,11 @@ class ProtocolClient(
     private val base: HttpUrl = normalizeBase(baseUrl)
     private val routes: Map<String, String> = routes
     private val cookieJar = MemoryCookieJar()
-    private val client = http.newBuilder().cookieJar(cookieJar).build()
+    private val client = http.newBuilder()
+        .cookieJar(cookieJar)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
     private val browserAuthClient by lazy {
         http.newBuilder()
             .cookieJar(CookieJar.NO_COOKIES)
@@ -285,11 +293,18 @@ class ProtocolClient(
         },
     )
 
-    suspend fun categoryMeta(sourceId: String, tag: String): JSONObject =
-        get(
-            "category_meta",
-            "/v1/${enc(sourceId)}/category/meta" + if (tag.isEmpty()) "" else "?type=${enc(tag)}",
-        )
+    suspend fun categoryMeta(
+        sourceId: String,
+        tag: String,
+        params: Map<String, String> = emptyMap(),
+    ): JSONObject = get(
+        "category_meta",
+        "/v1/${enc(sourceId)}/category/meta",
+        buildMap {
+            if (tag.isNotEmpty()) put("type", tag)
+            params.forEach { (key, value) -> if (key != "tag" && value.isNotEmpty()) put(key, value) }
+        },
+    )
 
     suspend fun calendar(sourceId: String, date: String, cursor: String): JSONObject =
         get(
@@ -579,7 +594,7 @@ class ProtocolClient(
         extraHeaders: Map<String, String> = emptyMap(),
         routeVars: Map<String, String> = emptyMap(),
         preserveRouteQuery: Boolean = false,
-        cancellable: Boolean = false,
+        cancellable: Boolean = true,
     ): JSONObject {
         val path = routePath(route, defaultPath, routeVars)
         val builder = Request.Builder().url(url(path, query, preserveRouteQuery)).get()
@@ -600,19 +615,34 @@ class ProtocolClient(
         return execute(builder.build(), 15)
     }
 
-    private suspend fun awaitProtocolCall(call: okhttp3.Call): JSONObject = suspendCancellableCoroutine { continuation ->
-        continuation.invokeOnCancellation { call.cancel() }
-        continuation.resumeWith(runCatching { call.execute().use { decodeResponse(it) } })
+    private suspend fun awaitProtocolCall(call: Call): JSONObject = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (!continuation.isActive) {
+                    response.close()
+                    return
+                }
+                val result = runCatching { response.use { decodeResponse(it) } }
+                if (continuation.isActive) {
+                    result.fold(continuation::resume, continuation::resumeWithException)
+                }
+            }
+        })
     }
 
-    private suspend fun execute(request: Request, timeoutSeconds: Int, cancellable: Boolean = false): JSONObject =
+    private suspend fun execute(request: Request, timeoutSeconds: Int, cancellable: Boolean = true): JSONObject =
         withContext(Dispatchers.IO) {
             try {
                 val prepared = request.newBuilder()
                     .header("Accept", JSON)
                     .header("X-Client-Id", clientId)
                     .apply {
-                        if (authHeader.isNotEmpty() && token.isNotEmpty()) {
+                        if (authHeader.isNotEmpty() && token.isNotEmpty() && sameOrigin(request.url)) {
                             header(authHeader, authPrefix + token)
                         }
                     }
@@ -689,6 +719,9 @@ class ProtocolClient(
         } else {
             base.resolve(path) ?: throw SourceException(message = "无效地址：$path", kind = SourceException.Kind.PARSE)
         }
+        if (!sameOrigin(target) || target.username.isNotEmpty() || target.password.isNotEmpty()) {
+            throw SourceException(message = "接口必须位于当前网关", kind = SourceException.Kind.PARSE)
+        }
         if (query.isNullOrEmpty()) return target
         val builder = target.newBuilder()
         for ((key, value) in query) {
@@ -719,10 +752,16 @@ class ProtocolClient(
     private fun enc(value: String): String =
         java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
+    private fun sameOrigin(url: HttpUrl): Boolean =
+        url.scheme == base.scheme && url.host == base.host && url.port == base.port
+
     private class MemoryCookieJar : CookieJar {
         private val store = LinkedHashMap<String, MutableList<Cookie>>()
         @Synchronized
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (!store.containsKey(url.host) && store.size >= 64) {
+                store.keys.firstOrNull()?.let(store::remove)
+            }
             val list = store.getOrPut(url.host) { mutableListOf() }
             for (cookie in cookies) {
                 list.removeAll { it.name == cookie.name && it.path == cookie.path }
@@ -736,7 +775,7 @@ class ProtocolClient(
             val now = System.currentTimeMillis()
             val list = store[url.host] ?: return emptyList()
             list.removeAll { it.expiresAt < now }
-            return list
+            return list.filter { it.matches(url) }
         }
     }
 }
@@ -744,6 +783,12 @@ class ProtocolClient(
 private fun normalizeBase(raw: String): HttpUrl {
     var value = raw.trim()
     if (!value.startsWith("http://") && !value.startsWith("https://")) value = "https://$value"
-    return value.trimEnd('/').toHttpUrlOrNull()
+    val parsed = value.trimEnd('/').toHttpUrlOrNull()
         ?: throw SourceException(message = "无效的源地址", kind = SourceException.Kind.PARSE)
+    if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
+        parsed.query != null || parsed.fragment != null
+    ) {
+        throw SourceException(message = "无效的源地址", kind = SourceException.Kind.PARSE)
+    }
+    return parsed
 }

@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -57,7 +58,15 @@ pub fn ensure_environment() -> Option<PathBuf> {
     Some(path)
 }
 
+/// `where`/`which` spawns a child process, so the PATH fallback is resolved at
+/// most once per run. Startup probes this from both `main` and the async home
+/// job; later calls only re-check the cheap env/exe/tools candidates first.
 fn path_lookup() -> Option<PathBuf> {
+    static LOOKUP: OnceLock<Option<PathBuf>> = OnceLock::new();
+    LOOKUP.get_or_init(path_lookup_once).clone()
+}
+
+fn path_lookup_once() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -84,6 +93,37 @@ fn path_lookup() -> Option<PathBuf> {
     }
 }
 
+/// Removes scratch files left behind by a failed install attempt.
+struct Scratch {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl Scratch {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for path in &self.paths {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Downloads, verifies and extracts the pinned archive, then returns the
 /// installed `ffmpeg.exe`. Blocking work runs off the async executor.
 pub async fn download(
@@ -96,6 +136,7 @@ pub async fn download(
     let archive = dir.join("ffmpeg-download.zip");
     let part = dir.join("ffmpeg-download.zip.part");
     let unpack = dir.join("ffmpeg-unpack");
+    let mut scratch = Scratch::new(vec![part.clone(), archive.clone(), unpack.clone()]);
 
     drop(std::fs::remove_file(&part));
     progress.store(0, Ordering::Relaxed);
@@ -115,7 +156,19 @@ pub async fn download(
     } else {
         response.content_length().unwrap_or(0)
     };
+    if expected > 512 * 1024 * 1024
+        || response
+            .content_length()
+            .is_some_and(|length| length > expected.max(DOWNLOAD_SIZE))
+    {
+        return Err("FFmpeg 压缩包过大".to_string());
+    }
     total.store(expected, Ordering::Relaxed);
+    let max_received = if expected > 0 {
+        expected
+    } else {
+        512 * 1024 * 1024
+    };
     let mut file = std::fs::File::create(&part).map_err(|error| format!("写入失败：{error}"))?;
     let mut hasher = Sha256::new();
     let mut received = 0u64;
@@ -125,21 +178,23 @@ pub async fn download(
         .await
         .map_err(|error| format!("下载 FFmpeg 中断：{error}"))?
     {
+        let next = received.saturating_add(chunk.len() as u64);
+        if next > max_received {
+            return Err("FFmpeg 压缩包过大".to_string());
+        }
         file.write_all(&chunk)
             .map_err(|error| format!("写入失败：{error}"))?;
         hasher.update(&chunk);
-        received += chunk.len() as u64;
+        received = next;
         progress.store(received, Ordering::Relaxed);
     }
     file.flush().map_err(|error| format!("写入失败：{error}"))?;
     drop(file);
     if expected > 0 && received != expected {
-        let _ = std::fs::remove_file(&part);
         return Err(format!("下载不完整：{received} / {expected} 字节"));
     }
     let digest = hex(&hasher.finalize());
     if digest != DOWNLOAD_SHA256 {
-        let _ = std::fs::remove_file(&part);
         return Err("FFmpeg 校验失败：SHA-256 不匹配".to_string());
     }
     std::fs::rename(&part, &archive).map_err(|error| format!("保存压缩包失败：{error}"))?;
@@ -156,21 +211,22 @@ pub async fn download(
         let found = find_named(&unpack_for_task, "ffmpeg.exe")
             .ok_or_else(|| "压缩包里没有 ffmpeg.exe".to_string())?;
         let target = installed_path();
-        std::fs::copy(&found, &target).map_err(|error| format!("安装 ffmpeg.exe 失败：{error}"))?;
+        install_copy(&found, &target)?;
         // The Go core probes for ffmpeg next to the application as well; keep a
         // copy there when the install directory is writable. This also covers a
         // download performed after the core process already cached its env.
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
-                let _ = std::fs::copy(&target, parent.join("ffmpeg.exe"));
+                let _ = install_copy(&target, &parent.join("ffmpeg.exe"));
             }
         }
         if let Some(ffprobe) = find_named(&unpack_for_task, "ffprobe.exe") {
-            let _ = std::fs::copy(ffprobe, tools_dir().join("ffprobe.exe"));
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(parent) = exe.parent() {
-                    let _ =
-                        std::fs::copy(tools_dir().join("ffprobe.exe"), parent.join("ffprobe.exe"));
+            let probe_target = tools_dir().join("ffprobe.exe");
+            if install_copy(&ffprobe, &probe_target).is_ok() {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(parent) = exe.parent() {
+                        let _ = install_copy(&probe_target, &parent.join("ffprobe.exe"));
+                    }
                 }
             }
         }
@@ -181,6 +237,7 @@ pub async fn download(
 
     let _ = std::fs::remove_file(&archive);
     let _ = std::fs::remove_dir_all(&unpack);
+    scratch.disarm();
     std::env::set_var("FFMPEG_PATH", &installed);
     Ok(installed)
 }
@@ -234,6 +291,39 @@ fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
     }
 }
 
+/// Copies an executable to a temporary sibling, verifies the full length, then
+/// renames it into place so a crash or short read can never leave a truncated
+/// binary at the discoverable path.
+fn install_copy(source: &Path, target: &Path) -> Result<(), String> {
+    let source_len = std::fs::metadata(source)
+        .map_err(|error| format!("读取 {} 失败：{error}", source.display()))?
+        .len();
+    if source_len == 0 {
+        return Err(format!("{} 是空文件", source.display()));
+    }
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("ffmpeg.exe");
+    let part = target.with_file_name(format!("{name}.tmp"));
+    let _ = std::fs::remove_file(&part);
+    let result = (|| -> Result<(), String> {
+        std::fs::copy(source, &part).map_err(|error| format!("安装 {name} 失败：{error}"))?;
+        let copied = std::fs::metadata(&part)
+            .map_err(|error| format!("校验 {name} 失败：{error}"))?
+            .len();
+        if copied != source_len {
+            return Err(format!("{name} 复制不完整：{copied}/{source_len} 字节"));
+        }
+        std::fs::rename(&part, target).map_err(|error| format!("替换 {name} 失败：{error}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
 fn find_named(root: &Path, name: &str) -> Option<PathBuf> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -266,9 +356,37 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("fp-ffmpeg-{name}-{stamp}"))
+    }
+
     #[test]
     fn pinned_archive_metadata_is_present() {
         assert!(DOWNLOAD_URL.ends_with(".zip"));
         assert_eq!(DOWNLOAD_SHA256.len(), 64);
+    }
+
+    #[test]
+    fn install_copy_replaces_atomically_after_length_check() {
+        let dir = temp_dir("copy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.exe");
+        let target = dir.join("ffmpeg.exe");
+        std::fs::write(&source, b"fresh-binary").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        install_copy(&source, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh-binary");
+        assert!(!dir.join("ffmpeg.exe.tmp").exists());
+
+        let empty = dir.join("empty.exe");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(install_copy(&empty, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh-binary");
+        assert!(!dir.join("ffmpeg.exe.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

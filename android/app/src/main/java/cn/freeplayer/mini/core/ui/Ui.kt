@@ -1,6 +1,7 @@
 package cn.freeplayer.mini.core.ui
 
 import android.content.Context
+import cn.freeplayer.mini.R
 import android.graphics.LinearGradient
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -36,6 +37,13 @@ object Ui {
 
     fun dp(context: Context, value: Number): Int =
         (value.toFloat() * context.resources.displayMetrics.density).toInt()
+
+    /** Palette-aware editor theme: cursor, selection handles and action mode stay readable in both themes. */
+    fun editorContext(context: Context): Context =
+        android.view.ContextThemeWrapper(
+            context,
+            if (Tokens.palette(context).isLight) R.style.SearchEditorTheme_Light else R.style.SearchEditorTheme,
+        )
 
     fun sp(context: Context, value: Number): Float = value.toFloat()
 

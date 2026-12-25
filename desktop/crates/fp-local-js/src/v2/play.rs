@@ -50,6 +50,8 @@ struct PlayWire {
     extra: Map<String, Value>,
     #[serde(default, rename = "headers")]
     _headers: Map<String, Value>,
+    #[serde(default)]
+    rebuild: String,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,10 @@ struct PlayStreamWire {
     _headers: Map<String, Value>,
     #[serde(default)]
     decryption: Option<PlayDecryptionWire>,
+    #[serde(default)]
+    extra: Map<String, Value>,
+    #[serde(default)]
+    rebuild: String,
 }
 
 #[derive(Deserialize)]
@@ -121,8 +127,12 @@ pub(super) fn direct_plan(
         return Err(V2Error::host("invalid V2 media duration"));
     }
     let decryption = parse_play_decryption(&wire.decryption)?;
-    let requested_quality = !request.quality.is_empty() && request.quality != "auto";
-    let mut selected: Option<(Stream, DirectMediaUrl)> = None;
+    let requested = request.quality.trim();
+    let requested_quality = !requested.is_empty() && !requested.eq_ignore_ascii_case("auto");
+    let rebuild = wire.rebuild.trim().to_string();
+    let mut all_streams: Vec<Stream> = Vec::new();
+    let mut selected: Option<(usize, DirectMediaUrl)> = None;
+    let mut selected_rank: Option<(u8, bool, i64)> = None;
     let mut seen = HashSet::new();
     for stream in wire.streams {
         if stream.protocol != "http"
@@ -137,9 +147,6 @@ pub(super) fn direct_plan(
         {
             return Err(V2Error::host("V2 playback requires a supported MP4 stream"));
         }
-        if request.max_height > 0 && stream.height > request.max_height {
-            continue;
-        }
         let stream_decryption = match &stream.decryption {
             Some(spec) => Some(parse_play_decryption(spec)?),
             None => None,
@@ -149,52 +156,74 @@ pub(super) fn direct_plan(
             policy.media_allowed(candidate)
         })
         .ok_or_else(|| V2Error::host("V2 media origin is not allowlisted, is not a remote HTTPS host, or the plan expired"))?;
+        let index = all_streams.len();
+        let mut extra = stream.extra;
+        if !stream.rebuild.trim().is_empty() && !extra.contains_key("rebuild") {
+            extra.insert(
+                "rebuild".into(),
+                Value::String(stream.rebuild.trim().to_string()),
+            );
+        }
+        if !rebuild.is_empty() && !extra.contains_key("rebuild") {
+            extra.insert("rebuild".into(), Value::String(rebuild.clone()));
+        }
+        all_streams.push(Stream {
+            id: stream.id,
+            quality: stream.quality.clone(),
+            width: stream.width,
+            height: stream.height,
+            codec: stream.codec.clone(),
+            container: stream.container,
+            mime_type: stream.mime_type,
+            decryption: stream_decryption,
+            extra,
+            ..Stream::default()
+        });
+        if request.max_height > 0 && stream.height > request.max_height {
+            continue;
+        }
         // Prefer a codec the desktop player can decode (HEVC/H.264) over VVC
-        // when the preview plan carries both; otherwise a 720p VVC entry would
-        // shadow the 1080p HEVC alternative.
-        let rank = |quality: &str, height: i64, codec: &str| {
-            (
-                u8::from(codec != "bytevc2"),
-                requested_quality && quality == request.quality,
-                height,
-            )
-        };
-        if selected.as_ref().is_none_or(|(old, _)| {
-            rank(&stream.quality, stream.height, &stream.codec)
-                > rank(&old.quality, old.height, &old.codec)
-        }) {
-            selected = Some((
-                Stream {
-                    id: stream.id,
-                    quality: stream.quality,
-                    width: stream.width,
-                    height: stream.height,
-                    codec: stream.codec,
-                    container: stream.container,
-                    mime_type: stream.mime_type,
-                    decryption: stream_decryption,
-                    ..Stream::default()
-                },
-                media,
-            ));
+        // when both are offered, but keep every rendition in metadata so the
+        // quality sheet reflects the full source plan.
+        let ranked_quality =
+            requested_quality && stream.quality.trim().eq_ignore_ascii_case(requested);
+        let rank = (
+            u8::from(stream.codec != "bytevc2"),
+            ranked_quality,
+            stream.height,
+        );
+        if selected_rank.is_none_or(|old| rank > old) {
+            selected_rank = Some(rank);
+            selected = Some((index, media));
         }
     }
-    let (stream, media) = selected.ok_or_else(|| {
+    let (selected_index, media) = selected.ok_or_else(|| {
         V2Error::host("V2 direct playback has no stream matching the height limit")
     })?;
-    let stream_decryption = stream.decryption.clone().unwrap_or(decryption);
+    let selected_stream = all_streams[selected_index].clone();
+    let mut streams = Vec::with_capacity(all_streams.len());
+    streams.push(selected_stream.clone());
+    for (index, stream) in all_streams.into_iter().enumerate() {
+        if index != selected_index {
+            streams.push(stream);
+        }
+    }
+    let stream_decryption = selected_stream.decryption.clone().unwrap_or(decryption);
     Ok(V2DirectPlan {
         metadata: MediaPlan {
             item_id: wire.item_id,
             episode_id: wire.episode_id,
             expires_at: wire.expires_at.to_string(),
-            downgraded: requested_quality && stream.quality != request.quality,
+            downgraded: requested_quality
+                && !selected_stream
+                    .quality
+                    .trim()
+                    .eq_ignore_ascii_case(requested),
             next_episode_id: wire.next_episode_id,
             duration_ms: wire.duration_ms,
-            streams: vec![stream],
+            streams,
             decryption: stream_decryption,
             extra: wire.extra,
-            ..MediaPlan::default()
         },
         media,
     })
@@ -266,7 +295,11 @@ mod tests {
         ] {
             let mut data = valid();
             data["streams"][0]["url"] = json!(url);
-            assert_eq!(direct_plan(data, &request, &policy).is_ok(), allowed, "{url}");
+            assert_eq!(
+                direct_plan(data, &request, &policy).is_ok(),
+                allowed,
+                "{url}"
+            );
         }
         let mut data = valid();
         data["streams"][0]["url"] = json!("https://v5-reading-video-a.qznovelvod.com/clip.mp4");
@@ -275,7 +308,10 @@ mod tests {
             "required":true,"key_hex":"00112233445566778899aabbccddeeff","iv_size":8
         });
         let legacy = direct_plan(data, &request, &policy).unwrap().legacy_plan();
-        assert_eq!(legacy.streams[0].url, "https://v5-reading-video-a.qznovelvod.com/clip.mp4");
+        assert_eq!(
+            legacy.streams[0].url,
+            "https://v5-reading-video-a.qznovelvod.com/clip.mp4"
+        );
         assert!(legacy.decryption.required);
     }
 
@@ -294,19 +330,27 @@ mod tests {
         assert!(plan.metadata().decryption.required);
         assert_eq!(plan.metadata().decryption.location, "client");
         assert_eq!(plan.metadata().decryption.algorithm, "cenc-aes-ctr");
-        assert_eq!(plan.metadata().decryption.key_hex, "00112233445566778899aabbccddeeff");
+        assert_eq!(
+            plan.metadata().decryption.key_hex,
+            "00112233445566778899aabbccddeeff"
+        );
         assert_eq!(plan.metadata().decryption.iv_size, 8);
-        assert_eq!(plan.metadata().decryption.params.get("kid_hex").unwrap(), "6a3d2507f8818bfefe42e2950002ebeb");
+        assert_eq!(
+            plan.metadata().decryption.params.get("kid_hex").unwrap(),
+            "6a3d2507f8818bfefe42e2950002ebeb"
+        );
     }
 
     #[test]
     fn selects_per_stream_decryption_for_the_chosen_stream() {
         let key_a = "00112233445566778899aabbccddeeff";
         let key_b = "ffeeddccbbaa99887766554433221100";
-        let dec = |key: &str| json!({
-            "location":"client","scheme":"cenc-ctr","algorithm":"cenc-aes-ctr",
-            "required":true,"key_hex":key,"iv_size":8
-        });
+        let dec = |key: &str| {
+            json!({
+                "location":"client","scheme":"cenc-ctr","algorithm":"cenc-aes-ctr",
+                "required":true,"key_hex":key,"iv_size":8
+            })
+        };
         let mut data = valid();
         data["streams"][0]["decryption"] = dec(key_a);
         let mut sd = data["streams"][0].clone();
@@ -318,13 +362,96 @@ mod tests {
         let auto = direct_plan(data.clone(), &PlayRequest::new("item", "ep"), &policy()).unwrap();
         assert_eq!(auto.metadata().best_stream().unwrap().quality, "720p");
         assert_eq!(auto.metadata().decryption.key_hex, key_a);
-        assert_eq!(auto.metadata().best_stream().unwrap().decryption.as_ref().unwrap().key_hex, key_a);
+        assert_eq!(
+            auto.metadata()
+                .best_stream()
+                .unwrap()
+                .decryption
+                .as_ref()
+                .unwrap()
+                .key_hex,
+            key_a
+        );
         let mut low_request = PlayRequest::new("item", "ep");
         low_request.quality = "480p".into();
         let low = direct_plan(data, &low_request, &policy()).unwrap();
         assert_eq!(low.metadata().best_stream().unwrap().quality, "480p");
         assert_eq!(low.metadata().decryption.key_hex, key_b);
-        assert_eq!(low.metadata().best_stream().unwrap().decryption.as_ref().unwrap().key_hex, key_b);
+        assert_eq!(
+            low.metadata()
+                .best_stream()
+                .unwrap()
+                .decryption
+                .as_ref()
+                .unwrap()
+                .key_hex,
+            key_b
+        );
+    }
+
+    #[test]
+    fn keeps_every_source_quality_in_metadata_while_selecting_playback_stream() {
+        let mut data = valid();
+        let mut sd = data["streams"][0].clone();
+        sd["height"] = 1080.into();
+        sd["id"] = "fhd".into();
+        sd["quality"] = "1080P".into();
+        data["streams"].as_array_mut().unwrap().push(sd);
+        let mut low = data["streams"][0].clone();
+        low["height"] = 480.into();
+        low["id"] = "sd".into();
+        low["quality"] = "480P".into();
+        data["streams"].as_array_mut().unwrap().push(low);
+        let request = PlayRequest::new("item", "ep");
+        let plan = direct_plan(data, &request, &policy()).unwrap();
+        let qualities: Vec<_> = plan
+            .metadata()
+            .streams
+            .iter()
+            .map(|stream| stream.quality.as_str())
+            .collect();
+        assert_eq!(plan.metadata().streams.len(), 3);
+        assert_eq!(qualities, vec!["1080P", "720p", "480P"]);
+        assert_eq!(plan.metadata().best_stream().unwrap().quality, "1080P");
+        assert!(plan
+            .metadata()
+            .streams
+            .iter()
+            .all(|stream| stream.url.is_empty()));
+    }
+
+    #[test]
+    fn fixed_quality_is_case_insensitive_and_keeps_legacy_url_selection_consistent() {
+        let mut data = valid();
+        let mut low = data["streams"][0].clone();
+        low["height"] = 480.into();
+        low["id"] = "sd".into();
+        low["quality"] = "480P".into();
+        low["url"] = json!("https://media.example.com/sd.mp4");
+        data["streams"].as_array_mut().unwrap().push(low);
+        data["streams"][0]["rebuild"] = json!("h264");
+
+        let mut request = PlayRequest::new("item", "ep");
+        request.quality = "720p".into();
+        let fixed = direct_plan(data.clone(), &request, &policy()).unwrap();
+        assert_eq!(fixed.metadata().best_stream().unwrap().quality, "720p");
+        assert!(!fixed.metadata().downgraded);
+        assert_eq!(
+            fixed.metadata().best_stream().unwrap().extra.get("rebuild"),
+            Some(&json!("h264"))
+        );
+        let legacy = fixed.legacy_plan();
+        assert_eq!(
+            legacy.streams[0].url,
+            "https://media.example.com/clip.mp4?sig=x%2Fy"
+        );
+
+        request.quality = "480p".into();
+        let low = direct_plan(data, &request, &policy()).unwrap();
+        assert_eq!(low.metadata().best_stream().unwrap().quality, "480P");
+        assert!(!low.metadata().downgraded);
+        let legacy = low.legacy_plan();
+        assert_eq!(legacy.streams[0].url, "https://media.example.com/sd.mp4");
     }
 
     fn policy() -> V2HttpPolicy {

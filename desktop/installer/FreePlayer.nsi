@@ -3,7 +3,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !define APP_NAME "Free Player"
-!define APP_VERSION "0.1.7"
+!define APP_VERSION "0.2.4"
 !define APP_PUBLISHER "net900"
 !define APP_EXE "free_player.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FreePlayer"
@@ -22,12 +22,12 @@ ShowUninstDetails nevershow
 BrandingText "Free Player"
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.7.0"
+VIProductVersion "0.2.4.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey /LANG=1033 "FileVersion" "0.1.7.0"
-VIAddVersionKey /LANG=1033 "ProductVersion" "0.1.7"
+VIAddVersionKey /LANG=1033 "FileVersion" "0.2.4.0"
+VIAddVersionKey /LANG=1033 "ProductVersion" "0.2.4"
 
 Var FP_PID
 Var FP_NOLAUNCH
@@ -139,4 +139,17 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${OLD_INNO_KEY}"
+  DeleteRegKey HKCU "Software\Classes\FreePlayer2.Video"
+  DeleteRegKey HKCU "Software\Classes\Applications\${APP_EXE}"
+  DeleteRegKey HKCU "Software\Classes\Applications\fp-app.exe"
+  DeleteRegKey HKCU "Software\Classes\freeplayer"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "FreePlayer2"
+  DeleteRegValue HKCU "Software\Classes\.mp4\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.mkv\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.avi\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.mov\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.webm\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.flv\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.ts\OpenWithProgids" "FreePlayer2.Video"
+  DeleteRegValue HKCU "Software\Classes\.m4v\OpenWithProgids" "FreePlayer2.Video"
 SectionEnd

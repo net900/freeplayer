@@ -76,6 +76,7 @@ class FpStateView @JvmOverloads constructor(
     }
 
     fun showLoading(text: String = context.getString(R.string.state_loading)) {
+        setSecondaryAction(null, null)
         reveal()
         icon.visibility = GONE
         progress.visibility = VISIBLE
@@ -85,6 +86,7 @@ class FpStateView @JvmOverloads constructor(
     }
 
     fun showEmpty(titleText: String, messageText: String = "", actionText: String? = null, onAction: (() -> Unit)? = null) {
+        setSecondaryAction(null, null)
         reveal()
         icon.visibility = VISIBLE
         icon.setIcon(FpIcons.info, if (compact) 24 else 30, palette.accent)
@@ -101,6 +103,7 @@ class FpStateView @JvmOverloads constructor(
         actionText: String = context.getString(R.string.action_retry),
         onAction: (() -> Unit)? = null,
     ) {
+        setSecondaryAction(null, null)
         reveal()
         icon.visibility = VISIBLE
         icon.setIcon(FpIcons.error_outline, if (compact) 24 else 30, palette.text)
@@ -186,7 +189,19 @@ class FpChip @JvmOverloads constructor(
         typeface = if (isSelected) cn.freeplayer.mini.core.ui.FpType.display(context)
             else cn.freeplayer.mini.core.ui.FpType.body(context)
         setTextColor(if (isSelected) palette.accent else palette.textDim)
-        background = if (isSelected) Ui.selectionMark(context, palette.accent) else Ui.controlSurface(context, colors = palette)
+        background = if (isSelected) selectedSurface() else Ui.controlSurface(context, colors = palette)
+    }
+
+    private fun selectedSurface(): android.graphics.drawable.Drawable {
+        fun pill(fill: Int, stroke: Int? = null) = Ui.rounded(context, fill, 10f).apply {
+            if (stroke != null) setStroke(Ui.dp(context, 2), stroke)
+        }
+        val fills = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pill(Ui.withAlpha(palette.accent, 0x38)))
+            addState(intArrayOf(android.R.attr.state_focused), pill(Ui.withAlpha(palette.accent, 0x26), palette.accent))
+            addState(intArrayOf(), pill(Ui.withAlpha(palette.accent, 0x14)))
+        }
+        return android.graphics.drawable.LayerDrawable(arrayOf(fills, Ui.selectionMark(context, palette.accent)))
     }
 }
 
@@ -281,7 +296,7 @@ class SectionHeader @JvmOverloads constructor(
                 gravity = Gravity.CENTER_VERTICAL
                 isFocusable = true
                 isClickable = true
-                minimumHeight = Ui.dp(context, 44)
+                minimumHeight = Ui.dp(context, 48)
                 setPadding(Ui.dp(context, 11), Ui.dp(context, 6), Ui.dp(context, 8), Ui.dp(context, 6))
                 setOnClickListener { onMore() }
             }

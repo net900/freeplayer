@@ -113,6 +113,16 @@ impl Slot {
         self.load.as_ref().is_some_and(|load| &load.key == key)
     }
 
+    /// Zero-allocation form of [`Slot::matches`] for the per-frame UI path.
+    pub fn matches_parts(&self, source: &str, channel: &str, item: &str, quality: &str) -> bool {
+        self.load.as_ref().is_some_and(|load| {
+            load.key.source == source
+                && load.key.channel == channel
+                && load.key.item == item
+                && load.key.quality == quality
+        })
+    }
+
     pub fn accepts(&self, id: u64, key: &Key) -> bool {
         self.load
             .as_ref()
@@ -343,6 +353,21 @@ mod tests {
         let mut other = key("a");
         other.source = "other".into();
         assert!(!slot.accepts(3, &other));
+    }
+
+    #[test]
+    fn matches_parts_matches_the_full_key() {
+        let mut slot = Slot {
+            load: Some(Load::new(1, key("a"))),
+            ..Slot::default()
+        };
+        let full = key("a");
+        assert!(slot.matches_parts(&full.source, &full.channel, &full.item, &full.quality));
+        assert!(!slot.matches_parts("test", "home", "b", "720p"));
+        assert!(!slot.matches_parts("other", "home", "a", "720p"));
+        assert!(!slot.matches_parts("test", "home", "a", "1080p"));
+        slot.load = None;
+        assert!(!slot.matches_parts("test", "home", "a", "720p"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! x-tt-token for signed read requests.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -21,11 +22,27 @@ const HGLOGIN_BASE: &str = "https://hglogin.8a5.cn";
 const PASSPORT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SESSION_COOKIE_NAMES: &[&str] = &[
-    "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "sid_ucp_v1", "ssid_ucp_v1", "tt_sessionid",
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "sid_ucp_v1",
+    "ssid_ucp_v1",
+    "tt_sessionid",
 ];
 const AUTH_COOKIE_NAMES: &[&str] = &[
-    "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "sid_ucp_v1", "ssid_ucp_v1", "tt_sessionid",
-    "uid_tt", "uid_tt_ss", "passport_csrf_token", "passport_auth_status", "passport_auth_status_ss",
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "sid_ucp_v1",
+    "ssid_ucp_v1",
+    "tt_sessionid",
+    "uid_tt",
+    "uid_tt_ss",
+    "passport_csrf_token",
+    "passport_auth_status",
+    "passport_auth_status_ss",
 ];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -75,7 +92,9 @@ impl CookieSet {
         for value in response.headers().get_all(SET_COOKIE).iter() {
             let Ok(raw) = value.to_str() else { continue };
             let first = raw.split(';').next().unwrap_or("");
-            let Some((name, val)) = first.split_once('=') else { continue };
+            let Some((name, val)) = first.split_once('=') else {
+                continue;
+            };
             let name = name.trim();
             let val = val.trim();
             if !valid_cookie_name(name) || !valid_header_token(val) {
@@ -84,8 +103,16 @@ impl CookieSet {
             let mut key = default_key.clone();
             for attr in raw.split(';').skip(1) {
                 let trimmed = attr.trim();
-                if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("domain=")) {
-                    let domain = trimmed.get(7..).unwrap_or("").trim().trim_start_matches('.').to_ascii_lowercase();
+                if trimmed
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("domain="))
+                {
+                    let domain = trimmed
+                        .get(7..)
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches('.')
+                        .to_ascii_lowercase();
                     key = if domain == "hongguoduanju.com" || domain == "www.hongguoduanju.com" {
                         "hongguoduanju.com".to_string()
                     } else if domain == "security.snssdk.com" {
@@ -98,7 +125,10 @@ impl CookieSet {
             if key.is_empty() {
                 continue;
             }
-            self.by_domain.entry(key).or_default().insert(name.to_string(), val.to_string());
+            self.by_domain
+                .entry(key)
+                .or_default()
+                .insert(name.to_string(), val.to_string());
         }
     }
 
@@ -106,7 +136,12 @@ impl CookieSet {
         let key = domain_key(&host.to_ascii_lowercase());
         self.by_domain
             .get(&key)
-            .map(|map| map.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+            .map(|map| {
+                map.iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
             .unwrap_or_default()
     }
 
@@ -167,12 +202,19 @@ impl V2Auth {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| Client::new());
-        let session = std::fs::read_to_string(&path)
-            .ok()
+        let session = read_session_text(&path)
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|obj| {
-                let cookie = str_at(&obj, "cookie").replace(['\r', '\n'], "").trim().to_string();
-                let token = str_at(&obj, "token").trim().to_string();
+                let cookie = str_at(&obj, "cookie")
+                    .replace(['\r', '\n'], "")
+                    .trim()
+                    .to_string();
+                let token = str_at(&obj, "token")
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if cookie.is_empty() && token.is_empty() {
                     None
                 } else {
@@ -188,12 +230,19 @@ impl V2Auth {
         Self {
             path,
             client,
-            state: Mutex::new(State { session, qr_attempts: HashMap::new(), sms_pending: HashMap::new() }),
+            state: Mutex::new(State {
+                session,
+                qr_attempts: HashMap::new(),
+                sms_pending: HashMap::new(),
+            }),
         }
     }
 
     pub fn session(&self) -> Option<V2AuthSession> {
-        self.state.lock().ok().and_then(|state| state.session.clone())
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.session.clone())
     }
 
     pub fn save_session(&self, session: &V2AuthSession) {
@@ -237,9 +286,13 @@ impl V2Auth {
         }
         let id = next_id();
         if let Ok(mut state) = self.state.lock() {
-            state.qr_attempts.insert(id.clone(), QrAttempt { token, cookies });
+            state
+                .qr_attempts
+                .insert(id.clone(), QrAttempt { token, cookies });
             while state.qr_attempts.len() > 8 {
-                let Some(oldest) = state.qr_attempts.keys().next().cloned() else { break };
+                let Some(oldest) = state.qr_attempts.keys().next().cloned() else {
+                    break;
+                };
                 state.qr_attempts.remove(&oldest);
             }
         }
@@ -264,35 +317,66 @@ impl V2Auth {
             .ok()
             .and_then(|state| state.qr_attempts.get(id).cloned());
         let Some(attempt) = attempt else {
-            return Ok(V2QrPoll { status: "expired".into(), description: "二维码已过期".into(), candidate: None });
+            return Ok(V2QrPoll {
+                status: "expired".into(),
+                description: "二维码已过期".into(),
+                candidate: None,
+            });
         };
         let mut cookies = attempt.cookies.clone();
-        let data = match self.passport_get(&mut cookies, "check_qrconnect", Some(&attempt.token)).await {
+        let data = match self
+            .passport_get(&mut cookies, "check_qrconnect", Some(&attempt.token))
+            .await
+        {
             Ok(data) => data,
             Err(error) if error == "expired" => {
                 if let Ok(mut state) = self.state.lock() {
                     state.qr_attempts.remove(id);
                 }
-                return Ok(V2QrPoll { status: "expired".into(), description: "二维码已过期".into(), candidate: None });
+                return Ok(V2QrPoll {
+                    status: "expired".into(),
+                    description: "二维码已过期".into(),
+                    candidate: None,
+                });
             }
             Err(error) => return Err(error),
         };
         let status = str_at(&data, "status").to_ascii_lowercase();
         let poll = match status.as_str() {
-            "1" | "new" => V2QrPoll { status: "new".into(), description: "等待扫码…".into(), candidate: None },
-            "2" | "scanned" => V2QrPoll { status: "scanned".into(), description: "已扫码，请在手机上确认".into(), candidate: None },
-            "4" => V2QrPoll { status: "expired".into(), description: "二维码已刷新，请重新获取".into(), candidate: None },
+            "1" | "new" => V2QrPoll {
+                status: "new".into(),
+                description: "等待扫码…".into(),
+                candidate: None,
+            },
+            "2" | "scanned" => V2QrPoll {
+                status: "scanned".into(),
+                description: "已扫码，请在手机上确认".into(),
+                candidate: None,
+            },
+            "4" => V2QrPoll {
+                status: "expired".into(),
+                description: "二维码已刷新，请重新获取".into(),
+                candidate: None,
+            },
             "5" | "expired" => {
                 if let Ok(mut state) = self.state.lock() {
                     state.qr_attempts.remove(id);
                 }
-                V2QrPoll { status: "expired".into(), description: "二维码已过期".into(), candidate: None }
+                V2QrPoll {
+                    status: "expired".into(),
+                    description: "二维码已过期".into(),
+                    candidate: None,
+                }
             }
             "6" | "cancelled" | "rejected" => {
                 if let Ok(mut state) = self.state.lock() {
                     state.qr_attempts.remove(id);
                 }
-                V2QrPoll { status: "cancelled".into(), description: "已取消登录".into(), candidate: None }
+                V2QrPoll {
+                    status: "cancelled".into(),
+                    description: "已取消登录".into(),
+                    candidate: None,
+                }
             }
             "3" | "confirmed" => {
                 if let Ok(mut state) = self.state.lock() {
@@ -301,9 +385,17 @@ impl V2Auth {
                 let candidate = self
                     .collect_qr_credentials(&attempt, &str_at(&data, "redirect_url"), &mut cookies)
                     .await?;
-                V2QrPoll { status: "confirmed".into(), description: "登录成功".into(), candidate: Some(candidate) }
+                V2QrPoll {
+                    status: "confirmed".into(),
+                    description: "登录成功".into(),
+                    candidate: Some(candidate),
+                }
             }
-            _ => V2QrPoll { status: "failed".into(), description: "扫码登录状态异常，请刷新二维码".into(), candidate: None },
+            _ => V2QrPoll {
+                status: "failed".into(),
+                description: "扫码登录状态异常，请刷新二维码".into(),
+                candidate: None,
+            },
         };
         Ok(poll)
     }
@@ -316,7 +408,8 @@ impl V2Auth {
     ) -> Result<V2AuthCandidate, String> {
         let mut x_token = String::new();
         if !redirect.trim().is_empty() {
-            let base = Url::parse(&format!("{PASSPORT_BASE}/")).map_err(|_| "扫码登录的授权地址无效".to_string())?;
+            let base = Url::parse(&format!("{PASSPORT_BASE}/"))
+                .map_err(|_| "扫码登录的授权地址无效".to_string())?;
             let mut target = trusted_qr_url(&base, redirect.trim())
                 .ok_or_else(|| "扫码登录的授权地址无效".to_string())?;
             for _ in 0..5 {
@@ -336,7 +429,11 @@ impl V2Auth {
                     .await
                     .map_err(|_| "暂时无法连接红果扫码登录服务，请稍后重试".to_string())?;
                 cookies.capture(&response);
-                if let Some(value) = response.headers().get("x-tt-token").and_then(|v| v.to_str().ok()) {
+                if let Some(value) = response
+                    .headers()
+                    .get("x-tt-token")
+                    .and_then(|v| v.to_str().ok())
+                {
                     if valid_header_token(value) {
                         x_token = value.to_string();
                     }
@@ -405,22 +502,34 @@ impl V2Auth {
         if response.status() != StatusCode::OK {
             return Err("扫码登录服务暂时不可用，请稍后重试".into());
         }
-        let raw = response.text().await.map_err(|_| "扫码登录服务返回异常，请刷新二维码".to_string())?;
-        if raw.len() > 2 * 1024 * 1024 {
-            return Err("扫码登录服务返回异常，请刷新二维码".into());
-        }
-        let top: Value = serde_json::from_str(&raw).map_err(|_| "扫码登录服务返回异常，请刷新二维码".to_string())?;
-        let data = top.get("data").filter(|v| v.is_object()).ok_or_else(|| "扫码登录服务返回异常，请刷新二维码".to_string())?;
+        let raw = read_text_limited(response, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| "扫码登录服务返回异常，请刷新二维码".to_string())?;
+        let top: Value = serde_json::from_str(&raw)
+            .map_err(|_| "扫码登录服务返回异常，请刷新二维码".to_string())?;
+        let data = top
+            .get("data")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| "扫码登录服务返回异常，请刷新二维码".to_string())?;
         if let Some(captcha) = data.get("captcha") {
-            if !captcha.is_null() && captcha.as_bool() != Some(false) && !captcha.as_str().unwrap_or("").is_empty() {
+            if !captcha.is_null()
+                && captcha.as_bool() != Some(false)
+                && !captcha.as_str().unwrap_or("").is_empty()
+            {
                 return Err("官网要求额外安全验证，请稍后刷新二维码".into());
             }
         }
-        let code = if int_at(data, "error_code") != 0 { int_at(data, "error_code") } else { int_at(&top, "code") };
+        let code = if int_at(data, "error_code") != 0 {
+            int_at(data, "error_code")
+        } else {
+            int_at(&top, "code")
+        };
         match code {
             0 => Ok(data.clone()),
             2035 => Err("expired".into()),
-            other => Err(format!("官网暂时无法完成扫码登录（错误码 {other}），请刷新二维码")),
+            other => Err(format!(
+                "官网暂时无法完成扫码登录（错误码 {other}），请刷新二维码"
+            )),
         }
     }
 
@@ -447,7 +556,11 @@ impl V2Auth {
             login_url,
             status: {
                 let s = str_at(&obj, "status");
-                if s.is_empty() { "new".into() } else { s }
+                if s.is_empty() {
+                    "new".into()
+                } else {
+                    s
+                }
             },
             expire_at: long_at(&obj, "expire_at"),
             return_url: str_at(&obj, "return_url"),
@@ -458,7 +571,12 @@ impl V2Auth {
 
     pub async fn poll_browser(&self, session_id: &str) -> Result<V2BrowserPoll, String> {
         let id = session_id.trim();
-        if id.is_empty() || id.len() > 512 || id.bytes().any(|b| b <= b' ' || b > b'~' || b == b'/' || b == b'\\') {
+        if id.is_empty()
+            || id.len() > 512
+            || id
+                .bytes()
+                .any(|b| b <= b' ' || b > b'~' || b == b'/' || b == b'\\')
+        {
             return Err("缺少登录会话".into());
         }
         let url = format!("{HGLOGIN_BASE}/api/session/{}", url_encode_segment(id));
@@ -481,7 +599,14 @@ impl V2Auth {
         let user_name = user.map(|u| str_at(u, "user_name")).unwrap_or_default();
         let avatar = user.map(|u| str_at(u, "avatar")).unwrap_or_default();
         if status != "confirmed" {
-            return Ok(V2BrowserPoll { status, description, candidate: None, user_id, user_name, avatar });
+            return Ok(V2BrowserPoll {
+                status,
+                description,
+                candidate: None,
+                user_id,
+                user_name,
+                avatar,
+            });
         }
         let mut cookie = str_at(&obj, "cookie_header");
         if cookie.is_empty() {
@@ -494,7 +619,8 @@ impl V2Auth {
                     .filter_map(|c| {
                         let name = str_at(c, "name");
                         let value = str_at(c, "value");
-                        (valid_cookie_name(&name) && valid_header_token(&value)).then(|| format!("{name}={value}"))
+                        (valid_cookie_name(&name) && valid_header_token(&value))
+                            .then(|| format!("{name}={value}"))
                     })
                     .collect();
                 cookie = parts.join("; ");
@@ -511,7 +637,14 @@ impl V2Auth {
             user_name: user_name.clone(),
             avatar: avatar.clone(),
         };
-        Ok(V2BrowserPoll { status, description, candidate: Some(candidate), user_id, user_name, avatar })
+        Ok(V2BrowserPoll {
+            status,
+            description,
+            candidate: Some(candidate),
+            user_id,
+            user_name,
+            avatar,
+        })
     }
 
     // ----------------------------------------------------------- SMS web passport
@@ -531,7 +664,9 @@ impl V2Auth {
             ("is6Digits", "1".into()),
             ("fixed_mix_mode", "1".into()),
         ];
-        let top = self.web_passport_post("/passport/web/send_code/", &form, &mut cookies).await?;
+        let top = self
+            .web_passport_post("/passport/web/send_code/", &form, &mut cookies)
+            .await?;
         if let Ok(mut state) = self.state.lock() {
             state.sms_pending.insert(digits, cookies);
         }
@@ -543,7 +678,13 @@ impl V2Auth {
             Ok(description)
         } else {
             let message = str_at(&top, "message");
-            Ok(if message.is_empty() || message == "success" || message == "SUCCESS" { "验证码已发送".into() } else { message })
+            Ok(
+                if message.is_empty() || message == "success" || message == "SUCCESS" {
+                    "验证码已发送".into()
+                } else {
+                    message
+                },
+            )
         }
     }
 
@@ -566,15 +707,22 @@ impl V2Auth {
             ("type", "3731".into()),
             ("fixed_mix_mode", "1".into()),
         ];
-        let top = self.web_passport_post("/passport/web/sms_login/", &form, &mut cookies).await?;
-        let data = top.get("data").filter(|v| v.is_object()).ok_or_else(|| "网页端未返回账号数据".to_string())?;
+        let top = self
+            .web_passport_post("/passport/web/sms_login/", &form, &mut cookies)
+            .await?;
+        let data = top
+            .get("data")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| "网页端未返回账号数据".to_string())?;
         let all = cookies.all();
         let names: Vec<&String> = AUTH_COOKIE_NAMES
             .iter()
             .filter(|name| all.get(**name).is_some_and(|v| valid_header_token(v)))
             .filter_map(|name| all.get_key_value(*name).map(|(k, _)| k))
             .collect();
-        let has_session = names.iter().any(|name| SESSION_COOKIE_NAMES.contains(&name.as_str()));
+        let has_session = names
+            .iter()
+            .any(|name| SESSION_COOKIE_NAMES.contains(&name.as_str()));
         if !has_session {
             return Err("登录成功但上游未下发会话 Cookie".into());
         }
@@ -583,15 +731,27 @@ impl V2Auth {
         }
         let user = data.get("user").filter(|v| v.is_object()).unwrap_or(data);
         Ok(V2AuthCandidate {
-            cookie: names.iter().map(|name| format!("{name}={}", all[*name])).collect::<Vec<_>>().join("; "),
+            cookie: names
+                .iter()
+                .map(|name| format!("{name}={}", all[*name]))
+                .collect::<Vec<_>>()
+                .join("; "),
             token: String::new(),
-            user_id: first_nonempty(&[str_at(user, "user_id_str"), str_at(user, "user_id"), str_at(user, "uid")]),
+            user_id: first_nonempty(&[
+                str_at(user, "user_id_str"),
+                str_at(user, "user_id"),
+                str_at(user, "uid"),
+            ]),
             user_name: first_nonempty(&[
-                str_at(user, "screen_name"), str_at(user, "name"), str_at(user, "user_name"),
+                str_at(user, "screen_name"),
+                str_at(user, "name"),
+                str_at(user, "user_name"),
             ]),
             avatar: first_nonempty(&[
-                str_at(user, "avatar_url"), str_at(user, "avatar_thumb"),
-                str_at(user, "avatar_larger"), str_at(user, "avatar"),
+                str_at(user, "avatar_url"),
+                str_at(user, "avatar_thumb"),
+                str_at(user, "avatar_larger"),
+                str_at(user, "avatar"),
             ]),
         })
     }
@@ -602,7 +762,8 @@ impl V2Auth {
         form: &[(&str, String)],
         cookies: &mut CookieSet,
     ) -> Result<Value, String> {
-        let mut url = Url::parse(&format!("{PASSPORT_BASE}{path}")).map_err(|_| "登录服务地址无效".to_string())?;
+        let mut url = Url::parse(&format!("{PASSPORT_BASE}{path}"))
+            .map_err(|_| "登录服务地址无效".to_string())?;
         let trace = format!("{:08x}", now_millis() & 0xffff_ffff);
         {
             let mut query = url.query_pairs_mut();
@@ -645,18 +806,24 @@ impl V2Auth {
             .map_err(|_| "无法连接登录服务，请稍后重试".to_string())?;
         cookies.capture(&response);
         if response.status().as_u16() >= 500 {
-            return Err(format!("登录服务暂时不可用（HTTP {}）", response.status().as_u16()));
+            return Err(format!(
+                "登录服务暂时不可用（HTTP {}）",
+                response.status().as_u16()
+            ));
         }
-        let raw = response.text().await.map_err(|_| "登录服务返回格式异常".to_string())?;
-        if raw.len() > 1024 * 1024 {
-            return Err("登录服务响应过大".into());
-        }
-        let top: Value = serde_json::from_str(&raw).map_err(|_| "登录服务返回格式异常".to_string())?;
+        let raw = read_text_limited(response, 1024 * 1024)
+            .await
+            .map_err(|_| "登录服务返回格式异常".to_string())?;
+        let top: Value =
+            serde_json::from_str(&raw).map_err(|_| "登录服务返回格式异常".to_string())?;
         let message = str_at(&top, "message");
         if !message.is_empty() && message != "success" && message != "SUCCESS" {
             return Err(message);
         }
-        let code = top.get("data").map(|d| int_at(d, "error_code")).unwrap_or(0);
+        let code = top
+            .get("data")
+            .map(|d| int_at(d, "error_code"))
+            .unwrap_or(0);
         if code != 0 {
             if code == 1203 {
                 return Err("错误次数过多，请在红果短剧 App 获取验证码后填入".into());
@@ -665,7 +832,11 @@ impl V2Auth {
                 .get("data")
                 .map(|d| first_nonempty(&[str_at(d, "description"), str_at(d, "message")]))
                 .unwrap_or_default();
-            return Err(if detail.is_empty() { format!("登录失败（错误码 {code}）") } else { detail });
+            return Err(if detail.is_empty() {
+                format!("登录失败（错误码 {code}）")
+            } else {
+                detail
+            });
         }
         Ok(top)
     }
@@ -675,11 +846,42 @@ async fn hglogin_json(response: Response, label: &str) -> Result<Value, String> 
     if response.status().as_u16() >= 400 {
         return Err(format!("{label}（HTTP {}）", response.status().as_u16()));
     }
-    let raw = response.text().await.map_err(|_| format!("{label}，请稍后重试"))?;
-    if raw.len() > 1024 * 1024 {
-        return Err(format!("{label}：响应过大"));
-    }
+    let raw = read_text_limited(response, 1024 * 1024)
+        .await
+        .map_err(|_| format!("{label}，请稍后重试"))?;
     serde_json::from_str(&raw).map_err(|_| format!("{label}：响应格式异常"))
+}
+
+fn read_session_text(path: &std::path::Path) -> Option<String> {
+    const LIMIT: u64 = 64 * 1024;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= LIMIT).then_some(text)
+}
+
+async fn read_text_limited(mut response: Response, limit: usize) -> Result<String, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("响应过大".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("响应过大".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn build_qr_candidate(cookies: &CookieSet, x_token: &str) -> Result<V2AuthCandidate, String> {
@@ -698,7 +900,11 @@ fn build_qr_candidate(cookies: &CookieSet, x_token: &str) -> Result<V2AuthCandid
         .map(|name| format!("{name}={}", all[*name]))
         .collect::<Vec<_>>()
         .join("; ");
-    Ok(V2AuthCandidate { cookie, token: x_token.to_string(), ..Default::default() })
+    Ok(V2AuthCandidate {
+        cookie,
+        token: x_token.to_string(),
+        ..Default::default()
+    })
 }
 
 fn trusted_qr_url(base: &Url, raw: &str) -> Option<Url> {
@@ -707,7 +913,10 @@ fn trusted_qr_url(base: &Url, raw: &str) -> Option<Url> {
         return None;
     }
     let host = url.host_str()?.to_ascii_lowercase();
-    let trusted = matches!(host.as_str(), "hongguoduanju.com" | "www.hongguoduanju.com" | "security.snssdk.com");
+    let trusted = matches!(
+        host.as_str(),
+        "hongguoduanju.com" | "www.hongguoduanju.com" | "security.snssdk.com"
+    );
     if !trusted {
         return None;
     }
@@ -767,7 +976,9 @@ fn sanitize_cookie_header(raw: &str) -> String {
     let mut parts = Vec::new();
     for part in raw.replace(['\r', '\n'], "").split(';') {
         let text = part.trim();
-        let Some((name, value)) = text.split_once('=') else { continue };
+        let Some((name, value)) = text.split_once('=') else {
+            continue;
+        };
         let name = name.trim();
         let value = value.trim();
         if valid_cookie_name(name) && valid_header_token(value) {
@@ -775,21 +986,30 @@ fn sanitize_cookie_header(raw: &str) -> String {
         }
     }
     let joined = parts.join("; ");
-    if joined.len() > 8192 { String::new() } else { joined }
+    if joined.len() > 8192 {
+        String::new()
+    } else {
+        joined
+    }
 }
 
 fn valid_header_token(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 8192 && value.bytes().all(|b| b > b' ' && b <= b'~' && b != b';')
+    !value.is_empty()
+        && value.len() <= 8192
+        && value.bytes().all(|b| b > b' ' && b <= b'~' && b != b';')
 }
 
 fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn header(value: &str) -> reqwest::header::HeaderValue {
-    reqwest::header::HeaderValue::from_str(value).unwrap_or(reqwest::header::HeaderValue::from_static(""))
+    reqwest::header::HeaderValue::from_str(value)
+        .unwrap_or(reqwest::header::HeaderValue::from_static(""))
 }
 
 fn str_at(value: &Value, key: &str) -> String {
@@ -813,7 +1033,11 @@ fn long_at(value: &Value, key: &str) -> i64 {
 }
 
 fn first_nonempty(values: &[String]) -> String {
-    values.iter().find(|value| !value.trim().is_empty()).cloned().unwrap_or_default()
+    values
+        .iter()
+        .find(|value| !value.trim().is_empty())
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn now_millis() -> i64 {

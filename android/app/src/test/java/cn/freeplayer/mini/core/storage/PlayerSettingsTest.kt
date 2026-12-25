@@ -9,6 +9,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = SettingsTestApp::class)
@@ -118,6 +120,35 @@ class PlayerSettingsTest {
         val reloaded = SettingsStore(context).settings.value
         assertEquals(30, reloaded.seekStepSec)
         assertEquals(5f, reloaded.defaultSpeed, 0.001f)
+    }
+
+    @Test
+    fun concurrentUpdatesDoNotDropEachOthersFields() {
+        val store = SettingsStore(context)
+        val start = CountDownLatch(1)
+        val workers = listOf(
+            Thread {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(60) { store.update { it.copy(autoNext = it.autoNext.not()) } }
+            },
+            Thread {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(60) { store.update { it.copy(danmakuOpacity = 20 + (it.danmakuOpacity + 1) % 81) } }
+            },
+            Thread {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(60) { store.update { it.copy(activeSourceId = "src-${it.activeSourceId.length % 7}") } }
+            },
+        )
+        workers.forEach(Thread::start)
+        start.countDown()
+        workers.forEach { it.join(10_000) }
+        val state = store.settings.value
+        val reloaded = SettingsStore(context).settings.value
+        assertEquals(state.activeSourceId, reloaded.activeSourceId)
+        assertEquals(state.danmakuOpacity, reloaded.danmakuOpacity)
+        assertEquals(state.autoNext, reloaded.autoNext)
+        assertTrue(state.activeSourceId.startsWith("src-"))
     }
 }
 

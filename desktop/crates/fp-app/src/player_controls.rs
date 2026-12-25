@@ -122,6 +122,9 @@ pub fn speed_popup(ui: &mut Ui, body: Rect, button: Rect, speed: f64) -> (Option
                 Color32::from_white_alpha(if response.hovered() { 30 } else { 16 }),
             );
         }
+        if response.has_focus() {
+            design::paint_focus_ring(&paint, row.shrink(1.), 6.);
+        }
         paint.text(
             row.left_center() + vec2(10., 0.),
             Align2::LEFT_CENTER,
