@@ -351,6 +351,7 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    apply_saved_source(&mut args);
     // Explicit V2 never gets an implicit DLL/demo, and a bad config/script
     // fails before activating another instance or creating the UI.
     let async_home = args.selects_v2() && args.local_v2.is_none() && args.local_v2_config.is_none();
@@ -3086,6 +3087,11 @@ enum Msg {
         warmed: Vec<String>,
     },
     SourceUpdatesAvailable(Vec<PendingSourceUpdate>),
+    SourceChecked {
+        source_url: String,
+        display_name: String,
+        result: Result<Option<PendingSourceUpdate>, String>,
+    },
     Album(Result<ItemPage, String>),
     Related(Result<ItemPage, String>),
     RelatedWorks(Result<Value, String>),
@@ -3885,7 +3891,11 @@ struct App {
     source_installs: Vec<SourceInstall>,
     pending_source_updates: Vec<PendingSourceUpdate>,
     source_update_prompt: bool,
+    source_checking: Option<String>,
     active_local_path: Option<String>,
+    /// Local path used when the app was launched (kept so the original local
+    /// source remains addressable after switching to another source).
+    launch_local_path: Option<String>,
     /// Background buffer of the current/next episode (bytes received / total).
     media_prefetch: HashMap<String, MediaPrefetch>,
     feed_prefetched: HashSet<String>,
@@ -4256,12 +4266,12 @@ impl App {
         } else {
             "gateway"
         };
-        let initial_source_key = if any_v2 {
+        let initial_source_key = if let Some(path) = args.local.as_ref() {
+            path.display().to_string()
+        } else if any_v2 {
             catalog.source_id()
         } else if args.demo {
             "demo".to_string()
-        } else if let Some(path) = args.local.as_ref() {
-            path.display().to_string()
         } else {
             source_url_input.clone()
         };
@@ -4530,6 +4540,8 @@ impl App {
             source_installs,
             pending_source_updates: Vec::new(),
             source_update_prompt: false,
+            source_checking: None,
+            launch_local_path: initial_local_path.clone(),
             active_local_path: initial_local_path,
             media_prefetch: HashMap::new(),
             feed_prefetched: HashSet::new(),
@@ -5042,6 +5054,108 @@ impl App {
             if !found.is_empty() {
                 let _ = tx.send(Msg::SourceUpdatesAvailable(found));
             }
+        });
+    }
+
+    /// Finds the managed script path and remote origin for a source entry in
+    /// the switcher, so a single source can be checked/updated on demand.
+    fn source_update_target(
+        &self,
+        source_url: &str,
+        display_name: &str,
+    ) -> Option<(String, String, String, String)> {
+        let wanted = source_url.trim();
+        if let Some(install) = self.source_installs.iter().find(|install| {
+            !install.origin.is_empty()
+                && (same_source_url(&install.path, wanted)
+                    || same_source_url(&install.origin, wanted)
+                    || (!install.source_id.is_empty()
+                        && wanted == format!("local-v2:{}", install.source_id)))
+        }) {
+            let name = if display_name.trim().is_empty() {
+                install.name.clone()
+            } else {
+                display_name.trim().to_string()
+            };
+            return Some((
+                install.path.clone(),
+                install.origin.clone(),
+                name,
+                install.source_id.clone(),
+            ));
+        }
+        if wanted.contains(CLOUD_V2_PLUGIN) {
+            let cache = data_dir().join("v2").join("hongguo-v2.js");
+            if cache.is_file() {
+                return Some((
+                    cache.display().to_string(),
+                    CLOUD_V2_URL.to_string(),
+                    if display_name.trim().is_empty() {
+                        "红果 V2".to_string()
+                    } else {
+                        display_name.trim().to_string()
+                    },
+                    CLOUD_V2_PLUGIN.to_string(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Manual "check for updates" for one source: compares the local script
+    /// with the sidecar (or full script fallback) and prompts before replacing.
+    fn check_source_update(&mut self, source_url: String, display_name: String) {
+        if self.source_checking.is_some() {
+            return;
+        }
+        let Some((path, origin, name, source_id)) =
+            self.source_update_target(&source_url, &display_name)
+        else {
+            self.push_toast(ToastKind::Info, "该源没有在线更新地址".to_string(), None);
+            return;
+        };
+        let Some(http) = self.http.clone() else {
+            self.push_toast(ToastKind::Error, "当前无法联网检查更新".to_string(), None);
+            return;
+        };
+        self.source_checking = Some(source_url.clone());
+        self.egui_ctx.request_repaint();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let current_bytes = std::fs::read(&path).unwrap_or_default();
+            let announced = fetch_source_sha256(&http, &origin, Duration::from_secs(10)).await;
+            let result: Result<Option<PendingSourceUpdate>, String> = async {
+                if let Some(expected) = &announced {
+                    if source_sha256_matches(&current_bytes, expected) {
+                        return Ok(None);
+                    }
+                }
+                let bytes = fetch_source_script(&http, &origin)
+                    .await
+                    .ok_or_else(|| "无法下载源脚本".to_string())?;
+                if let Some(expected) = &announced {
+                    if !source_sha256_matches(&bytes, expected) {
+                        return Err("更新脚本 SHA-256 校验失败".to_string());
+                    }
+                }
+                if script_content_equal(&bytes, &current_bytes) {
+                    return Ok(None);
+                }
+                Ok(Some(PendingSourceUpdate {
+                    path,
+                    origin,
+                    sha256: hash_util::sha256_hex(&bytes),
+                    name,
+                    source_id,
+                    bytes,
+                }))
+            }
+            .await;
+            let _ = tx.send(Msg::SourceChecked {
+                source_url,
+                display_name,
+                result,
+            });
         });
     }
 
@@ -6628,6 +6742,37 @@ impl App {
                         self.source_update_prompt = true;
                     }
                 }
+                Msg::SourceChecked {
+                    source_url: _source_url,
+                    display_name,
+                    result,
+                } => {
+                    self.source_checking = None;
+                    match result {
+                        Ok(None) => {
+                            self.push_toast(
+                                ToastKind::Info,
+                                format!("「{display_name}」已是最新版本"),
+                                None,
+                            );
+                        }
+                        Ok(Some(mut update)) => {
+                            if update.name.trim().is_empty() {
+                                update.name = display_name;
+                            }
+                            self.pending_source_updates = vec![update];
+                            self.source_update_prompt = true;
+                        }
+                        Err(error) => {
+                            self.error = Some(error.clone());
+                            self.push_toast(
+                                ToastKind::Error,
+                                format!("检查更新失败：{error}"),
+                                None,
+                            );
+                        }
+                    }
+                }
                 Msg::Album(result) => {
                     if let Ok(page) = result {
                         self.album_items = page.items;
@@ -7983,14 +8128,19 @@ impl App {
             .cloned()
             .collect();
         if let Some(source) = &self.launch_v2 {
-            let key = source.source_id();
+            let local = self.launch_local_path.clone().filter(|path| !path.is_empty());
+            let key = local.clone().unwrap_or_else(|| source.source_id());
             entries.retain(|entry| !same_source_url(&entry.url, &key));
             entries.insert(
                 0,
                 SavedSource {
                     name: source.manifest().name.clone(),
                     url: key,
-                    kind: "v2".to_string(),
+                    kind: if local.is_some() {
+                        "local".to_string()
+                    } else {
+                        "v2".to_string()
+                    },
                 },
             );
         }
@@ -12224,6 +12374,16 @@ impl App {
                 self.source_key = next.source_id();
                 self.active_local_path = None;
                 self.source_url_input = next.base_url();
+                let kind = if next.is_v2() { "v2" } else { "gateway" };
+                save_active_source_pref(&SavedSource {
+                    name: next.manifest().name.clone(),
+                    url: if kind == "v2" {
+                        self.source_key.clone()
+                    } else {
+                        next.base_url()
+                    },
+                    kind: kind.to_string(),
+                });
             }
             SwitchOrigin::Inner => {
                 self.source_key = next.source_id();
@@ -12241,17 +12401,16 @@ impl App {
                 self.source_url_input = base;
                 self.active_local_path = (kind == "local").then_some(url);
                 self.source_key = key.clone();
+                let saved = SavedSource {
+                    name: next.manifest().name.clone(),
+                    url: key.clone(),
+                    kind: kind.to_string(),
+                };
                 self.saved_sources
                     .retain(|e| !same_source_url(&e.url, &key) && editing.as_ref() != Some(&e.url));
-                self.saved_sources.insert(
-                    0,
-                    SavedSource {
-                        name: next.manifest().name.clone(),
-                        url: key.clone(),
-                        kind: kind.to_string(),
-                    },
-                );
+                self.saved_sources.insert(0, saved.clone());
                 self.save_saved_sources();
+                save_active_source_pref(&saved);
                 if kind == "local" {
                     let name = next.manifest().name.clone();
                     let version = next.manifest().version.clone();
@@ -16957,6 +17116,12 @@ impl App {
             if self.source_menu == Some(index) && source.kind != "v2" {
                 ui.horizontal(|ui| {
                     ui.add_space(if wide { 66.0 } else { 56.0 });
+                    if self.source_update_target(&source.url, &source.name).is_some()
+                        && console_text_key(ui, "检查更新", c::SIGNAL).clicked()
+                    {
+                        self.source_menu = None;
+                        self.check_source_update(source.url.clone(), source.name.clone());
+                    }
                     if console_text_key(ui, "编辑地址", c::SIGNAL).clicked() {
                         self.source_editing = Some(source.url.clone());
                         self.source_url_input = source.url.clone();
@@ -16973,6 +17138,7 @@ impl App {
                             .retain(|install| !same_source_url(&install.path, &source.url));
                         self.save_saved_sources();
                         self.save_source_installs();
+                        clear_active_source_pref(&source.url, &source.name);
                         self.source_menu = None;
                     }
                     if console_text_key(ui, "取消", c::FAINT).clicked() {
@@ -17037,6 +17203,7 @@ impl App {
             preview_source.or(active_source).or_else(|| sources.first())
         };
         let mut action_url: Option<String> = None;
+        let mut check_update: Option<(String, String)> = None;
         let mut open_add = false;
         let mut open_local = false;
         if show_local {
@@ -17120,6 +17287,33 @@ impl App {
                     action_url = Some(source.url.clone());
                 }
             }
+            let has_update_target = self.source_update_target(&source.url, &name).is_some();
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if !has_update_target {
+                    ui.label(
+                        egui::RichText::new("此源为本地脚本，没有在线更新地址。")
+                            .font(c::mono(9.0))
+                            .color(c::FAINT),
+                    );
+                } else if self.source_checking.as_deref() == Some(source.url.as_str()) {
+                    ui.add(egui::Spinner::new().size(13.0).color(c::SIGNAL));
+                    ui.label(
+                        egui::RichText::new("正在检查更新…")
+                            .font(c::mono(9.0))
+                            .color(c::FOG),
+                    );
+                } else if console_key(ui, "检查此源更新", 112.0, 34.0, false).clicked() {
+                    check_update = Some((source.url.clone(), name.clone()));
+                }
+                if has_update_target {
+                    ui.label(
+                        egui::RichText::new("与远端校验文件比对")
+                            .font(c::mono(8.5))
+                            .color(c::FAINT),
+                    );
+                }
+            });
         } else {
             if console_monitor(
                 ui,
@@ -17176,6 +17370,9 @@ impl App {
         }
         if open_local {
             self.go(Screen::Local);
+        }
+        if let Some((url, name)) = check_update {
+            self.check_source_update(url, name);
         }
         if let Some(url) = action_url {
             self.source_url_input = url;
@@ -17358,6 +17555,7 @@ impl App {
         if self.source_installs.len() != installs_before {
             self.save_source_installs();
         }
+        clear_active_source_pref(&entry.url, &entry.name);
     }
 
     fn add_recommended_source(&mut self, entry: RecommendedSource) {
@@ -35188,6 +35386,104 @@ fn data_dir() -> PathBuf {
         return PathBuf::from(appdata).join("FreePlayer2");
     }
     PathBuf::from("data")
+}
+
+fn active_source_pref_path() -> PathBuf {
+    data_dir().join("active_source.json")
+}
+
+fn load_active_source_pref() -> Option<SavedSource> {
+    let text = std::fs::read_to_string(active_source_pref_path()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let url = value.get("url")?.as_str()?.trim().to_string();
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("gateway")
+        .trim()
+        .to_string();
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&url)
+        .trim()
+        .to_string();
+    if url.is_empty() || is_removed_demo_source(&url, &kind, &name) {
+        return None;
+    }
+    Some(SavedSource { name, url, kind })
+}
+
+fn save_active_source_pref(source: &SavedSource) {
+    let path = active_source_pref_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temp = path.with_extension("json.tmp");
+    let value = json!({
+        "name": source.name,
+        "url": source.url,
+        "kind": source.kind,
+    });
+    if std::fs::write(&temp, value.to_string()).is_ok()
+        && std::fs::rename(&temp, &path).is_err()
+    {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+fn clear_active_source_pref(url: &str, name: &str) {
+    let Some(pref) = load_active_source_pref() else {
+        return;
+    };
+    let name = name.trim();
+    if same_source_url(&pref.url, url) || (!name.is_empty() && pref.name == name) {
+        let _ = std::fs::remove_file(active_source_pref_path());
+    }
+}
+
+/// Restores the last explicitly selected source for a normal launch (no
+/// explicit CLI source/video/test mode).
+fn apply_saved_source(args: &mut Args) {
+    if args.file.is_some()
+        || args.base.is_some()
+        || args.local.is_some()
+        || args.local_v2.is_some()
+        || args.local_v2_config.is_some()
+        || args.demo
+        || args.install_hevc
+        || args.shots.is_some()
+        || args.autoplay
+        || args.toast_demo
+        || args.login_sms
+        || args.list_cache_test
+        || args.back_test
+        || args.download_first
+        || args.hero_repeat
+        || args.switch_bench > 0
+    {
+        return;
+    }
+    let Some(pref) = load_active_source_pref() else {
+        return;
+    };
+    match pref.kind.as_str() {
+        "local" => {
+            let path = PathBuf::from(&pref.url);
+            if path.is_file() {
+                args.local = Some(path);
+            }
+        }
+        "gateway" => {
+            let lower = pref.url.to_ascii_lowercase();
+            if (lower.starts_with("https://") || lower.starts_with("http://"))
+                && !lower.contains("freeplayer_core.dll")
+            {
+                args.base = Some(pref.url);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn app_update_dir() -> PathBuf {
