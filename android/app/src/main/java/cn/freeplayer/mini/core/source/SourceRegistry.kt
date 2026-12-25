@@ -337,7 +337,7 @@ class SourceRegistry(
 
     private suspend fun createAdapter(record: SourceRecord, ownerGeneration: Int): SourceAdapter? {
         return when (record.kind) {
-            SourceKind.GATEWAY -> throw SourceException("红果完整版（本地核心）已停用，请使用本地 JS 源")
+            SourceKind.GATEWAY -> throw SourceException("旧版本地核心已停用，请使用本地 JS 源")
             SourceKind.PROTOCOL -> ProtocolSource(
                 record = record,
                 http = http,
@@ -571,7 +571,7 @@ class SourceRegistry(
                             updateOnly = updateOnly,
                         )
                     }
-                    "gateway" -> throw SourceException("红果完整版（本地核心）已停用，请安装本地 JS 源")
+                    "gateway" -> throw SourceException("旧版本地核心已停用，请安装本地 JS 源")
                     "online" -> {
                         if (source.url.isEmpty()) throw SourceException("推荐源没有地址")
                         addProtocol(source.url).getOrThrow()

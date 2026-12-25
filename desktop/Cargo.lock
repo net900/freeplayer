@@ -1907,7 +1907,6 @@ dependencies = [
  "fp-store",
  "glow",
  "image",
- "libloading",
  "memmap2",
  "raw-window-handle",
  "reqwest",
