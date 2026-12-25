@@ -1,0 +1,5 @@
+ios/build/
+*.ipa
+ios-sha256.txt
+Payload/
+xcodebuild.log

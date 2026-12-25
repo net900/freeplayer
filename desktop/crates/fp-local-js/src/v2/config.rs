@@ -72,9 +72,12 @@ impl LiveConfig {
             || config.script.len() > MAX_SCRIPT_PATH_BYTES
             || config.script.chars().any(|c| c.is_control() || c == ':')
             || config.script.starts_with(['/', '\\'])
-            || script
-                .components()
-                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+            || script.components().any(|c| {
+                matches!(
+                    c,
+                    Component::Prefix(_) | Component::RootDir | Component::ParentDir
+                )
+            })
         {
             return Err(V2Error::host(
                 "V2 live script must be a config-relative file path",
@@ -86,7 +89,8 @@ impl LiveConfig {
         let media: Vec<&str> = config.media_origins.iter().map(String::as_str).collect();
         let headers: Vec<&str> = config.request_headers.iter().map(String::as_str).collect();
         let domains: Vec<&str> = config.media_domains.iter().map(String::as_str).collect();
-        let request_domains: Vec<&str> = config.metadata_domains.iter().map(String::as_str).collect();
+        let request_domains: Vec<&str> =
+            config.metadata_domains.iter().map(String::as_str).collect();
         let policy = V2HttpPolicy::new(config.plugin_id, &metadata)?
             .with_media_origins(&media)?
             .with_headers(&headers)?

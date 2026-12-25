@@ -79,9 +79,17 @@ class PageTopBar @JvmOverloads constructor(
         actions.gravity = Gravity.CENTER_VERTICAL
         addView(actions)
         if (!Tokens.isTv(context)) setOnApplyWindowInsetsListener { v, insets ->
-            val top = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
-                .getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars()).top
-            v.setPadding(Ui.dp(context, 12), Ui.dp(context, 8) + top, Ui.dp(context, 10), v.paddingBottom)
+            val safe = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+                .getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                        androidx.core.view.WindowInsetsCompat.Type.displayCutout(),
+                )
+            v.setPadding(
+                Ui.dp(context, 12) + safe.left,
+                Ui.dp(context, 8) + safe.top,
+                Ui.dp(context, 10) + safe.right,
+                v.paddingBottom,
+            )
             insets
         }
         requestApplyInsets()

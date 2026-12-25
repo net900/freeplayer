@@ -5,7 +5,7 @@
 <h1 align="center">Free Player</h1>
 
 <p align="center">
-轻量、原生、多端的短剧 / 漫剧 / 影视播放器：Windows（Rust + egui）与 Android（Kotlin + Media3）。
+轻量、原生、多端的短剧 / 漫剧 / 影视播放器：Windows（Rust + egui）、Android（Kotlin + Media3）与 iOS（SwiftUI + AVPlayer）。
 </p>
 
 ---
@@ -16,6 +16,7 @@
 
 - **Windows**：Rust + egui + 原生 Media Foundation 播放后端（`desktop/`）
 - **Android**：Kotlin + Android Views + Media3 ExoPlayer（`android/`）
+- **iOS**：SwiftUI + AVPlayer + JavaScriptCore（`ios/`，可通过 GitHub Actions 打包未签名 IPA）
 - **网关脚本**：SourceProtocol V2 红果脚本与协议文档（`gateway/`）
 
 旧的 Flutter / Dart 版本源码已迁移到独立归档仓库，**不再维护、不再合并、也不再用于构建发布包**：
@@ -46,18 +47,50 @@
 | Windows（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe> |
 | Android APK | <https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
 | Android（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
+| iOS IPA（未签名，需自签） | <https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-iOS-unsigned.ipa> |
 
 更新校验文件同样随 Release 固定发布：
 
 - `version.txt`
 - `sha256.txt`（Windows 安装包 SHA-256）
 - `apk-sha256.txt`（Android APK SHA-256）
+- `ios-sha256.txt`（iOS IPA SHA-256）
 
 Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），不需要管理员权限；可从桌面和开始菜单启动。
 
 ---
 
-## v0.1.7 更新内容
+## v0.2.4 更新内容
+
+### 三端播放体验
+
+- **自动下一集平滑过渡**：Android 使用双 TextureView 180ms 交叉淡化并提前到剩余 180 秒预加载；iOS 预取下一集播放计划、保留旧帧并用封面 0.22 秒淡入淡出；Windows 切集使用变暗/亮起过渡并保留长剧集预选计划，H.264 解码器释放等待缩短。
+- **软解按需下载（不内置）**：Android/Windows 安装包仍不打包 FFmpeg；遇到硬解失败的片源时再由用户确认下载约 2.5 MB 软解组件；修复“没有可用播放地址 + 反复弹下载框”的死循环；离线剧集软解直接播放本地文件，软解/预加载/TV 重建保留音轨与字幕选择。
+- **画面缩放**：Android“适应画面 / 铺满裁剪”在所有方向生效。
+- **手势与后台返回**：Android 底部系统手势区不再误切下一集；从桌面重新进入保留栈顶播放页。
+- **分享图标**：补齐 Material Icons 字体缺失的分享图标并新增字形覆盖测试。
+- **弹幕/搜索/评论/选集**：弹幕 20 秒去重、分页去重与游标保护；搜索历史固定在搜索框下方；选集加载更多不跳组；评论/回复翻页修复。
+
+### 内容源与首页
+
+- **红果首页快速首屏**：网关 1.0.4 新增 `__feed_fast`（feed/hero），发现页卡片先返回，大体积续页交给下次分页；Android/Windows 宿主均已接入。
+- **改编作品封面修复**：不再用父专辑封面顶替子剧封面，缺失封面按 ID 补齐；Android 复用列表项加载失败恢复占位图。
+- **源更新双文件校验**：支持 `脚本.js` + `脚本.js.sha256`，检查更新只请求小体积 sidecar，只有哈希变化才下载完整 JS 并校验；旧服务端无 sidecar 自动回退。
+- **红果首页新鲜直载**：Android/iOS 不再恢复旧首页快照，避免先显示旧数据再跳新数据。
+- **网关 1.0.4 审查修复**：相关作品并行/缓存/封面/搜索、UTF-8 游标、榜单 meta、账号隔离缓存、播放匿名化、清晰度保留与去重、弹幕游标/去重、搜索 limit、进度冷却等。
+
+### 三端一致性与稳定性
+
+- **三次自查审计修复**：Android/iOS/Windows 修复 V2 重复源选择、本地脚本丢失无法更新、评论/选集分页游标、通知重开元数据、离线清晰度按钮、缓存与历史覆盖、账号刷新/登出、PiP 晚启动恢复、图片私有地址校验、HEVC 直接播放、HLS 下载变体分段、网关路径前缀与登录凭据、`fp-media` 截断范围解密等问题。
+
+### 构建与发布
+
+- 新增 `ios/` 源码与 `.github/workflows/ios.yml`：推送到 `v*` 标签或手动触发时，在 macOS runner 上构建未签名 IPA，并上传到 Release 资产 `FreePlayer-iOS-unsigned.ipa`（以及 `ios-sha256.txt`）。未签名 IPA 需使用自己的证书或侧载工具重签后安装。
+- Windows、Android、iOS 版本统一为 **0.2.4**（Android versionCode 16，iOS build 16）。
+
+---
+
+## v0.1.7 历史更新内容
 
 ### 客户端更新与网关更新
 
@@ -103,9 +136,11 @@ Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），
 ├── screenshots/        README 截图
 ├── desktop/            Windows 客户端（Rust）
 │   ├── crates/         fp-app、fp-playback、fp-local-js、fp-protocol、fp-store 等
-│   ├── vendor/         alhazen-core 与 re_mp4（含 5× 倍速与切换竞态修复）
+│   ├── vendor/         alhazen-core 与 re_mp4
 │   └── installer/      NSIS 安装脚本（FreePlayer-Setup.exe）
 ├── android/            Android 客户端（Kotlin / Media3）
+├── ios/                iOS 客户端（SwiftUI / AVPlayer）与 Xcode 工程
+├── .github/workflows/  CI：iOS IPA 打包（ios.yml）
 ├── gateway/            红果 SourceProtocol V2 网关脚本与协议文档
 └── docs/               构建与发布说明
 ```

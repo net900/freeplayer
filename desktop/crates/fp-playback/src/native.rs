@@ -7,6 +7,7 @@
 //! returned BGRA frame and scale it into the stable UI texture.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,8 +19,8 @@ use alhazen_core::decode::{ColorMatrix, YuvFrame};
 use alhazen_core::demux::{Demuxer, Mp4Demuxer, StreamInfo, StreamKind};
 use alhazen_core::source::{FileSource, HttpSource, MediaSource as EngineSource, MemorySource};
 use alhazen_core::{FrameFormat, Player, PlayerConfig, PlayerState, Source, VideoFrame};
-use glow::{HasContext, NativeProgram, NativeVertexArray};
 use fp_protocol::DirectMediaUrl;
+use glow::{HasContext, NativeProgram, NativeVertexArray};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -36,30 +37,76 @@ pub enum NativeError {
 pub struct DirectPlayback {
     media: DirectMediaUrl,
     offline: bool,
+    /// Optional complete episode file previously downloaded by the host's
+    /// next-episode preloader. It is only a local cache for this already
+    /// authorized DirectMediaUrl; if opening it fails we fall back to HTTPS.
+    cache_file: Option<PathBuf>,
 }
 
 impl DirectPlayback {
     pub fn https(media: DirectMediaUrl) -> Self {
-        Self { media, offline: false }
+        Self {
+            media,
+            offline: false,
+            cache_file: None,
+        }
     }
 
     pub fn offline_fixture(media: DirectMediaUrl) -> Result<Self, NativeError> {
         if media.url().as_str() != "https://direct-fixture.invalid/media/fixture.mp4" {
-            return Err(NativeError::Message("V2 offline media URL has no local fixture".into()));
+            return Err(NativeError::Message(
+                "V2 offline media URL has no local fixture".into(),
+            ));
         }
-        Ok(Self { media, offline: true })
+        Ok(Self {
+            media,
+            offline: true,
+            cache_file: None,
+        })
+    }
+
+    pub fn with_cache_file(mut self, path: PathBuf) -> Self {
+        self.cache_file = Some(path);
+        self
+    }
+
+    /// The authorized HTTPS media address, used by the host preloader.
+    pub fn media_url(&self) -> String {
+        self.media.url().to_string()
     }
 
     fn open(self, config: PlayerConfig) -> Result<Player, String> {
-        if !self.media.is_fresh(0) { return Err("V2 direct playback plan expired".into()); }
-        let source: Box<dyn EngineSource> = if self.offline {
-            Box::new(MemorySource::new(include_bytes!("../tests/fixtures/test.mp4").to_vec(), "V2 offline MP4 fixture"))
-        } else {
-            Box::new(HttpSource::open_direct_https(self.media.url().clone(), self.media.expires_at())
-                .map_err(|_| "V2 direct HTTPS media request failed".to_string())?)
-        };
+        if !self.media.is_fresh(0) {
+            return Err("V2 direct playback plan expired".into());
+        }
+        if self.offline {
+            let source = MemorySource::new(
+                include_bytes!("../tests/fixtures/test.mp4").to_vec(),
+                "V2 offline MP4 fixture",
+            );
+            let seekable = source.is_seekable();
+            let demuxer = Mp4Demuxer::open_clear(Box::new(source)).map_err(|e| e.to_string())?;
+            return Player::open_with_demuxer(Box::new(demuxer), seekable, config)
+                .map_err(|e| e.to_string());
+        }
+        if let Some(path) = self.cache_file.as_deref() {
+            if let Ok(source) = FileSource::open(path) {
+                let seekable = source.is_seekable();
+                if let Ok(demuxer) = Mp4Demuxer::open_clear(Box::new(source)) {
+                    if let Ok(player) =
+                        Player::open_with_demuxer(Box::new(demuxer), seekable, config.clone())
+                    {
+                        return Ok(player);
+                    }
+                }
+            }
+        }
+        let source = Box::new(
+            HttpSource::open_direct_https(self.media.url().clone(), self.media.expires_at())
+                .map_err(|_| "V2 direct HTTPS media request failed".to_string())?,
+        );
         let seekable = source.is_seekable();
-        let demuxer = Mp4Demuxer::open_clear_h264(source).map_err(|e| e.to_string())?;
+        let demuxer = Mp4Demuxer::open_clear(source).map_err(|e| e.to_string())?;
         Player::open_with_demuxer(Box::new(demuxer), seekable, config).map_err(|e| e.to_string())
     }
 
@@ -168,6 +215,9 @@ struct Shared {
     player: Mutex<Option<Arc<Player>>>,
     desired: Mutex<Desired>,
     error: Mutex<Option<String>>,
+    /// Serializes in-place demuxer switches so an older generation can never
+    /// be applied after a newer switch has already started.
+    switch_lock: Mutex<()>,
     generation: AtomicU64,
     /// Generation whose switch/reopen has actually been handed to the active
     /// player. Before this catches up with `generation`, the old player still
@@ -239,6 +289,7 @@ impl NativePlayer {
                 player: Mutex::new(None),
                 desired: Mutex::new(Desired::default()),
                 error: Mutex::new(None),
+                switch_lock: Mutex::new(()),
                 generation: AtomicU64::new(0),
                 applied_generation: AtomicU64::new(0),
             }),
@@ -258,7 +309,9 @@ impl NativePlayer {
 
     pub fn load_direct(&self, input: DirectPlayback) -> Result<(), NativeError> {
         if !input.media.is_fresh(0) {
-            return Err(NativeError::Message("V2 direct playback plan expired".into()));
+            return Err(NativeError::Message(
+                "V2 direct playback plan expired".into(),
+            ));
         }
         self.load_with(move |config| input.open(config))
     }
@@ -277,11 +330,20 @@ impl NativePlayer {
         let preview = self.preview;
         std::thread::spawn(move || {
             if let Some(old) = old {
+                let release_delay = if old
+                    .streams()
+                    .iter()
+                    .any(|stream| stream.codec == alhazen_core::demux::Codec::Hevc)
+                {
+                    110
+                } else {
+                    40
+                };
                 drop(old);
                 // Let Media Foundation release the decoder/audio device before
                 // the replacement opens; overlapping HEVC decoders stall on
-                // some drivers.
-                std::thread::sleep(Duration::from_millis(150));
+                // some drivers, while H.264 reopens almost immediately.
+                std::thread::sleep(Duration::from_millis(release_delay));
             }
             if shared.generation.load(Ordering::SeqCst) != generation {
                 return;
@@ -303,7 +365,6 @@ impl NativePlayer {
         let shared = self.shared.clone();
         let url = url.to_string();
         let preview = self.preview;
-        let autoplay = !self.shared.desired.lock().unwrap().paused;
         std::thread::spawn(move || {
             let current = shared.player.lock().unwrap().clone();
             if let Some(player) = current {
@@ -332,12 +393,27 @@ impl NativePlayer {
                     if !same_stream_layout(&player.streams(), demuxer.streams()) {
                         break;
                     }
-                    if player
-                        .switch_demuxer_with_autoplay(demuxer, seekable, autoplay)
-                        .is_ok()
-                    {
+                    let switched = {
+                        let _serial = shared.switch_lock.lock().unwrap();
+                        if shared.generation.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        let autoplay = !shared.desired.lock().unwrap().paused;
+                        player
+                            .switch_demuxer_with_autoplay(demuxer, seekable, autoplay)
+                            .is_ok()
+                    };
+                    if switched {
                         if shared.generation.load(Ordering::SeqCst) == generation {
-                            shared.applied_generation.store(generation, Ordering::SeqCst);
+                            shared
+                                .applied_generation
+                                .store(generation, Ordering::SeqCst);
+                            // Re-apply a pause/play change made while switching.
+                            if shared.desired.lock().unwrap().paused {
+                                player.pause();
+                            } else if matches!(player.state(), PlayerState::Paused) {
+                                player.play();
+                            }
                         }
                         eprintln!("[player] switched stream in place");
                         return;
@@ -351,13 +427,34 @@ impl NativePlayer {
             // Reopen after the old pipeline is gone. Media Foundation releases
             // its hardware decoder asynchronously; opening the next one first
             // (especially for HEVC) can make the driver stall.
-            if let Some(old) = shared.player.lock().unwrap().take() {
+            let old = {
+                let mut slot = shared.player.lock().unwrap();
+                // A newer switch may have installed a player while this thread
+                // was preparing the fallback; never take that newer player.
+                if shared.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                slot.take()
+            };
+            if let Some(old) = old {
                 old.pause();
+                let release_delay = if old
+                    .streams()
+                    .iter()
+                    .any(|stream| stream.codec == alhazen_core::demux::Codec::Hevc)
+                {
+                    150
+                } else {
+                    45
+                };
                 let shared = shared.clone();
                 let url = url.clone();
                 std::thread::spawn(move || {
                     drop(old);
-                    std::thread::sleep(Duration::from_millis(150));
+                    // Media Foundation releases hardware decoders async; HEVC
+                    // needs the longer gap on some drivers, H.264 can reopen
+                    // much sooner so auto-next has almost no visible pause.
+                    std::thread::sleep(Duration::from_millis(release_delay));
                     if shared.generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
@@ -800,7 +897,10 @@ impl NativePlayer {
 
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
             gl.viewport(0, 0, out_w, out_h);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            // Keep the letterbox area transparent (as the BGRA path already
+            // does) so the UI's ambient backdrop shows instead of a wide,
+            // heavily cover-cropped blur of a portrait frame.
+            gl.clear_color(0.0, 0.0, 0.0, if self.preview { 1.0 } else { 0.0 });
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.disable(glow::BLEND);
             gl.disable(glow::SCISSOR_TEST);
@@ -812,41 +912,6 @@ impl NativePlayer {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.y_texture));
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.uv_texture));
-
-            // Background: cover-cropped with a light blur, dimmed; then the
-            // sharp, contained picture on top. When the picture already fills
-            // the output (the normal 16:9 case) the pass is skipped entirely,
-            // so GPU/CPU cost stays exactly as before.
-            if dw < out_w || dh < out_h {
-                let (csx, csy, csw, csh, _, _, _, _) = cover_rect(source, (out_w, out_h));
-                if let Some(location) = gl.get_uniform_location(self.yuv_program, "mode") {
-                    gl.uniform_1_i32(Some(&location), 1);
-                }
-                if let Some(location) = gl.get_uniform_location(self.yuv_program, "bg_uv_offset") {
-                    gl.uniform_2_f32(
-                        Some(&location),
-                        csx as f32 / width as f32,
-                        csy as f32 / height as f32,
-                    );
-                }
-                if let Some(location) = gl.get_uniform_location(self.yuv_program, "bg_uv_scale") {
-                    gl.uniform_2_f32(
-                        Some(&location),
-                        csw as f32 / width as f32,
-                        csh as f32 / height as f32,
-                    );
-                }
-                if let Some(location) = gl.get_uniform_location(self.yuv_program, "blur_step") {
-                    gl.uniform_2_f32(
-                        Some(&location),
-                        4.0 / width.max(1) as f32,
-                        4.0 / height.max(1) as f32,
-                    );
-                }
-                self.set_nv12_uniforms(frame, (0.0, 0.0), (1.0, 1.0));
-                gl.viewport(0, 0, out_w, out_h);
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            }
 
             if let Some(location) = gl.get_uniform_location(self.yuv_program, "mode") {
                 gl.uniform_1_i32(Some(&location), 0);
@@ -1405,10 +1470,16 @@ fn stream_generation_ready(
 
 /// Opens `url` on the current generation and installs it as the active player.
 fn open_and_install(shared: &Arc<Shared>, url: &str, generation: u64, preview: bool) {
-    open_and_install_with(shared, generation, || open_player(url, player_config(preview)));
+    open_and_install_with(shared, generation, || {
+        open_player(url, player_config(preview))
+    });
 }
 
-fn open_and_install_with(shared: &Arc<Shared>, generation: u64, open: impl FnOnce() -> Result<Player, String>) {
+fn open_and_install_with(
+    shared: &Arc<Shared>,
+    generation: u64,
+    open: impl FnOnce() -> Result<Player, String>,
+) {
     let player = match open() {
         Ok(player) => player,
         Err(error) => {
@@ -1418,10 +1489,6 @@ fn open_and_install_with(shared: &Arc<Shared>, generation: u64, open: impl FnOnc
             return;
         }
     };
-    let desired = *shared.desired.lock().unwrap();
-    player.set_volume(desired.volume);
-    player.set_muted(desired.muted);
-    player.set_speed(desired.speed);
     let player = Arc::new(player);
     {
         let mut slot = shared.player.lock().unwrap();
@@ -1429,8 +1496,16 @@ fn open_and_install_with(shared: &Arc<Shared>, generation: u64, open: impl FnOnc
             return;
         }
         *slot = Some(player.clone());
-        shared.applied_generation.store(generation, Ordering::SeqCst);
+        shared
+            .applied_generation
+            .store(generation, Ordering::SeqCst);
     }
+    // Read the latest desired state after installing the player so a pause,
+    // volume or speed change made while the stream was opening is not lost.
+    let desired = *shared.desired.lock().unwrap();
+    player.set_volume(desired.volume);
+    player.set_muted(desired.muted);
+    player.set_speed(desired.speed);
     if desired.paused {
         player.pause();
     } else {
@@ -1647,15 +1722,29 @@ fn rewrite_encrypted_entries(data: &mut [u8]) -> bool {
 }
 
 fn moov_span(data: &[u8]) -> Option<(usize, usize)> {
-    let mut at = 0;
-    while at + 8 <= data.len() {
-        let size = u32::from_be_bytes(data[at..at + 4].try_into().ok()?) as usize;
-        if size < 8 {
+    let mut at = 0usize;
+    while at.checked_add(8)? <= data.len() {
+        let size32 = u32::from_be_bytes(data[at..at + 4].try_into().ok()?);
+        let (size, header) = if size32 == 1 {
+            if at.checked_add(16)? > data.len() {
+                return None;
+            }
+            let size = u64::from_be_bytes(data[at + 8..at + 16].try_into().ok()?);
+            (usize::try_from(size).ok()?, 16usize)
+        } else if size32 == 0 {
+            (data.len() - at, 8usize)
+        } else {
+            (size32 as usize, 8usize)
+        };
+        if size < header {
             return None;
         }
         let end = at.checked_add(size)?.min(data.len());
         if &data[at + 4..at + 8] == b"moov" {
             return Some((at, end));
+        }
+        if end <= at {
+            return None;
         }
         at = end;
     }
@@ -1824,7 +1913,10 @@ mod smoke_tests {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(matches!(player.state(), alhazen_core::PlayerState::Ended), "fixture did not end");
+        assert!(
+            matches!(player.state(), alhazen_core::PlayerState::Ended),
+            "fixture did not end"
+        );
         let source = FileSource::open(&path).expect("reopen fixture source");
         let demuxer = Mp4Demuxer::open(Box::new(source)).expect("open fixture demuxer");
         player
@@ -1869,6 +1961,21 @@ mod rewrite_tests {
         assert!(find_bytes(&data, b"mp4a").is_some());
         assert!(find_bytes(&data, b"encv").is_none());
         assert!(find_bytes(&data, b"enca").is_none());
+    }
+
+    #[test]
+    fn moov_span_handles_64_bit_top_level_boxes() {
+        // A large mdat before moov uses the 64-bit (`size == 1`) box header.
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"mdat");
+        data.extend_from_slice(&(16u64 + 4).to_be_bytes());
+        data.extend_from_slice(b"data");
+        let moov_start = data.len();
+        data.extend_from_slice(&(8u32 + 4).to_be_bytes());
+        data.extend_from_slice(b"moov");
+        data.extend_from_slice(b"body");
+        assert_eq!(moov_span(&data), Some((moov_start, data.len())));
     }
 }
 

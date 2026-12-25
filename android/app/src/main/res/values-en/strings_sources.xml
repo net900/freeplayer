@@ -5,8 +5,13 @@
     <string name="src_check_done">Source information refreshed</string>
     <string name="src_gateway_unsupported">Local core unsupported (arm64-v8a or armeabi-v7a required)</string>
     <string name="src_official">Official recommendations</string>
-    <string name="src_official_open">Browse more official recommendations</string>
-    <string name="src_pick_explanation">Choose a source to get started. The Hongguo core is downloaded and started only if you choose Hongguo.</string>
+    <string name="src_official_open">View official recommendations</string>
+    <string name="src_official_hint">Official recommendations are not fetched or shown until you choose to view them.</string>
+    <string name="src_installed_badge">Installed</string>
+    <string name="src_use">Switch to this source</string>
+    <string name="src_update">Update</string>
+    <string name="src_update_and_use">Update and use</string>
+    <string name="src_pick_explanation">Choose an installed source to get started, or open official recommendations to browse featured sources.</string>
     <string name="src_reinstall">Reinstall %1$s</string>
     <string name="src_reinstall_unsupported">%1$s is not supported on this device</string>
     <string name="src_gateway_uninstall_confirm">Uninstall %1$s? The core and any downloads of it will stop. Core files, temporary files, and runtime logs will be removed. Watch history, favorites, offline downloads, and other sources are kept. Reinstall from Official recommendations.</string>

@@ -75,11 +75,16 @@ interface SourceAdapter {
         unsupported("new")
     suspend fun category(params: Map<String, String>, cursor: String = "", limit: Int = 20): ItemPage =
         unsupported("category")
-    suspend fun categoryMeta(tag: String = ""): List<FilterGroup> = unsupported("category")
+    suspend fun categoryMeta(tag: String = "", params: Map<String, String> = emptyMap()): List<FilterGroup> =
+        unsupported("category")
     suspend fun calendar(date: String = "", cursor: String = ""): CalendarResult = unsupported("calendar")
     suspend fun stats(ids: List<String>, vid: String = ""): Map<String, ItemStats> = unsupported("stats")
     suspend fun danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int): DanmakuPage =
         unsupported("danmaku")
+    /** Continuation overload; legacy adapters fall back to a full first page. */
+    suspend fun danmaku(
+        itemId: String, episodeId: String, durationSec: Int, offsetSec: Int, cursor: String,
+    ): DanmakuPage = if (cursor.isEmpty()) danmaku(itemId, episodeId, durationSec, offsetSec) else unsupported("danmaku")
     suspend fun sendDanmaku(itemId: String, episodeId: String, text: String, offsetSec: Int): String =
         unsupported("danmaku")
     suspend fun comments(
@@ -115,7 +120,7 @@ interface SourceAdapter {
     suspend fun likeComment(commentId: String, liked: Boolean, kind: String = "comment", itemId: String = "", episodeId: String = ""): Unit =
         unsupported("comments")
     suspend fun emoticons(): List<cn.freeplayer.mini.core.model.Emoticon> = unsupported("comments")
-    suspend fun prefetchFeed(channel: String = "") {}
+    suspend fun prefetchFeed(channel: String = "", cursor: String = "", limit: Int = 20) {}
     suspend fun setLike(itemId: String, liked: Boolean, episodeId: String = ""): Unit = unsupported("like")
     suspend fun setFavorite(itemId: String, favorite: Boolean): Unit = unsupported("favorite")
     suspend fun setFollow(itemId: String, followed: Boolean): Unit = unsupported("follow")

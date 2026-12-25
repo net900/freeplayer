@@ -1,0 +1,44 @@
+import SwiftUI
+
+@main
+struct FreePlayerMiniApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var container = AppContainer()
+
+    var body: some Scene {
+        WindowGroup {
+            AppRootView()
+                .environmentObject(container.settings)
+                .environmentObject(container.registry)
+                .environmentObject(container.library)
+                .environmentObject(container.toast)
+                .environmentObject(container.network)
+                .environmentObject(container.player)
+                .environmentObject(container.auth)
+                .environmentObject(container.switcher)
+                .environmentObject(container.navigation)
+                .task {
+                    container.start()
+                }
+        }
+    }
+}
+
+struct AppRootView: View {
+    @EnvironmentObject private var settings: SettingsStore
+
+    var body: some View {
+        RootView()
+            .tint(FpColor.accent)
+            .preferredColorScheme(preferredScheme)
+            .environment(\.fpFontScale, settings.settings.fontScaleValue)
+    }
+
+    private var preferredScheme: ColorScheme? {
+        switch settings.settings.themeMode {
+        case "light": return .light
+        case "system": return nil
+        default: return .dark
+        }
+    }
+}

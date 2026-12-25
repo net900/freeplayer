@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.feature.discover
 
+import cn.freeplayer.mini.core.source.isHongguoV2Package
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -144,7 +145,11 @@ class CalendarActivity : BaseActivity() {
         }
         recycler = GalleryGrid(context)
         adapter = PosterAdapter(
-            onClick = { item -> openDetail(item) },
+            onClick = { item ->
+                focusedItem = item
+                updateReserveButton()
+                openDetail(item)
+            },
             onLongClick = { item -> toggleReservation(item) },
             subtitle = { item ->
                 if (reservedIds.contains(item.id)) getString(R.string.calendar_reserved) else item.displaySubtitle
@@ -196,6 +201,13 @@ class CalendarActivity : BaseActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         ))
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, maxOf(nav.bottom, ime))
+            insets
+        }
         return root
     }
 
@@ -397,6 +409,10 @@ class CalendarActivity : BaseActivity() {
             endReached = true
         }
         adapter.submitList(items.toList())
+        if (reset || focusedItem == null || items.none { it.id == focusedItem?.id }) {
+            focusedItem = items.firstOrNull()
+        }
+        updateReserveButton()
         if (reset) recycler.scrollToPosition(0)
         footer.visibility = View.GONE
         if (items.isEmpty()) {
@@ -475,7 +491,7 @@ class CalendarActivity : BaseActivity() {
     private fun loadReservedIds(source: SourceAdapter) {
         lifecycleScope.launch {
             val ids = runCatching {
-                if (source.record.id == "hongguo-v2" && source.account.loggedIn && supportsReserve(source)) {
+                if (source.record.isHongguoV2Package() && source.account.loggedIn && supportsReserve(source)) {
                     source.reservations(limit = 100).items.map { it.id }.toSet()
                 } else {
                     container.library.reservations()
@@ -491,12 +507,25 @@ class CalendarActivity : BaseActivity() {
     }
 
     private fun reserveFocusedItem() {
-        val item = focusedItem
+        val item = focusedItem ?: adapter.currentList.firstOrNull()
         if (item == null) {
             FpToast.show(this, getString(R.string.calendar_reserve_focus_hint))
             return
         }
+        focusedItem = item
+        updateReserveButton()
         toggleReservation(item)
+    }
+
+    private fun updateReserveButton() {
+        val item = focusedItem
+        reserveButton.setLabel(
+            if (item != null) "${getString(R.string.calendar_reserve)} · ${item.title.take(10)}"
+            else getString(R.string.calendar_reserve),
+        )
+        reserveButton.contentDescription = if (item != null) {
+            "${getString(R.string.calendar_reserve)} ${item.title}"
+        } else getString(R.string.calendar_reserve)
     }
 
     private fun toggleReservation(item: Item) {
@@ -516,7 +545,7 @@ class CalendarActivity : BaseActivity() {
             try {
                 val sourceId = source.record.id
                 val reserved = runCatching {
-                    if (source.record.id == "hongguo-v2" && source.account.loggedIn && cloudReserve) {
+                    if (source.record.isHongguoV2Package() && source.account.loggedIn && cloudReserve) {
                         source.reservations(limit = 100).items.any { it.id == item.id }
                     } else {
                         container.library.isReserved(sourceId, item.id)

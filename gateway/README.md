@@ -4,7 +4,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `hongguo-v2.js` | 真实红果 V2 源，单文件 ES5，约 350 KB |
+| `hongguo-v2.js` | 真实红果 V2 源，单文件 ES5，约 428 KB（1.0.4：首页 feed/hero 快速首屏、`related_works` 并行与缓存修复、全量清晰度保留、弹幕单窗游标与去重、meta/热搜账号隔离缓存、播放匿名化、源更新 sidecar 与审查修复） |
 | `README.md` | 接口、上游流程、宿主接入与边界 |
 
 V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本地 HTTP 服务；目录和播放计划请求由宿主执行，媒体由播放组件直连 CDN。V1 HTTP 网关已废弃并删除，不作为 V2 失败后的回退。
@@ -19,7 +19,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 | `start(operation, args)` | 返回一个步骤 |
 | `resume(state, response)` | 返回下一步骤；`response` 为 `{status, body}`，`body` 是 UTF-8 文本 |
 
-步骤为 `{type:"http", request, state}`、`{type:"result", data}` 或 `{type:"error", code, message}`。`state` 只是本次操作的 JSON 数据，由宿主在执行 HTTP 后原样返还；插件不依赖全局变量、文件、监听端口或 `require`。
+步骤为 `{type:"http", request, state}`、`{type:"parallel", requests, state}`、`{type:"result", data}` 或 `{type:"error", code, message}`。`state` 只是本次操作的 JSON 数据，由宿主在执行 HTTP 后原样返还；插件不依赖全局变量、文件、监听端口或 `require`。宿主在 `args` 里携带 `__feed_fast: true` 时首页推荐先返回发现页基础卡片并把大体积 cell/change 续页留给下一次分页请求；携带 `__parallel: true` 表示支持并行步骤；`parallel` 步骤包含 1–8 个 HTTP 请求，宿主需并发执行（建议并发上限 6–8，仍受请求次数、请求/响应字节与总超时预算约束），并按原顺序通过 `{responses:[{status, body}, …]}` 回传给 `resume`。旧宿主不会收到并行步骤，插件自动退回串行链路。
 
 ### 操作
 
@@ -35,7 +35,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 | `new` / `calendar` | `gender` 或 `date`, `cursor` | `ItemPage` / `CalendarResult` | `/reading/user/subscribe/list/v1/` |
 | `category` / `category_meta` | `params`, `tag`, `cursor` | `ItemPage` / `FilterGroup[]` | `/reading/distribution/category/landpage/v1/` |
 | `album` / `related` | `item_id` | `ItemPage` | `/reading/bookapi/plan/v1/`（`single_col_same_ip_series` / `select_panel_recommend`） |
-| `related_works` | `item_id`, 可选 `title/cover/description/tags/category/content_type/related_novel` | `{novel, adaptations:[{item,kind,label,current}], comics, recommends}` | 聚合原著、同系列/同原著/同名改编：计划系列/推荐（系列失败回退 `album_detail`）+ 标题/漫剧搜索 + `multi_video_detail` 批量补全候选与季信息 + 从改编项恢复原著 + 漫剧筛选/漫剧频道；匿名通用 cell 不作为相关推荐，去重并分组 |
+| `related_works` | `item_id`, 可选 `title/cover/description/tags/category/content_type/related_novel` | `{novel, adaptations:[{item,kind,label,current}], comics, recommends}` | 聚合原著、同系列/同原著/同名改编：支持并行步骤时，系列/推荐/标题/漫剧搜索与漫剧频道在同一次并发批次（约 2 个网络往返），随后并行批量 `multi_video_detail` 补全候选与季信息，失败按主机并行重试；旧宿主自动退回串行链路。标题已提供时不再重复请求详情，原著可从补全候选中恢复；结果按账号+条目在脚本内缓存 5 分钟；匿名通用 cell 不作为相关推荐，去重并分组 |
 | `favorites` | `cursor`, `limit` | `ItemPage` | 云端收藏：`bookshelf/video/list/v`（需 `__auth.user_id`）+ `distribution/book_pack_fields/v1/` 补全剧名/封面 |
 | `history` | `cursor`, `limit` | `ItemPage` | 云端历史：聚合 `read_history/list/v` 的 `book_type=2/3/4`，同一剧集按更靠后的集数/进度及更新时间合并，游标 `h1.` 记录各类型 offset 与完成状态；附 `vid/vid_index/position_ms/duration_ms/read_timestamp_ms/book_type` 等 |
 | `likes` | `cursor`, `limit` | `ItemPage` | 云端点赞：`ugc/action/mget/v`（`object_type_list=6,15,10`，按集返回点赞记录） |
@@ -47,7 +47,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 | `stats` | `ids` 或 `item_id`, 可选 `vid` | `{stats:{id:ItemStats}}` | 保留操作实现，但 manifest 不再声明该能力；详情/信息流已内联计数与点赞态，避免重复拉取整份详情 |
 | `account` | 无（使用宿主传入 `__auth`） | `{logged_in,user_id,biz_user_id,user_name,avatar}` | 先用 `/passport/account/info/v2/` 校验会话（过期返回 `error_code=13`，不再把游客资料误判为已登录），再取 `/reading/user/info/v1/`（回退 `/v`）补全昵称/头像；缺少 `biz_user_id` 视为账号未初始化并返回明确提示 |
 | `comments` / `comments_reply` | `item_id`, `episode_id`, `kind`, `comment_id`, `cursor`, `limit` | `CommentPage`（含 `score`、`score_count`、回复 `reply_to`/`is_reply`、`images:[{url,thumb_url,width,height}]`，允许纯图片评论） | 评论 API（自带 `fqArgus`/`fqLadon`/`fqGorgon`）+ `api5-normal-sinfonlineb.fqnovel.com`；剧评返回评分与每评分数；图片来自 `common.content.image_data_list.image_data` |
-| `danmaku` | `item_id`, `episode_id`, `duration_sec`, `offset_sec`, `cursor` | `DanmakuPage` | 评论 API `comment_source=601` 分窗拉取；一次最多读取 20 窗，超限时返回 `m1.` 续页 `next/next_cursor` 与 `has_more` |
+| `danmaku` | `item_id`, `episode_id`, `duration_sec`, `offset_sec`, `cursor` | `DanmakuPage` | 评论 API `comment_source=601` 分窗拉取；一次最多读取 20 窗，超限时返回 `m1.` 续页 `next/next_cursor` 与 `has_more`；宿主携带 `__danmaku_cursor: true` 时每次只拉 1 窗立即返回续页游标，便于首屏弹幕先显示、后台增量合并 |
 | `comment_add` / `comment_reply` / `danmaku_send` | `item_id`, `episode_id`, `kind`, `text`, 可选 `offset_sec` / `comment_id` | `{id,text,kind,offset}` | 需登录；评论/剧评走 `comment/add` 或 `reply/add`，弹幕走 `comment/add`（`comment_type=20`、`offset` 毫秒、`comment-source=601`），评论 API 独立签名并携带账号 Cookie/`x-tt-token` |
 | `comment_delete` / `comment_like` | `comment_id`, `kind` / `liked`, `item_id`, `episode_id` | `{ok}` / `{comment_id,liked}` | `comment/del/v1`、`comment/do_action/v1`（点赞/取消 8/9，object_type=2） |
 | `report_comment` | `comment_id`, `kind`/`comment_type`, `reason_id`, `reason` | `{ok}` | `comment/report/v1/` 用户主动举报；沿用旧网关捕获路径，源站会对无效或自身评论返回参数错误 |
@@ -161,7 +161,9 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 
 ## 云端分发与更新
 
-客户端内置同版本快照并立即可用（Windows 启动不再等待云端下载，Android 启动不发起网络刷新）；显式更新/云端分发地址为 `https://freeplayer.8a5.cn/sources/hongguo-v2.js`。源站、请求头和媒体后缀等权限仍由宿主内置配置授予，脚本不能扩大权限。
+客户端从本地缓存立即启动（Windows 启动不再等待云端下载，Android 启动不发起网络刷新）；显式更新/云端分发地址为 `https://freeplayer.8a5.cn/sources/hongguo-v2.js`。
+
+更新检查采用双文件：脚本本体 `hongguo-v2.js` + 旁边的校验文件 `hongguo-v2.js.sha256`（内容为 64 位 SHA-256，兼容 `sha256sum` 的 `<hex>  hongguo-v2.js` 格式）。客户端先请求体积很小的 `.sha256`，与本地已安装脚本的 SHA-256 比较：相同则不发完整 JS 请求；不同才下载 `hongguo-v2.js` 并要求下载内容的 SHA-256 与校验文件一致。旧部署没有 `.sha256` 时客户端自动回退为原来的整文件下载比较。部署 `hongguo-v2.js` 时必须同时上传同目录的 `hongguo-v2.js.sha256`（极光 `jiguang.js` 同理可放 `jiguang.js.sha256`）。源站、请求头和媒体后缀等权限仍由宿主内置配置授予，脚本不能扩大权限。
 
 ## 真实登录账号验证（2026-12-20）
 
@@ -186,6 +188,6 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 - **无网关转码**：V2 不启动本地网关，因此无法把 bytevc2 全片转成 H.264。JS 会返回真实 codec；VVC-only 时走 `fallback_api` 换 HEVC；仍不能解的客户端由宿主显式报不支持。需要“全片默认 H.264”的验收项必须另配转码器/网关，单文件本身做不到。
 - **player_captured / 签名桥**：player_captured 需要宿主抓包回放，签名桥需要宿主提供 HTTP 端点；V2 插件没有宿主配置通道，因此两者仍只保留为文档线路。V5 SEAL、F13、Argus 551/Ladon 已内嵌，不依赖这些线路。
 - **纯 JS 直连**：依赖客户端 CENC 能力和 HEVC 解码；不支持 CENC 或 HEVC 的宿主会显式失败，不会回退代理。
-- **封面**：沿用旧版 Go `JPEGCover` 规则，把签名 `/novel-pic/` 封面（含 `.heic/.heif`）改写为 `https://p3-novel.byteimg.com/...~tplv-shrink:640:0.image` 的 JPEG 地址（绝对 URL 也正确解析路径，不再因判断相对路径失败而返回 HEIC）；其他签名路径不能改模板（会 403），保留原 URL 并由宿主解码（Android Coil；Windows WIC，缺失 HEIF 扩展时回退内置 ffmpeg 转 JPEG）。
+- **封面**：沿用旧版 Go `JPEGCover` 规则，把签名 `/novel-pic/` 封面（含 `.heic/.heif`）改写为 `https://p3-novel.byteimg.com/...~tplv-shrink:640:0.image` 的 JPEG 地址（绝对 URL 也正确解析路径，不再因判断相对路径失败而返回 HEIC）；其他签名路径不能改模板（会 403），保留原 URL 并由宿主解码（Android Coil；Windows WIC，缺失 HEIF 扩展时跳过该封面/预览，不再依赖 FFmpeg）。
 - **详情 ID**：真实 `video_detail` 的 `series_id` 是 19 位数字，`JSON.parse` 会丢精度；插件用请求里的 `item_id` 作为详情/分集身份。
-- **单文件维护**：`hongguo-v2.js` 是唯一交付物；修改时直接改这个文件，不要再拆出 `require` 或外部表文件。签名表已以十六进制字符串内嵌。
+- **单文件维护**：`hongguo-v2.js` 是唯一脚本交付物（另配同内容 SHA-256 的 `hongguo-v2.js.sha256` 校验文件供更新检查）；修改时直接改脚本，不要再拆出 `require` 或外部表文件。签名表已以十六进制字符串内嵌。

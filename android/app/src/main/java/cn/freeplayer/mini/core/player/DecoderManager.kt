@@ -7,8 +7,10 @@ import android.os.Build
 import android.util.Log
 import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import cn.freeplayer.mini.BuildConfig
+import cn.freeplayer.mini.core.net.readTextBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -29,6 +31,12 @@ class DecoderManager(
 ) {
     private val abi: String = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
     private val root = File(context.filesDir, "decoder")
+    private val client by lazy {
+        http.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     val installedFile: File?
         get() = File(root, "$abi/libffmpegJNI.so").takeIf { it.isFile && it.length() > 0 }
@@ -52,10 +60,13 @@ class DecoderManager(
                 ?: throw IllegalStateException("软解组件清单缺少 files")
             val entry = files.optJSONObject(abi)
                 ?: throw IllegalStateException("没有 $abi 的软解组件")
-            val url = entry.optString("url")
+            val url = safeUrl(entry.optString("url"))
             val expectedHash = entry.optString("sha256").lowercase()
             val expectedSize = entry.optLong("size", 0L)
-            if (url.isEmpty() || expectedHash.isEmpty() || expectedSize <= 0L) {
+            if (expectedHash.length != 64 || expectedHash.any { it !in "0123456789abcdef" }) {
+                throw IllegalStateException("软解组件校验信息无效")
+            }
+            if (url.isEmpty() || expectedSize <= 0L) {
                 throw IllegalStateException("软解组件清单字段不完整")
             }
             if (expectedSize > MAX_DECODER_BYTES) throw IllegalStateException("软解组件过大")
@@ -64,26 +75,42 @@ class DecoderManager(
             val part = File(dir, "libffmpegJNI.so.part")
             val target = File(dir, "libffmpegJNI.so")
             part.delete()
-            http.newCall(
-                Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/octet-stream")
-                    .get()
-                    .build(),
-            ).execute().use { response ->
-                if (!response.isSuccessful) throw IllegalStateException("下载失败 HTTP ${response.code}")
-                val body = response.body ?: throw IllegalStateException("下载内容为空")
-                if (body.contentLength() > MAX_DECODER_BYTES) throw IllegalStateException("软解组件过大")
-                part.outputStream().use { output -> body.byteStream().copyTo(output) }
-            }
-            val bytes = part.readBytes()
-            if (bytes.size.toLong() != expectedSize) {
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                val limit = minOf(expectedSize, MAX_DECODER_BYTES)
+                client.newCall(
+                    Request.Builder()
+                        .url(url)
+                        .header("Accept", "application/octet-stream")
+                        .get()
+                        .build(),
+                ).execute().use { response ->
+                    if (!response.isSuccessful) throw IllegalStateException("下载失败 HTTP ${response.code}")
+                    val body = response.body ?: throw IllegalStateException("下载内容为空")
+                    if (body.contentLength() > limit) throw IllegalStateException("软解组件过大")
+                    part.outputStream().use { output ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                total += read
+                                if (total > limit) throw IllegalStateException("软解组件过大")
+                                output.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
+                            }
+                        }
+                    }
+                }
+                if (total != expectedSize) throw IllegalStateException("软解组件大小不符")
+                val actual = digest.digest().joinToString("") {
+                    (it.toInt() and 0xff).toString(16).padStart(2, '0')
+                }
+                if (actual != expectedHash) throw IllegalStateException("软解组件校验失败")
+            } catch (error: Throwable) {
                 part.delete()
-                throw IllegalStateException("软解组件大小不符")
-            }
-            if (sha256(bytes) != expectedHash) {
-                part.delete()
-                throw IllegalStateException("软解组件校验失败")
+                throw error
             }
             if (target.exists()) target.delete()
             if (!part.renameTo(target)) {
@@ -105,12 +132,27 @@ class DecoderManager(
             BuildConfig.DECODER_MANIFEST_URL
         }
         if (url.isBlank()) throw IllegalStateException("软解组件地址未配置")
-        http.newCall(Request.Builder().url(url).header("Accept", "application/json").get().build())
-            .execute().use { response ->
-                if (!response.isSuccessful) throw IllegalStateException("软解组件清单 HTTP ${response.code}")
-                val text = response.body?.string().orEmpty()
-                return JSONObject(text)
+        val checked = safeUrl(url).ifEmpty { throw IllegalStateException("软解组件地址无效") }
+        client.newCall(
+            Request.Builder().url(checked).header("Accept", "application/json").get().build(),
+        ).execute().use { response ->
+            if (!response.isSuccessful) throw IllegalStateException("软解组件清单 HTTP ${response.code}")
+            val body = response.body ?: throw IllegalStateException("软解组件清单为空")
+            val text = try {
+                body.readTextBounded(64L * 1024)
+            } catch (_: java.io.IOException) {
+                throw IllegalStateException("软解组件清单过大")
             }
+            return JSONObject(text)
+        }
+    }
+
+    /** Release builds refuse cleartext, credentials and redirects for native code delivery. */
+    private fun safeUrl(raw: String): String {
+        val parsed = raw.trim().toHttpUrlOrNull() ?: return ""
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return ""
+        if (!BuildConfig.DEBUG && parsed.scheme != "https") return ""
+        return parsed.toString()
     }
 
     private fun sha256(bytes: ByteArray): String =

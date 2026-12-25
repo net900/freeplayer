@@ -73,6 +73,10 @@ internal class CencIndex private constructor(
 
     companion object {
         private const val MOOV_WINDOW = 4 * 1024 * 1024L
+        private const val MAX_BOX_DEPTH = 64
+        private const val MAX_BOXES = 200_000
+        private const val MAX_TABLE_ENTRIES = 1_000_000L
+        private const val MAX_SAMPLE_BYTES = 64L * 1024 * 1024
 
         fun parse(window: ByteArray, base: Long, fileSize: Long, keyHex: String): CencIndex {
             val key = hex(keyHex)
@@ -127,19 +131,22 @@ internal class CencIndex private constructor(
         }
 
         private fun parseBoxes(data: ByteArray, start: Int, end: Int, depth: Int, out: MutableList<BoxSpan>) {
+            if (depth > MAX_BOX_DEPTH) throw CencError("box nesting too deep")
+            if (out.size > MAX_BOXES) throw CencError("too many boxes")
             var i = start
             while (i + 8 <= end) {
-                var size = be32(data, i).toLong()
+                var size = be32U(data, i)
                 val type = String(data, i + 4, 4, Charsets.ISO_8859_1)
-                var header = 8
+                var header = 8L
                 if (size == 1L) {
                     if (i + 16 > data.size) return
                     size = be64(data, i + 8)
-                    header = 16
+                    header = 16L
                 }
                 if (size == 0L) size = (end - i).toLong()
-                if (size < header || i + size > data.size || i + size > end) return
-                out += BoxSpan(type, i, i + header, (i + size).toInt(), depth)
+                if (size < header || size > (end - i).toLong() || size > (data.size - i).toLong()) return
+                out += BoxSpan(type, i, i + header.toInt(), (i + size).toInt(), depth)
+                if (out.size > MAX_BOXES) throw CencError("too many boxes")
                 if (type in CONTAINERS) {
                     val skip = when (type) {
                         "stsd" -> 8
@@ -147,7 +154,7 @@ internal class CencIndex private constructor(
                         "enca" -> 28
                         else -> 0
                     }
-                    parseBoxes(data, i + header + skip, (i + size).toInt(), depth + 1, out)
+                    parseBoxes(data, i + header.toInt() + skip, (i + size).toInt(), depth + 1, out)
                 }
                 i = (i + size).toInt()
             }
@@ -160,59 +167,75 @@ internal class CencIndex private constructor(
             val co64 = child(boxes, trak, "co64")
             if (stco == null && co64 == null) return emptyList()
 
-            val uniform = be32(data, stsz.payload + 4)
-            val count = be32(data, stsz.payload + 8)
-            val sizes = LongArray(count) { i ->
-                if (uniform != 0) uniform.toLong()
-                else be32(data, stsz.payload + 12 + i * 4).toLong()
+            requireBytes(stsz, 12, "stsz")
+            val uniform = be32U(data, stsz.payload + 4)
+            val count = be32U(data, stsz.payload + 8)
+            if (count > MAX_TABLE_ENTRIES) throw CencError("stsz table too large")
+            if (uniform == 0L) requireBytes(stsz, 12L + count * 4, "stsz")
+            val sizes = LongArray(count.toInt()) { i ->
+                if (uniform != 0L) uniform
+                else be32U(data, stsz.payload + 12 + i * 4)
             }
-            val chunks = if (stco != null) {
-                val n = be32(data, stco.payload + 4)
-                LongArray(n) { i -> be32(data, stco.payload + 8 + i * 4).toLong() }
-            } else {
-                val n = be32(data, co64!!.payload + 4)
-                LongArray(n) { i -> be64(data, co64.payload + 8 + i * 8) }
+            val chunkBox = stco ?: co64!!
+            requireBytes(chunkBox, 8, if (stco != null) "stco" else "co64")
+            val chunkCount = be32U(data, chunkBox.payload + 4)
+            if (chunkCount > MAX_TABLE_ENTRIES) throw CencError("chunk table too large")
+            val entrySize = if (stco != null) 4L else 8L
+            requireBytes(chunkBox, 8L + chunkCount * entrySize, if (stco != null) "stco" else "co64")
+            val chunks = LongArray(chunkCount.toInt()) { i ->
+                if (stco != null) be32U(data, chunkBox.payload + 8 + i * 4)
+                else be64(data, chunkBox.payload + 8 + i * 8)
             }
-            val nEntries = be32(data, stsc.payload + 4)
-            val entries = ArrayList<Pair<Int, Int>>()
-            for (i in 0 until nEntries) {
+            requireBytes(stsc, 8, "stsc")
+            val nEntries = be32U(data, stsc.payload + 4)
+            if (nEntries > MAX_TABLE_ENTRIES) throw CencError("stsc table too large")
+            requireBytes(stsc, 8L + nEntries * 12, "stsc")
+            val entries = ArrayList<Pair<Long, Long>>(nEntries.toInt())
+            for (i in 0 until nEntries.toInt()) {
                 val at = stsc.payload + 8 + i * 12
-                entries += be32(data, at) to be32(data, at + 4)
+                entries += be32U(data, at) to be32U(data, at + 4)
             }
-            val out = ArrayList<CencSample>(count)
+            val out = ArrayList<CencSample>(count.toInt())
             var si = 0
             for ((ci, chunkOffset) in chunks.withIndex()) {
-                var perChunk = 0
+                var perChunk = 0L
                 for ((j, entry) in entries.withIndex()) {
-                    if (ci + 1 >= entry.first) {
-                        val next = entries.getOrNull(j + 1)?.first ?: (1 shl 30)
-                        if (ci + 1 < next) { perChunk = entry.second; break }
+                    if (ci + 1L >= entry.first) {
+                        val next = entries.getOrNull(j + 1)?.first ?: Long.MAX_VALUE
+                        if (ci + 1L < next) { perChunk = entry.second; break }
                     }
                 }
+                if (perChunk > MAX_TABLE_ENTRIES) throw CencError("stsc entry too large")
                 var pos = chunkOffset
-                repeat(perChunk) {
-                    if (si >= count) return@repeat
+                while (perChunk > 0L && si < sizes.size) {
                     val size = sizes[si]
+                    if (size < 0L || size > MAX_SAMPLE_BYTES || pos < 0L || pos > Long.MAX_VALUE - size) {
+                        throw CencError("sample geometry out of range")
+                    }
                     out += CencSample(pos, size, ByteArray(0))
                     pos += size
                     si++
+                    perChunk--
                 }
-                if (si >= count) break
+                if (si >= sizes.size) break
             }
             var sampleBase = 0
             val sencs = boxes.filter { it.type == "senc" && it.start > trak.start && it.end <= trak.end }
             for (senc in sencs) {
                 if (senc.payload + 8 > senc.end) break
-                val scount = be32(data, senc.payload + 4).coerceAtLeast(0)
-                if (scount <= 0) continue
-                val per = (senc.end - (senc.payload + 8)) / scount
-                for (i in 0 until minOf(scount, out.size - sampleBase)) {
+                val scount = be32U(data, senc.payload + 4)
+                if (scount <= 0L) continue
+                if (scount > MAX_TABLE_ENTRIES) throw CencError("senc table too large")
+                val per = ((senc.end - (senc.payload + 8)).toLong() / scount).toInt()
+                if (per <= 0) throw CencError("senc entry too small")
+                val limit = minOf(scount.toInt(), out.size - sampleBase)
+                for (i in 0 until limit) {
                     val start = senc.payload + 8 + i * per
-                    if (start + per > senc.end) break
+                    if (start < 0 || start.toLong() + per > senc.end) break
                     val at = sampleBase + i
                     out[at] = out[at].copy(iv = data.copyOfRange(start, start + per))
                 }
-                sampleBase += scount
+                sampleBase += scount.toInt()
                 if (sampleBase >= out.size) break
             }
             return out
@@ -234,6 +257,14 @@ internal class CencIndex private constructor(
         }
 
         private val CONTAINERS = setOf("moov", "trak", "mdia", "minf", "stbl", "stsd", "encv", "enca", "sinf", "schi")
+
+        private fun requireBytes(box: BoxSpan, needed: Long, label: String) {
+            if (needed < 0 || box.payload.toLong() + needed > box.end.toLong()) {
+                throw CencError("truncated $label box")
+            }
+        }
+
+        private fun be32U(data: ByteArray, at: Int): Long = be32(data, at).toLong() and 0xffffffffL
 
         private fun be32(data: ByteArray, at: Int): Int {
             if (at < 0 || at + 4 > data.size) throw CencError("truncated box")

@@ -9,6 +9,7 @@ import android.widget.TextView
 import androidx.core.view.ViewCompat
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.model.Episode
+import cn.freeplayer.mini.core.storage.EpisodeProgress
 import cn.freeplayer.mini.core.ui.Ui
 
 /** The current entry remains identified even while the viewer browses another range. */
@@ -27,6 +28,7 @@ internal class EpisodePages(context: Context, private val tv: Boolean, private v
     }
     private val cells = Ui.column(context)
     private var ordered = emptyList<Episode>()
+    private var progressById: Map<String, EpisodeProgress> = emptyMap()
     private var currentId = ""
     private var currentNumber = 0
     private var currentIndex = -1
@@ -42,10 +44,19 @@ internal class EpisodePages(context: Context, private val tv: Boolean, private v
         addView(cells, Ui.lp(LayoutParams.MATCH_PARENT))
     }
 
-    fun bind(episodes: List<Episode>, current: String, episodeNumber: Int = 0, fraction: Float = 0f) {
-        if (fraction == progress && current == currentId && episodeNumber == currentNumber && ordered == episodes) return
+    fun bind(
+        episodes: List<Episode>,
+        current: String,
+        episodeNumber: Int = 0,
+        fraction: Float = 0f,
+        episodeProgress: Map<String, EpisodeProgress> = emptyMap(),
+    ) {
+        if (fraction == progress && current == currentId && episodeNumber == currentNumber &&
+            ordered == episodes && progressById == episodeProgress
+        ) return
         val keep = if (current == currentId) ordered.getOrNull(anchor)?.id else null
         progress = fraction.coerceIn(0f, 1f)
+        progressById = episodeProgress
         currentId = current
         currentNumber = episodeNumber
         ordered = episodes
@@ -153,18 +164,33 @@ internal class EpisodePages(context: Context, private val tv: Boolean, private v
                     ep.title.takeIf { it.isNotBlank() && it != label && it != numbered }?.let { "$numbered, $it" } ?: numbered
                 } else ep.title
                 val isCurrent = currentId.isNotBlank() && ep.id == currentId
+                val saved = progressById[ep.id]
+                val isDone = saved?.done == true
                 ink.mark(cell, isCurrent)
+                if (isDone) {
+                    cell.text = "✓ $label"
+                    cell.contentDescription = cell.contentDescription.toString() + "，" +
+                        context.getString(R.string.detail_episode_watched)
+                }
                 if (isCurrent) {
                     ViewCompat.setStateDescription(cell, context.getString(R.string.detail_last_watched_status))
-                    if (progress > 0f) {
-                        val fill = android.graphics.drawable.ClipDrawable(
-                            Ui.rounded(context, ink.sand, 2f), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL)
-                        cell.foreground = android.graphics.drawable.LayerDrawable(arrayOf(fill)).apply {
-                            setLayerHeight(0, dp(3))
-                            setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
-                            setLayerInset(0, dp(8), 0, dp(8), dp(6))
-                            level = (progress * 10000).toInt()
-                        }
+                } else if (isDone) {
+                    ViewCompat.setStateDescription(cell, context.getString(R.string.detail_episode_watched))
+                }
+                val cellFraction = when {
+                    isDone -> 1f
+                    saved != null && saved.durationMs > 0 -> saved.progress
+                    isCurrent -> progress
+                    else -> 0f
+                }.coerceIn(0f, 1f)
+                if (cellFraction > 0f && !isDone) {
+                    val fill = android.graphics.drawable.ClipDrawable(
+                        Ui.rounded(context, ink.sand, 2f), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL)
+                    cell.foreground = android.graphics.drawable.LayerDrawable(arrayOf(fill)).apply {
+                        setLayerHeight(0, dp(3))
+                        setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+                        setLayerInset(0, dp(8), 0, dp(8), dp(6))
+                        level = (cellFraction * 10000).toInt()
                     }
                 }
                 row.addView(cell, Ui.lp(0, weight = 1f).apply {

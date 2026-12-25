@@ -27,3 +27,50 @@ internal val SourceAdapter.isHongguoSource: Boolean
 
 internal val SourceAdapter.isJiguangSource: Boolean
     get() = record.isJiguangPackage() || (record.isLocalJs && manifest?.id == "jiguang")
+
+private fun normalizedSourceUrl(raw: String): String =
+    raw.trim().substringBefore('?').substringBefore('#').trimEnd('/')
+
+/** Whether a recommendation entry corresponds to an already-installed record. */
+internal fun RecommendedSource.matchesInstalled(record: SourceRecord): Boolean {
+    if (!record.enabled || record.isGateway) return false
+    val srcPackage = normalizedSourceUrl(packageUrl)
+    val recPackage = normalizedSourceUrl(record.packageUrl)
+    if (srcPackage.isNotEmpty() && recPackage.isNotEmpty() && srcPackage.equals(recPackage, ignoreCase = true)) {
+        return true
+    }
+    val srcBase = normalizedSourceUrl(url)
+    val recBase = normalizedSourceUrl(record.baseUrl)
+    if (srcBase.isNotEmpty() && recBase.isNotEmpty() && srcBase.equals(recBase, ignoreCase = true)) {
+        return true
+    }
+    if (id.isNotBlank() && (record.id == id || record.id.startsWith("${id}_"))) return true
+    if ((kind.isBlank() || kind == "local-js") && isHongguoV2Recommendation(this) && record.isHongguoV2Package()) {
+        return true
+    }
+    if (kind == "local-js" && record.isLocalJs && record.packageUrl.isBlank() &&
+        id.isNotBlank() && record.manifestJson.contains("\"id\":\"$id\"")
+    ) return true
+    return false
+}
+
+internal fun RecommendedSource.installedRecord(
+    records: List<SourceRecord>,
+    activeId: String,
+): SourceRecord? {
+    val matches = records.filter { matchesInstalled(it) }
+    return matches.firstOrNull { it.id == activeId } ?: matches.firstOrNull()
+}
+
+/** True when the catalog advertises a different build/version than the installed record. */
+internal fun RecommendedSource.hasNewerBuildThan(record: SourceRecord): Boolean {
+    if (kind != "local-js") return false
+    val wantedSha = packageSha256.trim()
+    val installedSha = record.packageSha256.trim()
+    if (wantedSha.isNotEmpty() && installedSha.isNotEmpty()) {
+        return !wantedSha.equals(installedSha, ignoreCase = true)
+    }
+    val wantedVersion = packageVersion.trim()
+    val installedVersion = record.packageVersion.trim()
+    return wantedVersion.isNotEmpty() && installedVersion.isNotEmpty() && wantedVersion != installedVersion
+}

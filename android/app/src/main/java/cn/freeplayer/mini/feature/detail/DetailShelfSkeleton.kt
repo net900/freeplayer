@@ -18,6 +18,7 @@ import cn.freeplayer.mini.core.ui.Ui
  * immediately avoids the false impression that the page has no shelves.
  */
 internal class DetailShelfSkeleton(context: Context, tv: Boolean, hpad: Int) : LinearLayout(context) {
+    private val row: LinearLayout
     private val pulse: ObjectAnimator
 
     init {
@@ -37,7 +38,7 @@ internal class DetailShelfSkeleton(context: Context, tv: Boolean, hpad: Int) : L
             isFocusable = false
             clipToPadding = false
         }
-        val row = Ui.row(context, Gravity.TOP)
+        row = Ui.row(context, Gravity.TOP)
         val cardWidth = Ui.dp(context, if (tv) 156 else 118)
         val pad = Ui.dp(context, 4)
         val coverHeight = (cardWidth - pad * 2) * 3 / 2
@@ -83,7 +84,12 @@ internal class DetailShelfSkeleton(context: Context, tv: Boolean, hpad: Int) : L
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        pulse.start()
+        if (Ui.motionEnabled(context)) {
+            pulse.start()
+        } else {
+            pulse.cancel()
+            row.alpha = 0.95f
+        }
     }
 
     override fun onDetachedFromWindow() {

@@ -20,8 +20,7 @@ const VERSION_DIRECT: &str =
     "https://github.com/net900/freeplayer/releases/latest/download/version.txt";
 const SHA_MIRROR: &str =
     "https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/sha256.txt";
-const SHA_DIRECT: &str =
-    "https://github.com/net900/freeplayer/releases/latest/download/sha256.txt";
+const SHA_DIRECT: &str = "https://github.com/net900/freeplayer/releases/latest/download/sha256.txt";
 const SETUP_MIRROR: &str =
     "https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe";
 const SETUP_DIRECT: &str =
@@ -77,6 +76,63 @@ fn extract_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Reduces a release asset name to a safe single Windows filename. The
+/// installer is launched from a shared temp folder, so separators, device
+/// names and trailing dots/spaces must never survive.
+pub fn sanitize_download_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut cleaned: String = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "\\/:*?\"<>|".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_matches(['.', ' ']).to_string();
+    if cleaned.chars().count() > 120 {
+        cleaned = cleaned.chars().take(120).collect();
+        cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || reserved {
+        "FreePlayer-Setup.exe".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn extract_sha(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut run = String::new();
@@ -110,7 +166,11 @@ fn release_notes(body: &str) -> String {
 }
 
 /// Parses a GitHub `releases/latest` payload into the offer shown in the UI.
-pub fn parse_github_release(value: &Value, current: &str, sha_fallback: &str) -> Option<UpdateInfo> {
+pub fn parse_github_release(
+    value: &Value,
+    current: &str,
+    sha_fallback: &str,
+) -> Option<UpdateInfo> {
     let tag = value.get("tag_name")?.as_str()?.trim();
     if tag.is_empty() {
         return None;
@@ -146,7 +206,7 @@ pub fn parse_github_release(value: &Value, current: &str, sha_fallback: &str) ->
         if let Some(asset) = chosen {
             if let Some(name) = asset.get("name").and_then(Value::as_str) {
                 if !name.trim().is_empty() {
-                    download_name = name.trim().to_string();
+                    download_name = sanitize_download_name(name);
                 }
             }
             download_size = asset
@@ -159,12 +219,12 @@ pub fn parse_github_release(value: &Value, current: &str, sha_fallback: &str) ->
                 .unwrap_or("")
                 .to_ascii_lowercase();
             sha = sha.strip_prefix("sha256:").unwrap_or(&sha).to_string();
-            if sha.len() != 64 {
+            if !valid_sha256(&sha) {
                 sha.clear();
             }
         }
     }
-    if sha.is_empty() && sha_fallback.len() == 64 {
+    if sha.is_empty() && valid_sha256(sha_fallback) {
         sha = sha_fallback.to_ascii_lowercase();
     }
     Some(UpdateInfo {
@@ -193,9 +253,19 @@ async fn fetch_text(client: &reqwest::Client, url: &str, accept: &str) -> Result
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let bytes = response.bytes().await.map_err(|error| format!("{error}"))?;
-    if bytes.len() > RESPONSE_LIMIT {
+    let mut response = response;
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT as u64)
+    {
         return Err("更新信息过大".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| format!("{error}"))? {
+        if chunk.len() > RESPONSE_LIMIT - bytes.len() {
+            return Err("更新信息过大".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     Ok(extract_text(&bytes))
 }
@@ -217,13 +287,14 @@ async fn fetch_sha(client: &reqwest::Client) -> Option<String> {
 pub async fn check(client: &reqwest::Client) -> Result<UpdateInfo, String> {
     let mut last_error = String::from("更新服务暂时不可用");
     for url in [API_MIRROR, API_DIRECT] {
-        let text = match fetch_text(client, url, "application/vnd.github+json, application/json").await {
-            Ok(text) => text,
-            Err(error) => {
-                last_error = format!("检查更新失败：{error}");
-                continue;
-            }
-        };
+        let text =
+            match fetch_text(client, url, "application/vnd.github+json, application/json").await {
+                Ok(text) => text,
+                Err(error) => {
+                    last_error = format!("检查更新失败：{error}");
+                    continue;
+                }
+            };
         let value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
             Err(error) => {
@@ -321,7 +392,9 @@ mod tests {
         assert_eq!(info.download_name, "FreePlayer-Setup.exe");
         assert_eq!(info.download_size, 38132224);
         assert_eq!(info.download_sha256, "a".repeat(64));
-        assert!(info.download_url.starts_with("https://v4.gh-proxy.org/https://github.com/"));
+        assert!(info
+            .download_url
+            .starts_with("https://v4.gh-proxy.org/https://github.com/"));
         assert!(info.mirror_url.starts_with("https://github.com/"));
         assert!(info.notes.contains("新增在线更新"));
     }
@@ -336,7 +409,31 @@ mod tests {
 
     #[test]
     fn extracts_sha256_from_release_file() {
-        assert_eq!(extract_sha(&format!("{}  FreePlayer-Setup.exe\n", "c".repeat(64))), "c".repeat(64));
+        assert_eq!(
+            extract_sha(&format!("{}  FreePlayer-Setup.exe\n", "c".repeat(64))),
+            "c".repeat(64)
+        );
         assert_eq!(extract_sha("no digest here"), "");
+    }
+
+    #[test]
+    fn download_name_cannot_escape_the_update_directory() {
+        assert_eq!(sanitize_download_name(r"..\..\evil.exe"), "evil.exe");
+        assert_eq!(sanitize_download_name("CON.exe"), "FreePlayer-Setup.exe");
+        assert_eq!(
+            sanitize_download_name("FreePlayer-Setup.exe"),
+            "FreePlayer-Setup.exe"
+        );
+        let value = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "assets": [{
+                "name": "..\\..\\evil.exe",
+                "size": 1,
+                "digest": "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+            }]
+        });
+        let info = parse_github_release(&value, "0.1.0", "").unwrap();
+        assert_eq!(info.download_name, "evil.exe");
+        assert!(info.download_sha256.is_empty());
     }
 }

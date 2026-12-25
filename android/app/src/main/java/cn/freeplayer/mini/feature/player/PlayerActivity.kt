@@ -2,15 +2,21 @@
 
 package cn.freeplayer.mini.feature.player
 
+import cn.freeplayer.mini.core.source.isHongguoV2Package
 import android.Manifest
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
@@ -33,7 +39,9 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
@@ -56,7 +64,6 @@ import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.MediaPlan
 import cn.freeplayer.mini.core.model.PlayRequest
 import cn.freeplayer.mini.core.model.SourceException
-import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.model.Stream
 import cn.freeplayer.mini.core.storage.SeriesSkip
 import cn.freeplayer.mini.core.storage.LibraryEntry
@@ -72,6 +79,8 @@ import cn.freeplayer.mini.core.player.playAccessStatus
 import cn.freeplayer.mini.core.player.TogetherSession
 import cn.freeplayer.mini.core.player.TogetherSyncPolicy
 import cn.freeplayer.mini.core.player.friendlyMessage
+import cn.freeplayer.mini.core.net.NetworkChangeWatcher
+import cn.freeplayer.mini.core.net.NetworkState
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.likedAcrossPages
 import cn.freeplayer.mini.core.source.otherWorks
@@ -104,6 +113,7 @@ import cn.freeplayer.mini.core.source.hongguoShowFavorite
 import cn.freeplayer.mini.core.source.isFavoriteAuthError
 import cn.freeplayer.mini.core.source.usesHongguoCloudFavorites
 import cn.freeplayer.mini.feature.settings.SettingSwitchRow
+import cn.freeplayer.mini.feature.settings.styleBrowseInput
 import cn.freeplayer.mini.feature.together.TogetherJoinActivity
 import cn.freeplayer.mini.feature.together.validRoomContentId
 import kotlinx.coroutines.Dispatchers
@@ -131,6 +141,13 @@ import kotlin.math.min
  * next stream. Once READY, the standby takes ownership in a single main-thread turn.
  * Every visible control is capability-gated; playback itself is never gated.
  */
+/** Apply explicit zoom/stretch choices to every orientation; fit is the default. */
+internal fun playerAspectResizeMode(value: String): Int = when (value.trim().lowercase()) {
+    "zoom" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+}
+
 class PlayerActivity : BaseActivity() {
 
     private val sourceId: String get() = intent.getStringExtra(Router.EXTRA_SOURCE_ID).orEmpty()
@@ -148,6 +165,18 @@ class PlayerActivity : BaseActivity() {
     private val title: String get() = intent.getStringExtra(Router.EXTRA_TITLE).orEmpty()
     private val cover: String get() = intent.getStringExtra(Router.EXTRA_COVER).orEmpty()
     private val offlineDownloadId: String get() = intent.getStringExtra(Router.EXTRA_DOWNLOAD_ID).orEmpty()
+    private var restoredEpisodeId: String? = null
+    private var restoredEpisodeIndex: Int = 0
+    private var restoredPositionMs: Long = 0L
+    private var restoredPaused: Boolean = false
+    private var restoredSpeedLocked: Boolean = false
+    private var lastKnownPositionMs: Long = 0L
+    private var networkWatcher: NetworkChangeWatcher? = null
+    private var planNetworkKey: String = ""
+    private var gestureTopGuardPx: Float = 0f
+    /** Bottom system gesture band (home indicator) must stay with the system too. */
+    private var gestureBottomGuardPx: Float = 0f
+    private var danmakuEpisodeId: String = ""
 
     private var source: SourceAdapter? = null
     private data class EpisodeContext(val source: SourceAdapter, val item: String, val episode: String,
@@ -205,6 +234,8 @@ class PlayerActivity : BaseActivity() {
     private lateinit var lockButton: FpIconView
     private lateinit var statusHost: FrameLayout
     private lateinit var prevButton: FpIconView
+    private var narrowHidPrev = false
+    private var narrowHidNext = false
     private lateinit var playPauseButton: FpIconView
     private lateinit var nextButton: FpIconView
     private lateinit var transport: LinearLayout
@@ -234,6 +265,7 @@ class PlayerActivity : BaseActivity() {
     private lateinit var episodeAdapter: EpisodeAdapter
     private val episodes = ArrayList<Episode>()
     private var episodeCursor = ""
+    private val visitedEpisodeCursors = HashSet<String>()
     private var episodesLoaded = false
     private var loadingMoreEpisodes = false
     private var pendingNextSwipe = false
@@ -251,8 +283,10 @@ class PlayerActivity : BaseActivity() {
     private var standbyPlan: MediaPlan? = null
     private var standbyStream: Stream? = null
     private var standbySkipNotice = ""
-    /** Stream URLs that already failed with a decoder error for this episode. */
+    /** Heights already rejected by the decoder for this episode; fresh plans avoid them. */
+    private val failedStreamHeights = HashSet<Int>()
     private val failedStreamUrls = HashSet<String>()
+    private var streamFallbackAttempts = 0
     private var lastActiveError: PlaybackException? = null
     /** Recover from a loader that never resolves even though no error is emitted. */
     private var stallSinceMs = 0L
@@ -270,13 +304,23 @@ class PlayerActivity : BaseActivity() {
     private var firstFrameRendered = false
     private var standbyRendered = false
     private var playbackSuspended = false
+    /** A decoder failure triggered the current stream fallback; report decode errors clearly. */
+    private var decoderFallbackPending = false
+    /** The optional downloaded FFmpeg renderer is active after hardware decoding failed. */
     private var softwareFallback = false
     private var decoderPromptShown = false
+    private var decoderDownloading = false
     private var speedLocked = false
+    private var videoWidth = 0
+    private var videoHeight = 0
+    private var pendingEndEpisodeId = ""
+    /** Automatic next episode keeps hidden chrome, focus and loading overlay quiet. */
+    private var seamlessAdvance = false
     /** Per-episode guard so the outro/next transition fires once. */
     private var endingHandled = false
     private var lastSkippedSegment = ""
     private var together: TogetherSession? = null
+    private var togetherListener: TogetherSession.Listener? = null
     private var togetherMismatchAt = 0L
     private var togetherDeniedAt = 0L
     private var lastTogetherSeekAt = 0L
@@ -383,12 +427,18 @@ class PlayerActivity : BaseActivity() {
     private var playJob: Job? = null
     private var preloadJob: Job? = null
     private var danmakuJob: Job? = null
+    private var danmakuPrefetchJob: Job? = null
+    private var danmakuPrefetchKey = ""
+    private var historyWriteJob: Job? = null
+    private var cloudWriteJob: Job? = null
     private var ticker: Job? = null
     private var speed = 1.0f
     private var qualityMaxHeight = 0
     private var standbyUserQuality: Int? = null
     private var resumePending = 0L
     private var playbackVolume = 1f
+    private var audioFocusBypass = false
+    private var playbackAttemptRealtime = 0L
     private var offlineFirstReady = false
     private var initialResumeGuard = false
     private var locked = false
@@ -408,6 +458,24 @@ class PlayerActivity : BaseActivity() {
     private var displayedDuration = -1L
     private var pipMode = false
     private var enteringPip = false
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                PIP_ACTION_TOGGLE -> {
+                    if (isTogetherGuest()) denyGuestControl() else togglePlay()
+                    updatePipParams()
+                }
+                PIP_ACTION_NEXT -> {
+                    if (isTogetherGuest()) denyGuestControl(R.string.together_host_controls_episode) else playNext()
+                    updatePipParams()
+                }
+                PIP_ACTION_PREV -> {
+                    if (isTogetherGuest()) denyGuestControl(R.string.together_host_controls_episode) else playPrevious()
+                    updatePipParams()
+                }
+            }
+        }
+    }
     private lateinit var seekPulseLeft: FpIconView
     private lateinit var seekPulseRight: FpIconView
     private val handler = Handler(Looper.getMainLooper())
@@ -448,6 +516,16 @@ class PlayerActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Process-alive Activity recreation (background reclaim, system settings
+        // change) keeps the original launch Intent pointing at the first episode.
+        // Restore the live episode/position instead of restarting from episode 1.
+        savedInstanceState?.let { state ->
+            state.getString(STATE_EPISODE)?.takeIf { it.isNotEmpty() }?.let { restoredEpisodeId = it }
+            restoredEpisodeIndex = state.getInt(STATE_EPISODE_INDEX, 0)
+            restoredPositionMs = state.getLong(STATE_POSITION, 0L).coerceAtLeast(0L)
+            restoredPaused = state.getBoolean(STATE_PAUSED, false)
+            restoredSpeedLocked = state.getBoolean(STATE_SPEED_LOCKED, false)
+        }
         // TV stays landscape. Phones/tablets follow the user's device rotation;
         // entering a landscape video must never force the phone sideways.
         requestedOrientation = if (isTv) {
@@ -456,6 +534,20 @@ class PlayerActivity : BaseActivity() {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
         setFullscreen(true)
+        if (pipSupported()) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    pipActionReceiver,
+                    IntentFilter().apply {
+                        addAction(PIP_ACTION_TOGGLE)
+                        addAction(PIP_ACTION_NEXT)
+                        addAction(PIP_ACTION_PREV)
+                    },
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            }
+        }
         offlineMode = offlineDownloadId.isNotEmpty()
         // Keep the background notification pointing at the same local file;
         // a stale online id here caused the notification to re-resolve an
@@ -501,11 +593,33 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val previous = this.intent
+        fun text(source: Intent?, key: String): String = source?.getStringExtra(key).orEmpty()
+        // Position is not part of identity: notification taps omit it and must
+        // resume the live player, not relaunch the same episode from 0/old time.
+        val sameTarget = previous != null &&
+            text(previous, Router.EXTRA_ITEM_ID) == text(intent, Router.EXTRA_ITEM_ID) &&
+            text(previous, Router.EXTRA_EPISODE_ID) == text(intent, Router.EXTRA_EPISODE_ID) &&
+            text(previous, Router.EXTRA_DOWNLOAD_ID) == text(intent, Router.EXTRA_DOWNLOAD_ID) &&
+            text(previous, Router.EXTRA_SOURCE_ID) == text(intent, Router.EXTRA_SOURCE_ID) &&
+            text(previous, TogetherJoinActivity.EXTRA_ROOM_CODE) == text(intent, TogetherJoinActivity.EXTRA_ROOM_CODE)
+        setIntent(intent)
+        if (sameTarget) return
+        // singleTop delivered a new target while this player was on top. Finish
+        // and relaunch from the new intent: recreate() would restore the old
+        // saved episode/position and keep playing the wrong item.
+        finish()
+        startActivity(intent)
+    }
+
     private fun bindTogether() {
         if (offlineMode) return
         val session = container.together
         together = session
         if (!session.isActive) return
+        togetherListener = backgroundTogetherListener
         session.setListener(backgroundTogetherListener)
         updateRoomMembers(session.memberSnapshot())
         updateUi()
@@ -529,11 +643,17 @@ class PlayerActivity : BaseActivity() {
     private fun hydrateExtras(explicitRoomPosition: Boolean = false) {
         source = null
         hydrateJob?.cancel()
-        // If the caller passed a saved position use it; otherwise fall back to
+        // Restored instance state wins over the original Intent extras; when
+        // the caller passed a saved position use it, otherwise fall back to
         // the local history for this exact episode.
-        resumePending = initialPosition
-        episodeId = initialEpisodeId
-        episodeIndex = initialIndex
+        val restored = restoredEpisodeId
+        resumePending = if (restored != null) restoredPositionMs else initialPosition
+        episodeId = restored ?: initialEpisodeId
+        episodeIndex = if (restored != null) restoredEpisodeIndex else initialIndex
+        userPaused = restoredPaused
+        speedLocked = restoredSpeedLocked
+        if (restoredSpeedLocked) updateSpeedLockBadge()
+        lastKnownPositionMs = resumePending
         hydrateJob = lifecycleScope.launch {
             if (offlineDownloadId.isNotEmpty()) {
                 val downloaded = container.downloads.find(offlineDownloadId)
@@ -557,12 +677,13 @@ class PlayerActivity : BaseActivity() {
                         }
                     }
                 }
-                playerA = container.playback.newPlayer()
-                playerB = container.playback.newPlayer()
+                playerA = container.playback.newPlayer(handleAudioFocus = !audioFocusBypass)
+                playerB = container.playback.newPlayer(handleAudioFocus = !audioFocusBypass)
                 active = playerA
                 standby = playerB
                 activeView = viewA
                 standbyView = viewB
+                playbackAttemptRealtime = android.os.SystemClock.elapsedRealtime()
                 attach(playerA!!)
                 attach(playerB!!)
                 viewA.player = playerA
@@ -615,8 +736,8 @@ class PlayerActivity : BaseActivity() {
                 // the episode list so "第 N 集" and next/previous stay correct.
                 episodes.firstOrNull { it.id == episodeId }?.let { episodeIndex = it.index }
             }
-            playerA = container.playback.newPlayer()
-            playerB = container.playback.newPlayer()
+            playerA = container.playback.newPlayer(handleAudioFocus = !audioFocusBypass)
+            playerB = container.playback.newPlayer(handleAudioFocus = !audioFocusBypass)
             active = playerA
             standby = playerB
             activeView = viewA
@@ -629,7 +750,7 @@ class PlayerActivity : BaseActivity() {
             val followPaused = pendingTogetherPaused
             pendingTogetherPaused = false
             initialResumeGuard = resumePending > 0
-            startEpisode(episodeId, episodeIndex, resumePending, initial = true, startPaused = followPaused)
+            startEpisode(episodeId, episodeIndex, resumePending, initial = true, startPaused = followPaused || restoredPaused)
             startTicker()
             // Series often paginate episodes. Pull the rest after playback has
             // started so the second next-swipe is never the end of the page.
@@ -719,8 +840,8 @@ class PlayerActivity : BaseActivity() {
         lockButton = chromeButton(FpIcons.lock_open, R.string.player_lock) { setLocked(true) }
         episodesButton = chromeButton(FpIcons.list, R.string.player_episodes) { showEpisodesSheet() }
         episodesButton.visibility = View.GONE
-        controls.addView(lockButton, Ui.frameLp(hit, hit, Gravity.LEFT or Gravity.CENTER_VERTICAL))
-        controls.addView(episodesButton, Ui.frameLp(hit, hit, Gravity.RIGHT or Gravity.CENTER_VERTICAL))
+        controls.addView(lockButton, Ui.frameLp(hit, hit, Gravity.START or Gravity.CENTER_VERTICAL))
+        controls.addView(episodesButton, Ui.frameLp(hit, hit, Gravity.END or Gravity.CENTER_VERTICAL))
         root.addView(controls, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         statusHost = FrameLayout(this)
         root.addView(statusHost)
@@ -737,7 +858,7 @@ class PlayerActivity : BaseActivity() {
         })
         lockOverlay = chromeButton(FpIcons.lock, R.string.player_unlock) { setLocked(false) }
         lockOverlay.visibility = View.GONE
-        root.addView(lockOverlay, Ui.frameLp(hit, hit, Gravity.LEFT or Gravity.CENTER_VERTICAL))
+        root.addView(lockOverlay, Ui.frameLp(hit, hit, Gravity.START or Gravity.CENTER_VERTICAL))
         if (isTv) {
             // Left/right on the focused timeline seek. Up is the exit to the side actions.
             for (view in listOf(lockButton, episodesButton, playPauseButton, seekBar)) view.id = View.generateViewId()
@@ -778,11 +899,7 @@ class PlayerActivity : BaseActivity() {
     private fun normalizeAspect(value: String): String =
         when (value) { "zoom", "fill" -> value; else -> "fit" }
 
-    private fun aspectResizeMode(value: String): Int = when (normalizeAspect(value)) {
-        "zoom" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-        "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-    }
+    private fun aspectResizeMode(value: String): Int = playerAspectResizeMode(value)
 
     private fun setAspectMode(value: String, persist: Boolean = true) {
         val next = normalizeAspect(value)
@@ -946,11 +1063,22 @@ class PlayerActivity : BaseActivity() {
                 cancelHide()
                 this@PlayerActivity.handler.removeCallbacks(hideHud)
                 seekThumb?.hide()
+                // Keep the transport in place while scrubbing; a layout pass or
+                // pending auto-hide must not make the left buttons blink away.
+                if (!controlsVisible) setChromeVisible(true)
+                controlsBottom.animate().cancel()
+                controlsBottom.translationY = 0f
+                updateTransport()
+                controls.requestLayout()
             }
             onSeekPreview = { ms -> previewSeek(ms, seekBar.positionMs) }
             onSeekCancel = {
                 hud.dismiss()
                 seekThumb?.hide()
+                if (controlsVisible) {
+                    updateTransport()
+                    controls.requestLayout()
+                }
                 if (controlsVisible && active?.isPlaying == true) scheduleHide()
             }
             onSeekEnd = { ms ->
@@ -997,17 +1125,43 @@ class PlayerActivity : BaseActivity() {
 
         // Android 16 no longer honors orientation requests on large displays.
         val fixedBySystem = Build.VERSION.SDK_INT >= 36 && resources.configuration.smallestScreenWidthDp >= 600
-        fullscreenButton.visibility = if (isTv || isInMultiWindowMode || fixedBySystem) View.GONE else View.VISIBLE
+        val transportVisible = transport.visibility == View.VISIBLE
+        val basePrev = prevButton.visibility == View.VISIBLE || narrowHidPrev
+        val baseNext = nextButton.visibility == View.VISIBLE || narrowHidNext
+        var showFullscreen = !(isTv || isInMultiWindowMode || fixedBySystem)
+        var showPrev = transportVisible && basePrev
+        var showNext = transportVisible && baseNext
         val available = width - controlsBottom.paddingLeft - controlsBottom.paddingRight
-        var buttons = if (fullscreenButton.visibility == View.VISIBLE) 1 else 0
-        if (transport.visibility == View.VISIBLE) {
+        var buttons = if (showFullscreen) 1 else 0
+        if (transportVisible) {
             buttons++
-            if (prevButton.visibility == View.VISIBLE) buttons++
-            if (nextButton.visibility == View.VISIBLE) buttons++
+            if (showPrev) buttons++
+            if (showNext) buttons++
         }
-        // Retain 48 dp on a 320 dp phone. In a smaller split window, reserve enough
-        // room to scrub even when all three transport buttons are present.
-        val hit = if (isTv) dp(60) else ((available - dp(108)) / max(buttons, 1)).coerceIn(dp(40), dp(48))
+        // Keep every transport target at least 48 dp. In a very narrow split
+        // window drop secondary controls before shrinking the hit area; a wider
+        // layout pass restores controls this method hid.
+        val minPhoneHit = dp(48)
+        val scrubbing = ::seekBar.isInitialized && seekBar.dragging
+        if (!isTv && !scrubbing && available < buttons * minPhoneHit + dp(108)) {
+            if (showFullscreen) {
+                showFullscreen = false
+                buttons--
+            }
+            if (available < buttons * minPhoneHit + dp(108) && (showPrev || showNext)) {
+                if (showPrev) buttons--
+                if (showNext) buttons--
+                showPrev = false
+                showNext = false
+            }
+        }
+        narrowHidPrev = basePrev && !showPrev
+        narrowHidNext = baseNext && !showNext
+        val vis = { show: Boolean -> if (show) View.VISIBLE else View.GONE }
+        if (fullscreenButton.visibility != vis(showFullscreen)) fullscreenButton.visibility = vis(showFullscreen)
+        if (prevButton.visibility != vis(showPrev)) prevButton.visibility = vis(showPrev)
+        if (nextButton.visibility != vis(showNext)) nextButton.visibility = vis(showNext)
+        val hit = if (isTv) dp(60) else minPhoneHit
         prevButton.layoutParams.width = hit
         playPauseButton.layoutParams.width = hit
         nextButton.layoutParams.width = hit
@@ -1073,9 +1227,20 @@ class PlayerActivity : BaseActivity() {
 
     private fun applyInsets(root: View) {
         root.setOnApplyWindowInsetsListener { _, insets ->
-            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
-            val cutout = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout())
-            val nav = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+            val compat = WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val cutout = compat.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val nav = compat.getInsets(WindowInsetsCompat.Type.navigationBars())
+            // Swipes from the status-bar / notch region belong to the system
+            // (pull down the shade), never to the player's episode gesture.
+            val systemTop = compat.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout(),
+            ).top
+            gestureTopGuardPx = (max(systemTop, dp(24)) + dp(12)).toFloat()
+            val systemBottom = max(
+                compat.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars()).bottom,
+                compat.getInsets(WindowInsetsCompat.Type.systemGestures()).bottom,
+            )
+            gestureBottomGuardPx = (max(max(systemBottom, cutout.bottom), dp(24)) + dp(12)).toFloat()
             val left = max(cutout.left, nav.left)
             val right = max(cutout.right, nav.right)
             val top = cutout.top + dp(if (isTv) 27 else 10)
@@ -1084,7 +1249,7 @@ class PlayerActivity : BaseActivity() {
             controlsTop.setPadding(left + edge, top, right + edge, dp(10))
             controlsBottom.setPadding(left + bottomEdge, dp(12), right + bottomEdge,
                 max(nav.bottom, cutout.bottom) + dp(if (isTv) 27 else 14))
-            val gestures = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemGestures())
+            val gestures = compat.getInsets(WindowInsetsCompat.Type.systemGestures())
             fun View.sideMargins() {
                 val params = layoutParams as FrameLayout.LayoutParams
                 val start = max(left + edge, gestures.left)
@@ -1131,11 +1296,23 @@ class PlayerActivity : BaseActivity() {
                 if (isFinishing || isDestroyed) return
                 if (player === active) {
                     playbackDiagnostics.onBuffering(playbackState == Player.STATE_BUFFERING && player.playWhenReady && !playbackSuspended)
-                    if (playbackState == Player.STATE_READY) playbackDiagnostics.onPrepared()
+                    if (playbackState == Player.STATE_READY) {
+                        playbackDiagnostics.onPrepared()
+                        if (pendingEndEpisodeId.isNotEmpty() && pendingEndEpisodeId == episodeId && !switching && retryTarget == null) {
+                            val end = duration()
+                            if (end > 0) {
+                                player.seekTo((end - 2_000L).coerceAtLeast(0L))
+                                pendingEndEpisodeId = ""
+                            }
+                        }
+                    }
                     if (switching || retryTarget != null) return
                     when (playbackState) {
-                        Player.STATE_BUFFERING -> showLoading(loadingText.text?.toString() ?: getString(R.string.player_buffering))
+                        Player.STATE_BUFFERING -> if (!seamlessAdvance) {
+                            showLoading(loadingText.text?.toString() ?: getString(R.string.player_buffering))
+                        }
                         Player.STATE_READY -> {
+                            seamlessAdvance = false
                             hideLoading()
                             errorOverlay.visibility = View.GONE
                             errorShown = false
@@ -1179,12 +1356,47 @@ class PlayerActivity : BaseActivity() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (player !== active) return
                 danmaku.setPlaying(isPlaying)
-                updatePlayPause(isPlaying)
+                // Icon reflects play intent while buffering; state shows pause
+                // as long as playWhenReady is true.
+                updatePlayPause(player.playWhenReady && player.playbackState != Player.STATE_ENDED)
                 if (isPlaying) {
                     scheduleHide()
                 } else {
                     cancelHide()
                 }
+                if (pipMode) updatePipParams()
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (player !== active) return
+                if (playWhenReady) {
+                    // Notification/remote play clears a stale local pause intent.
+                    userPaused = false
+                    PlaybackBridge.pausedByUser = false
+                    playbackAttemptRealtime = android.os.SystemClock.elapsedRealtime()
+                } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
+                    val early = playbackAttemptRealtime > 0L &&
+                        android.os.SystemClock.elapsedRealtime() - playbackAttemptRealtime <= 3_000L
+                    if (isTv && !audioFocusBypass && early) {
+                        // Some Android 6/MStar TVs deny audio focus outright;
+                        // rebuild the player without focus handling so it can play.
+                        bypassAudioFocusOnTv()
+                        return
+                    }
+                    if (!audioFocusBypass) {
+                        userPaused = true
+                        PlaybackBridge.pausedByUser = true
+                    }
+                } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG
+                ) {
+                    // Another app took audio focus, or headphones were unplugged.
+                    // Never force playback back on in onResume after this.
+                    userPaused = true
+                    PlaybackBridge.pausedByUser = true
+                }
+                updatePlayPause(playWhenReady && player.playbackState != Player.STATE_ENDED)
+                if (pipMode) updatePipParams()
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -1192,7 +1404,13 @@ class PlayerActivity : BaseActivity() {
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (player === active) updateQualityControl()
+                if (player === active) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
+                    viewA.resizeMode = aspectResizeMode(aspectMode)
+                    viewB.resizeMode = aspectResizeMode(aspectMode)
+                    updateQualityControl()
+                }
             }
 
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
@@ -1206,6 +1424,7 @@ class PlayerActivity : BaseActivity() {
                 if (player === standby && standbyPlan != null) standbyRendered = true
                 if (player !== active) return
                 firstFrameRendered = true
+                decoderFallbackPending = false
                 playbackDiagnostics.onFirstFrame()
                 updateQualityControl()
                 lastRenderedCount = player.videoDecoderCounters?.renderedOutputBufferCount ?: -1
@@ -1221,18 +1440,37 @@ class PlayerActivity : BaseActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (isFinishing || isDestroyed) return
                 if (player === active) {
+                    seamlessAdvance = false
                     playbackDiagnostics.onError(PlaybackHealth.classify(error.errorCode))
                     lastActiveError = error
                     if (switching || retryTarget != null) return
+                    if (isDecoderError(error) && !errorShown) {
+                        // A decoder rejection is tied to this rendition, not to an
+                        // expired URL: try the next returned quality first instead
+                        // of refetching the same stream. Only after every hardware
+                        // quality fails do we offer the optional software decoder.
+                        if (softwareFallback) {
+                            showDecoderError(error)
+                            return
+                        }
+                        if (offlineMode) {
+                            decoderFallbackPending = true
+                            offerSoftwareDecoder(error)
+                            return
+                        }
+                        decoderFallbackPending = true
+                        if (retryWithAnotherStream()) return
+                        decoderFallbackPending = false
+                        offerSoftwareDecoder(error)
+                        return
+                    }
                     if (offlineMode) {
                         showPlaybackError(error)
                         return
                     }
-                    if (!errorShown && refreshActivePlan(player, error)) return
-                    if (isDecoderError(error) && !errorShown) {
-                        if (!softwareFallback && restartWithSoftwareDecoder()) return
-                        if (retryWithAnotherStream()) return
-                    }
+                    val networkMoved = planNetworkKey.isNotEmpty() && planNetworkKey != NetworkState.key(this@PlayerActivity)
+                    // Every other playback error re-resolves a fresh plan; never reuse the old URL.
+                    if (!errorShown && refreshActivePlan(player, error, networkChanged = networkMoved, force = true)) return
                     showPlaybackError(error)
                 } else if (player === standby && standbyPlan != null) {
                     val target = handoff.consume(player.currentMediaItem?.mediaId)
@@ -1243,7 +1481,7 @@ class PlayerActivity : BaseActivity() {
                     if (target.quality && canKeepActive()) {
                         hideLoading()
                         FpToast.show(this@PlayerActivity, getString(R.string.player_switch_quality_failed))
-                    } else if (refreshBudget.tryAcquireForMedia(failedStream, error)) {
+                    } else if (refreshBudget.tryAcquireForMedia(failedStream, error, force = true)) {
                         startEpisode(target.id, target.index, target.position, startPaused = target.paused,
                             refresh = true)
                     } else {
@@ -1260,7 +1498,8 @@ class PlayerActivity : BaseActivity() {
                 if (player === active) {
                     lastSamplePosition = -1L
                     lastRenderedPosition = -1L
-                    danmaku.setTime(newPosition.positionMs)
+                    lastKnownPositionMs = newPosition.positionMs.coerceAtLeast(0L)
+                    danmaku.setTime(newPosition.positionMs, playbackSpeed())
                     updateProgress()
                 }
             }
@@ -1339,16 +1578,20 @@ class PlayerActivity : BaseActivity() {
     private fun skipOutro() {
         if (endingHandled) return
         endingHandled = true
-        showSkipNotice(getString(R.string.skip_outro_notice))
         val next = nextEpisode()
-        if (next != null) {
+        if (next != null && container.settings.settings.value.autoNext && !dataSaverActive()) {
+            seamlessAdvance = true
+            showSkipNotice(getString(R.string.skip_outro_notice))
             playNext()
         } else {
+            seamlessAdvance = false
+            showSkipNotice(getString(R.string.skip_outro_notice))
             active?.seekTo(duration())
         }
     }
 
     private fun showSkipNotice(message: String) {
+        if (seamlessAdvance) return
         hud.notice(message)
         handler.removeCallbacks(hideHud)
         handler.postDelayed(hideHud, 1_300)
@@ -1388,12 +1631,25 @@ class PlayerActivity : BaseActivity() {
         initial: Boolean = false,
         startPaused: Boolean = false,
         refresh: Boolean = false,
+        excludedHeights: Set<Int> = emptySet(),
+        excludedUrls: Set<String> = emptySet(),
     ) {
         if (source == null || isFinishing || isDestroyed) return
+        if (targetEpisodeId != pendingEndEpisodeId) pendingEndEpisodeId = ""
         if (!initial && !refresh && handoff.pending?.id == targetEpisodeId && handoff.pending?.quality == false) return
+        playbackAttemptRealtime = android.os.SystemClock.elapsedRealtime()
         pendingNextSwipe = false
         qualitySheet?.dismiss()
         val target = EpisodeHandoff.Target(targetEpisodeId, index, startMs.coerceAtLeast(0), startPaused)
+        val episodeChanged = targetEpisodeId != episodeId
+        if (episodeChanged || initial || refresh) lastKnownPositionMs = target.position
+        if (!refresh || episodeChanged) {
+            failedStreamHeights.clear()
+            failedStreamUrls.clear()
+            streamFallbackAttempts = 0
+            decoderFallbackPending = false
+            decoderPromptShown = false
+        }
         playJob?.cancel()
         cancelPreload()
         cancelHandoff()
@@ -1418,11 +1674,16 @@ class PlayerActivity : BaseActivity() {
         clearStandbyState()
         standby?.stop()
         standby?.clearMediaItems()
-        if (initial) showLoading(getString(R.string.state_loading))
-        else showLoadingDelayed(getString(R.string.state_loading))
+        val seamless = seamlessAdvance
+        if (!seamless) {
+            if (initial) showLoading(getString(R.string.state_loading))
+            else showLoadingDelayed(getString(R.string.state_loading))
+        }
+        val effectiveExclusions = excludedHeights.ifEmpty { failedStreamHeights.toSet() }
+        val effectiveUrls = excludedUrls.ifEmpty { failedStreamUrls.toSet() }
         playJob = lifecycleScope.launch {
             val resolved = try {
-                resolvePlan(target.id, refresh)
+                resolvePlan(target.id, refresh, effectiveExclusions, effectiveUrls)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1432,7 +1693,7 @@ class PlayerActivity : BaseActivity() {
                 if (transient && refreshBudget.tryAcquire()) {
                     delay(250)
                     startEpisode(target.id, index, target.position, initial, startPaused,
-                        refresh = true)
+                        refresh = true, excludedHeights = effectiveExclusions, excludedUrls = effectiveUrls)
                     return@launch
                 }
                 val sourceError = e as? SourceException
@@ -1442,6 +1703,7 @@ class PlayerActivity : BaseActivity() {
                         getString(R.string.login_required)
                     accessStatus != null -> "视频访问受限"
                     transient -> getString(R.string.player_error_network)
+                    decoderFallbackPending -> decoderErrorMessage()
                     else -> getString(R.string.error_no_player)
                 }
                 failRequest(target, message)
@@ -1450,9 +1712,15 @@ class PlayerActivity : BaseActivity() {
             ensureActive()
             if (isFinishing || isDestroyed || (!initial && target !== handoff.pending)) return@launch
             if (resolved == null) {
-                failRequest(target, getString(R.string.error_no_player))
+                if (decoderFallbackPending) {
+                    decoderFallbackPending = false
+                    offerSoftwareDecoder(lastActiveError)
+                } else {
+                    failRequest(target, getString(R.string.error_no_player))
+                }
                 return@launch
             }
+            decoderFallbackPending = false
             val (newPlan, newStream) = resolved
             val start = adjustStartForSkip(target.position, newPlan)
             val mediaId = mediaTag(target.id)
@@ -1462,9 +1730,9 @@ class PlayerActivity : BaseActivity() {
                 ended = false
                 endingHandled = false
                 lastSkippedSegment = ""
-                if (!refresh) failedStreamUrls.clear()
                 plan = newPlan
                 stream = newStream
+                planNetworkKey = NetworkState.key(this@PlayerActivity)
                 setThumbPlan(newPlan)
                 episodeId = target.id
                 episodeIndex = index
@@ -1476,7 +1744,7 @@ class PlayerActivity : BaseActivity() {
                 player.applyVideoQualityPreference(streamHeight = newStream.height)
                 container.playback.setOnlineMedia(player, newPlan, newStream, mediaId, start)
                 player.prepare()
-                if (start != target.position) showSkipNotice(getString(R.string.skip_intro_notice))
+                if (start != target.position && !seamlessAdvance) showSkipNotice(getString(R.string.skip_intro_notice))
                 resumePending = 0
                 updateEpisodeUi()
                 updateQualityControl()
@@ -1492,6 +1760,7 @@ class PlayerActivity : BaseActivity() {
                 player.playWhenReady = false
                 player.setPlaybackSpeed(playbackSpeed())
                 player.applyVideoQualityPreference(streamHeight = newStream.height)
+                inheritTrackSelection(active, player)
                 container.playback.setOnlineMedia(player, newPlan, newStream, mediaId, start)
                 handoff.arm(target, mediaId)
                 player.prepare()
@@ -1499,9 +1768,68 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
+    /** Android TV fallback when audio focus is denied/revoked right at start. */
+    private fun bypassAudioFocusOnTv() {
+        if (audioFocusBypass) return
+        val oldActive = active ?: return
+        val oldStandby = standby
+        val currentPlan = plan
+        val currentStream = stream
+        val offlineItem = oldActive.currentMediaItem
+        if ((currentPlan == null || currentStream == null) && offlineItem == null) return
+        val position = oldActive.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = !userPaused && !playbackSuspended && !PlaybackBridge.pausedByUser
+        audioFocusBypass = true
+        userPaused = false
+        PlaybackBridge.pausedByUser = false
+        playbackAttemptRealtime = android.os.SystemClock.elapsedRealtime()
+        val newActive = container.playback.newPlayer(handleAudioFocus = false)
+        val newStandby = container.playback.newPlayer(handleAudioFocus = false)
+        playerA = newActive
+        playerB = newStandby
+        active = newActive
+        standby = newStandby
+        resetFrozenWatch()
+        activeView?.player = newActive
+        standbyView?.player = newStandby
+        attach(newActive)
+        attach(newStandby)
+        newStandby.volume = 0f
+        newActive.volume = playbackVolume
+        newActive.applyVideoQualityPreference(streamHeight = currentStream?.height ?: 0)
+        inheritTrackSelection(oldActive, newActive)
+        if (currentPlan != null && currentStream != null) {
+            container.playback.setOnlineMedia(newActive, currentPlan, currentStream, mediaTag(episodeId))
+        } else if (offlineItem != null) {
+            newActive.setMediaItem(offlineItem)
+        }
+        newActive.setPlaybackSpeed(playbackSpeed())
+        newActive.prepare()
+        newActive.seekTo(position)
+        newActive.playWhenReady = wasPlaying
+        oldActive.volume = 0f
+        oldActive.playWhenReady = false
+        oldStandby?.volume = 0f
+        oldStandby?.playWhenReady = false
+        audioEnhancers.remove(oldActive)?.let { runCatching { it.release() } }
+        audioEnhancers.remove(oldStandby)?.let { runCatching { it.release() } }
+        enhancerSessions.remove(oldActive)
+        enhancerSessions.remove(oldStandby)
+        handler.post {
+            runCatching { oldActive.release() }
+            oldStandby?.let { runCatching { it.release() } }
+        }
+        updateEpisodeUi()
+        updateQualityControl()
+        applyAudioBoostAll()
+        updateUi()
+    }
+
     private suspend fun resolvePlan(
         targetEpisodeId: String,
         refresh: Boolean = false,
+        excludedHeights: Set<Int> = emptySet(),
+        excludedUrls: Set<String> = emptySet(),
     ): Pair<MediaPlan, Stream>? {
         val adapter = source ?: return null
         val request = PlayRequest(
@@ -1513,28 +1841,10 @@ class PlayerActivity : BaseActivity() {
             preview = false,
             contentType = itemContentType,
         )
-        var plan = adapter.play(request)
+        val plan = adapter.play(request)
         kotlin.coroutines.coroutineContext.ensureActive()
-        var chosen = container.playback.chooseStream(plan, qualityMaxHeight) ?: return null
-        // Local JS has no transcode operation; sending the same play request again is not a codec fallback.
-        if (adapter.record.kind != SourceKind.LOCAL_JS && !container.playback.isCodecSupported(chosen.codec)) {
-            val remux = try {
-                adapter.play(request.copy(transcode = true))
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: SourceException) {
-                if (e.playAccessStatus() != null) throw e
-                null
-            } catch (e: Exception) {
-                null
-            }
-            val remuxStream = remux?.let { container.playback.chooseStream(it, qualityMaxHeight) }
-            if (remuxStream != null) {
-                kotlin.coroutines.coroutineContext.ensureActive()
-                plan = remux
-                chosen = remuxStream
-            }
-        }
+        val chosen = container.playback.chooseStream(plan, qualityMaxHeight, excludedHeights, excludedUrls)
+            ?: return null
         return plan to chosen
     }
 
@@ -1590,6 +1900,8 @@ class PlayerActivity : BaseActivity() {
             }
             return
         }
+        val seamless = seamlessAdvance
+        seamlessAdvance = false
         val notice = standbySkipNotice
         val alreadyRendered = standbyRendered
         val prewarmed = standbyIsPreload && standbyPrepared
@@ -1599,10 +1911,12 @@ class PlayerActivity : BaseActivity() {
         standby = outgoing
         activeView = to
         standbyView = from
+        if (episodeId != target.id) lastKnownPositionMs = target.position
         episodeId = target.id
         episodeIndex = target.index
         plan = newPlan
         stream = newStream
+        planNetworkKey = NetworkState.key(this)
         setThumbPlan(newPlan)
         if (committedHeight != null) commitQuality(committedHeight, invalidatePreload = false)
         nextFromPlan = newPlan.nextEpisodeId
@@ -1613,7 +1927,9 @@ class PlayerActivity : BaseActivity() {
         lastActiveError = null
         if (!target.quality) {
             frozenRecoveries = 0
+            failedStreamHeights.clear()
             failedStreamUrls.clear()
+            streamFallbackAttempts = 0
             endingHandled = false
             lastSkippedSegment = ""
         }
@@ -1632,24 +1948,50 @@ class PlayerActivity : BaseActivity() {
             val latest = outgoing.currentPosition.coerceAtLeast(0)
             if (kotlin.math.abs(latest - incoming.currentPosition) >= 250L) incoming.seekTo(latest)
         } else if (preloadedStart > 0L) incoming.seekTo(preloadedStart)
-        from.alpha = 0f
-        to.alpha = 1f
         incoming.volume = playbackVolume
-        incoming.setPlaybackSpeed(playbackSpeed())
+        incoming.setPlaybackSpeed(if (gesture.isHoldingSpeed()) 2f else playbackSpeed())
+        if (pendingEndEpisodeId.isNotEmpty() && pendingEndEpisodeId == episodeId) {
+            val end = incoming.duration
+            if (end != C.TIME_UNSET && end > 0) {
+                incoming.seekTo((end - 2_000L).coerceAtLeast(0L))
+                pendingEndEpisodeId = ""
+            }
+        }
+        // Cross-dissolve between the two TextureViews instead of a hard surface
+        // cut: the outgoing last frame stays visible underneath while the
+        // preloaded incoming picture and audio start together.
+        outgoing.volume = 0f
+        outgoing.playWhenReady = false
         incoming.playWhenReady = !userPaused && !playbackSuspended && !PlaybackBridge.pausedByUser
-        outgoing.stop()
-        outgoing.clearMediaItems()
+        from.animate().cancel()
+        to.animate().cancel()
+        to.alpha = 0f
+        val fadeMs = if (seamless) 180L else 150L
+        var fadeFinished = false
+        fun finishFade() {
+            if (fadeFinished) return
+            fadeFinished = true
+            from.alpha = 0f
+            if (active === incoming && standby === outgoing) {
+                outgoing.stop()
+                outgoing.clearMediaItems()
+                schedulePreload()
+            }
+        }
+        to.animate().alpha(1f).setDuration(fadeMs).start()
+        from.animate().alpha(0f).setDuration(fadeMs).withEndAction { finishFade() }.start()
+        handler.postDelayed({ finishFade() }, fadeMs + 80L)
         hideLoading()
         updateUi()
-        if (notice.isNotEmpty()) showSkipNotice(notice)
+        if (notice.isNotEmpty() && !seamless) showSkipNotice(notice)
         saveHistory(forceCloud = true)
         loadDanmaku()
         applyAudioBoostAll()
-        schedulePreload()
         if (isTv && controlsVisible) focusPlayerControl()
     }
 
     private fun failRequest(target: EpisodeHandoff.Target, message: String) {
+        seamlessAdvance = false
         cancelHandoff()
         clearStandbyState()
         retryTarget = target
@@ -1698,7 +2040,8 @@ class PlayerActivity : BaseActivity() {
                 val player = active
                 if (player != null) {
                     val pos = player.currentPosition.coerceAtLeast(0)
-                    danmaku.setTime(pos)
+                    lastKnownPositionMs = pos
+                    danmaku.setTime(pos, playbackSpeed())
                     updateProgress()
                     maybeAutoSkip(player)
                     if (System.currentTimeMillis() - lastHistorySave > 5000) saveHistory()
@@ -1712,8 +2055,15 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
-    private fun refreshActivePlan(player: ExoPlayer, error: PlaybackException? = null): Boolean {
-        if (!refreshBudget.tryAcquireForMedia(stream, error)) return false
+    private fun refreshActivePlan(
+        player: ExoPlayer,
+        error: PlaybackException? = null,
+        networkChanged: Boolean = false,
+        force: Boolean = false,
+    ): Boolean {
+        val acquired = if (networkChanged || force) refreshBudget.tryAcquire()
+        else refreshBudget.tryAcquireForMedia(stream, error)
+        if (!acquired) return false
         playbackDiagnostics.onRetry()
         startEpisode(episodeId, episodeIndex, player.currentPosition.coerceAtLeast(0),
             initial = true, startPaused = userPaused, refresh = true)
@@ -1749,7 +2099,7 @@ class PlayerActivity : BaseActivity() {
             val bufferedAhead = (player.bufferedPosition - pos).coerceAtLeast(0L)
             if (bufferedAhead >= PlaybackHealth.RENDERER_BUFFER_MS && player.videoFormat?.sampleMimeType?.startsWith("video/") == true) {
                 recoverFrozenFrame(player, "buffered video did not start")
-            } else if (refreshActivePlan(player)) {
+            } else if (refreshActivePlan(player, force = true)) {
                 Log.w("FPPlayer", "stalled in buffer for 20s at $pos ms; refreshing plan")
             } else {
                 showError(getString(R.string.player_stalled))
@@ -1810,7 +2160,7 @@ class PlayerActivity : BaseActivity() {
                 playbackDiagnostics.onFallback()
                 rebindVideoSurface()
             }
-            frozenRecoveries == 1 && refreshActivePlan(player) -> frozenRecoveries++
+            frozenRecoveries == 1 && refreshActivePlan(player, force = true) -> frozenRecoveries++
             else -> {
                 errorShown = true
                 showError(getString(R.string.player_frozen))
@@ -1963,7 +2313,7 @@ class PlayerActivity : BaseActivity() {
         updateQualityControl()
         controls.requestLayout()
         seekBar.interactive = !guest
-        updatePlayPause(active?.isPlaying == true)
+        updatePlayPause(active?.let { it.playWhenReady && it.playbackState != Player.STATE_ENDED } == true)
         updateEpisodeUi()
         updateProgress()
     }
@@ -1985,6 +2335,8 @@ class PlayerActivity : BaseActivity() {
         PlaybackBridge.itemId = itemId
         PlaybackBridge.episodeId = episodeId
         PlaybackBridge.episodeIndex = episodeIndex
+        PlaybackBridge.contentType = itemContentType
+        PlaybackBridge.albumId = intent.getStringExtra(Router.EXTRA_ALBUM_ID).orEmpty()
         refreshEpisodeContext()
     }
 
@@ -2004,7 +2356,8 @@ class PlayerActivity : BaseActivity() {
             player.seekTo(0)
             player.playWhenReady = true
             userPaused = false
-        } else if (player.isPlaying) {
+        } else if (player.playWhenReady) {
+            // Pause intent even while buffering/rebuffering (isPlaying is false).
             player.playWhenReady = false
             userPaused = true
             showControls()
@@ -2014,7 +2367,7 @@ class PlayerActivity : BaseActivity() {
             scheduleHide()
         }
         PlaybackBridge.pausedByUser = userPaused
-        updatePlayPause(player.isPlaying)
+        updatePlayPause(player.playWhenReady && player.playbackState != Player.STATE_ENDED)
     }
 
     private fun onEnded() {
@@ -2025,15 +2378,18 @@ class PlayerActivity : BaseActivity() {
         if (isTogetherGuest()) {
             // The host owns episode changes; the next broadcast will start the
             // next episode on every guest without a local decoder race.
+            seamlessAdvance = false
             showControls()
             return
         }
         if (!dataSaverActive() &&
             container.settings.settings.value.autoNext && hasNext()
         ) {
-            // Do not wake a hidden chrome just because the next episode starts.
+            // Seamless auto-next: keep hidden chrome/focus and avoid loading flashes.
+            seamlessAdvance = true
             playNext()
         } else {
+            seamlessAdvance = false
             showControls()
         }
     }
@@ -2043,25 +2399,28 @@ class PlayerActivity : BaseActivity() {
         val d = duration()
         if (d <= 0) return
         val remaining = d - player.currentPosition
-        if (remaining in 1..90_000) schedulePreload()
+        // Start earlier so slow networks finish before the episode ends.
+        if (remaining in 1..180_000) schedulePreload()
     }
 
     private fun schedulePreload() {
         if (switching || active == null || preloading || offlineMode || errorShown || isFinishing || playbackSuspended) return
+        if (standbyPrepared) return
+        val next = nextEpisode() ?: return
+        // Check cheap local conditions/cooldown before querying the connectivity
+        // service; the 400ms ticker enters the last-90s window many times.
+        if (standbyEpisodeId == next.first.id && standbyIsPreload) return
+        if (!container.settings.settings.value.preload) return
+        val now = System.currentTimeMillis()
+        if (now - lastPreloadAttempt < 10_000) return
         // Guests already use one decoder for the synced episode and receive a
         // host state every second; preloading the next episode on a tablet
         // steals decoder/network headroom and shows up as dropped frames.
         if (isTogetherGuest()) return
         if (dataSaverActive()) return
-        if (!container.settings.settings.value.preload) return
         if (container.settings.settings.value.wifiOnlyPreload &&
             !cn.freeplayer.mini.core.net.NetworkState.isUnmetered(this)
         ) return
-        if (standbyPrepared) return
-        val next = nextEpisode() ?: return
-        if (standbyEpisodeId == next.first.id && standbyIsPreload) return
-        val now = System.currentTimeMillis()
-        if (now - lastPreloadAttempt < 10_000) return
         lastPreloadAttempt = now
         preloading = true
         val token = ++preloadToken
@@ -2088,6 +2447,7 @@ class PlayerActivity : BaseActivity() {
             player.stop()
             player.clearMediaItems()
             player.applyVideoQualityPreference(streamHeight = resolved.second.height)
+            inheritTrackSelection(active, player)
             container.playback.setOnlineMedia(player, resolved.first, resolved.second, mediaTag(next.first.id))
             player.volume = 0f
             player.playWhenReady = false
@@ -2172,12 +2532,13 @@ class PlayerActivity : BaseActivity() {
         startEpisode(next.first.id, next.second, 0)
     }
 
-    private fun playPrevious() {
+    private fun playPrevious(atEnd: Boolean = false) {
         if (isTogetherGuest()) {
             denyGuestControl(R.string.together_host_controls_episode)
             return
         }
         val previous = previousEpisode() ?: return
+        if (atEnd) pendingEndEpisodeId = previous.id
         startEpisode(previous.id, previous.index, 0)
     }
 
@@ -2227,109 +2588,6 @@ class PlayerActivity : BaseActivity() {
         standby?.let { applyAudioBoost(it) }
     }
 
-    /**
-     * Rebuild both players with the bundled Apache-2.0 FFmpeg software video
-     * renderer. Used only after MediaCodec rejects the stream, so normal
-     * playback keeps hardware decoding and battery life.
-     */
-    private fun restartWithSoftwareDecoder(): Boolean {
-        if (softwareFallback) return false
-        if (!container.decoder.isReady() && !container.decoder.loadInstalled()) {
-            promptDecoderDownload()
-            return false
-        }
-        val currentPlan = plan ?: return false
-        val currentStream = stream ?: return false
-        val oldActive = active ?: return false
-        val oldStandby = standby ?: return false
-        cancelHandoff()
-        softwareFallback = true
-        playJob?.cancel()
-        cancelPreload()
-        standbyPrepared = false
-        standbyEpisodeId = ""
-        standbyIsPreload = false
-        standbyPlan = null
-        standbyStream = null
-        val position = oldActive.currentPosition.coerceAtLeast(0)
-        val wasPlaying = oldActive.playWhenReady && !userPaused
-        val newActive = container.playback.newPlayer(softwareDecoder = true)
-        val newStandby = container.playback.newPlayer(softwareDecoder = true)
-        playerA = newActive
-        playerB = newStandby
-        active = newActive
-        resetFrozenWatch()
-        standby = newStandby
-        activeView?.player = newActive
-        standbyView?.player = newStandby
-        attach(newActive)
-        attach(newStandby)
-        newStandby.volume = 0f
-        newActive.volume = playbackVolume
-        newActive.applyVideoQualityPreference(streamHeight = currentStream.height)
-        container.playback.setOnlineMedia(newActive, currentPlan, currentStream, mediaTag(episodeId))
-        newActive.setPlaybackSpeed(playbackSpeed())
-        newActive.prepare()
-        newActive.seekTo(position)
-        newActive.playWhenReady = wasPlaying
-        oldActive.volume = 0f
-        oldActive.playWhenReady = false
-        oldStandby.volume = 0f
-        oldStandby.playWhenReady = false
-        audioEnhancers.remove(oldActive)?.let { runCatching { it.release() } }
-        audioEnhancers.remove(oldStandby)?.let { runCatching { it.release() } }
-        enhancerSessions.remove(oldActive)
-        enhancerSessions.remove(oldStandby)
-        handler.post {
-            runCatching { oldActive.release() }
-            runCatching { oldStandby.release() }
-        }
-        lastActiveError = null
-        errorShown = false
-        errorOverlay.visibility = View.GONE
-        hideLoading()
-        showLoading(getString(R.string.player_buffering))
-        FpToast.show(this, getString(R.string.player_software_decode))
-        applyAudioBoostAll()
-        updateUi()
-        return true
-    }
-
-    private fun promptDecoderDownload() {
-        if (decoderPromptShown) return
-        decoderPromptShown = true
-        FpDialog.confirm(
-            this,
-            getString(R.string.decoder_download_title),
-            getString(R.string.decoder_download_message),
-            getString(R.string.decoder_download_action),
-            onConfirm = { downloadDecoder() },
-            onDismiss = { decoderPromptShown = false },
-        )
-    }
-
-    private fun downloadDecoder() {
-        lifecycleScope.launch {
-            showLoading(getString(R.string.decoder_downloading))
-            val result = container.decoder.download()
-            val loaded = result.isSuccess && container.decoder.loadInstalled()
-            hideLoading()
-            if (loaded) {
-                FpToast.show(this@PlayerActivity, getString(R.string.decoder_download_ok))
-                if (!restartWithSoftwareDecoder()) {
-                    lastActiveError?.let { showPlaybackError(it) }
-                }
-            } else {
-                FpToast.show(
-                    this@PlayerActivity,
-                    result.exceptionOrNull()?.message ?: getString(R.string.decoder_download_failed),
-                )
-                lastActiveError?.let { showPlaybackError(it) }
-            }
-            decoderPromptShown = false
-        }
-    }
-
     private fun isDecoderError(error: PlaybackException): Boolean =
         error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
             error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
@@ -2344,23 +2602,41 @@ class PlayerActivity : BaseActivity() {
      * list instead of dead-ending on "cannot decode".
      */
     private fun retryWithAnotherStream(): Boolean {
-        val currentPlan = plan ?: return false
         val currentStream = stream ?: return false
-        failedStreamUrls.add(currentStream.url)
-        val currentHeight = currentStream.height
-        val candidates = currentPlan.streams
-            .filter { it.url.isNotEmpty() && it.url != currentStream.url && it.url !in failedStreamUrls }
-            .sortedWith(
-                compareByDescending<Stream> {
-                    if (currentHeight > 0 && it.height in 1 until currentHeight) it.height else 0
-                }.thenByDescending { it.height },
-            )
-        val next = candidates.firstOrNull { container.playback.isCodecSupported(it.codec) }
-            ?: candidates.firstOrNull()
-            ?: return false
-        FpToast.show(this, "当前清晰度解码失败，正在切换…")
-        switchStream(next)
+        if (currentStream.height > 0) failedStreamHeights.add(currentStream.height)
+        if (currentStream.url.isNotEmpty()) failedStreamUrls.add(currentStream.url)
+        if (streamFallbackAttempts >= MAX_STREAM_FALLBACK_ATTEMPTS) return false
+        streamFallbackAttempts++
+        refreshBudget = PlaybackRefreshBudget()
+        val position = active?.currentPosition?.coerceAtLeast(0) ?: 0L
+        FpToast.show(this, getString(R.string.player_decode_failed_refreshing))
+        // Fetch a fresh plan and choose another stream from it; never reuse
+        // signed URLs from the failed previous plan.
+        startEpisode(
+            episodeId,
+            episodeIndex,
+            position,
+            initial = true,
+            startPaused = userPaused,
+            refresh = true,
+            excludedHeights = failedStreamHeights.toSet(),
+            excludedUrls = failedStreamUrls.toSet(),
+        )
         return true
+    }
+
+    /** Carry user audio/subtitle overrides across episode handoff and quality switches. */
+    private fun inheritTrackSelection(from: Player?, to: Player) {
+        if (from == null || from === to) return
+        val source = from.trackSelectionParameters
+        val builder = to.trackSelectionParameters.buildUpon()
+        for (override in source.overrides.values) {
+            if (override.mediaTrackGroup.type != C.TRACK_TYPE_VIDEO) {
+                builder.setOverrideForType(override)
+            }
+        }
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, source.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+        to.trackSelectionParameters = builder.build()
     }
 
     private fun switchStream(target: Stream, userHeight: Int? = null) {
@@ -2388,6 +2664,7 @@ class PlayerActivity : BaseActivity() {
         player.playWhenReady = false
         player.setPlaybackSpeed(playbackSpeed())
         player.applyVideoQualityPreference(userHeight ?: qualityMaxHeight, streamHeight = target.height)
+        inheritTrackSelection(active, player)
         container.playback.setOnlineMedia(player, currentPlan, target, mediaId, position)
         handoff.arm(request, mediaId)
         player.prepare()
@@ -2425,19 +2702,7 @@ class PlayerActivity : BaseActivity() {
         val index = target?.index ?: episodeIndex
         val keep = target?.position ?: active?.currentPosition ?: 0L
         val initial = target == null || id == episodeId
-        val currentSource = source
-        if (currentSource?.record?.kind == cn.freeplayer.mini.core.model.SourceKind.GATEWAY) {
-            showLoading(getString(R.string.state_loading))
-            playJob?.cancel()
-            playJob = lifecycleScope.launch {
-                runCatching { container.sources.reloadActive() }
-                ensureActive()
-                source = container.sources.active.value?.takeIf { it.record.id == currentSource.record.id } ?: currentSource
-                startEpisode(id, index, keep, initial = initial)
-            }
-        } else {
-            startEpisode(id, index, keep, initial = initial)
-        }
+        startEpisode(id, index, keep, initial = initial)
     }
 
     // ---------------------------------------------------------------- danmaku
@@ -2453,7 +2718,6 @@ class PlayerActivity : BaseActivity() {
             .split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         danmaku.showDanmaku = s.danmakuEnabled
         danmaku.setEmojiMap(HongguoEmoji.map)
-        if (danmakuLines.isNotEmpty()) danmaku.setLines(danmakuLines, duration())
     }
 
     private var danmakuLoadToken = 0
@@ -2471,9 +2735,19 @@ class PlayerActivity : BaseActivity() {
         danmaku.showDanmaku = true
         val targetEpisode = episodeId
         val targetItem = itemId
+        val key = "${adapter.record.id}|$targetItem|$targetEpisode"
+        // A network-triggered plan refresh must not wipe the danmaku already
+        // on screen for the same episode.
+        if (key == danmakuEpisodeId && danmakuLines.isNotEmpty()) return
         val dur = (episodes.firstOrNull { it.id == targetEpisode }?.durationSec ?: (duration() / 1000).toInt()).coerceAtLeast(0)
-        danmakuLines = emptyList()
-        danmaku.setLines(emptyList(), duration())
+        if (key != danmakuEpisodeId) {
+            danmakuPrefetchJob?.cancel()
+            danmakuPrefetchJob = null
+            danmakuPrefetchKey = ""
+            danmakuLines = emptyList()
+            danmaku.setLines(emptyList(), duration())
+            danmakuEpisodeId = key
+        }
         danmakuJob = lifecycleScope.launch {
             try {
                 if (adapter.supports(Cap.EMOJIS) && HongguoEmoji.map.isEmpty()) {
@@ -2501,28 +2775,112 @@ class PlayerActivity : BaseActivity() {
                         danmaku.setLines(lines, duration())
                     }
                 }
-                val page = try {
-                    adapter.danmaku(targetItem, targetEpisode, dur, 0)
+                fun stillCurrent() = token == danmakuLoadToken && episodeId == targetEpisode &&
+                    itemId == targetItem && source === adapter
+                fun mergeIncoming(incoming: List<DanmakuLine>) {
+                    if (incoming.isEmpty()) return
+                    val byId = LinkedHashMap<String, DanmakuLine>(danmakuLines.size + incoming.size)
+                    danmakuLines.forEach { line ->
+                        val key = line.id.ifBlank { "${line.time}|${line.text}|${line.userName}" }
+                        byId[key] = line
+                    }
+                    incoming.forEach { line ->
+                        val key = line.id.ifBlank { "${line.time}|${line.text}|${line.userName}" }
+                        byId[key] = line
+                    }
+                    val merged = byId.values.sortedBy { it.time }
+                    danmakuLines = merged
+                    danmaku.setLines(merged, duration())
+                }
+                fun cacheCurrent() {
+                    if (!stillCurrent() || danmakuLines.isEmpty()) return
+                    val snapshot = danmakuLines
+                    val payload = runCatching { danmakuPayload(snapshot) }.getOrNull() ?: return
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        runCatching { container.library.cacheDanmaku(adapter.record.id, targetEpisode, payload) }
+                    }
+                }
+                val first = try {
+                    adapter.danmaku(targetItem, targetEpisode, dur, 0, "")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (token == danmakuLoadToken && episodeId == targetEpisode && itemId == targetItem && source === adapter && !hadCached) {
+                    if (stillCurrent() && !hadCached) {
                         danmakuLines = emptyList()
+                        danmakuEpisodeId = ""
                         danmaku.setLines(emptyList(), 0)
                     }
                     return@launch
                 }
-                if (token != danmakuLoadToken || episodeId != targetEpisode || itemId != targetItem || source !== adapter) return@launch
-                danmakuLines = page.items
-                danmaku.setLines(page.items, duration())
-                val payload = withContext(Dispatchers.Default) { runCatching { danmakuPayload(page.items) }.getOrNull() }
-                if (payload != null) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { container.library.cacheDanmaku(adapter.record.id, targetEpisode, payload) }
+                if (!stillCurrent()) return@launch
+                // Show the first window immediately, then merge later windows in
+                // the background so the player never waits for every page.
+                mergeIncoming(first.items)
+                cacheCurrent()
+                var page = first
+                var cursor = page.next
+                var previousCursor = ""
+                var pages = 1
+                while (page.hasMore && cursor.isNotBlank() && cursor != previousCursor && pages < 20) {
+                    previousCursor = cursor
+                    val next = try {
+                        adapter.danmaku(targetItem, targetEpisode, dur, 0, cursor)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (!stillCurrent()) return@launch
+                    val before = danmakuLines.size
+                    mergeIncoming(next.items)
+                    page = next
+                    pages++
+                    cursor = next.next
+                    if (next.items.isEmpty() && danmakuLines.size == before) break
+                }
+                if (stillCurrent()) {
+                    cacheCurrent()
+                    EpisodeOrder.next(episodes, episodeId, episodeIndex, nextFromPlan)?.let { next ->
+                        prefetchNextDanmaku(adapter, next)
                     }
                 }
             } finally {
                 if (token == danmakuLoadToken) danmakuJob = null
+            }
+        }
+    }
+
+    /** Warm the next episode's first danmaku window after the current one is on screen. */
+    private fun prefetchNextDanmaku(adapter: SourceAdapter, next: Episode) {
+        val nextId = next.id
+        if (offlineMode || nextId.isBlank() || nextId == episodeId ||
+            !adapter.supports(Cap.DANMAKU) || !container.settings.settings.value.danmakuEnabled) return
+        val key = "${adapter.record.id}|$itemId|$nextId"
+        if (key == danmakuPrefetchKey && danmakuPrefetchJob?.isActive == true) return
+        val targetItem = itemId
+        val dur = next.durationSec.coerceAtLeast(0)
+        danmakuPrefetchKey = key
+        danmakuPrefetchJob?.cancel()
+        danmakuPrefetchJob = lifecycleScope.launch {
+            try {
+                val cached = withContext(Dispatchers.IO) {
+                    runCatching { container.library.cachedDanmaku(adapter.record.id, nextId) }.getOrNull()
+                }
+                if (!cached.isNullOrBlank()) return@launch
+                val page = try {
+                    adapter.danmaku(targetItem, nextId, dur, 0, "")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@launch
+                }
+                if (page.items.isEmpty()) return@launch
+                val payload = withContext(Dispatchers.Default) { runCatching { danmakuPayload(page.items) }.getOrNull() } ?: return@launch
+                withContext(Dispatchers.IO) {
+                    runCatching { container.library.cacheDanmaku(adapter.record.id, nextId, payload) }
+                }
+            } finally {
+                if (danmakuPrefetchKey == key) danmakuPrefetchJob = null
             }
         }
     }
@@ -2592,13 +2950,14 @@ class PlayerActivity : BaseActivity() {
         val sheet = FpSheet(this, getString(R.string.player_danmaku_send))
         val column = Ui.column(this)
         column.setPadding(Ui.dp(this, 18), 0, Ui.dp(this, 18), Ui.dp(this, 18))
-        val input = EditText(this).apply {
+        val input = EditText(Ui.editorContext(this)).apply {
             hint = getString(R.string.player_danmaku_send)
             setHintTextColor(Tokens.palette(this@PlayerActivity).textFaint)
             setTextColor(Tokens.palette(this@PlayerActivity).text)
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-            background = null
-            setPadding(Ui.dp(this@PlayerActivity, 16), Ui.dp(this@PlayerActivity, 10), Ui.dp(this@PlayerActivity, 16), Ui.dp(this@PlayerActivity, 10))
+            styleBrowseInput()
+            minimumHeight = Ui.dp(this@PlayerActivity, 48)
+            setPadding(Ui.dp(this@PlayerActivity, 12), Ui.dp(this@PlayerActivity, 10), Ui.dp(this@PlayerActivity, 12), Ui.dp(this@PlayerActivity, 10))
             maxLines = 2
             if (prefill.isNotBlank()) setText(prefill)
         }
@@ -2672,7 +3031,7 @@ class PlayerActivity : BaseActivity() {
     private fun saveHistory(forceCloud: Boolean = false) {
         val sourceKey = historySourceId.ifEmpty { source?.record?.id.orEmpty() }
         if (sourceKey.isEmpty() || itemId.isEmpty() || episodeId.isEmpty()) return
-        val pos = active?.currentPosition ?: return
+        val pos = active?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
         val dur = duration()
         if (pos <= 0 && dur <= 0) return
         val ep = episodes.firstOrNull { it.id == episodeId }
@@ -2690,19 +3049,40 @@ class PlayerActivity : BaseActivity() {
             updatedAt = now,
         )
         lastHistorySave = now
-        lifecycleScope.launch {
+        // Use the application scope: onPause/onDestroy writes must finish even
+        // when Activity lifecycleScope is cancelled right after launch.
+        val playbackEnded = active?.playbackState == Player.STATE_ENDED
+        val watched = playbackEnded || (dur > 0 && pos > 0 && pos >= (dur - 5_000L).coerceAtLeast(1L))
+        val epProgress = cn.freeplayer.mini.core.storage.EpisodeProgress(
+            sourceId = sourceKey,
+            itemId = itemId,
+            episodeId = episodeId,
+            episodeIndex = shownIndex,
+            positionMs = pos,
+            durationMs = dur,
+            done = watched,
+            updatedAt = now,
+        )
+        val previousWrite = historyWriteJob
+        historyWriteJob = container.scope.launch {
+            previousWrite?.join()
             runCatching { container.library.upsertHistory(entry) }
+            runCatching { container.library.upsertEpisodeProgress(epProgress) }
         }
         val cloud = source?.takeIf { !offlineMode && it.record.id == sourceKey }
-        if (cloud != null && cloud.record.id == "hongguo-v2" && cloud.account.loggedIn &&
+        if (cloud != null && cloud.record.isHongguoV2Package() && cloud.account.loggedIn &&
             cloud.supports(cn.freeplayer.mini.core.model.Cap.PROGRESS) &&
             (forceCloud || episodeId != lastCloudEpisodeId || now - lastCloudHistorySave >= 5_000L)) {
             lastCloudHistorySave = now
             lastCloudEpisodeId = episodeId
             val cloudIndex = (shownIndex - 1).coerceAtLeast(0)
-            lifecycleScope.launch {
+            val cloudItemId = itemId
+            val cloudEpisodeId = episodeId
+            val previousCloud = cloudWriteJob
+            cloudWriteJob = container.scope.launch {
+                previousCloud?.join()
                 runCatching {
-                    cloud.saveProgress(itemId, episodeId, cloudIndex, pos / 1000, dur / 1000)
+                    cloud.saveProgress(cloudItemId, cloudEpisodeId, cloudIndex, pos / 1000, dur / 1000)
                 }
             }
         }
@@ -2720,16 +3100,25 @@ class PlayerActivity : BaseActivity() {
             if (reset) {
                 episodes.clear()
                 episodeCursor = ""
+                visitedEpisodeCursors.clear()
                 episodesLoaded = false
             }
             val cursor = if (reset) "" else episodeCursor
-            val page = runCatching {
+            visitedEpisodeCursors.add(cursor)
+            val page = try {
                 adapter.episodes(itemId, cursor)
-            }.getOrNull() ?: return
-            episodes.addAll(page.episodes.filter { new -> episodes.none { it.id == new.id } })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return
+            }
+            episodes.addAll(page.episodes.filter { new ->
+                new.id.isNotBlank() && episodes.none { it.id == new.id }
+            })
             EpisodeOrder.sortInPlace(episodes)
-            // A cursor that does not advance would loop forever.
-            episodeCursor = if (page.next == cursor) "" else page.next
+            // Blank/repeated/cyclic cursors stop instead of looping forever.
+            val next = page.next.trim()
+            episodeCursor = if (next.isEmpty() || !visitedEpisodeCursors.add(next)) "" else next
             episodesLoaded = episodeCursor.isEmpty()
             episodes.firstOrNull { it.id == episodeId }?.let { episodeIndex = it.index }
             episodeAdapter.submitList(episodes.toList())
@@ -2760,7 +3149,11 @@ class PlayerActivity : BaseActivity() {
             loadingMoreEpisodes = false
             if (pendingNextSwipe) {
                 pendingNextSwipe = false
-                nextEpisode()?.let { playResolvedNext(it) }
+                val next = nextEpisode()
+                if (next != null) playResolvedNext(next) else {
+                    seamlessAdvance = false
+                    showControls()
+                }
             }
         }
     }
@@ -2857,12 +3250,15 @@ class PlayerActivity : BaseActivity() {
         val canChoose = diagnosticChoices > 1
         val resolution = actualActiveResolution()
         val visible = canChoose || resolution != null
+        // Offline playback has a fixed local rendition; keep the resolution
+        // label visible but do not expose a dead clickable quality control.
+        val actionable = canChoose
         val text = if (resolution != null) getString(R.string.player_sheet_resolution, resolution)
             else getString(R.string.player_quality)
-        if (qualityAvailable == visible && qualityButton.isClickable == visible && qualityButton.text.contentEquals(text)) return
+        if (qualityAvailable == visible && qualityButton.isClickable == actionable && qualityButton.text.contentEquals(text)) return
         qualityAvailable = visible
-        qualityButton.isClickable = visible
-        qualityButton.isFocusable = visible
+        qualityButton.isClickable = actionable
+        qualityButton.isFocusable = actionable
         qualityButton.text = text
         qualityButton.contentDescription = if (resolution != null) getString(R.string.player_quality) + ", " + text else text
         controls.requestLayout()
@@ -2965,7 +3361,7 @@ class PlayerActivity : BaseActivity() {
         val streams = qualityStreams()
         val tracks = currentVideoTracks().takeIf { it.size > 1 }.orEmpty()
         if (streams.size < 2 && tracks.isEmpty()) {
-            FpToast.show(this, "当前仅有一个清晰度")
+            FpToast.show(this, getString(R.string.player_no_quality))
             return
         }
         val options = PlayerOptionSheet(this, isTv)
@@ -3001,7 +3397,7 @@ class PlayerActivity : BaseActivity() {
                 } else player.applyVideoQualityPreference(track = track)
             } else {
                 val target = lines.getOrNull(index - tracks.size - 1) ?: return@rows
-                if (supportedStreams().any { it.url == target.url }) switchStream(target, target.height.takeIf { it > 0 })
+                if (streams.any { it.url == target.url }) switchStream(target, target.height.takeIf { it > 0 })
             }
         }.also { sheet -> sheet.setOnDismissListener { if (qualitySheet === sheet) qualitySheet = null } }
     }
@@ -3206,19 +3602,20 @@ class PlayerActivity : BaseActivity() {
         switchRow.isFocusable = true
         column.addView(switchRow)
 
-        fun input(seconds: Long): EditText = EditText(this).apply {
+        fun input(seconds: Long): EditText = EditText(Ui.editorContext(this)).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(android.text.InputFilter.LengthFilter(4))
-            setText((seconds / 1000L).coerceAtLeast(0L).toString())
+            setText(String.format(java.util.Locale.getDefault(), "%d", (seconds / 1000L).coerceAtLeast(0L)))
             setTextColor(Tokens.palette(this@PlayerActivity).text)
             setHintTextColor(Tokens.palette(this@PlayerActivity).textFaint)
             setPadding(
-                Ui.dp(this@PlayerActivity, 14),
-                Ui.dp(this@PlayerActivity, 10),
-                Ui.dp(this@PlayerActivity, 14),
-                Ui.dp(this@PlayerActivity, 10),
+                Ui.dp(this@PlayerActivity, 12),
+                Ui.dp(this@PlayerActivity, 8),
+                Ui.dp(this@PlayerActivity, 12),
+                Ui.dp(this@PlayerActivity, 8),
             )
-            background = null
+            styleBrowseInput()
+            minimumHeight = Ui.dp(this@PlayerActivity, 48)
         }
 
         column.addView(
@@ -3239,7 +3636,7 @@ class PlayerActivity : BaseActivity() {
         ).apply {
             setOnClickListener {
                 val seconds = ((active?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
-                introInput.setText(seconds.toString())
+                introInput.setText(String.format(java.util.Locale.getDefault(), "%d", seconds))
             }
         }
         column.addView(useIntro)
@@ -3400,8 +3797,13 @@ class PlayerActivity : BaseActivity() {
                 updateRoomMembers(emptyList())
             }
         }
+        togetherListener = listener
         session.setListener(listener)
-        sheet.setOnDismissListener { session.setListener(backgroundTogetherListener) }
+        sheet.setOnDismissListener {
+            togetherListener?.let { owner -> session.clearListener(owner) }
+            togetherListener = backgroundTogetherListener
+            session.setListener(backgroundTogetherListener)
+        }
         if (session.isActive) {
             if (session.isHost) startTogetherTicker()
             val code = Ui.display(this, session.roomCode, 34f, Tokens.palette(this).text)
@@ -3454,20 +3856,20 @@ class PlayerActivity : BaseActivity() {
             column.addView(create, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = Ui.dp(this@PlayerActivity, 18)
             })
-            val codeInput = EditText(this).apply {
+            val codeInput = EditText(Ui.editorContext(this)).apply {
                 hint = getString(R.string.together_code_hint)
                 inputType = android.text.InputType.TYPE_CLASS_NUMBER
                 filters = arrayOf(android.text.InputFilter.LengthFilter(8))
                 setTextColor(Tokens.palette(this@PlayerActivity).text)
                 setHintTextColor(Tokens.palette(this@PlayerActivity).textFaint)
-                setPadding(Ui.dp(this@PlayerActivity, 14), Ui.dp(this@PlayerActivity, 10), Ui.dp(this@PlayerActivity, 14), Ui.dp(this@PlayerActivity, 10))
-                background = null
+                setPadding(Ui.dp(this@PlayerActivity, 12), 0, Ui.dp(this@PlayerActivity, 12), 0)
+                styleBrowseInput()
+                minimumHeight = Ui.dp(this@PlayerActivity, 48)
             }
-            column.addView(codeInput, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@PlayerActivity, 46)).apply {
+            column.addView(codeInput, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = Ui.dp(this@PlayerActivity, 12)
             })
             val join = FpButton(this, getString(R.string.together_join), ButtonStyle.SECONDARY).apply {
-                minimumHeight = Ui.dp(this@PlayerActivity, 44)
                 setOnClickListener {
                     val code = codeInput.text?.toString()?.trim().orEmpty()
                     if (code.length != 8) {
@@ -3514,27 +3916,35 @@ class PlayerActivity : BaseActivity() {
         // last announced id, then resolve by id first and by episode number
         // second, so a guest cannot be stuck on a locally-played episode 1.
         if (state.episodeId.isNotEmpty() && state.episodeId != togetherHostEpisodeId) {
-            val byId = episodes.firstOrNull { it.id == state.episodeId }
-            val byIndex = if (state.episodeIndex > 0) {
-                episodes.firstOrNull { it.index == state.episodeIndex }
-                    ?: episodes.minByOrNull { abs(it.index - state.episodeIndex) }
+            if (state.episodeId == episodeId) {
+                // Host id matches the locally playing episode even if the
+                // episode list has not loaded yet.
+                togetherHostEpisodeId = state.episodeId
             } else {
-                null
+                val byId = episodes.firstOrNull { it.id == state.episodeId }
+                val byIndex = if (state.episodeIndex > 0) {
+                    episodes.firstOrNull { it.index == state.episodeIndex }
+                        ?: if (episodesLoaded) episodes.minByOrNull { abs(it.index - state.episodeIndex) } else null
+                } else {
+                    null
+                }
+                val target = byId ?: byIndex
+                if (target == null) {
+                    // Still loading the episode list: wait for it instead of
+                    // latching a wrong nearest episode or spinning on sync.
+                    if (episodesLoaded && episodes.isNotEmpty()) showTogetherMismatch(R.string.together_other_episode)
+                    return
+                }
+                togetherHostEpisodeId = state.episodeId
+                if (target.id != episodeId) {
+                    FpToast.show(this, getString(R.string.together_other_episode))
+                    speed = state.speed.takeIf { it in 0.25f..4f } ?: 1f
+                    startEpisode(target.id, target.index, state.positionMs, startPaused = !state.playing)
+                    return
+                }
+                // Same local episode (different id): fall through to speed/seek
+                // sync instead of restarting the decoder every second.
             }
-            val target = byId ?: byIndex
-            if (target == null) {
-                if (episodes.isNotEmpty()) showTogetherMismatch(R.string.together_other_episode)
-                return
-            }
-            togetherHostEpisodeId = state.episodeId
-            if (target.id != episodeId) {
-                FpToast.show(this, getString(R.string.together_other_episode))
-                speed = state.speed.takeIf { it in 0.25f..4f } ?: 1f
-                startEpisode(target.id, target.index, state.positionMs, startPaused = !state.playing)
-                return
-            }
-            // Same local episode (different id): fall through to speed/seek
-            // sync instead of restarting the decoder every second.
         }
         val player = active ?: return
         // Don't fight a failed/preparing player: repeated seeks would stop
@@ -3682,16 +4092,21 @@ class PlayerActivity : BaseActivity() {
         endingHandled = false
         lastSkippedSegment = ""
         nextFromPlan = ""
+        failedStreamHeights.clear()
         failedStreamUrls.clear()
+        streamFallbackAttempts = 0
         lastActiveError = null
+        decoderFallbackPending = false
         softwareFallback = false
         decoderPromptShown = false
+        decoderDownloading = false
         refreshBudget = PlaybackRefreshBudget()
         retryTarget = null
         errorShown = false
         ended = false
         episodes.clear()
         episodeCursor = ""
+        visitedEpisodeCursors.clear()
         episodesLoaded = false
         loadingMoreEpisodes = false
         pendingNextSwipe = false
@@ -3728,7 +4143,7 @@ class PlayerActivity : BaseActivity() {
         val source = owner.source
         if (!owner.signedIn) return null
         val vid = owner.episode.takeIf { source.hasEpisodeContext() }.orEmpty()
-        if (source.record.id == "hongguo-v2" && source.supports(Cap.LIKE)) {
+        if (source.record.isHongguoV2Package() && source.supports(Cap.LIKE)) {
             return optionalContextCall { source.likedAcrossPages(owner.item, vid) }
         }
         if (!source.supports(Cap.STATS)) return null
@@ -3985,7 +4400,7 @@ class PlayerActivity : BaseActivity() {
         val adapter = source ?: return
         val currentPlan = plan ?: return
         val currentStream = stream ?: return
-        val streams = supportedStreams()
+        val streams = qualityStreams()
         if (streams.size > 1) {
             val options = PlayerOptionSheet(this, isTv)
             options.rows(
@@ -4069,6 +4484,13 @@ class PlayerActivity : BaseActivity() {
             return
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pipMode || enteringPip || !canEnterPlaybackPip()) return
+        enteringPip = true
+        val accepted = try { enterPictureInPictureMode(buildPipParams()) } catch (_: IllegalStateException) { false }
+        if (!accepted) enteringPip = false
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(): PictureInPictureParams {
         val size = active?.videoSize
         var width = 16
         var height = 9
@@ -4081,12 +4503,57 @@ class PlayerActivity : BaseActivity() {
             ratio > 2.39f -> { width = 239; height = 100 }
             ratio < 0.418f -> { width = 100; height = 239 }
         }
-        val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(width, height))
-            .build()
-        enteringPip = true
-        val accepted = try { enterPictureInPictureMode(params) } catch (_: IllegalStateException) { false }
-        if (!accepted) enteringPip = false
+        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(width, height))
+        if (canEnterPlaybackPip() && !isTogetherGuest()) {
+            val playing = active?.playWhenReady == true && active?.playbackState != Player.STATE_ENDED
+            val actions = ArrayList<RemoteAction>(3)
+            actions += pipAction(
+                PIP_ACTION_PREV,
+                11,
+                android.R.drawable.ic_media_previous,
+                R.string.player_previous,
+            )
+            actions += pipAction(
+                PIP_ACTION_TOGGLE,
+                12,
+                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (playing) R.string.action_pause else R.string.action_play,
+            )
+            actions += pipAction(
+                PIP_ACTION_NEXT,
+                13,
+                android.R.drawable.ic_media_next,
+                R.string.player_next,
+            )
+            builder.setActions(actions)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(container.settings.settings.value.autoPip)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun pipAction(action: String, requestCode: Int, icon: Int, titleRes: Int): RemoteAction {
+        val pending = PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            Intent(action).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val title = getString(titleRes)
+        return RemoteAction(Icon.createWithResource(this, icon), title, title, pending)
+    }
+
+    private fun updatePipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !pipSupported() || !pipMode) return
+        runCatching { setPictureInPictureParams(buildPipParams()) }
+    }
+
+    private fun refreshPipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !pipSupported() || isFinishing) return
+        runCatching { setPictureInPictureParams(buildPipParams()) }
     }
 
     private fun supportedTrackCount(tracks: Tracks, type: Int): Int = tracks.groups
@@ -4259,6 +4726,7 @@ class PlayerActivity : BaseActivity() {
     // ---------------------------------------------------------------- controls
 
     private fun showControls() {
+        seamlessAdvance = false
         cancelHide()
         if (pipMode) return
         if (locked) {
@@ -4342,10 +4810,13 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun updateTransport() {
+        val scrubbing = ::seekBar.isInitialized && seekBar.dragging
         val visible = active != null && !isTogetherGuest() &&
-            loadingOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE
+            (scrubbing || (loadingOverlay.visibility != View.VISIBLE && errorOverlay.visibility != View.VISIBLE))
         val wasVisible = transport.visibility == View.VISIBLE
         val focusedButton = transport.findFocus()
+        narrowHidPrev = false
+        narrowHidNext = false
         prevButton.visibility = if (visible && !offlineMode && hasPrevious()) View.VISIBLE else View.GONE
         nextButton.visibility = if (visible && !offlineMode && hasNext()) View.VISIBLE else View.GONE
         transport.visibility = if (visible) View.VISIBLE else View.GONE
@@ -4385,6 +4856,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun showError(message: String) {
+        seamlessAdvance = false
         hideLoading()
         errorText.text = message
         errorOverlay.visibility = View.VISIBLE
@@ -4394,11 +4866,210 @@ class PlayerActivity : BaseActivity() {
         cancelHide()
     }
 
+    private fun decoderErrorMessage(): String =
+        getString(R.string.player_error_decode) + "\n" + getString(R.string.player_error_decode_hint)
+
+    private fun showDecoderError(error: PlaybackException? = lastActiveError) {
+        errorShown = true
+        showError(error?.friendlyMessage() ?: getString(R.string.player_error_decode))
+        errorText.text = decoderErrorMessage()
+        if (isTv) errorOverlay.requestFocus()
+    }
+
     private fun showPlaybackError(error: PlaybackException) {
         errorShown = true
-        showError(error.friendlyMessage())
         if (isDecoderError(error)) {
-            errorText.text = getString(R.string.player_error_decode) + "\n" + getString(R.string.player_error_decode_hint)
+            showDecoderError(error)
+            return
+        }
+        showError(error.friendlyMessage())
+    }
+
+    /**
+     * Hardware decoding and every alternative returned stream failed. The
+     * software decoder is optional and never bundled: load a previously
+     * downloaded copy directly, otherwise ask once before downloading it.
+     */
+    private fun offerSoftwareDecoder(error: PlaybackException? = lastActiveError) {
+        if (isFinishing || isDestroyed) return
+        if (softwareFallback) {
+            showDecoderError(error)
+            return
+        }
+        if (container.decoder.isReady() || container.decoder.loadInstalled()) {
+            if (startSoftwareFallback()) return
+            showDecoderError(error)
+            return
+        }
+        showDecoderError(error)
+        if (!decoderPromptShown) promptDecoderDownload()
+    }
+
+    /**
+     * Rebuild both players with the optional Apache-2.0 FFmpeg video renderer.
+     * Only called after hardware decoding rejects all returned renditions, so
+     * ordinary playback keeps MediaCodec and battery life.
+     */
+    private fun startSoftwareFallback(): Boolean {
+        if (softwareFallback) return false
+        if (!container.decoder.isReady() && !container.decoder.loadInstalled()) return false
+        val oldActive = active ?: return false
+        if (offlineMode && offlineDownloadId.isBlank()) {
+            showDecoderError()
+            return false
+        }
+        val oldStandby = standby
+        cancelHandoff()
+        softwareFallback = true
+        playJob?.cancel()
+        cancelPreload()
+        refreshBudget = PlaybackRefreshBudget()
+        retryTarget = null
+        errorShown = false
+        errorOverlay.visibility = View.GONE
+        clearStandbyState()
+        standby?.stop()
+        standby?.clearMediaItems()
+        val position = oldActive.currentPosition.coerceAtLeast(0)
+        val wasPlaying = oldActive.playWhenReady && !userPaused
+        showLoading(getString(R.string.player_buffering))
+        playJob = lifecycleScope.launch {
+            val resolved = if (offlineMode) null else try {
+                resolvePlan(episodeId, refresh = true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            ensureActive()
+            if (isFinishing || isDestroyed) return@launch
+            val offlineDownloaded = if (offlineMode) container.downloads.find(offlineDownloadId) else null
+            if (offlineMode && offlineDownloaded == null) {
+                softwareFallback = false
+                hideLoading()
+                showDecoderError()
+                return@launch
+            }
+            if (!offlineMode && resolved == null) {
+                softwareFallback = false
+                hideLoading()
+                showDecoderError()
+                return@launch
+            }
+            val newPlan = resolved?.first
+            val newStream = resolved?.second
+            if (!offlineMode && (newPlan == null || newStream == null)) {
+                softwareFallback = false
+                hideLoading()
+                showDecoderError()
+                return@launch
+            }
+            if (offlineMode) {
+                plan = null
+                stream = null
+                setThumbPlan(null)
+            } else {
+                plan = newPlan
+                stream = newStream
+                planNetworkKey = NetworkState.key(this@PlayerActivity)
+                setThumbPlan(newPlan)
+            }
+            decoderFallbackPending = false
+            val newActive = container.playback.newPlayer(softwareDecoder = true, handleAudioFocus = !audioFocusBypass)
+            val newStandby = container.playback.newPlayer(softwareDecoder = true, handleAudioFocus = !audioFocusBypass)
+            playerA = newActive
+            playerB = newStandby
+            active = newActive
+            resetFrozenWatch()
+            standby = newStandby
+            activeView?.player = newActive
+            standbyView?.player = newStandby
+            attach(newActive)
+            attach(newStandby)
+            newStandby.volume = 0f
+            newActive.volume = playbackVolume
+            newActive.applyVideoQualityPreference(streamHeight = newStream?.height ?: 0)
+            inheritTrackSelection(oldActive, newActive)
+            if (offlineMode) {
+                val task = offlineDownloaded
+                if (task == null) {
+                    softwareFallback = false
+                    hideLoading()
+                    showDecoderError()
+                    return@launch
+                }
+                newActive.setMediaSource(container.downloads.offlineMediaSource(task.download.request))
+            } else {
+                container.playback.setOnlineMedia(newActive, newPlan!!, newStream!!, mediaTag(episodeId))
+            }
+            newActive.setPlaybackSpeed(playbackSpeed())
+            newActive.prepare()
+            newActive.seekTo(position)
+            newActive.playWhenReady = wasPlaying && !userPaused && !playbackSuspended
+            oldActive.volume = 0f
+            oldActive.playWhenReady = false
+            oldStandby?.volume = 0f
+            oldStandby?.playWhenReady = false
+            audioEnhancers.remove(oldActive)?.let { runCatching { it.release() } }
+            audioEnhancers.remove(oldStandby)?.let { runCatching { it.release() } }
+            enhancerSessions.remove(oldActive)
+            enhancerSessions.remove(oldStandby)
+            handler.post {
+                runCatching { oldActive.release() }
+                oldStandby?.let { runCatching { it.release() } }
+            }
+            lastActiveError = null
+            errorShown = false
+            decoderPromptShown = false
+            errorOverlay.visibility = View.GONE
+            hideLoading()
+            FpToast.show(this@PlayerActivity, getString(R.string.player_software_decode))
+            updateEpisodeUi()
+            updateQualityControl()
+            applyAudioBoostAll()
+            updateUi()
+        }
+        return true
+    }
+
+    private fun promptDecoderDownload() {
+        if (decoderPromptShown || decoderDownloading) return
+        decoderPromptShown = true
+        FpDialog.confirm(
+            this,
+            getString(R.string.decoder_download_title),
+            getString(R.string.decoder_download_message),
+            getString(R.string.decoder_download_action),
+            onConfirm = { downloadDecoder() },
+            onDismiss = { decoderPromptShown = false },
+        )
+    }
+
+    private fun downloadDecoder() {
+        if (decoderDownloading) return
+        decoderDownloading = true
+        lifecycleScope.launch {
+            errorOverlay.visibility = View.GONE
+            errorShown = false
+            showLoading(getString(R.string.decoder_downloading))
+            val result = container.decoder.download()
+            val loaded = result.isSuccess && container.decoder.loadInstalled()
+            hideLoading()
+            decoderDownloading = false
+            if (loaded) {
+                decoderPromptShown = false
+                FpToast.show(this@PlayerActivity, getString(R.string.decoder_download_ok))
+                if (!startSoftwareFallback()) showDecoderError()
+            } else {
+                // Do not reopen the dialog in a loop; keep the explicit error
+                // visible with a retry button and require a new user action.
+                FpToast.show(
+                    this@PlayerActivity,
+                    result.exceptionOrNull()?.message ?: getString(R.string.decoder_download_failed),
+                )
+                decoderPromptShown = true
+                showDecoderError()
+            }
         }
     }
 
@@ -4415,6 +5086,7 @@ class PlayerActivity : BaseActivity() {
 
     // ---------------------------------------------------------------- gestures
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private inner class PlayerGesture : View.OnTouchListener {
         private val detector = android.view.GestureDetector(this@PlayerActivity, object : android.view.GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
@@ -4464,9 +5136,12 @@ class PlayerActivity : BaseActivity() {
         private var startPosition = 0L
         private var targetPosition = 0L
         private var longPressed = false
+        private var ignoreTouch = false
         private var speedGestureHandled = false
         private var speedBeforeHold = 1f
         private var maxDistance = 0f
+        private var overPrevious = false
+        fun isHoldingSpeed(): Boolean = longPressed
         private val slop = ViewConfiguration.get(this@PlayerActivity).scaledTouchSlop
         private val longPress = Runnable {
             // A short vertical drag before the timeout is still a hold: users
@@ -4486,6 +5161,28 @@ class PlayerActivity : BaseActivity() {
         }
 
         override fun onTouch(v: View, event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                // A touch that starts in the status bar / cutout band or in the
+                // bottom home-indicator gesture band must not become a short-drama
+                // episode swipe; leave those swipes to the system.
+                val inTopBand = gestureTopGuardPx > 0f && event.y < gestureTopGuardPx
+                val inBottomBand = gestureBottomGuardPx > 0f && gestureLayer.height > 0 &&
+                    event.y > gestureLayer.height - gestureBottomGuardPx
+                if (inTopBand || inBottomBand) {
+                    ignoreTouch = true
+                    handler.removeCallbacks(longPress)
+                    mode = 0
+                    longPressed = false
+                    return false
+                }
+                ignoreTouch = false
+            }
+            if (ignoreTouch) {
+                if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    ignoreTouch = false
+                }
+                return false
+            }
             if (locked) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) revealLock()
                 return true
@@ -4513,6 +5210,7 @@ class PlayerActivity : BaseActivity() {
                     longPressed = false
                     speedGestureHandled = false
                     maxDistance = 0f
+                    overPrevious = false
                     startPosition = active?.currentPosition ?: 0
                     targetPosition = startPosition
                     startValue = active?.volume ?: playbackVolume
@@ -4546,9 +5244,22 @@ class PlayerActivity : BaseActivity() {
                     }
                     when (mode) {
                         1 -> {
-                            val delta = dx / gestureLayer.width * 0.9f * duration()
-                            targetPosition = (startPosition + delta).toLong().coerceIn(0, duration())
-                            previewSeek(targetPosition, startPosition)
+                            val raw = startPosition + dx / gestureLayer.width * 0.9f * duration()
+                            if (raw < 0 && hasPrevious()) {
+                                if (!overPrevious) {
+                                    overPrevious = true
+                                    hud.notice(getString(R.string.player_previous))
+                                }
+                                targetPosition = 0L
+                                seekThumb?.hide()
+                            } else {
+                                if (overPrevious) {
+                                    overPrevious = false
+                                    hud.dismiss()
+                                }
+                                targetPosition = raw.toLong().coerceIn(0, duration())
+                                previewSeek(targetPosition, startPosition)
+                            }
                         }
                         2 -> {
                             val value = (startValue - dy / gestureLayer.height).coerceIn(0f, 1f)
@@ -4593,10 +5304,14 @@ class PlayerActivity : BaseActivity() {
                         return true
                     }
                     if (released && mode == 1) {
-                        active?.seekTo(targetPosition)
-                        seekBar.positionMs = targetPosition
-                        showControls()
-                        markHostSeek(targetPosition)
+                        if (overPrevious && hasPrevious()) {
+                            playPrevious(atEnd = true)
+                        } else {
+                            active?.seekTo(targetPosition)
+                            seekBar.positionMs = targetPosition
+                            showControls()
+                            markHostSeek(targetPosition)
+                        }
                     } else if (released && mode == 4) {
                         val dy = event.y - startY
                         when {
@@ -4608,6 +5323,7 @@ class PlayerActivity : BaseActivity() {
                         hud.dismiss()
                         seekThumb?.hide()
                     }
+                    overPrevious = false
                     mode = 0
                 }
             }
@@ -4627,22 +5343,31 @@ class PlayerActivity : BaseActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                if (!locked && !controlsVisible) {
+                if (!locked && (!controlsVisible || currentFocus == null)) {
                     showControls()
+                    if (isTv && currentFocus == null) focusPlayerControl()
                     return true
                 }
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                if (!locked && (!controlsVisible || currentFocus == null)) {
+                if (!locked && !controlsVisible) {
                     if (isTogetherGuest()) denyGuestControl(R.string.together_host_controls_episode)
                     else playNext()
                     return true
                 }
+                if (!locked && controlsVisible && currentFocus == null && isTv) {
+                    focusPlayerControl()
+                    return true
+                }
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                if (!locked && (!controlsVisible || currentFocus == null)) {
+                if (!locked && !controlsVisible) {
                     if (isTogetherGuest()) denyGuestControl(R.string.together_host_controls_episode)
                     else playPrevious()
+                    return true
+                }
+                if (!locked && controlsVisible && currentFocus == null && isTv) {
+                    focusPlayerControl()
                     return true
                 }
             }
@@ -4653,7 +5378,7 @@ class PlayerActivity : BaseActivity() {
                 }
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (!locked && (!controlsVisible || currentFocus == null)) {
+                if (!locked && !controlsVisible) {
                     if (isTogetherGuest()) {
                         denyGuestControl()
                         return true
@@ -4664,6 +5389,10 @@ class PlayerActivity : BaseActivity() {
                     seekBar.positionMs = target
                     showControls()
                     markHostSeek(target)
+                    return true
+                }
+                if (!locked && controlsVisible && currentFocus == null && isTv) {
+                    focusPlayerControl()
                     return true
                 }
             }
@@ -4688,9 +5417,11 @@ class PlayerActivity : BaseActivity() {
         if (isInPictureInPictureMode) {
             playbackSuspended = false
             BackgroundPlaybackService.stop(this)
-            if (entered && canEnterPlaybackPip() && !isTogetherGuest()) {
-                userPaused = false
-                PlaybackBridge.pausedByUser = false
+            if (entered && !userPaused && !PlaybackBridge.pausedByUser &&
+                canEnterPlaybackPip() && !isTogetherGuest()
+            ) {
+                // Only continue playback that was running; entering PiP must
+                // not undo a deliberate pause.
                 active?.playWhenReady = true
             }
             if (ticker == null && active != null) startTicker()
@@ -4704,14 +5435,23 @@ class PlayerActivity : BaseActivity() {
             statusHost.visibility = if (locked) View.INVISIBLE else View.VISIBLE
             showControls()
         }
+        refreshPipParams()
     }
 
     override fun onPause() {
         super.onPause()
+        networkWatcher?.stop()
+        active?.currentPosition?.takeIf { it > 0L }?.let { lastKnownPositionMs = it }
         cancelHide()
         if (!pipMode && !enteringPip) {
-            val keepPlaying = container.settings.settings.value.backgroundPlay &&
-                active?.isPlaying == true && !isFinishing
+            // Use play intent, not isPlaying: a buffering/rebuffering player
+            // must keep loading in the background when the user leaves.
+            val keepPlaying = container.settings.settings.value.backgroundPlay && !isFinishing &&
+                active?.let { player ->
+                    player.playWhenReady && !userPaused &&
+                        player.playbackState != Player.STATE_IDLE &&
+                        player.playbackState != Player.STATE_ENDED
+                } == true
             playbackSuspended = !keepPlaying
             if (keepPlaying) {
                 PlaybackBridge.pausedByUser = false
@@ -4733,6 +5473,7 @@ class PlayerActivity : BaseActivity() {
         playbackSuspended = false
         setFullscreen(true)
         applyBars()
+        refreshPipParams()
         BackgroundPlaybackService.stop(this)
         if (PlaybackBridge.pausedByUser) userPaused = true
         if (ticker == null && active != null) startTicker()
@@ -4742,10 +5483,72 @@ class PlayerActivity : BaseActivity() {
         applyDanmakuSettings()
         updateDanmakuButton(danmaku.showDanmaku)
         if (danmaku.showDanmaku && active != null && danmakuLines.isEmpty()) loadDanmaku()
+        // Signed media URLs may be bound to the previous network's IP. Refresh
+        // immediately if the network changed while this screen was paused.
+        val key = NetworkState.key(this)
+        if (!offlineMode && planNetworkKey.isNotEmpty() && planNetworkKey != key) {
+            handler.post { onNetworkChanged() }
+        }
+        networkWatcher?.stop()
+        networkWatcher = NetworkChangeWatcher(this) { onNetworkChanged() }.also { it.start() }
         scheduleHide()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        val position = active?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        val savedEpisode = episodeId.ifEmpty { restoredEpisodeId ?: initialEpisodeId }
+        val savedIndex = if (episodeIndex > 0) episodeIndex else restoredEpisodeIndex
+        outState.putString(STATE_EPISODE, savedEpisode)
+        outState.putInt(STATE_EPISODE_INDEX, savedIndex)
+        outState.putLong(STATE_POSITION, position.coerceAtLeast(0L))
+        outState.putBoolean(STATE_PAUSED, userPaused)
+        outState.putBoolean(STATE_SPEED_LOCKED, speedLocked)
+        super.onSaveInstanceState(outState)
+    }
+
+    /**
+     * A signed URL resolved on cellular can stop working after switching to
+     * Wi-Fi (CDNs sometimes bind the token to the client IP). Re-resolve the
+     * current episode at the current position instead of showing a dead URL.
+     */
+    private fun onNetworkChanged() {
+        if (offlineMode || isFinishing || isDestroyed) return
+        // Losing the default network is not a new route: keep the retry budget
+        // and wait for the watcher to fire with the next real network key.
+        if (!cn.freeplayer.mini.core.net.NetworkState.isOnline(this)) return
+        if (source == null || playJob?.isActive == true && episodeId.isEmpty()) return
+        // A pending episode/quality handoff is the user's latest intent; do not
+        // drop it and re-resolve the old episode instead.
+        val pending = handoff.pending?.takeIf { it.id.isNotEmpty() }
+        val retry = retryTarget?.takeIf { it.id.isNotEmpty() }
+        val targetId = pending?.id ?: retry?.id ?: episodeId
+        if (targetId.isEmpty()) return
+        val targetIndex = pending?.index ?: retry?.index ?: episodeIndex
+        val position = pending?.position
+            ?: retry?.position
+            ?: active?.currentPosition?.coerceAtLeast(0L)
+            ?: lastKnownPositionMs
+        failedStreamHeights.clear()
+        failedStreamUrls.clear()
+        streamFallbackAttempts = 0
+        refreshBudget = PlaybackRefreshBudget()
+        cancelPreload()
+        planNetworkKey = NetworkState.key(this)
+        playbackDiagnostics.onRetry()
+        startEpisode(
+            targetId,
+            targetIndex,
+            position.coerceAtLeast(0L),
+            initial = true,
+            startPaused = if (pending != null) pending.paused else userPaused,
+            refresh = true,
+        )
+    }
+
     override fun onDestroy() {
+        if (pipSupported()) runCatching { unregisterReceiver(pipActionReceiver) }
+        networkWatcher?.stop()
+        networkWatcher = null
         playbackDiagnostics.end()
         decoderNames.clear()
         cancelHandoff()
@@ -4757,40 +5560,60 @@ class PlayerActivity : BaseActivity() {
         ticker?.cancel()
         thumbJob?.cancel()
         danmakuJob?.cancel()
+        danmakuPrefetchJob?.cancel()
         playJob?.cancel()
         preloadJob?.cancel()
         preloadJob = null
-        saveHistory(forceCloud = true)
+        // onPause already forced a cloud progress write; this pass persists the
+        // final local position without issuing a duplicate remote request.
+        saveHistory(forceCloud = false)
         PlaybackBridge.player = null
         PlaybackBridge.pausedByUser = false
         BackgroundPlaybackService.stop(this)
         runCatching { DLNACast.cleanup() }
         val session = together
-        if (session != null && session.isActive) {
+        val owner = togetherListener ?: backgroundTogetherListener
+        if (session != null && session.isActive && session.ownsListener(owner)) {
             if (session.isHost) {
                 // The host may be leaving to pick another show. Tell guests to
                 // pause on the current frame, but keep the room/relay alive;
                 // the next PlayerActivity rebinds and broadcasts the new item.
-                val player = active
-                if (player != null && player.playbackState != Player.STATE_IDLE) {
-                    session.broadcast(
-                        itemId,
-                        episodeId,
-                        false,
-                        player.currentPosition,
-                        playbackSpeed(),
-                        sourceId,
-                        title,
-                        cover,
-                        episodeIndex,
-                    )
+                if (!isChangingConfigurations) {
+                    val player = active
+                    if (player != null && player.playbackState != Player.STATE_IDLE) {
+                        session.broadcast(
+                            itemId,
+                            episodeId,
+                            false,
+                            player.currentPosition,
+                            playbackSpeed(),
+                            sourceId,
+                            title,
+                            cover,
+                            episodeIndex,
+                        )
+                    }
                 }
-                session.clearListener()
+                session.clearListener(owner)
+                if (!isChangingConfigurations) {
+                    // If the host never opens another player (or resumes the
+                    // room), end it after a grace period instead of leaving
+                    // guests frozen forever in a zombie room.
+                    container.scope.launch {
+                        delay(60_000L)
+                        if (session.isActive && session.isHost && !session.hasListener()) session.stop()
+                    }
+                }
             } else {
-                session.stop()
+                // A recreated Activity keeps the room alive; only an explicit
+                // finish leaves it. Never let an old Activity stop a room that
+                // a replacement Activity has already claimed.
+                session.clearListener(owner)
+                if (!isChangingConfigurations && isFinishing) session.stop()
             }
         }
         together = null
+        togetherListener = null
         handler.removeCallbacks(togetherTicker)
         audioEnhancers.values.forEach { runCatching { it.release() } }
         audioEnhancers.clear()
@@ -4801,6 +5624,19 @@ class PlayerActivity : BaseActivity() {
         playerB = null
         active = null
         standby = null
+        handler.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    private companion object {
+        const val PIP_ACTION_TOGGLE = "cn.freeplayer.mini.pip.TOGGLE"
+        const val PIP_ACTION_NEXT = "cn.freeplayer.mini.pip.NEXT"
+        const val PIP_ACTION_PREV = "cn.freeplayer.mini.pip.PREV"
+        const val MAX_STREAM_FALLBACK_ATTEMPTS = 4
+        const val STATE_EPISODE = "fp_player_episode"
+        const val STATE_EPISODE_INDEX = "fp_player_episode_index"
+        const val STATE_POSITION = "fp_player_position"
+        const val STATE_PAUSED = "fp_player_paused"
+        const val STATE_SPEED_LOCKED = "fp_player_speed_locked"
     }
 }

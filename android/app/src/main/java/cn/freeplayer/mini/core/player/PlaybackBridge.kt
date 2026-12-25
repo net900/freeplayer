@@ -59,4 +59,11 @@ object PlaybackBridge {
      */
     @Volatile
     var downloadId: String = ""
+
+    /** Needed when the foreground notification recreates a destroyed player. */
+    @Volatile
+    var contentType: String = ""
+
+    @Volatile
+    var albumId: String = ""
 }

@@ -104,7 +104,7 @@ object SourceUi {
         inputType: Int = InputType.TYPE_CLASS_TEXT,
     ): EditText {
         val palette = Tokens.palette(context)
-        return EditText(context).apply {
+        return EditText(cn.freeplayer.mini.core.ui.Ui.editorContext(context)).apply {
             this.hint = hint
             setTextColor(palette.text)
             setHintTextColor(palette.textFaint)

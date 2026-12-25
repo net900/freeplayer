@@ -1,0 +1,285 @@
+import SwiftUI
+
+struct DiscoverView: View {
+    var selectionRevision: UInt64 = 0
+    @EnvironmentObject private var registry: SourceRegistry
+    var body: some View {
+        Group {
+            if let source = registry.active, registry.status == .ready {
+                DiscoverCatalog(source: source, selectionRevision: selectionRevision)
+                    .id(source.record.id)
+            } else {
+                FpStateView(icon: FpIcons.empty, title: "内容源未就绪",
+                            message: "可返回首页检查连接，或到「我的」更换内容源。")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(FpCanvas())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+private struct DiscoverCatalog: View {
+    let source: any SourceAdapter
+    let selectionRevision: UInt64
+    @EnvironmentObject private var navigation: NavigationCoordinator
+    @State private var items: [Item] = []
+    @State private var next = ""
+    @State private var visited = Set<String>()
+    @State private var loading = false
+    @State private var loaded = false
+    @State private var error: String?
+    @State private var section = 0
+    @State private var sectionRevision: UInt64 = 0
+    @StateObject private var rankModel: RankViewModel
+
+    init(source: any SourceAdapter, selectionRevision: UInt64) {
+        self.source = source
+        self.selectionRevision = selectionRevision
+        _rankModel = StateObject(wrappedValue: RankViewModel(source: source))
+    }
+
+    private var topRequest: DiscoverTopRequest {
+        DiscoverTopRequest(tab: selectionRevision, section: sectionRevision)
+    }
+
+    private var caps: Set<String> { source.capabilities }
+    private var rankFirst: Bool { source.usesHongguoRankContract && caps.has(Cap.rank) }
+    private var hasPosters: Bool { caps.hasAny([Cap.new, Cap.category, Cap.feed]) }
+    private var categoryFirst: Bool {
+        caps.has(Cap.category) && (source.presentsShortDramaFeed || !caps.has(Cap.new))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            titleBar
+            if rankFirst && hasPosters {
+                FpTabRow(titles: ["排行榜", "片库"], selected: Binding(
+                    get: { section }, set: { value in
+                        section = value
+                        sectionRevision &+= 1
+                    }
+                ))
+            } else if rankFirst {
+                FpSectionHeader(title: "排行榜")
+            }
+            if rankFirst && section == 0 {
+                RankContent(source: source, embedded: true, model: rankModel, topRequest: topRequest)
+            } else {
+                catalog
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var catalog: some View {
+        DiscoverScroll(topRequest: topRequest) {
+            LazyVStack(alignment: .leading, spacing: FpSpacing.x4) {
+                shortcuts(includeRank: !rankFirst)
+                if hasPosters {
+                    FpSectionHeader(title: categoryFirst ? "全部作品" : caps.has(Cap.new) ? "最近上新" : "推荐")
+                    if items.isEmpty && (loading || (!loaded && error == nil)) {
+                        DiscoverSkeleton()
+                    } else if items.isEmpty && next.isEmpty && error == nil {
+                        FpStateView(icon: FpIcons.empty, title: "暂时没有内容", actionTitle: "刷新",
+                                    action: { Task { await load(reset: true) } })
+                    } else if !items.isEmpty {
+                        DiscoverGrid(items: items) {
+                            guard error == nil, !next.isEmpty, !loading else { return }
+                            Task { await load(reset: false) }
+                        }
+                    }
+                    footer
+                } else if !caps.hasAny([Cap.search, Cap.rank, Cap.calendar]) {
+                    FpStateView(icon: FpIcons.empty, title: "当前源没有发现内容")
+                }
+            }
+            .padding(.bottom, FpSpacing.x8)
+        }
+        .refreshable { await load(reset: true) }
+        .task { if !loaded { await load(reset: true) } }
+    }
+
+    private var titleBar: some View {
+        FpTopBar(title: source.presentsShortDramaFeed ? "短剧库" : "发现") {
+            HStack(spacing: 4) {
+                if caps.has(Cap.category) { tool("分类", FpIcons.category, .category(tag: "")) }
+                if caps.has(Cap.calendar) { tool("日历", FpIcons.calendar, .calendar) }
+                if caps.has(Cap.search) {
+                    FpIconButton(icon: FpIcons.search, label: "搜索") { navigation.open(.search) }
+                }
+            }.fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func tool(_ title: String, _ symbol: String, _ route: AppRoute) -> some View {
+        Button { navigation.open(route) } label: {
+            VStack(spacing: 2) {
+                Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(FpColor.accent)
+                Text(title).fpFont(.micro).foregroundStyle(FpColor.text)
+            }.frame(minWidth: 44, minHeight: 48).contentShape(Rectangle())
+        }.buttonStyle(FpCardButtonStyle()).accessibilityLabel(title)
+    }
+
+    @ViewBuilder private func shortcuts(includeRank: Bool) -> some View {
+        if (includeRank && caps.has(Cap.rank)) || caps.has(Cap.new) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: FpSpacing.x5) {
+                    if includeRank && caps.has(Cap.rank) { link("排行榜", FpIcons.rankFill, .rank) }
+                    if caps.has(Cap.new) { link("新上", FpIcons.new, .new) }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+            }
+            Divider().overlay(FpColor.divider).padding(.horizontal, FpSpacing.x4)
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        if let error {
+            FpInlineError(message: error) { Task { await load(reset: items.isEmpty && next.isEmpty) } }
+        } else if loading && !items.isEmpty {
+            FpLoadingView(text: "正在加载更多…")
+        } else if !next.isEmpty {
+            Button("加载更多") { Task { await load(reset: false) } }
+                .buttonStyle(FpSecondaryButtonStyle())
+                .frame(maxWidth: .infinity).padding(.horizontal, FpSpacing.x4)
+        } else if !items.isEmpty {
+            Text("已浏览全部作品").fpFont(.micro).foregroundStyle(FpColor.text3)
+                .frame(maxWidth: .infinity).padding(.vertical, FpSpacing.x3)
+        }
+    }
+
+    private func link(_ title: String, _ icon: String, _ route: AppRoute) -> some View {
+        Button { navigation.open(route) } label: {
+            VStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(FpColor.accent).accessibilityHidden(true)
+                Text(title).fpFont(.micro).foregroundStyle(FpColor.text2)
+            }.frame(minWidth: 54, minHeight: 58).contentShape(Rectangle())
+        }.buttonStyle(FpCardButtonStyle())
+    }
+
+    @MainActor private func load(reset: Bool) async {
+        guard hasPosters, !loading, reset || !next.isEmpty else { return }
+        loading = true
+        error = nil
+        defer { loading = false }
+        let cursor = reset ? "" : next
+        do {
+            let page: ItemPage
+            if categoryFirst {
+                page = try await source.category(params: [:], cursor: cursor, limit: 24)
+            } else if caps.has(Cap.new) {
+                page = try await source.newItems(gender: "2", cursor: cursor, limit: 24)
+            } else {
+                page = try await source.feed(channel: "", cursor: cursor, limit: 24, refresh: reset && loaded)
+            }
+            try Task.checkCancellation()
+            if reset { visited.removeAll() }
+            visited.insert(cursor)
+            var ids = Set(reset ? [] : items.map(\.id))
+            let incoming = page.items.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
+            next = visited.contains(page.next) ? "" : page.next
+            if reset { items = incoming }
+            else if !incoming.isEmpty { items.append(contentsOf: incoming) }
+            loaded = true
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.error = (error as? SourceError)?.message ?? "片单加载失败"
+        }
+    }
+}
+
+struct DiscoverTopRequest: Equatable {
+    var tab: UInt64 = 0
+    var section: UInt64 = 0
+    var board: UInt64 = 0
+}
+
+struct DiscoverScroll<Content: View>: View {
+    let topRequest: DiscoverTopRequest
+    @ViewBuilder let content: () -> Content
+    @State private var appliedRequest: DiscoverTopRequest?
+
+    private enum Anchor { case top }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id(Anchor.top).accessibilityHidden(true)
+                    content()
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .onAppear { scrollIfRequested(proxy) }
+            .onChange(of: topRequest) { _ in scrollIfRequested(proxy) }
+        }
+    }
+
+    private func scrollIfRequested(_ proxy: ScrollViewProxy) {
+        guard appliedRequest != topRequest else { return }
+        appliedRequest = topRequest
+        proxy.scrollTo(Anchor.top, anchor: .top)
+    }
+}
+
+private let posterColumns = [GridItem(.adaptive(minimum: 90, maximum: 154), spacing: FpSpacing.x2, alignment: .top)]
+
+struct DiscoverSkeleton: View {
+    var body: some View {
+        LazyVGrid(columns: posterColumns, spacing: FpSpacing.x4) {
+            ForEach(0..<6, id: \.self) { _ in
+                VStack(spacing: 6) {
+                    FpSkeleton(height: 140)
+                    FpSkeleton(height: 12)
+                }
+            }
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在加载")
+    }
+}
+
+struct DiscoverGrid: View {
+    let items: [Item]
+    var numbered = false
+    var onLast: (() -> Void)? = nil
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var player: PlayerCoordinator
+
+    var body: some View {
+        LazyVGrid(columns: posterColumns, spacing: FpSpacing.x4) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                Group {
+                    let source = registry.active
+                    let canOpen = source?.supportsAny([Cap.detail, Cap.play]) == true
+                    if numbered {
+                        RankPoster(item: item, rank: index + 1, action: canOpen ? { open(item) } : nil)
+                    } else if canOpen {
+                        FpPosterCard(item: item, subtitle: item.displaySubtitle, width: nil) { open(item) }
+                    } else {
+                        VStack(alignment: .leading) {
+                            FpRemoteImage(url: item.cover, fallbackTitle: item.title)
+                            Text(item.title).fpFont(.body).foregroundStyle(FpColor.text).lineLimit(2)
+                        }
+                    }
+                }
+                .onAppear { if index == items.count - 1 { onLast?() } }
+            }
+        }
+        .padding(.horizontal, FpSpacing.x4)
+    }
+
+    private func open(_ item: Item) {
+        guard let source = registry.active else { return }
+        if source.supports(Cap.detail) {
+            navigation.openDetail(item)
+        } else if source.supports(Cap.play) {
+            player.open(PlaybackRequest(sourceId: source.record.id, itemId: item.id,
+                                         title: item.title, cover: item.cover, episodeId: item.extraString("vid")))
+        }
+    }
+}

@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.feature.library
 
+import cn.freeplayer.mini.core.source.isHongguoV2Package
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -20,6 +21,7 @@ import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.ItemPage
+import cn.freeplayer.mini.core.model.normalizeEpochMs
 import cn.freeplayer.mini.core.storage.LibraryEntry
 import cn.freeplayer.mini.core.source.CloudFavoriteGroup
 import cn.freeplayer.mini.core.source.FavoriteEpisode
@@ -70,6 +72,12 @@ class LibraryFragment : Fragment() {
     private var downloadsRow: LinearLayout? = null
     private lateinit var clearButton: FpIconButton
     private lateinit var adapter: PosterAdapter
+    private lateinit var historyTools: LinearLayout
+    private lateinit var historySummary: android.widget.TextView
+    private val historyFilterChips = ArrayList<FpChip>()
+    private var historyFilter = 0
+    private var shelfItems: List<Item> = emptyList()
+    private var historyLead: LibraryEntry? = null
     private var tabKeys: List<TabKey> = emptyList()
     private var selected = 0
     private var loadJob: Job? = null
@@ -132,6 +140,32 @@ class LibraryFragment : Fragment() {
         }
         shelves.addView(clearButton, Ui.lp(Ui.dp(context, 48), Ui.dp(context, 48)))
         header.addView(shelves, inset(12))
+        historyTools = Ui.column(context).apply {
+            visibility = View.GONE
+            setPadding(Ui.dp(context, 16), 0, Ui.dp(context, 16), Ui.dp(context, 6))
+        }
+        historySummary = Ui.text(context, "", if (tv) 17f else 13f, Tokens.palette(context).textDim).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        historyTools.addView(historySummary, Ui.lp(MATCH_PARENT))
+        val filterRow = Ui.row(context).apply { setPadding(0, Ui.dp(context, 6), 0, 0) }
+        listOf(
+            R.string.library_history_all,
+            R.string.library_history_unfinished,
+            R.string.library_history_finished,
+        ).forEachIndexed { index, label ->
+            val chip = FpChip(context, getString(label)).apply {
+                textSize = if (tv) 16f else 13f
+                setOnClickListener {
+                    historyFilter = index
+                    submitShelf(shelfItems, historyLead)
+                }
+            }
+            historyFilterChips += chip
+            filterRow.addView(chip, Ui.lp().apply { rightMargin = Ui.dp(context, 8) })
+        }
+        historyTools.addView(filterRow, Ui.lp(MATCH_PARENT))
+        header.addView(historyTools, inset())
         stateView = FpStateView(context, compact = true)
         header.addView(stateView, Ui.lp(MATCH_PARENT))
 
@@ -219,6 +253,7 @@ class LibraryFragment : Fragment() {
                             remoteSyncJob?.cancel()
                             lastSourceId = id
                             selected = 0
+                            historyFilter = 0
                             clearShelfRows()
                             resumeRow.bind(null)
                             adapter.submitList(emptyList())
@@ -236,7 +271,7 @@ class LibraryFragment : Fragment() {
                         renderAccount()
                         val current = container.sources.active.value
                         if (!isHidden && (isCloudShelfSelected() ||
-                                current?.record?.id == "hongguo-v2")) loadEntries()
+                                current?.record?.isHongguoV2Package() == true)) loadEntries()
                     }
                 }
                 launch {
@@ -308,6 +343,7 @@ class LibraryFragment : Fragment() {
         val previous = tabKeys.getOrNull(selected)?.table
         tabKeys = keys
         selected = keys.indexOfFirst { it.table == previous }.coerceAtLeast(0)
+        if (::historyTools.isInitialized) updateHistoryTools(historyLead)
         chipRow.removeAllViews()
         keys.forEachIndexed { index, key ->
             val chip = FpChip(requireContext(), key.label).apply {
@@ -320,6 +356,7 @@ class LibraryFragment : Fragment() {
                     if (selected != index) {
                         (chipRow.getChildAt(selected) as FpChip).setSelectedChip(false)
                         selected = index
+                        if (key.table != "history") historyFilter = 0
                         clearButton.visibility = View.GONE
                         clearShelfRows()
                         setSelectedChip(true)
@@ -375,18 +412,67 @@ class LibraryFragment : Fragment() {
 
     private fun clearShelfRows() {
         entries = emptyList()
+        shelfItems = emptyList()
+        historyLead = null
         cloudFavorites = emptyMap()
         cloudItems = emptyMap()
         cloudGroups = emptyMap()
         cloudOwner = null
         cloudAction?.cancel()
         adapter.submitList(emptyList())
+        if (::historyTools.isInitialized) updateHistoryTools(null)
+    }
+
+    private fun isHistoryFinished(entry: LibraryEntry): Boolean {
+        if (entry.durationMs > 0 && entry.positionMs > 0 &&
+            entry.positionMs >= (entry.durationMs - 5_000L).coerceAtLeast(1L)
+        ) return true
+        return entry.episodeCount > 0 && entry.episodeIndex >= entry.episodeCount && entry.progress >= 0.98f
+    }
+
+    private fun updateHistoryTools(lead: LibraryEntry?) {
+        val history = tabKeys.getOrNull(selected)?.table == "history"
+        if (!history) {
+            historyTools.visibility = View.GONE
+            return
+        }
+        val all = ArrayList<LibraryEntry>()
+        if (lead != null && lead.itemId.isNotBlank() && entries.none { it.itemId == lead.itemId }) all += lead
+        all += entries
+        if (all.isEmpty()) {
+            historyTools.visibility = View.GONE
+            return
+        }
+        historyTools.visibility = View.VISIBLE
+        val finished = all.count(::isHistoryFinished)
+        val totalEpisodes = all.sumOf { if (it.episodeCount in 1..100_000) it.episodeCount else 0 }
+        historySummary.text = if (totalEpisodes > 0) {
+            getString(R.string.library_history_summary, finished, totalEpisodes)
+        } else {
+            getString(R.string.library_history_summary_no_total, finished, all.size)
+        }
+        historyFilterChips.forEachIndexed { index, chip -> chip.setSelectedChip(index == historyFilter) }
+    }
+
+    private fun submitShelf(items: List<Item>, lead: LibraryEntry? = null) {
+        shelfItems = items
+        historyLead = lead
+        val table = tabKeys.getOrNull(selected)?.table
+        val visible = if (table == "history" && historyFilter != 0) {
+            items.filter { item ->
+                val entry = entries.firstOrNull { it.itemId == item.id } ?: return@filter false
+                val finished = isHistoryFinished(entry)
+                if (historyFilter == 2) finished else !finished
+            }
+        } else items
+        adapter.submitList(visible)
+        updateHistoryTools(lead)
     }
 
     private fun isCloudShelfSelected(): Boolean {
         val source = container.sources.active.value ?: return false
         val table = tabKeys.getOrNull(selected)?.table ?: return false
-        if (source.record.id == "hongguo-v2") {
+        if (source.record.isHongguoV2Package()) {
             return source.account.loggedIn && table in setOf(
                 "favorites", "history", "likes", "follows",
                 "reservations", "reservations_offline", "reservations_online",
@@ -433,8 +519,10 @@ class LibraryFragment : Fragment() {
             ?: (item.extraLong("position_sec") * 1000L)
         val durationMs = item.extraLong("duration_ms").takeIf { it > 0 }
             ?: (item.extraLong("duration_sec") * 1000L)
-        val updatedAt = item.extraLong("updated_at").takeIf { it > 0 }
-            ?: item.extraLong("read_timestamp_ms")
+        val updatedAt = normalizeEpochMs(
+            item.extraLong("updated_at").takeIf { it > 0 }
+                ?: item.extraLong("read_timestamp_ms"),
+        )
         return LibraryEntry(
             sourceId = sourceId,
             itemId = item.id,
@@ -486,7 +574,7 @@ class LibraryFragment : Fragment() {
                 cloudGroups = groups
                 cloudItems = unique.associateBy { it.id }
                 entries = unique.map { cloudEntry(source.record.id, it) }
-                adapter.submitList(unique)
+                submitShelf(unique)
                 if (table == "history" && entries.isNotEmpty()) {
                     resumeRow.bind(entries.firstOrNull { it.episodeId.isNotBlank() } ?: entries.first())
                     if (entries.size > mergedCount) {
@@ -552,7 +640,7 @@ class LibraryFragment : Fragment() {
         }
         val table = tabKeys.getOrNull(selected)?.table ?: return
         val cloudFavoritesSelected = table == "favorites" && source.usesHongguoCloudFavorites()
-        val v2Cloud = source.record.id == "hongguo-v2" && source.account.loggedIn &&
+        val v2Cloud = source.record.isHongguoV2Package() && source.account.loggedIn &&
             table in setOf(
                 "favorites", "history", "likes", "follows",
                 "reservations", "reservations_offline", "reservations_online",
@@ -566,7 +654,7 @@ class LibraryFragment : Fragment() {
             if (!isActive || source !== container.sources.active.value) return@launch
             val lead = recent.resumeCandidate()
             resumeRow.bind(lead)
-            val cloudHistory = source.record.id == "hongguo-v2" && source.account.loggedIn && table == "history"
+            val cloudHistory = source.record.isHongguoV2Package() && source.account.loggedIn && table == "history"
             clearButton.visibility = if (table == "history" && recent.isNotEmpty() && !cloudHistory) View.VISIBLE else View.GONE
             if (cloudFavoritesSelected) {
                 loadCloudFavorites(source)
@@ -588,7 +676,7 @@ class LibraryFragment : Fragment() {
             }.getOrDefault(emptyList()).filter { it.sourceId == source.record.id }
             if (!isActive || source !== container.sources.active.value) return@launch
             entries = rows
-            adapter.submitList(rows.map { it.toItem() })
+            submitShelf(rows.map { it.toItem() }, lead)
             if (rows.isEmpty() && (table != "history" || lead == null)) {
                 stateView.showEmpty(
                     getString(when {
@@ -608,7 +696,14 @@ class LibraryFragment : Fragment() {
             // slow gateway never blocks opening 我的.
             if (source.account.loggedIn && remoteSyncJob?.isActive != true) {
                 remoteSyncJob = viewLifecycleOwner.lifecycleScope.launch {
-                    if (syncRemoteLibrary(source) && isAdded && view != null) {
+                    val changed = try {
+                        syncRemoteLibrary(source)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (changed && source === container.sources.active.value && isAdded && view != null) {
                         loadEntries()
                     }
                 }
@@ -630,7 +725,7 @@ class LibraryFragment : Fragment() {
         lastRemoteSyncAt = now
         var changed = false
         if (source.supports(Cap.HISTORY)) {
-            runCatching { source.history(limit = 100) }.getOrNull()?.let { page ->
+            remoteOrNull { source.history(limit = 100) }?.let { page ->
                 page.items.forEach { item ->
                     val entry = remoteHistoryEntry(sourceId, item)
                     if (container.library.mergeHistory(entry)) changed = true
@@ -638,25 +733,25 @@ class LibraryFragment : Fragment() {
             }
         }
         if (!source.usesHongguoCloudFavorites() && source.supports(Cap.FAVORITE)) {
-            runCatching { source.favorites(limit = 100) }.getOrNull()?.let { page ->
+            remoteOrNull { source.favorites(limit = 100) }?.let { page ->
                 changed = true
                 page.items.forEach { container.library.setFavorite(sourceId, it, true) }
             }
         }
         if (source.supports(Cap.LIKE)) {
-            runCatching { source.likes(limit = 100) }.getOrNull()?.let { page ->
+            remoteOrNull { source.likes(limit = 100) }?.let { page ->
                 changed = true
                 page.items.forEach { container.library.setLike(sourceId, it, true) }
             }
         }
         if (source.supports(Cap.FOLLOW)) {
-            runCatching { source.follows(limit = 100) }.getOrNull()?.let { page ->
+            remoteOrNull { source.follows(limit = 100) }?.let { page ->
                 changed = true
                 page.items.forEach { container.library.setFollow(sourceId, it, true, it.episodeCount) }
             }
         }
         if (source.supports(Cap.RESERVE) || source.supports(Cap.RESERVATION_ALIAS)) {
-            runCatching { source.reservations(limit = 100) }.getOrNull()?.let { page ->
+            remoteOrNull { source.reservations(limit = 100) }?.let { page ->
                 changed = true
                 page.items.forEach { container.library.setReservation(sourceId, it, true) }
             }
@@ -664,16 +759,36 @@ class LibraryFragment : Fragment() {
         return changed
     }
 
+    private suspend fun <T> remoteOrNull(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
     private fun remoteHistoryEntry(sourceId: String, item: Item): LibraryEntry {
-        val episodeId = item.extraString("episode_id").ifEmpty { item.extraString("last_episode_id") }
+        val episodeId = item.extraString("episode_id")
+            .ifEmpty { item.extraString("last_episode_id") }
+            .ifEmpty { item.extraString("vid") }
         val episodeIndex = item.extraInt("episode_index").takeIf { it > 0 }
             ?: item.extraInt("last_episode")
-        val positionMs = item.extraLong("position_ms").takeIf { it > 0 }
-            ?: item.extraLong("progress_ms")
-        val durationMs = item.extraLong("duration_ms")
-        val rawUpdated = item.extraLong("updated_at").takeIf { it > 0 }
-            ?: item.extraLong("update_time")
-        val updatedAt = rawUpdated?.let { if (it in 1_000_000_000L..99_999_999_999L) it * 1000L else it }
+        val positionMs = listOf(
+            item.extraLong("position_ms"),
+            item.extraLong("progress_ms"),
+            item.extraLong("position_sec") * 1000L,
+            item.extraLong("progress_sec") * 1000L,
+        ).firstOrNull { it > 0 } ?: 0L
+        val durationMs = listOf(
+            item.extraLong("duration_ms"),
+            item.extraLong("duration_sec") * 1000L,
+        ).firstOrNull { it > 0 } ?: 0L
+        val rawUpdated = listOf(
+            item.extraLong("updated_at"),
+            item.extraLong("update_time"),
+            item.extraLong("read_timestamp_ms"),
+        ).firstOrNull { it > 0 }
+        val updatedAt = rawUpdated?.let(::normalizeEpochMs)
         return LibraryEntry(
             sourceId = sourceId,
             itemId = item.id,
@@ -817,7 +932,7 @@ class LibraryFragment : Fragment() {
 
     private fun confirmRemove(item: Item, table: String) {
         val source = container.sources.active.value ?: return
-        if (source.record.id == "hongguo-v2" && source.account.loggedIn && isCloudShelfSelected()) {
+        if (source.record.isHongguoV2Package() && source.account.loggedIn && isCloudShelfSelected()) {
             confirmV2CloudRemove(source, item, table)
             return
         }
@@ -830,9 +945,11 @@ class LibraryFragment : Fragment() {
         FpDialog.confirm(requireContext(), getString(R.string.library_remove), getString(R.string.profile_remove_confirm, item.title), getString(R.string.library_remove), danger = true) {
             viewLifecycleOwner.lifecycleScope.launch {
                 val dbTable = if (table.startsWith("reservations")) "reservations" else table
+                val existing = entryFor(item)
                 container.library.removeFrom(sourceId, item.id, dbTable)
+                var failure: Throwable? = null
                 if (source === container.sources.active.value && source.account.loggedIn) {
-                    runCatching {
+                    try {
                         when (table) {
                             "favorites" -> if (source.supports(Cap.FAVORITE)) source.setFavorite(item.id, false)
                             "likes" -> if (source.supports(Cap.LIKE)) source.setLike(item.id, false)
@@ -845,10 +962,32 @@ class LibraryFragment : Fragment() {
                                     )
                                 }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failure = e
                     }
+                }
+                if (failure != null) {
+                    // Keep the local row when the server rejected the removal;
+                    // otherwise the next remote sync would silently resurrect it.
+                    restoreLocalEntry(sourceId, dbTable, item, existing)
+                    FpToast.show(
+                        requireContext(),
+                        failure?.message ?: getString(R.string.state_error),
+                    )
                 }
                 loadEntries()
             }
+        }
+    }
+
+    private suspend fun restoreLocalEntry(sourceId: String, dbTable: String, item: Item, existing: LibraryEntry?) {
+        when (dbTable) {
+            "favorites" -> container.library.setFavorite(sourceId, item, true)
+            "likes" -> container.library.setLike(sourceId, item, true)
+            "follows" -> container.library.setFollow(sourceId, item, true, existing?.episodeCount ?: item.episodeCount)
+            "reservations" -> container.library.setReservation(sourceId, item, true, existing?.reserveDate.orEmpty())
         }
     }
 
@@ -897,10 +1036,11 @@ class LibraryFragment : Fragment() {
     }
 
     private fun clearCurrent() {
+        val sourceId = container.sources.active.value?.record?.id ?: return
         FpDialog.confirm(requireContext(), getString(R.string.profile_clear_history), getString(R.string.library_clear_confirm), getString(R.string.action_clear), danger = true) {
             viewLifecycleOwner.lifecycleScope.launch {
                 remoteSyncJob?.cancel()
-                container.library.clearHistory()
+                container.library.clearHistory(sourceId)
                 loadEntries()
             }
         }

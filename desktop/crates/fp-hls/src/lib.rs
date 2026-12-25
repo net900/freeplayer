@@ -9,10 +9,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
@@ -20,6 +20,7 @@ use axum::routing::get;
 use axum::Router;
 use regex::Regex;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::redirect::{Action, Attempt, Policy};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use url::Url;
@@ -28,8 +29,45 @@ const MAX_STREAMS: usize = 24;
 const MAX_TOKENS: usize = 6_000;
 const MAX_CACHE_BYTES: usize = 64 << 20;
 const MAX_PREFETCH_BYTES: usize = 32 << 20;
+const MAX_PLAYLIST_BYTES: usize = 16 << 20;
+const MAX_RESPONSE_BYTES: usize = 64 << 20;
+const MAX_REDIRECTS: usize = 5;
 const PREFETCH_AHEAD: usize = 8;
 const PREFETCH_CONCURRENCY: usize = 3;
+
+fn redirect_action(attempt: Attempt<'_>) -> Action {
+    if attempt.previous().len() >= MAX_REDIRECTS {
+        return attempt.error("too many redirects");
+    }
+    let Some(previous) = attempt.previous().last() else {
+        return attempt.follow();
+    };
+    let next = attempt.url();
+    if !matches!(next.scheme(), "http" | "https")
+        || next.host_str().is_none()
+        || !next.username().is_empty()
+        || next.password().is_some()
+    {
+        return attempt.error("unsafe redirect target");
+    }
+    let same_host = previous
+        .host_str()
+        .zip(next.host_str())
+        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+    if !same_host || (previous.scheme() == "https" && next.scheme() == "http") {
+        return attempt.error("cross-origin redirect is not allowed");
+    }
+    let previous_port = previous.port_or_known_default();
+    let next_port = next.port_or_known_default();
+    let upgrade = previous.scheme() == "http"
+        && next.scheme() == "https"
+        && previous_port == Some(80)
+        && next_port == Some(443);
+    if previous_port != next_port && !upgrade {
+        return attempt.error("redirect port change is not allowed");
+    }
+    attempt.follow()
+}
 
 #[derive(Debug, Error)]
 pub enum HlsError {
@@ -49,8 +87,23 @@ fn msg(message: impl Into<String>) -> HlsError {
 
 #[derive(Clone)]
 pub struct HlsProxy {
+    inner: Arc<ProxyInner>,
+}
+
+struct ProxyInner {
     port: u16,
     state: Arc<ProxyState>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ProxyInner {
+    fn drop(&mut self) {
+        if let Ok(mut task) = self.task.lock() {
+            if let Some(task) = task.take() {
+                task.abort();
+            }
+        }
+    }
 }
 
 impl HlsProxy {
@@ -61,21 +114,28 @@ impl HlsProxy {
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
                 .pool_idle_timeout(Some(Duration::from_secs(20)))
+                .redirect(Policy::custom(redirect_action))
                 .build()?,
             registry: Mutex::new(Registry::default()),
         });
         let app = Router::new()
-            .route("/p/{id}", get(playlist).head(playlist))
+            .route("/p/{id}/{key}", get(playlist).head(playlist))
             .route("/r/{id}/{token}", get(resource).head(resource))
             .with_state(state.clone());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Self { port, state })
+        Ok(Self {
+            inner: Arc::new(ProxyInner {
+                port,
+                state,
+                task: Mutex::new(Some(task)),
+            }),
+        })
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.inner.port
     }
 
     /// Registers a playlist and returns the loopback URL to play.
@@ -85,11 +145,18 @@ impl HlsProxy {
         headers: &BTreeMap<String, String>,
     ) -> Result<String, HlsError> {
         let url = Url::parse(playlist_url)?;
-        if !matches!(url.scheme(), "http" | "https") {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             return Err(msg("播放地址无效"));
         }
-        let id = self.state.register(url, headers.clone());
-        Ok(format!("http://127.0.0.1:{}/p/{id}.m3u8", self.port))
+        let (id, key) = self.inner.state.register(url, headers.clone());
+        Ok(format!(
+            "http://127.0.0.1:{}/p/{id}/{key}.m3u8",
+            self.inner.port
+        ))
     }
 }
 
@@ -107,11 +174,15 @@ struct Registry {
 
 struct Stream {
     url: Url,
+    key: String,
     headers: BTreeMap<String, String>,
     tokens: HashMap<String, Url>,
     token_order: VecDeque<String>,
     by_url: HashMap<String, String>,
     order: Vec<Url>,
+    /// Same order as `order`, already stringified so a segment request does
+    /// not allocate one String per playlist entry while locating itself.
+    order_keys: Vec<String>,
     cache: HashMap<String, Fetched>,
     cache_order: VecDeque<String>,
     cache_bytes: usize,
@@ -122,11 +193,13 @@ impl Stream {
     fn new(url: Url, headers: BTreeMap<String, String>) -> Self {
         Self {
             url,
+            key: random_hex(),
             headers,
             tokens: HashMap::new(),
             token_order: VecDeque::new(),
             by_url: HashMap::new(),
             order: Vec::new(),
+            order_keys: Vec::new(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_bytes: 0,
@@ -134,13 +207,12 @@ impl Stream {
         }
     }
 
-    fn token_for(&mut self, url: &Url) -> String {
-        let key = url.to_string();
-        if let Some(token) = self.by_url.get(&key) {
+    fn token_for_key(&mut self, key: &str, url: &Url) -> String {
+        if let Some(token) = self.by_url.get(key) {
             return token.clone();
         }
         let token = random_hex();
-        self.by_url.insert(key, token.clone());
+        self.by_url.insert(key.to_string(), token.clone());
         self.tokens.insert(token.clone(), url.clone());
         self.token_order.push_back(token.clone());
         while self.tokens.len() > MAX_TOKENS {
@@ -153,8 +225,13 @@ impl Stream {
         token
     }
 
+    fn token_for(&mut self, url: &Url) -> String {
+        let key = url.to_string();
+        self.token_for_key(&key, url)
+    }
+
     fn cache_put(&mut self, key: String, fetched: Fetched) {
-        if self.cache.contains_key(&key) {
+        if self.cache.contains_key(&key) || fetched.body.len() > MAX_CACHE_BYTES {
             return;
         }
         self.cache_bytes += fetched.body.len();
@@ -172,16 +249,18 @@ impl Stream {
 }
 
 impl ProxyState {
-    fn register(&self, url: Url, headers: BTreeMap<String, String>) -> String {
+    fn register(&self, url: Url, headers: BTreeMap<String, String>) -> (String, String) {
         let mut registry = self
             .registry
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         registry.sequence += 1;
         let id = format!("h{}", registry.sequence);
+        let stream = Stream::new(url, headers);
+        let key = stream.key.clone();
         registry
             .streams
-            .insert(id.clone(), Arc::new(Mutex::new(Stream::new(url, headers))));
+            .insert(id.clone(), Arc::new(Mutex::new(stream)));
         registry.order.push_back(id.clone());
         while registry.streams.len() > MAX_STREAMS {
             let Some(oldest) = registry.order.pop_front() else {
@@ -189,7 +268,7 @@ impl ProxyState {
             };
             registry.streams.remove(&oldest);
         }
-        id
+        (id, key)
     }
 
     fn stream(&self, id: &str) -> Option<Arc<Mutex<Stream>>> {
@@ -206,6 +285,7 @@ impl ProxyState {
         url: &Url,
         headers: &BTreeMap<String, String>,
         range: Option<&str>,
+        limit: usize,
     ) -> Result<Fetched, HlsError> {
         let mut request = self
             .client
@@ -218,7 +298,7 @@ impl ProxyState {
         if let Some(range) = range.filter(|range| !range.is_empty()) {
             request = request.header(RANGE, range);
         }
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -230,10 +310,22 @@ impl ProxyState {
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let body = response.bytes().await?.to_vec();
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(msg("上游响应过大"));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit - body.len() {
+                return Err(msg("上游响应过大"));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(Fetched {
             status,
-            body,
+            body: Bytes::from(body),
             content_type,
             content_range,
         })
@@ -243,32 +335,43 @@ impl ProxyState {
 #[derive(Clone)]
 struct Fetched {
     status: u16,
-    body: Vec<u8>,
+    /// Reference-counted so cache inserts and HTTP responses never copy a
+    /// segment body.
+    body: Bytes,
     content_type: Option<String>,
     content_range: Option<String>,
 }
 
 async fn playlist(
     State(state): State<Arc<ProxyState>>,
-    Path(id): Path<String>,
+    Path((id, key_segment)): Path<(String, String)>,
     method: Method,
 ) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let id = id.strip_suffix(".m3u8").unwrap_or(&id).to_string();
+    let Some(supplied) = key_segment.strip_suffix(".m3u8") else {
+        return plain(StatusCode::NOT_FOUND);
+    };
     let Some(stream) = state.stream(&id) else {
         return plain(StatusCode::NOT_FOUND);
     };
-    let (url, headers) = {
+    let (url, headers, key) = {
         let stream = stream.lock().unwrap_or_else(|error| error.into_inner());
-        (stream.url.clone(), stream.headers.clone())
+        (
+            stream.url.clone(),
+            stream.headers.clone(),
+            stream.key.clone(),
+        )
     };
-    let fetched = match state.fetch(&url, &headers, None).await {
+    if !constant_time_eq(&key, supplied) {
+        return plain(StatusCode::NOT_FOUND);
+    }
+    let fetched = match state.fetch(&url, &headers, None, MAX_PLAYLIST_BYTES).await {
         Ok(fetched) => fetched,
         Err(_) => return plain(StatusCode::BAD_GATEWAY),
     };
-    if fetched.status >= 400 {
+    if !(200..300).contains(&fetched.status) {
         return plain(StatusCode::BAD_GATEWAY);
     }
     let text = String::from_utf8_lossy(&fetched.body);
@@ -324,11 +427,19 @@ async fn resource(
         let stream = stream.lock().unwrap_or_else(|error| error.into_inner());
         stream.headers.clone()
     };
-    let fetched = match state.fetch(&url, &upstream_headers, range.as_deref()).await {
+    let fetched = match state
+        .fetch(
+            &url,
+            &upstream_headers,
+            range.as_deref(),
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+    {
         Ok(fetched) => fetched,
         Err(_) => return plain(StatusCode::BAD_GATEWAY),
     };
-    if fetched.status >= 400 {
+    if !(200..300).contains(&fetched.status) {
         return plain(StatusCode::BAD_GATEWAY);
     }
 
@@ -362,9 +473,9 @@ async fn resource(
 /// Downloads the following segments while the player is busy with this one.
 fn prefetch(state: &Arc<ProxyState>, stream: &Arc<Mutex<Stream>>, url: &Url) {
     let key = url.to_string();
-    let planned: Vec<Url> = {
+    let (planned, headers): (Vec<(String, Url)>, BTreeMap<String, String>) = {
         let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(index) = stream.order.iter().position(|item| item.to_string() == key) else {
+        let Some(index) = stream.order_keys.iter().position(|item| item == &key) else {
             return;
         };
         let mut planned = Vec::new();
@@ -379,22 +490,18 @@ fn prefetch(state: &Arc<ProxyState>, stream: &Arc<Mutex<Stream>>, url: &Url) {
             if stream.fetching.len() >= PREFETCH_CONCURRENCY {
                 break;
             }
-            stream.fetching.insert(next_key);
-            planned.push(next);
+            stream.fetching.insert(next_key.clone());
+            planned.push((next_key, next));
         }
-        planned
+        (planned, stream.headers.clone())
     };
 
-    for next in planned {
+    for (key, next) in planned {
         let state = state.clone();
         let stream = stream.clone();
-        let headers = {
-            let stream = stream.lock().unwrap_or_else(|error| error.into_inner());
-            stream.headers.clone()
-        };
+        let headers = headers.clone();
         tokio::spawn(async move {
-            let key = next.to_string();
-            if let Ok(fetched) = state.fetch(&next, &headers, None).await {
+            if let Ok(fetched) = state.fetch(&next, &headers, None, MAX_PREFETCH_BYTES).await {
                 if fetched.status == 200 && fetched.body.len() <= MAX_PREFETCH_BYTES {
                     let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
                     stream.cache_put(key.clone(), fetched);
@@ -406,12 +513,37 @@ fn prefetch(state: &Arc<ProxyState>, stream: &Arc<Mutex<Stream>>, url: &Url) {
     }
 }
 
+/// Compiled once: playlists are re-fetched every few seconds during playback.
+static URI_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("uri pattern"));
+
+fn resolve_media(base: &Url, raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let resolved = base.join(raw).ok()?;
+    (matches!(resolved.scheme(), "http" | "https") && resolved.has_host()).then_some(resolved)
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 fn rewrite(id: &str, stream: &Arc<Mutex<Stream>>, source: &str, base: &Url) -> String {
     let variants = source.contains("#EXT-X-STREAM-INF");
     let normalized = source.replace("\r\n", "\n");
-    let uri_pattern = Regex::new(r#"URI="([^"]+)""#).expect("uri pattern");
+    let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
     let mut out = Vec::new();
     let mut order = Vec::new();
+    let mut order_keys = Vec::new();
 
     for line in normalized.split('\n') {
         let trimmed = line.trim();
@@ -420,39 +552,50 @@ fn rewrite(id: &str, stream: &Arc<Mutex<Stream>>, source: &str, base: &Url) -> S
             continue;
         }
         if trimmed.starts_with('#') {
-            let rewritten = uri_pattern
+            let stream_ref = &mut *stream;
+            let rewritten = URI_PATTERN
                 .replace_all(trimmed, |captures: &regex::Captures| {
-                    let resolved = base.join(&captures[1]).unwrap_or_else(|_| base.clone());
-                    let token = token_for(stream, &resolved);
-                    format!("URI=\"/r/{id}/{token}\"")
+                    match resolve_media(base, &captures[1]) {
+                        Some(resolved) => {
+                            let token = stream_ref.token_for(&resolved);
+                            format!("URI=\"/r/{id}/{token}\"")
+                        }
+                        None => "URI=\"\"".to_string(),
+                    }
                 })
                 .to_string();
             out.push(rewritten);
             continue;
         }
-        let resolved = base.join(trimmed).unwrap_or_else(|_| base.clone());
+        let Some(resolved) = resolve_media(base, trimmed) else {
+            continue;
+        };
+        let key = resolved.to_string();
+        let token = stream.token_for_key(&key, &resolved);
         if !variants {
-            order.push(resolved.clone());
+            order.push(resolved);
+            order_keys.push(key);
         }
-        out.push(format!("/r/{id}/{}", token_for(stream, &resolved)));
+        out.push(format!("/r/{id}/{token}"));
     }
 
     if !variants {
-        let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
         stream.order = order;
+        stream.order_keys = order_keys;
     }
     out.join("\n")
 }
 
-fn token_for(stream: &Arc<Mutex<Stream>>, url: &Url) -> String {
-    let mut stream = stream.lock().unwrap_or_else(|error| error.into_inner());
-    stream.token_for(url)
-}
-
 fn random_hex() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 12];
     rand::fill(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn starts_with_playlist(body: &[u8]) -> bool {
@@ -466,7 +609,7 @@ fn starts_with_playlist(body: &[u8]) -> bool {
 }
 
 fn playlist_response(body: &str, method: Method) -> Response {
-    let bytes = body.as_bytes().to_vec();
+    let bytes = Bytes::copy_from_slice(body.as_bytes());
     let mut response = Response::new(if method == Method::HEAD {
         Body::empty()
     } else {
@@ -866,6 +1009,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_the_last_proxy_clone_releases_the_listener() {
+        let proxy = HlsProxy::start().await.unwrap();
+        let port = proxy.port();
+        let clone = proxy.clone();
+        drop(proxy);
+        // A live clone keeps the loopback server running.
+        assert!(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_ok());
+        drop(clone);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                Err(_) => break,
+                Ok(stream) => {
+                    drop(stream);
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "listener still accepting after the last proxy dropped"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_non_playlists_and_unknown_ids() {
         let mut files = fixtures();
         files.insert(
@@ -901,6 +1071,23 @@ mod tests {
             .unwrap();
         assert!(length > 0);
         assert!(response.bytes().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_playlist_rewrites_reuse_tokens_and_keep_order() {
+        let base = Url::parse("https://example.com/v/index.m3u8").unwrap();
+        let stream = Arc::new(Mutex::new(Stream::new(base.clone(), BTreeMap::new())));
+        let source = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n";
+        let first = rewrite("h1", &stream, source, &base);
+        let second = rewrite("h1", &stream, source, &base);
+        assert_eq!(first, second);
+        let guard = stream.lock().unwrap();
+        assert_eq!(guard.tokens.len(), 2);
+        assert_eq!(guard.by_url.len(), 2);
+        assert_eq!(guard.order.len(), 2);
+        assert_eq!(guard.order_keys.len(), 2);
+        assert!(guard.order_keys[0].ends_with("/v/seg0.ts"));
+        assert!(guard.order_keys[1].ends_with("/v/seg1.ts"));
     }
 
     #[tokio::test]

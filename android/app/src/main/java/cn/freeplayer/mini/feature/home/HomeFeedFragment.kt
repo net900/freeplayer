@@ -17,19 +17,19 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.viewpager2.widget.ViewPager2
 import cn.freeplayer.mini.MiniApp
 import cn.freeplayer.mini.R
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.Item
+import cn.freeplayer.mini.core.net.NetworkChangeWatcher
+import cn.freeplayer.mini.core.net.NetworkState
 import cn.freeplayer.mini.core.player.FeedPlaybackController
-import cn.freeplayer.mini.core.source.GatewayState
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.ui.Router
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.ui.widget.FpStateView
-import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.feature.comment.CommentsSheet
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
  * The short-drama home: vertical feed, three-player preload window and a
@@ -64,9 +64,14 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
     private var lastItems: List<Item> = emptyList()
     private var lastError: String? = null
     private var dataSaverHintShown = false
-    private var gatewayState: GatewayState = GatewayState.Idle
+    private var restoredPosition: Int? = null
+    private var restoredSourceId: String? = null
+    private var networkWatcher: NetworkChangeWatcher? = null
+    private var networkKey: String? = null
 
     override fun onCreateView(inflater: LayoutInflater, parent: ViewGroup?, state: Bundle?): View {
+        restoredPosition = state?.getInt(STATE_POSITION, -1)?.takeIf { it >= 0 }
+        restoredSourceId = state?.getString(STATE_SOURCE)
         val context = requireContext()
         val root = FeedRoot(context).apply { setBackgroundColor(Tokens.palette(context).bg) }
         if (activity is cn.freeplayer.mini.MainActivity && !Tokens.isTv(context) && !Tokens.isTablet(context)) {
@@ -107,15 +112,45 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
             addView(masthead, Ui.frameLp(ViewGroup.LayoutParams.MATCH_PARENT).apply { bottomMargin = Ui.dp(context, 12) })
         }
         root.addView(topChrome, Ui.frameLp(ViewGroup.LayoutParams.MATCH_PARENT))
+        val tvInput = Tokens.isTv(context)
+        root.onTopGuardChanged = { blocked ->
+            pager.isUserInputEnabled = if (blocked) false else !tvInput
+        }
         root.setOnApplyWindowInsetsListener { _, insets ->
             val safe = WindowInsetsCompat.toWindowInsetsCompat(insets).getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
             masthead.applySafeArea(safe.left, safe.top, safe.right)
+            // Leave the status-bar/notch band to the system shade pull-down so
+            // it cannot scroll the vertical feed to the adjacent episode.
+            root.topGuardPx = (maxOf(safe.top, Ui.dp(context, 24)) + Ui.dp(context, 12)).toFloat()
             insets
         }
         root.requestApplyInsets()
         return root
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::pager.isInitialized) outState.putInt(STATE_POSITION, pager.currentItem)
+        outState.putString(STATE_SOURCE, container.sources.active.value?.record?.id.orEmpty())
+    }
+
+    private fun startNetworkWatch() {
+        val context = context ?: return
+        val key = NetworkState.key(context)
+        if (networkKey != null && networkKey != key) controller?.onNetworkChanged()
+        networkKey = key
+        networkWatcher?.stop()
+        networkWatcher = NetworkChangeWatcher(context) {
+            networkKey = NetworkState.key(context)
+            controller?.onNetworkChanged()
+        }.also { it.start() }
+    }
+
+    private fun stopNetworkWatch() {
+        networkWatcher?.stop()
+        networkWatcher = null
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -244,12 +279,6 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
                         }
                     }
                 }
-                launch {
-                    container.sources.gatewayState.collect { state ->
-                        gatewayState = state
-                        if (vm.state.value.items.isEmpty()) render(vm.state.value)
-                    }
-                }
             }
         }
     }
@@ -296,6 +325,16 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
         }
     }
 
+    private fun sameCards(a: List<Item>, b: List<Item>): Boolean {
+        if (a === b) return true
+        if (a.size != b.size) return false
+        for (i in a.indices) if (!sameCard(a[i], b[i])) return false
+        return true
+    }
+
+    private fun sameCard(a: Item, b: Item): Boolean =
+        a === b || a.id == b.id && a.extraString("vid") == b.extraString("vid")
+
     private fun render(state: FeedUiState) {
         val context = context ?: return
         val items = state.items
@@ -307,9 +346,11 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
         renderedCapabilities = state.capabilities
         masthead.bind(state)
         if (items.isNotEmpty()) {
+            StartupTrace.markOnce("first_content", "surface=video items=${items.size}")
             stateView.hideState()
             val entering = pager.visibility != View.VISIBLE
             pager.visibility = View.VISIBLE
+            (activity as? cn.freeplayer.mini.MainActivity)?.setHomeFeedStateVisible(false)
             if (entering && Tokens.isTv(context) && !masthead.hasFocus()) pager.requestFocus()
             if (canPlay && !dataSaverHintShown && container.settings.dataSaverActive()) {
                 dataSaverHintShown = true
@@ -318,15 +359,27 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
                     context.getString(R.string.data_saver_feed_hint),
                 )
             }
-            val same = items == lastItems
+            // Item has identity equality, so a stale-while-revalidate refresh
+            // with new instances used to look like a brand-new list and yank
+            // the viewer back to card 0. Compare card identity (id + vid).
+            val same = sameCards(items, lastItems)
             val appended = lastItems.isNotEmpty() && items.size > lastItems.size &&
-                items.subList(0, lastItems.size) == lastItems
+                lastItems.indices.all { sameCard(items[it], lastItems[it]) }
             val resetPosition = !same && !appended
             val shouldReselect = resetPosition || wasPlayable != canPlay || sourceChanged
             if (shouldReselect) {
                 idle?.reveal()
                 selection.clear()
                 adapter?.onSelected(null)
+            }
+            if (same && !shouldReselect && items !== lastItems) {
+                lastItems = items
+                adapter?.replaceItems(items)
+                controller?.setItems(if (canPlay && source != null) items else emptyList(), pager.currentItem,
+                    startPlayback = false)
+                // ReplaceItems swaps in new Item instances; re-bind the social
+                // target so Like/Favorite/Comment keep targeting this card.
+                syncSocialCard()
             }
             if (capabilitiesChanged && (same || appended)) adapter?.notifyItemRangeChanged(0, lastItems.size)
             if (!same || shouldReselect) {
@@ -335,8 +388,12 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
                     if (appended) {
                         adapter?.submit(items.subList(lastItems.size, items.size), reset = false)
                     } else if (resetPosition) {
+                        val restore = if (lastItems.isEmpty() && restoredSourceId == source?.record?.id &&
+                            restoredPosition?.let { it in items.indices } == true
+                        ) restoredPosition ?: 0 else 0
+                        restoredPosition = null
                         adapter?.submit(items, reset = true)
-                        pager.setCurrentItem(0, false)
+                        pager.setCurrentItem(restore, false)
                     }
                     lastItems = items
                     // Appending expands look-ahead, not the active page. A reset starts
@@ -349,6 +406,7 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
                 commitSelection(pager.currentItem, immediate = resetPosition)
             }
             adapter?.syncInteractions()
+            syncSocialCard()
             idle?.refresh()
             if (state.error == null) {
                 lastError = null
@@ -366,7 +424,7 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
             }
             pager.visibility = View.GONE
             stateView.visibility = View.VISIBLE
-            val gateway = gatewayState
+            (activity as? cn.freeplayer.mini.MainActivity)?.setHomeFeedStateVisible(true)
             if (state.error == null) stateView.setSecondaryAction(null, null)
             when {
                 state.error != null -> {
@@ -378,16 +436,7 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
                     )
                     stateView.setSecondaryAction(context.getString(R.string.nav_settings)) { Router.openSettings(context) }
                 }
-                state.loading -> {
-                    val text = when (gateway) {
-                        is GatewayState.Downloading -> gatewayText(gateway)
-                        is GatewayState.Starting -> context.getString(R.string.showcase_gateway_starting)
-                        is GatewayState.Checking -> context.getString(R.string.showcase_gateway_checking)
-                        is GatewayState.Installing -> context.getString(R.string.showcase_gateway_installing)
-                        else -> context.getString(R.string.state_loading)
-                    }
-                    stateView.showLoading(text)
-                }
+                state.loading -> stateView.showLoading(context.getString(R.string.state_loading))
                 state.empty -> {
                     stateView.showEmpty(
                         context.getString(R.string.state_empty),
@@ -403,20 +452,11 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
 
     private fun retrySource() {
         val source = container.sources.active.value
-        if (source == null || source.record.kind == SourceKind.GATEWAY) {
-            // Reload runs ensure() once and the newly published adapter starts a
-            // fresh feed request. Retrying again here can race the adapter change.
+        if (source == null) {
             viewLifecycleOwner.lifecycleScope.launch { container.sources.reloadActive() }
         } else {
             vm.retry()
         }
-    }
-
-    private fun gatewayText(state: GatewayState.Downloading): String {
-        val received = state.received / (1024.0 * 1024.0)
-        val total = if (state.total > 0) state.total / (1024.0 * 1024.0) else 0.0
-        val percent = if (state.total > 0) (state.received * 100 / state.total).toInt() else 0
-        return String.format(Locale.getDefault(), getString(R.string.showcase_gateway_downloading), received, total, percent)
     }
 
     override fun onSynopsisChanged() {
@@ -474,7 +514,10 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
 
     override fun onResume() {
         super.onResume()
-        if (!isHidden) resumeFeed()
+        if (!isHidden) {
+            startNetworkWatch()
+            resumeFeed()
+        }
     }
 
     private fun commitSelection(position: Int, immediate: Boolean = false) {
@@ -505,6 +548,7 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
         applyLoginResult()
         vm.refreshHongguoFavoriteStatus()
         commitSelection(pager.currentItem, immediate = true)
+        syncSocialCard()
         idle?.refresh()
     }
 
@@ -528,6 +572,7 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
     }
 
     override fun onPause() {
+        stopNetworkWatch()
         leaveFeed()
         super.onPause()
     }
@@ -536,13 +581,16 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
         super.onHiddenChanged(hidden)
         if (view == null) return
         if (hidden) {
+            stopNetworkWatch()
             leaveFeed()
         } else if (isResumed) {
+            startNetworkWatch()
             resumeFeed()
         }
     }
 
     override fun onDestroyView() {
+        stopNetworkWatch()
         idle?.stop()
         idle = null
         (view as? FeedRoot)?.idle = null
@@ -554,7 +602,13 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
         renderedCapabilities = emptySet()
         pager.adapter = null
         adapter = null
+        (activity as? cn.freeplayer.mini.MainActivity)?.setHomeFeedStateVisible(false)
         super.onDestroyView()
+    }
+
+    private companion object {
+        const val STATE_POSITION = "fp_feed_position"
+        const val STATE_SOURCE = "fp_feed_source"
     }
 }
 

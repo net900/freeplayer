@@ -40,6 +40,15 @@ class PlayerQualityTest {
         assertEquals(listOf(flagged), selectablePlayerStreams(listOf(flagged, line(flagged.url)), flagged, supports))
     }
 
+    @Test fun qualitySheetKeepsEveryOfferedQualityEvenWhenCodecIsUnsupported() {
+        val lowH264 = Stream("low", "480P", 480, 854, 0, "h264", "", "https://example.invalid/low", "", null)
+        val hevc1080 = Stream("fhd", "1080P", 1080, 1920, 0, "hevc", "", "https://example.invalid/hevc", "", null)
+        val vvc720 = Stream("hd", "720P", 720, 1280, 0, "bytevc2", "", "https://example.invalid/vvc", "", null)
+        val listed = qualityPlayerStreams(listOf(lowH264, vvc720, hevc1080), lowH264) { it == "h264" }
+        assertEquals(listOf(1080, 720, 480), listed.map { it.height })
+        assertEquals(3, listed.size)
+    }
+
     @Test fun duplicateUrlKeepsTheFirstSourceEntry() {
         val first = Stream("a", "720p", 720, 1280, 0, "avc1", "", "https://example.invalid/a", "",
             JSONObject().put("need_login", "false"))

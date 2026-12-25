@@ -14,6 +14,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -106,6 +108,7 @@ class TogetherSession(
     private var timeoutJob: Job? = null
     private var guestPruneJob: Job? = null
     private var helloJob: Job? = null
+    private var stateWatchJob: Job? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     @Volatile private var listener: Listener? = null
@@ -116,6 +119,7 @@ class TogetherSession(
     @Volatile private var joined = false
     @Volatile private var relayErrorReported = false
     @Volatile private var lastWanGuestAt = 0L
+    @Volatile private var lastRemoteStateAt = 0L
     @Volatile private var remoteHostId = ""
     private val wanGuests = HashMap<String, WanGuest>()
     private val lanMembers = HashMap<String, String>()
@@ -146,10 +150,14 @@ class TogetherSession(
         this.listener = listener
     }
 
-    /** Detach a finishing Activity without ending the room or clearing a new owner. */
-    fun clearListener() {
-        listener = null
+    /** Detach the given/finishing owner without clearing a newer Activity's listener. */
+    fun clearListener(owner: Listener? = null) {
+        if (owner == null || listener === owner) listener = null
     }
+
+    fun ownsListener(owner: Listener): Boolean = listener === owner
+
+    fun hasListener(): Boolean = listener != null
 
     fun cancelJoin(owner: Listener) {
         if (!isHost && listener === owner) stop()
@@ -189,10 +197,11 @@ class TogetherSession(
         isHost = false
         lastMembers = emptyList()
         startLanDiscovery()
+        val expectedCode = normalized
         lanFallbackJob = scope.launch {
             delay(LAN_LOOKUP_MS)
-            if (isActive && !joined && !lanJoined) {
-                post { fallbackToWan() }
+            if (isActive && roomCode == expectedCode && !joined && !lanJoined) {
+                post { if (isActive && roomCode == expectedCode) fallbackToWan() }
             }
         }
         return true
@@ -239,6 +248,27 @@ class TogetherSession(
     }
 
     fun stop() {
+        val wasHost = isHost && isActive
+        val leavingClients = synchronized(clients) { clients.toList().also { clients.clear() } }
+        if (wasHost) {
+            val bye = JSONObject().put("v", 1).put("type", "bye").put("from", selfId)
+                .put("room", roomCode).toString()
+            // Tell relay guests immediately; LAN writes happen off the main thread.
+            publishWanEncrypted(stateTopic(roomCode), bye)
+            if (leavingClients.isNotEmpty()) {
+                scope.launch(Dispatchers.IO) {
+                    leavingClients.forEach { client ->
+                        runCatching {
+                            client.getOutputStream().write((bye + "\n").toByteArray())
+                            client.getOutputStream().flush()
+                        }
+                        runCatching { client.close() }
+                    }
+                }
+            }
+        } else {
+            leavingClients.forEach { runCatching { it.close() } }
+        }
         isActive = false
         isHost = false
         registrationListener?.let { runCatching { nsd?.unregisterService(it) } }
@@ -251,18 +281,16 @@ class TogetherSession(
         timeoutJob?.cancel()
         guestPruneJob?.cancel()
         helloJob?.cancel()
+        stateWatchJob?.cancel()
         serverJob = null
         clientJob = null
         lanFallbackJob = null
         timeoutJob = null
         guestPruneJob = null
         helloJob = null
+        stateWatchJob = null
         runCatching { server?.close() }
         server = null
-        synchronized(clients) {
-            clients.forEach { runCatching { it.close() } }
-            clients.clear()
-        }
         runCatching { clientSocket?.close() }
         clientSocket = null
         wan?.stop()
@@ -273,6 +301,7 @@ class TogetherSession(
         synchronized(socketMembers) { socketMembers.clear() }
         writingClients.clear()
         lastWanGuestAt = 0L
+        lastRemoteStateAt = 0L
         remoteHostId = ""
         lastState = null
         lastMembers = emptyList()
@@ -334,8 +363,9 @@ class TogetherSession(
     }
 
     private fun startLanDiscovery() {
+        val expectedCode = roomCode
         val manager = nsd ?: run {
-            post { fallbackToWan() }
+            post { if (isActive && roomCode == expectedCode) fallbackToWan() }
             return
         }
         var resolved = false
@@ -343,7 +373,7 @@ class TogetherSession(
             override fun onDiscoveryStarted(serviceType: String) = Unit
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                post { fallbackToWan() }
+                post { if (isActive && roomCode == expectedCode) fallbackToWan() }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
@@ -351,41 +381,46 @@ class TogetherSession(
             override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
 
             override fun onServiceFound(info: NsdServiceInfo) {
-                if (resolved || !isActive || joined) return
-                if (!info.serviceName.startsWith("FP-$roomCode")) return
+                if (resolved || !isActive || joined || roomCode != expectedCode) return
+                if (!info.serviceName.startsWith("FP-$expectedCode")) return
                 resolved = true
                 runCatching {
                     manager.resolveService(info, object : NsdManager.ResolveListener {
                         override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
                             resolved = false
-                            post { fallbackToWan() }
+                            post { if (isActive && roomCode == expectedCode) fallbackToWan() }
                         }
 
                         override fun onServiceResolved(info: NsdServiceInfo) {
-                            if (!isActive || joined) return
+                            if (!isActive || joined || roomCode != expectedCode) return
                             val host = info.host ?: return
                             scope.launch(Dispatchers.IO) {
-                                connectLan(host, info.port)
+                                connectLan(host, info.port, expectedCode)
                             }
                         }
                     })
-                }.onFailure { post { fallbackToWan() } }
+                }.onFailure { post { if (isActive && roomCode == expectedCode) fallbackToWan() } }
             }
         }
         discoveryListener = discovery
         runCatching {
             manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discovery)
-        }.onFailure { fallbackToWan() }
+        }.onFailure { post { if (isActive && roomCode == expectedCode) fallbackToWan() } }
     }
 
-    private fun connectLan(host: java.net.InetAddress, port: Int) {
+    private fun connectLan(host: java.net.InetAddress, port: Int, expectedCode: String) {
         val socket = Socket()
         val connected = runCatching {
             socket.connect(InetSocketAddress(host, port), 3_000)
         }
         if (connected.isFailure) {
             runCatching { socket.close() }
-            post { fallbackToWan() }
+            post { if (isActive && roomCode == expectedCode) fallbackToWan() }
+            return
+        }
+        // The session may have been stopped/joined elsewhere while connect() blocked.
+        if (!isActive || roomCode != expectedCode || joined || lanJoined) {
+            runCatching { socket.close() }
             return
         }
         clientSocket = socket
@@ -394,18 +429,22 @@ class TogetherSession(
         lanFallbackJob?.cancel()
         sendLanHello(socket)
         post {
+            if (!isActive || roomCode != expectedCode || clientSocket !== socket) return@post
             // Prefer the direct socket if it won the race against the relay.
             wan?.stop()
             wan = null
             wanReady = false
             timeoutJob?.cancel()
             helloJob?.cancel()
+            stateWatchJob?.cancel()
+            stateWatchJob = null
+            lastRemoteStateAt = 0L
             lastWanGuestAt = 0L
             synchronized(wanGuests) { wanGuests.clear() }
             stopLanDiscovery()
             listener?.onJoined(false)
         }
-        runCatching { readHost(socket) }
+        runCatching { readHost(socket, expectedCode) }
     }
 
     private fun fallbackToWan() {
@@ -422,11 +461,13 @@ class TogetherSession(
     private fun readGuest(client: Socket) {
         var memberId: String? = null
         runCatching {
-            client.getInputStream().bufferedReader().useLines { lines ->
-                for (line in lines) {
+            client.getInputStream().bufferedReader().use { reader ->
+                while (true) {
+                    val line = readBoundedLine(reader, MAX_LAN_LINE_CHARS) ?: break
                     val json = runCatching { JSONObject(line) }.getOrNull() ?: continue
                     if (json.optString("type") != "hello") continue
-                    val from = json.optString("from")
+                    if (json.optString("room") != roomCode) continue
+                    val from = json.optString("from").take(64)
                     if (from.isEmpty() || from == selfId) continue
                     val name = json.optString("name").ifBlank { "Android" }.take(40)
                     memberId = from
@@ -458,6 +499,7 @@ class TogetherSession(
     private fun sendLanHello(socket: Socket) {
         val payload = JSONObject()
             .put("type", "hello")
+            .put("room", roomCode)
             .put("from", selfId)
             .put("name", selfName)
             .toString() + "\n"
@@ -467,26 +509,33 @@ class TogetherSession(
         }
     }
 
-    private fun readHost(socket: Socket) {
+    private fun readHost(socket: Socket, expectedCode: String) {
+        var hostLeft = false
         runCatching {
-            socket.getInputStream().bufferedReader().useLines { lines ->
-                for (line in lines) {
-                    if (!isActive) break
+            socket.getInputStream().bufferedReader().use { reader ->
+                while (true) {
+                    val line = readBoundedLine(reader, MAX_LAN_LINE_CHARS) ?: break
+                    if (!isActive || roomCode != expectedCode) break
                     val json = runCatching { JSONObject(line) }.getOrNull() ?: continue
-                    if (json.optString("type") != "state") continue
+                    val type = json.optString("type")
+                    if (type == "bye") {
+                        hostLeft = true
+                        break
+                    }
+                    if (type != "state") continue
                     val state = RemoteState(
-                        itemId = json.optString("item_id"),
-                        episodeId = json.optString("episode_id"),
+                        itemId = json.optString("item_id").take(256),
+                        episodeId = json.optString("episode_id").take(256),
                         playing = json.optBoolean("playing"),
-                        positionMs = json.optLong("position", 0),
-                        speed = json.optDouble("speed", 1.0).toFloat(),
-                        sourceId = json.optString("source_id"),
-                        title = json.optString("title"),
-                        cover = json.optString("cover"),
-                        episodeIndex = json.optInt("episode_index", 0),
+                        positionMs = json.optLong("position", 0).coerceAtLeast(0L),
+                        speed = safeSpeed(json.optDouble("speed", 1.0)),
+                        sourceId = json.optString("source_id").take(128),
+                        title = json.optString("title").take(200),
+                        cover = json.optString("cover").take(2048),
+                        episodeIndex = json.optInt("episode_index", 0).coerceAtLeast(0),
                         viaRelay = false,
-                        seekAt = json.optLong("seek_at", 0L),
-                        hostId = json.optString("from"),
+                        seekAt = json.optLong("seek_at", 0L).coerceAtLeast(0L),
+                        hostId = json.optString("from").take(64),
                     )
                     val hostId = state.hostId
                     if (hostId.isNotEmpty()) {
@@ -498,13 +547,22 @@ class TogetherSession(
                 }
             }
         }
-        // The host left or the LAN socket died: try the internet relay instead
-        // of silently showing a frozen frame.
-        if (clientSocket === socket && isActive) {
+        // The host ended the room or the LAN socket died: report a host leave
+        // explicitly, otherwise fall back to the internet relay.
+        if (clientSocket === socket && isActive && roomCode == expectedCode) {
             clientSocket = null
             lanJoined = false
             joined = false
-            post { fallbackToWan() }
+            if (hostLeft) {
+                post {
+                    if (isActive && roomCode == expectedCode) {
+                        listener?.onError("房主已结束房间")
+                        stop()
+                    }
+                }
+            } else {
+                post { if (isActive && roomCode == expectedCode) fallbackToWan() }
+            }
         }
     }
 
@@ -525,7 +583,9 @@ class TogetherSession(
                 lastState?.let { if (guestRecently()) publishWan(it) }
             },
             onMessage = { topic, payload ->
-                if (topic == presenceTopic(roomCode)) handleWanHello(payload)
+                if (topic == presenceTopic(roomCode)) {
+                    TogetherRelayCrypto.open(roomCode, payload)?.let(::handleWanHello)
+                }
             },
             onLost = { reportRelayIssue() },
         )
@@ -562,7 +622,9 @@ class TogetherSession(
                 startHelloLoop()
             },
             onMessage = { topic, payload ->
-                if (topic == stateTopic(roomCode)) handleWanState(payload)
+                if (topic == stateTopic(roomCode)) {
+                    TogetherRelayCrypto.open(roomCode, payload)?.let(::handleWanState)
+                }
             },
             onLost = { reportRelayIssue() },
         )
@@ -580,7 +642,8 @@ class TogetherSession(
     private fun handleWanHello(payload: String) {
         val json = runCatching { JSONObject(payload) }.getOrNull() ?: return
         if (json.optString("type") != "hello") return
-        val from = json.optString("from")
+        if (json.optString("room") != roomCode) return
+        val from = json.optString("from").take(64)
         if (from.isEmpty() || from == selfId) return
         val name = json.optString("name").ifBlank { "Android" }.take(40)
         val now = System.currentTimeMillis()
@@ -595,7 +658,22 @@ class TogetherSession(
     private fun handleWanState(payload: String) {
         if (lanJoined || isHost) return
         val json = runCatching { JSONObject(payload) }.getOrNull() ?: return
-        if (json.optString("type") != "state") return
+        val type = json.optString("type")
+        if (type == "bye") {
+            val from = json.optString("from")
+            if (from.isNotEmpty() && remoteHostId.isNotEmpty() && from != remoteHostId) return
+            if (isActive) {
+                post {
+                    if (isActive && !lanJoined) {
+                        listener?.onError("房主已结束房间")
+                        stop()
+                    }
+                }
+            }
+            return
+        }
+        if (type != "state") return
+        if (json.optString("room") != roomCode) return
         if (json.optString("from") == selfId) return
         val playing = json.optBoolean("playing")
         val sentAt = json.optLong("sent_at", 0L)
@@ -607,31 +685,54 @@ class TogetherSession(
             0L
         }
         val state = RemoteState(
-            itemId = json.optString("item_id"),
-            episodeId = json.optString("episode_id"),
+            itemId = json.optString("item_id").take(256),
+            episodeId = json.optString("episode_id").take(256),
             playing = playing,
-            positionMs = json.optLong("position", 0) + elapsed,
-            speed = json.optDouble("speed", 1.0).toFloat(),
-            sourceId = json.optString("source_id"),
-            title = json.optString("title"),
-            cover = json.optString("cover"),
-            episodeIndex = json.optInt("episode_index", 0),
+            positionMs = (json.optLong("position", 0).coerceAtLeast(0L) + elapsed),
+            speed = safeSpeed(json.optDouble("speed", 1.0)),
+            sourceId = json.optString("source_id").take(128),
+            title = json.optString("title").take(200),
+            cover = json.optString("cover").take(2048),
+            episodeIndex = json.optInt("episode_index", 0).coerceAtLeast(0),
             viaRelay = true,
-            seekAt = json.optLong("seek_at", 0L),
-            hostId = json.optString("from"),
+            seekAt = json.optLong("seek_at", 0L).coerceAtLeast(0L),
+            hostId = json.optString("from").take(64),
         )
         val hostId = state.hostId
         if (hostId.isNotEmpty()) {
             if (remoteHostId.isEmpty()) remoteHostId = hostId
             else if (remoteHostId != hostId) return
         }
+        lastRemoteStateAt = System.currentTimeMillis()
         if (!joined) {
             joined = true
             timeoutJob?.cancel()
+            startWanWatchdog()
             post { listener?.onJoined(true) }
         }
         updateMembers(parseMembers(json))
         listener?.let { owner -> post { if (listener === owner) owner.onRemoteState(state) } }
+    }
+
+    /** Relay guests detect a silent host (app killed / network lost) after ~2 missed ticks. */
+    private fun startWanWatchdog() {
+        if (stateWatchJob?.isActive == true) return
+        stateWatchJob = scope.launch {
+            while (isActive && !isHost && !lanJoined) {
+                delay(3_000)
+                if (isActive && !isHost && !lanJoined && joined &&
+                    System.currentTimeMillis() - lastRemoteStateAt > 7_000L
+                ) {
+                    post {
+                        if (isActive && !lanJoined && !isHost) {
+                            listener?.onError("房主已离开或网络中断")
+                            stop()
+                        }
+                    }
+                    break
+                }
+            }
+        }
     }
 
     private fun sendHello() {
@@ -639,10 +740,11 @@ class TogetherSession(
         val payload = JSONObject()
             .put("v", 1)
             .put("type", "hello")
+            .put("room", roomCode)
             .put("from", selfId)
             .put("name", selfName)
             .toString()
-        wan?.publish(presenceTopic(roomCode), payload)
+        publishWanEncrypted(presenceTopic(roomCode), payload)
     }
 
     private fun startHelloLoop() {
@@ -684,16 +786,16 @@ class TogetherSession(
     private fun lanPayload(state: OutgoingState): String = JSONObject()
         .put("type", "state")
         .put("from", selfId)
-        .put("source_id", state.sourceId)
-        .put("item_id", state.itemId)
-        .put("episode_id", state.episodeId)
-        .put("episode_index", state.episodeIndex)
-        .put("title", state.title)
-        .put("cover", state.cover)
+        .put("source_id", state.sourceId.take(128))
+        .put("item_id", state.itemId.take(256))
+        .put("episode_id", state.episodeId.take(256))
+        .put("episode_index", state.episodeIndex.coerceAtLeast(0))
+        .put("title", state.title.take(200))
+        .put("cover", state.cover.take(2048))
         .put("playing", state.playing)
-        .put("position", state.positionMs)
-        .put("speed", state.speed.toDouble())
-        .put("seek_at", state.seekAt)
+        .put("position", state.positionMs.coerceAtLeast(0L))
+        .put("speed", safeSpeed(state.speed.toDouble()).toDouble())
+        .put("seek_at", state.seekAt.coerceAtLeast(0L))
         .put("members", membersJson(lastMembers))
         .toString()
 
@@ -742,10 +844,11 @@ class TogetherSession(
 
     private fun parseMembers(json: JSONObject): List<Member> {
         val array = json.optJSONArray("members") ?: return emptyList()
-        val members = ArrayList<Member>(array.length())
-        for (i in 0 until array.length()) {
+        val count = array.length().coerceAtMost(MAX_REMOTE_MEMBERS)
+        val members = ArrayList<Member>(count)
+        for (i in 0 until count) {
             val obj = array.optJSONObject(i) ?: continue
-            val id = obj.optString("id")
+            val id = obj.optString("id").take(64)
             val name = obj.optString("name").ifBlank { "Android" }.take(40)
             if (id.isNotEmpty()) members.add(Member(id, name, obj.optBoolean("host")))
         }
@@ -756,21 +859,27 @@ class TogetherSession(
         val payload = JSONObject()
             .put("v", 1)
             .put("type", "state")
+            .put("room", roomCode)
             .put("from", selfId)
-            .put("source_id", state.sourceId)
-            .put("item_id", state.itemId)
-            .put("episode_id", state.episodeId)
-            .put("episode_index", state.episodeIndex)
-            .put("title", state.title)
-            .put("cover", state.cover)
+            .put("source_id", state.sourceId.take(128))
+            .put("item_id", state.itemId.take(256))
+            .put("episode_id", state.episodeId.take(256))
+            .put("episode_index", state.episodeIndex.coerceAtLeast(0))
+            .put("title", state.title.take(200))
+            .put("cover", state.cover.take(2048))
             .put("playing", state.playing)
-            .put("position", state.positionMs)
-            .put("speed", state.speed.toDouble())
-            .put("seek_at", state.seekAt)
+            .put("position", state.positionMs.coerceAtLeast(0L))
+            .put("speed", safeSpeed(state.speed.toDouble()).toDouble())
+            .put("seek_at", state.seekAt.coerceAtLeast(0L))
             .put("members", membersJson(lastMembers))
             .put("sent_at", System.currentTimeMillis())
             .toString()
-        wan?.publish(stateTopic(roomCode), payload)
+        publishWanEncrypted(stateTopic(roomCode), payload)
+    }
+
+    private fun publishWanEncrypted(topic: String, payload: String) {
+        val envelope = TogetherRelayCrypto.seal(roomCode, payload) ?: return
+        wan?.publish(topic, envelope)
     }
 
     private fun guestRecently(): Boolean =
@@ -809,18 +918,37 @@ class TogetherSession(
         handler.post(block)
     }
 
-    private fun stateTopic(code: String) = "fpmini/v1/$code/state"
+    private fun stateTopic(code: String) = TogetherRelayCrypto.stateTopic(code)
 
-    private fun presenceTopic(code: String) = "fpmini/v1/$code/presence"
+    private fun presenceTopic(code: String) = TogetherRelayCrypto.presenceTopic(code)
 
     private fun relayConfigured(): Boolean =
         relayUrl.startsWith("ws://") || relayUrl.startsWith("wss://")
 
     private companion object {
         const val MAX_LAN_CLIENTS = 16
+        const val MAX_LAN_LINE_CHARS = 64 * 1024
+        const val MAX_REMOTE_MEMBERS = 64
         const val SERVICE_TYPE = "_freeplayer._tcp"
         const val LAN_LOOKUP_MS = 2_500L
         const val WAN_JOIN_TIMEOUT_MS = 12_000L
         const val WAN_GUEST_TTL_MS = 15_000L
+    }
+
+    private fun safeSpeed(value: Double): Float {
+        val speed = value.toFloat()
+        return if (speed.isFinite() && speed in 0.25f..4.0f) speed else 1.0f
+    }
+
+    private fun readBoundedLine(reader: BufferedReader, maxChars: Int): String? {
+        val out = StringBuilder()
+        while (true) {
+            val value = reader.read()
+            if (value < 0) return if (out.isEmpty()) null else out.toString()
+            if (value == '\n'.code) return out.toString()
+            if (value == '\r'.code) continue
+            if (out.length >= maxChars) throw IOException("LAN line too long")
+            out.append(value.toChar())
+        }
     }
 }

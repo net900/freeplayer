@@ -1,4 +1,7 @@
-#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 
 //! FreePlayer 2 desktop client.
 //!
@@ -15,6 +18,7 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -37,17 +41,18 @@ use serde_json::{json, Value};
 use v2_auth::{V2Auth, V2AuthCandidate, V2AuthSession};
 
 mod core_update;
+mod danmaku;
 mod design;
-mod source_job;
-mod local_library;
-mod local_open;
-mod local_recent;
-mod local_player_ui;
-mod player_controls;
 mod feed_preview;
 mod ffmpeg;
 mod file_assoc;
 mod hevc_install;
+mod local_library;
+mod local_open;
+mod local_player_ui;
+mod local_recent;
+mod player_controls;
+mod source_job;
 mod update_check;
 mod v2_auth;
 
@@ -346,9 +351,14 @@ fn ensure_single_instance() -> Option<u32> {
 
     fn activate_by_title() {
         unsafe {
-            if let Ok(hwnd) = FindWindowW(None, w!("FreePlayer 2")) {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+            // The window is created with the short title; keep the old name as
+            // a fallback for builds/installs that used it.
+            for title in [w!("Free Player"), w!("FreePlayer 2")] {
+                if let Ok(hwnd) = FindWindowW(None, title) {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return;
+                }
             }
         }
     }
@@ -360,15 +370,10 @@ fn ensure_single_instance() -> Option<u32> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         data_dir().to_string_lossy().hash(&mut hasher);
-        let mutex_name = format!(
-            "Local\\FreePlayer2.SingleInstance.{:016x}",
-            hasher.finish()
-        );
+        let mutex_name = format!("Local\\FreePlayer2.SingleInstance.{:016x}", hasher.finish());
         let mut wide: Vec<u16> = mutex_name.encode_utf16().collect();
         wide.push(0);
-        let Ok(handle) =
-            CreateMutexW(None, true, windows::core::PCWSTR(wide.as_ptr()))
-        else {
+        let Ok(handle) = CreateMutexW(None, true, windows::core::PCWSTR(wide.as_ptr())) else {
             return None;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -477,12 +482,18 @@ fn main() -> eframe::Result<()> {
     }
     // Explicit V2 never gets an implicit DLL/demo, and a bad config/script
     // fails before activating another instance or creating the UI.
-    let async_home=args.selects_v2() && args.local_v2.is_none() && args.local_v2_config.is_none();
+    let async_home = args.selects_v2() && args.local_v2.is_none() && args.local_v2_config.is_none();
     let v2 = if args.selects_v2() && !async_home {
         let startup = (|| {
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
                 .map_err(|error| error.to_string())?;
+            // Resolve ffmpeg alongside catalogue/script loading; the PATH probe
+            // spawns a child process and must not run after the window opens.
+            let ffmpeg_probe = rt.spawn_blocking(ffmpeg::ensure_environment);
             let catalog = rt.block_on(build_catalog(&args))?;
+            let _ = rt.block_on(ffmpeg_probe);
             Ok::<_, String>((rt, catalog))
         })();
         match startup {
@@ -580,8 +591,16 @@ fn main() -> eframe::Result<()> {
         "FreePlayer 2",
         options,
         Box::new(move |cc| {
-            if async_home { return Ok(Box::new(Startup::new(cc,args)?)); }
-            Ok(Box::new(App::new(&cc.egui_ctx,cc.gl.clone(),args,v2,None)?))
+            if async_home {
+                return Ok(Box::new(Startup::new(cc, args)?));
+            }
+            Ok(Box::new(App::new(
+                &cc.egui_ctx,
+                cc.gl.clone(),
+                args,
+                v2,
+                None,
+            )?))
         }),
     )
 }
@@ -602,7 +621,10 @@ struct GatewaySource {
 #[derive(Clone)]
 enum PlaybackPlan {
     Legacy(MediaPlan),
-    Direct { plan: V2DirectPlan, input: DirectPlayback },
+    Direct {
+        plan: V2DirectPlan,
+        input: DirectPlayback,
+    },
 }
 
 impl PlaybackPlan {
@@ -690,6 +712,9 @@ impl Catalog {
             .find(|manifest| manifest.id == id)
             .cloned()
             .ok_or_else(|| "网关里没有这个源".to_string())?;
+        source
+            .client
+            .set_routes(&manifest.id, Some(manifest.endpoints.clone()));
         let ui = source
             .client
             .ui(&manifest.id, &["home.feed", "search", "detail", "player"])
@@ -876,66 +901,43 @@ impl Catalog {
         selected: &BTreeMap<String, BTreeSet<String>>,
         cursor: &str,
     ) -> Result<ItemPage, String> {
-        let join = |key: &str| {
-            selected
-                .get(key)
-                .map(|set| set.iter().cloned().collect::<Vec<_>>().join(","))
-                .unwrap_or_default()
-        };
-        let genre = join("genre");
-        let theme = join("category_dim_theme");
-        let role = join("category_dim_role");
-        let epoch = join("category_dim_epoch");
-        let sort = join("sort");
-        let gender = join("gender");
-        let online = join("online_time");
+        let filters = category_selection_filters(selected);
         let cursor_opt = non_empty(cursor);
         match self {
             Self::Gateway(source) => source
                 .client
-                .category(
-                    &source.id,
-                    non_empty(tag),
-                    non_empty(&genre),
-                    non_empty(&theme),
-                    non_empty(&role),
-                    non_empty(&epoch),
-                    non_empty(&sort),
-                    non_empty(&gender),
-                    non_empty(&online),
-                    cursor_opt,
-                    20,
-                )
+                .category(&source.id, non_empty(tag), &filters, cursor_opt, 20)
                 .await
                 .map_err(|error| error.to_string()),
             Self::Local(source) => source
-                .category(
-                    tag, &genre, &theme, &role, &epoch, &sort, &gender, &online, cursor, 20,
-                )
+                .category(tag, &filters, cursor, 20)
                 .await
                 .map_err(|error| error.message),
             Self::LocalV2(source, _, _) => source
-                .category(
-                    tag, &genre, &theme, &role, &epoch, &sort, &gender, &online, cursor, 20,
-                )
+                .category(tag, &filters, cursor, 20)
                 .await
                 .map_err(|error| error.to_string()),
         }
     }
 
-    async fn category_meta(&self, tag: &str) -> Result<Vec<FilterGroup>, String> {
+    async fn category_meta(
+        &self,
+        tag: &str,
+        selected: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<Vec<FilterGroup>, String> {
+        let filters = category_selection_filters(selected);
         match self {
             Self::Gateway(source) => source
                 .client
-                .category_meta(&source.id, (!tag.is_empty()).then_some(tag))
+                .category_meta(&source.id, (!tag.is_empty()).then_some(tag), &filters)
                 .await
                 .map_err(|error| error.to_string()),
             Self::Local(source) => source
-                .category_meta(tag)
+                .category_meta(tag, &filters)
                 .await
                 .map_err(|error| error.message),
             Self::LocalV2(source, _, _) => source
-                .category_meta(tag)
+                .category_meta(tag, &filters)
                 .await
                 .map_err(|error| error.to_string()),
         }
@@ -1041,10 +1043,9 @@ impl Catalog {
 
     async fn emoji_map(&self) -> Result<HashMap<String, String>, String> {
         match self {
-            Self::LocalV2(source, _, _) if self.manifest().supports("emojis") => source
-                .emoji_map()
-                .await
-                .map_err(|error| error.to_string()),
+            Self::LocalV2(source, _, _) if self.manifest().supports("emojis") => {
+                source.emoji_map().await.map_err(|error| error.to_string())
+            }
             _ => Ok(HashMap::new()),
         }
     }
@@ -1052,11 +1053,18 @@ impl Catalog {
     async fn emoticons(&self) -> Result<Vec<(String, String)>, String> {
         match self {
             Self::LocalV2(source, _, _) if self.manifest().supports("emoticons") => {
-                let data = source.emoticons().await.map_err(|error| error.to_string())?;
+                let data = source
+                    .emoticons()
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let mut out = Vec::new();
                 if let Some(items) = data.get("items").and_then(Value::as_array) {
                     for item in items {
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
                         let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
                         let token = if !name.is_empty() {
                             if name.starts_with('[') && name.ends_with(']') {
@@ -1098,7 +1106,9 @@ impl Catalog {
                 .add_comment(&source.id, item_id, episode_id, kind, text, offset_sec)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::LocalV2(source, _, _) if kind == "danmaku" && self.manifest().supports("danmaku_send") => {
+            Self::LocalV2(source, _, _)
+                if kind == "danmaku" && self.manifest().supports("danmaku_send") =>
+            {
                 let episode = episode_id.unwrap_or("");
                 if episode.is_empty() {
                     return Err("该集缺少弹幕标识".to_string());
@@ -1204,15 +1214,21 @@ impl Catalog {
         item_id: &str,
         episode_id: &str,
         duration_sec: i64,
+        cursor: &str,
     ) -> Result<fp_protocol::DanmakuPage, String> {
         match self {
-            Self::Gateway(source) => source
-                .client
-                .danmaku(&source.id, item_id, episode_id, duration_sec, 0)
-                .await
-                .map_err(|error| error.to_string()),
+            Self::Gateway(source) => {
+                if !cursor.is_empty() {
+                    return Ok(fp_protocol::DanmakuPage::default());
+                }
+                source
+                    .client
+                    .danmaku(&source.id, item_id, episode_id, duration_sec, 0)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
             Self::LocalV2(source, _, _) => source
-                .danmaku(item_id, episode_id, duration_sec, 0)
+                .danmaku(item_id, episode_id, duration_sec, 0, cursor)
                 .await
                 .map_err(|error| error.to_string()),
             Self::Local(_) => Err("当前源不支持弹幕".to_string()),
@@ -1230,7 +1246,10 @@ impl Catalog {
                 let Some(session) = auth.session() else {
                     return Ok(AccountUser::default());
                 };
-                match source.account_with_auth(&session.cookie, &session.token).await {
+                match source
+                    .account_with_auth(&session.cookie, &session.token)
+                    .await
+                {
                     Ok(data) => {
                         let user = AccountUser::from_json(&data);
                         if user.logged_in {
@@ -1269,7 +1288,9 @@ impl Catalog {
                 .login_qr_code(&source.id)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => auth.create_qr().await,
+            Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => {
+                auth.create_qr().await
+            }
             Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持扫码登录".to_string()),
         }
     }
@@ -1314,11 +1335,15 @@ impl Catalog {
 
     async fn logout(&self) -> Result<(), String> {
         match self {
-            Self::Gateway(source) => source
-                .client
-                .logout(&source.id)
-                .await
-                .map_err(|error| error.to_string()),
+            Self::Gateway(source) => {
+                let result = source
+                    .client
+                    .logout(&source.id)
+                    .await
+                    .map_err(|error| error.to_string());
+                source.client.clear_credentials(&source.id);
+                result
+            }
             Self::LocalV2(source, _, auth) if self.manifest().supports("auth") => {
                 if let Some(auth) = auth {
                     auth.clear_session();
@@ -1337,7 +1362,9 @@ impl Catalog {
                 .create_sms_login(&source.id, None, None)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => auth.create_browser_session().await,
+            Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => {
+                auth.create_browser_session().await
+            }
             Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持浏览器登录".to_string()),
         }
     }
@@ -1392,7 +1419,9 @@ impl Catalog {
 
     async fn send_sms_code(&self, mobile: &str) -> Result<String, String> {
         match self {
-            Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => auth.send_sms_code(mobile).await,
+            Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => {
+                auth.send_sms_code(mobile).await
+            }
             _ => Err("当前源不支持验证码登录".to_string()),
         }
     }
@@ -1419,6 +1448,41 @@ impl Catalog {
                     .login(&source.id, method, fields)
                     .await
                     .map_err(|error| error.to_string())?;
+                let mut credentials = BTreeMap::new();
+                let token = ["token", "access_token"]
+                    .iter()
+                    .find_map(|key| data.get(*key).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                if let Some(token) = token {
+                    credentials.insert("token".to_string(), token);
+                    if let Some(auth) = source.manifest.auth.as_ref() {
+                        if !auth.credential_header.trim().is_empty() {
+                            credentials.insert(
+                                "header".to_string(),
+                                auth.credential_header.trim().to_string(),
+                            );
+                        }
+                        if !auth.credential_prefix.is_empty() {
+                            credentials
+                                .insert("prefix".to_string(), auth.credential_prefix.clone());
+                        }
+                    }
+                }
+                for key in ["authorization", "cookie"] {
+                    if let Some(value) = data
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        credentials.insert(key.to_string(), value.to_string());
+                    }
+                }
+                if !credentials.is_empty() {
+                    source.client.set_credentials(&source.id, credentials);
+                }
                 data.insert("logged_in".to_string(), Value::Bool(true));
                 Ok(AccountUser::from_json(&Value::Object(data)))
             }
@@ -1668,8 +1732,12 @@ impl Catalog {
                 .map_err(|error| error.message),
             Self::LocalV2(source, mode, _) => {
                 // Replay matches the fixed fixture argument; live uses the app page size.
-                let limit = match mode { V2Mode::Fixture => 3, V2Mode::Live => 30 };
-                source.search_filtered(query, cursor, limit, filter)
+                let limit = match mode {
+                    V2Mode::Fixture => 3,
+                    V2Mode::Live => 30,
+                };
+                source
+                    .search_filtered(query, cursor, limit, filter)
                     .await
                     .map_err(|error| error.to_string())
             }
@@ -1678,10 +1746,9 @@ impl Catalog {
 
     async fn hot_search(&self) -> Result<Value, String> {
         match self {
-            Self::LocalV2(source, _, _) if self.manifest().supports("hot_search") => source
-                .hot_search()
-                .await
-                .map_err(|error| error.to_string()),
+            Self::LocalV2(source, _, _) if self.manifest().supports("hot_search") => {
+                source.hot_search().await.map_err(|error| error.to_string())
+            }
             _ => Err("当前源不支持热搜".to_string()),
         }
     }
@@ -1714,30 +1781,61 @@ impl Catalog {
                 .await
                 .map_err(|error| error.to_string()),
             Self::Local(source) => source.detail(item_id).await.map_err(|error| error.message),
-            Self::LocalV2(source, _, _) => source.detail(item_id).await.map_err(|error| error.to_string()),
+            Self::LocalV2(source, _, _) => source
+                .detail(item_id)
+                .await
+                .map_err(|error| error.to_string()),
         }
     }
 
     async fn episodes(&self, item_id: &str) -> Result<Vec<Episode>, String> {
-        match self {
-            Self::Gateway(source) => source
-                .client
-                .episodes(&source.id, item_id, None)
+        let mut episodes = match self {
+            Self::Gateway(source) => {
+                const MAX_PAGES: usize = 16;
+                const MAX_EPISODES: usize = 1000;
+                const MAX_CURSOR_BYTES: usize = 4096;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    let mut cursor = String::new();
+                    let mut seen_cursors = HashSet::new();
+                    let mut seen_episodes = HashSet::new();
+                    let mut episodes = Vec::new();
+                    for _ in 0..MAX_PAGES {
+                        let page = source
+                            .client
+                            .episodes(&source.id, item_id, non_empty(&cursor))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        extend_unique_episodes(&mut episodes, &mut seen_episodes, page.episodes);
+                        if episodes.len() > MAX_EPISODES {
+                            return Err("episode list exceeds size limit".to_string());
+                        }
+                        if page.next.is_empty() {
+                            return Ok(episodes);
+                        }
+                        if page.next.len() > MAX_CURSOR_BYTES
+                            || page.next == cursor
+                            || !seen_cursors.insert(page.next.clone())
+                        {
+                            // Stop once the source stops making cursor progress
+                            // instead of fetching the same page forever.
+                            return Ok(episodes);
+                        }
+                        cursor = page.next;
+                    }
+                    Ok(episodes)
+                })
                 .await
-                .map(|page| page.episodes)
-                .map_err(|error| error.to_string()),
+                .map_err(|_| "episode pagination deadline expired".to_string())?
+            }
             Self::Local(source) => source
                 .episodes(item_id)
                 .await
                 .map(|page| page.episodes)
                 .map_err(|error| error.message),
-            Self::LocalV2(source, V2Mode::Fixture, _) => source
-                .episodes(item_id, "")
-                .await
-                .map(|page| page.episodes)
-                .map_err(|error| error.to_string()),
-            Self::LocalV2(source, V2Mode::Live, _) => live_v2_episodes(source, item_id).await,
-        }
+            Self::LocalV2(source, ..) => live_v2_episodes(source, item_id).await,
+        }?;
+        sort_episodes_by_index(&mut episodes);
+        Ok(episodes)
     }
 
     async fn play(&self, request: &PlayRequest) -> Result<PlaybackPlan, String> {
@@ -1748,10 +1846,16 @@ impl Catalog {
                 .await
                 .map(PlaybackPlan::Legacy)
                 .map_err(|error| error.to_string()),
-            Self::Local(source) => source.play(request).await.map(PlaybackPlan::Legacy).map_err(|error| error.message),
+            Self::Local(source) => source
+                .play(request)
+                .await
+                .map(PlaybackPlan::Legacy)
+                .map_err(|error| error.message),
             Self::LocalV2(source, mode, _) => {
                 let plan = source.play(request).await.map_err(|e| e.to_string())?;
-                if plan.metadata().decryption.required && !plan.metadata().decryption.key_hex.is_empty() {
+                if plan.metadata().decryption.required
+                    && !plan.metadata().decryption.key_hex.is_empty()
+                {
                     // Client CENC: reuse the app's existing keyed decrypt proxy
                     // instead of handing encrypted samples to the native player.
                     return Ok(PlaybackPlan::Legacy(plan.legacy_plan()));
@@ -1759,7 +1863,9 @@ impl Catalog {
                 let media = plan.media().clone();
                 let input = match mode {
                     // Unmapped fixture URLs fail; there is no HTTPS fallback.
-                    V2Mode::Fixture => DirectPlayback::offline_fixture(media).map_err(|e| e.to_string())?,
+                    V2Mode::Fixture => {
+                        DirectPlayback::offline_fixture(media).map_err(|e| e.to_string())?
+                    }
                     V2Mode::Live => DirectPlayback::https(media),
                 };
                 Ok(PlaybackPlan::Direct { plan, input })
@@ -1767,7 +1873,6 @@ impl Catalog {
         }
     }
 }
-
 
 fn v2_session_auth(session: &V2AuthSession) -> Value {
     json!({"cookie": session.cookie, "token": session.token, "user_id": session.user_id})
@@ -1843,20 +1948,21 @@ async fn live_v2_episodes(source: &LocalV2Source, item_id: &str) -> Result<Vec<E
         let mut seen_episodes = HashSet::new();
         let mut episodes = Vec::new();
         for _ in 0..MAX_PAGES {
-            let page = source.episodes(item_id, &cursor).await.map_err(|error| error.to_string())?;
-            for episode in page.episodes {
-                if seen_episodes.insert(episode.id.clone()) {
-                    if episodes.len() == MAX_EPISODES {
-                        return Err("V2 episode list exceeds size limit".into());
-                    }
-                    episodes.push(episode);
-                }
+            let page = source
+                .episodes(item_id, &cursor)
+                .await
+                .map_err(|error| error.to_string())?;
+            extend_unique_episodes(&mut episodes, &mut seen_episodes, page.episodes);
+            if episodes.len() > MAX_EPISODES {
+                return Err("V2 episode list exceeds size limit".into());
             }
             if page.next.is_empty() {
                 return Ok(episodes);
             }
             if page.next.len() > MAX_CURSOR_BYTES || !seen_cursors.insert(page.next.clone()) {
-                return Err("V2 episode pagination returned an oversized or repeated cursor".into());
+                return Err(
+                    "V2 episode pagination returned an oversized or repeated cursor".into(),
+                );
             }
             cursor = page.next;
         }
@@ -1879,7 +1985,8 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
             .local_v2_fixtures
             .as_ref()
             .ok_or("--local-v2-fixtures is required")?;
-        let transport = V2FixtureTransport::load_file(fixtures).map_err(|error| error.to_string())?;
+        let transport =
+            V2FixtureTransport::load_file(fixtures).map_err(|error| error.to_string())?;
         let source = LocalV2Source::load_fixture(script, transport)
             .await
             .map_err(|error| error.to_string())?;
@@ -1901,6 +2008,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
         let cached = read_source_cache(&cache_path, SOURCE_CACHE_TTL);
         if let Some((sources, ui)) = &cached {
             if let Some(manifest) = sources.first().cloned() {
+                client.set_routes(&manifest.id, Some(manifest.endpoints.clone()));
                 return Ok(Catalog::Gateway(Box::new(GatewaySource {
                     id: manifest.id.clone(),
                     manifest,
@@ -1927,6 +2035,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
             Ok((sources, ui)) => {
                 write_source_cache(&cache_path, &sources, &ui);
                 let manifest = sources[0].clone();
+                client.set_routes(&manifest.id, Some(manifest.endpoints.clone()));
                 return Ok(Catalog::Gateway(Box::new(GatewaySource {
                     id: manifest.id.clone(),
                     manifest,
@@ -1940,6 +2049,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
                 // is briefly unreachable.
                 if let Some((sources, ui)) = read_source_cache(&cache_path, u64::MAX) {
                     if let Some(manifest) = sources.first().cloned() {
+                        client.set_routes(&manifest.id, Some(manifest.endpoints.clone()));
                         return Ok(Catalog::Gateway(Box::new(GatewaySource {
                             id: manifest.id.clone(),
                             manifest,
@@ -1963,15 +2073,16 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
                 }
             }
         }
-        let source = LocalSource::load_file(path)
-            .await
-            .map_err(|error| {
-                if error.message.contains("__FP_SOURCE") {
-                    format!("{}（本地 V2 红果源请使用内置红果 V2 或 hongguo-v2.js）", error.message)
-                } else {
+        let source = LocalSource::load_file(path).await.map_err(|error| {
+            if error.message.contains("__FP_SOURCE") {
+                format!(
+                    "{}（本地 V2 红果源请使用内置红果 V2 或 hongguo-v2.js）",
                     error.message
-                }
-            })?;
+                )
+            } else {
+                error.message
+            }
+        })?;
         return Ok(Catalog::Local(Arc::new(source)));
     }
     load_cloud_v2().await
@@ -1984,9 +2095,11 @@ const CLOUD_V2_URL: &str = "https://freeplayer.8a5.cn/sources/hongguo-v2.js";
 /// the JS deployed at [CLOUD_V2_URL]. No Hongguo script is bundled in the app.
 async fn load_cloud_v2() -> Result<Catalog, String> {
     let cache = data_dir().join("v2").join("hongguo-v2.js");
-    if let Ok(cached) = std::fs::read_to_string(&cache) {
-        if v2_script_usable(&cached) {
-            return load_live_v2_script(&cached).await;
+    if let Some(bytes) = read_limited_file(&cache, 2 * 1024 * 1024) {
+        if let Ok(cached) = String::from_utf8(bytes) {
+            if v2_script_usable(&cached) {
+                return load_live_v2_script(&cached).await;
+            }
         }
     }
     let script = download_cloud_v2().await?;
@@ -2004,8 +2117,16 @@ fn v2_script_usable(text: &str) -> bool {
 /// Prefer a script whose manifest carries the full catalog capabilities.
 fn v2_script_has_catalog(text: &str) -> bool {
     const REQUIRED: &[&str] = &[
-        "feed", "hero", "rank", "rank_meta", "category", "category_meta",
-        "calendar", "hot_search", "person", "person_works",
+        "feed",
+        "hero",
+        "rank",
+        "rank_meta",
+        "category",
+        "category_meta",
+        "calendar",
+        "hot_search",
+        "person",
+        "person_works",
     ];
     let mut rest = text;
     while let Some(pos) = rest.find("capabilities") {
@@ -2038,19 +2159,44 @@ async fn load_live_v2_script(script: &str) -> Result<Catalog, String> {
         "https://api5-normal-sinfonlinec.fqnovel.com",
     ];
     let headers = [
-        "user-agent", "cookie", "accept", "accept-encoding", "x-helios", "x-medusa",
-        "content-type", "content-encoding", "log-encode-type", "sdk-version",
-        "passport-sdk-version", "x-vc-bdturing-sdk-version", "x-ss-dp", "x-ss-stub",
-        "x-xs-from-web", "x-ss-req-ticket", "comment-source", "server-channel",
-        "x-gorgon", "x-argus", "x-ladon", "x-khronos", "x-tt-token",
-        "lc", "x-reading-request",
+        "user-agent",
+        "cookie",
+        "accept",
+        "accept-encoding",
+        "x-helios",
+        "x-medusa",
+        "content-type",
+        "content-encoding",
+        "log-encode-type",
+        "sdk-version",
+        "passport-sdk-version",
+        "x-vc-bdturing-sdk-version",
+        "x-ss-dp",
+        "x-ss-stub",
+        "x-xs-from-web",
+        "x-ss-req-ticket",
+        "comment-source",
+        "server-channel",
+        "x-gorgon",
+        "x-argus",
+        "x-ladon",
+        "x-khronos",
+        "x-tt-token",
+        "lc",
+        "x-reading-request",
     ];
     let policy = V2HttpPolicy::new(CLOUD_V2_PLUGIN, &origins)
         .and_then(|policy| policy.with_headers(&headers))
         .and_then(|policy| policy.with_media_domains(&["qznovelvod.com"]))
-        .and_then(|policy| policy.with_metadata_domains(&[
-            "snssdk.com", "fqnovel.com", "bytedance.com", "bytevcloudapi.com", "toutiaoapi.com",
-        ]))
+        .and_then(|policy| {
+            policy.with_metadata_domains(&[
+                "snssdk.com",
+                "fqnovel.com",
+                "bytedance.com",
+                "bytevcloudapi.com",
+                "toutiaoapi.com",
+            ])
+        })
         .map_err(|error| error.to_string())?;
     let transport = Arc::new(V2ReqwestTransport::new().map_err(|error| error.to_string())?);
     let source = LocalV2Source::load_source(script, policy, transport)
@@ -2060,15 +2206,100 @@ async fn load_live_v2_script(script: &str) -> Result<Catalog, String> {
     Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, auth))
 }
 
+/// Sidecar checksum URL: `script.js` -> `script.js.sha256`, preserving query/fragment.
+fn sha256_sidecar_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cut = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    if cut == 0 {
+        return None;
+    }
+    Some(format!("{}.sha256{}", &trimmed[..cut], &trimmed[cut..]))
+}
+
+/// Accepts a bare 64-hex digest or the first digest in `sha256sum` style text.
+fn parse_sha256_sidecar(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut run = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if byte.is_ascii_hexdigit() {
+            run += 1;
+            if run == 64 {
+                let start = index + 1 - 64;
+                let left_ok = start == 0 || !bytes[start - 1].is_ascii_hexdigit();
+                let right_ok = index + 1 == bytes.len() || !bytes[index + 1].is_ascii_hexdigit();
+                if left_ok && right_ok {
+                    return std::str::from_utf8(&bytes[start..=index])
+                        .ok()
+                        .map(str::to_ascii_lowercase);
+                }
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+async fn fetch_source_sha256(
+    client: &reqwest::Client,
+    script_url: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let sidecar = sha256_sidecar_url(script_url)?;
+    if !sidecar.starts_with("https://") && !sidecar.starts_with("http://") {
+        return None;
+    }
+    let response = client
+        .get(sidecar)
+        .header(reqwest::header::ACCEPT, "text/plain, */*")
+        .timeout(timeout)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = read_limited_response(response, 8 * 1024).await.ok()?;
+    parse_sha256_sidecar(&String::from_utf8_lossy(&bytes))
+}
+
+async fn fetch_source_script(client: &reqwest::Client, script_url: &str) -> Option<Vec<u8>> {
+    if !script_url.starts_with("https://") && !script_url.starts_with("http://") {
+        return None;
+    }
+    let response = client
+        .get(script_url)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/javascript, text/javascript, */*",
+        )
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = read_limited_response(response, 2 * 1024 * 1024)
+        .await
+        .ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 async fn download_cloud_v2() -> Result<String, String> {
     let cache = data_dir().join("v2").join("hongguo-v2.js");
-    let cached = std::fs::read_to_string(&cache).ok();
+    let cached =
+        read_limited_file(&cache, 2 * 1024 * 1024).and_then(|bytes| String::from_utf8(bytes).ok());
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
+    let announced = fetch_source_sha256(&client, CLOUD_V2_URL, Duration::from_secs(10)).await;
     let fetched = async {
         let response = client
             .get(CLOUD_V2_URL)
@@ -2079,11 +2310,15 @@ async fn download_cloud_v2() -> Result<String, String> {
         if !response.status().is_success() {
             return Err(format!("云端 V2 源 HTTP {}", response.status()));
         }
-        let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err("云端 V2 源过大".into());
+        let bytes = read_limited_response(response, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| "云端 V2 源过大".to_string())?;
+        if let Some(expected) = &announced {
+            if core_update::sha256_hex(&bytes) != *expected {
+                return Err("云端 V2 源 SHA-256 与校验文件不一致".to_string());
+            }
         }
-        String::from_utf8(bytes.to_vec()).map_err(|_| "云端 V2 源不是 UTF-8".to_string())
+        String::from_utf8(bytes).map_err(|_| "云端 V2 源不是 UTF-8".to_string())
     }
     .await;
     let chosen = match fetched {
@@ -2094,9 +2329,7 @@ async fn download_cloud_v2() -> Result<String, String> {
                 Err("云端 V2 源内容无效".to_string())
             }
         }
-        Err(error) => cached
-            .filter(|text| v2_script_usable(text))
-            .ok_or(error),
+        Err(error) => cached.filter(|text| v2_script_usable(text)).ok_or(error),
     };
     let script = chosen?;
     if let Some(parent) = cache.parent() {
@@ -2114,14 +2347,15 @@ async fn download_cloud_v2() -> Result<String, String> {
 const SOURCE_CACHE_TTL: u64 = 7 * 24 * 60 * 60;
 
 fn read_source_cache(path: &Path, ttl: u64) -> Option<(Vec<SourceManifest>, UIManifest)> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let bytes = read_limited_file(path, 4 * 1024 * 1024)?;
+    let text = String::from_utf8(bytes).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     let saved_at = value.get("saved_at").and_then(Value::as_i64)?;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    if ttl != u64::MAX && now - saved_at > ttl as i64 {
+    if ttl != u64::MAX && now.saturating_sub(saved_at) > ttl as i64 {
         return None;
     }
     let sources: Vec<SourceManifest> = value
@@ -2225,6 +2459,7 @@ struct RankPageState {
     meta: Option<RankMeta>,
     meta_loading: bool,
     meta_failed: bool,
+    meta_epoch: u64,
     selected: BTreeMap<String, BTreeSet<String>>,
     filters_open: bool,
 }
@@ -2261,6 +2496,7 @@ struct CategoryPageState {
     groups: Vec<FilterGroup>,
     meta_loading: bool,
     meta_failed: bool,
+    meta_epoch: u64,
     selected: BTreeMap<String, BTreeSet<String>>,
     filters_open: bool,
     initial_tags: Vec<String>,
@@ -2302,6 +2538,7 @@ impl Default for ListPageState {
 struct FeedSnapshot {
     feed: Vec<Item>,
     next: String,
+    seen: HashSet<String>,
     hero: Vec<Item>,
     index: usize,
     hero_index: usize,
@@ -2377,6 +2614,9 @@ struct RecommendedSource {
 
 #[derive(Clone, Default)]
 struct MediaPrefetch {
+    episode_id: String,
+    quality: String,
+    job: u64,
     received: u64,
     total: u64,
     done: bool,
@@ -2405,6 +2645,9 @@ struct AppSettings {
     preload_ahead: i64,
     player_kernel: String,
     volume: f64,
+    startup_volume_mode: String,
+    startup_volume: f64,
+    startup_mute: bool,
     danmaku_font_size: f64,
     danmaku_opacity: f64,
     danmaku_speed: f64,
@@ -2434,6 +2677,9 @@ impl Default for AppSettings {
             preload_ahead: 4,
             player_kernel: "auto".to_string(),
             volume: 1.0,
+            startup_volume_mode: "remember".to_string(),
+            startup_volume: 0.5,
+            startup_mute: false,
             danmaku_font_size: 16.0,
             danmaku_opacity: 1.0,
             danmaku_speed: 1.0,
@@ -2483,6 +2729,16 @@ impl AppSettings {
             preload_ahead: int("preload_ahead", defaults.preload_ahead).clamp(1, 4),
             player_kernel: text("player_kernel", &defaults.player_kernel),
             volume: num("volume", defaults.volume).clamp(0.0, 1.0),
+            startup_volume_mode: match text("startup_volume_mode", &defaults.startup_volume_mode)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "fixed" | "固定" | "固定音量" => "fixed".to_string(),
+                _ => "remember".to_string(),
+            },
+            startup_volume: num("startup_volume", defaults.startup_volume).clamp(0.01, 1.0),
+            startup_mute: flag("startup_mute", defaults.startup_mute),
             danmaku_font_size: num("danmaku_font_size", defaults.danmaku_font_size)
                 .clamp(12.0, 28.0),
             danmaku_opacity: num("danmaku_opacity", defaults.danmaku_opacity).clamp(0.25, 1.0),
@@ -2513,6 +2769,9 @@ impl AppSettings {
             "preload_ahead": self.preload_ahead,
             "player_kernel": self.player_kernel,
             "volume": self.volume,
+            "startup_volume_mode": self.startup_volume_mode,
+            "startup_volume": self.startup_volume,
+            "startup_mute": self.startup_mute,
             "danmaku_font_size": self.danmaku_font_size,
             "danmaku_opacity": self.danmaku_opacity,
             "danmaku_speed": self.danmaku_speed,
@@ -2523,6 +2782,21 @@ impl AppSettings {
             "danmaku_block_words": self.danmaku_block_words,
             "diagnostic_logging": self.diagnostic_logging,
         })
+    }
+
+    /// Effective startup volume (0..=1) and mute flag. `remember` keeps the
+    /// existing saved-volume behavior; `fixed` uses `startup_volume`.
+    fn startup_playback_volume(&self) -> (f64, bool) {
+        let volume = if self.startup_volume_mode.eq_ignore_ascii_case("fixed") {
+            self.startup_volume.clamp(0.01, 1.0)
+        } else {
+            self.volume.clamp(0.0, 1.0)
+        };
+        (volume, self.startup_mute)
+    }
+
+    fn startup_volume_percent(&self) -> f64 {
+        (self.startup_playback_volume().0 * 100.0).round()
     }
 }
 
@@ -2544,6 +2818,7 @@ struct PlayerView {
     paused: bool,
     eof: bool,
     volume: f64,
+    muted: bool,
     speed: f64,
     subtitles: bool,
     quality: String,
@@ -2553,22 +2828,32 @@ struct PlayerView {
 }
 
 enum Msg {
-    ReadyArtwork(Box<Msg>,tokio::sync::OwnedSemaphorePermit),
+    ReadyArtwork(Box<Msg>, tokio::sync::OwnedSemaphorePermit),
     CatalogReply(u64, Box<Msg>),
     DetailReply(u64, Box<Msg>),
     SearchReply(u64, Box<Msg>),
     LibraryReply(u64, Box<Msg>),
     Feed {
         channel: String,
+        epoch: u64,
         result: Result<ItemPage, String>,
     },
     FeedMore {
         channel: String,
         epoch: u64,
+        cursor: String,
         result: Result<ItemPage, String>,
     },
     Search(Result<ItemPage, String>),
-    SearchMore(Result<ItemPage, String>),
+    SearchMore {
+        cursor: String,
+        result: Result<ItemPage, String>,
+    },
+    ActionFailed {
+        action: PendingAction,
+        error: String,
+        retrying: bool,
+    },
     Suggest(Result<SuggestResult, String>),
     HotSearch(Result<Value, String>),
     Person {
@@ -2584,6 +2869,7 @@ enum Msg {
     Plan {
         epoch: u64,
         detail_epoch: u64,
+        request: u64,
         item_id: String,
         episode_id: String,
         result: Result<PlaybackPlan, String>,
@@ -2601,10 +2887,16 @@ enum Msg {
         episode_id: String,
         result: Result<PlaybackPlan, String>,
         warm_proxy: bool,
+        prefetch_rank: u8,
+        quality: String,
+        token: u64,
     },
     PlayerWarm {
         episode_id: String,
         loopback: String,
+        prefetch_rank: u8,
+        quality: String,
+        token: u64,
     },
     Sprite {
         url: String,
@@ -2625,8 +2917,14 @@ enum Msg {
         epoch: u64,
         page: Result<ItemPage, String>,
     },
-    RankMeta(Result<RankMeta, String>),
-    CategoryMeta(Result<Vec<FilterGroup>, String>),
+    RankMeta {
+        epoch: u64,
+        result: Result<RankMeta, String>,
+    },
+    CategoryMeta {
+        epoch: u64,
+        result: Result<Vec<FilterGroup>, String>,
+    },
     Calendar {
         epoch: u64,
         reset: bool,
@@ -2657,16 +2955,19 @@ enum Msg {
     HevcInstalled(Result<hevc_install::Outcome, String>),
     FfmpegInstalled(Result<PathBuf, String>),
     PrefetchProgress {
-        episode_id: String,
+        key: String,
+        job: u64,
         received: u64,
         total: u64,
     },
     PrefetchDone {
-        episode_id: String,
+        key: String,
+        job: u64,
         path: PathBuf,
     },
     PrefetchFailed {
-        episode_id: String,
+        key: String,
+        job: u64,
     },
     FeedWarmFinished {
         selection: u64,
@@ -2697,10 +2998,14 @@ enum Msg {
     DownloadPaused {
         asset_id: String,
         bytes: u64,
+        /// Staged `.part` file (empty when the pause landed before it existed).
+        partial: String,
     },
     DownloadFailed {
         asset_id: String,
         error: String,
+        /// Staged `.part` file to keep for resume/cleanup (empty when none).
+        partial: String,
     },
     Comments {
         revision: u64,
@@ -2727,8 +3032,10 @@ enum Msg {
         result: Result<String, String>,
     },
     Danmaku {
+        request: u64,
         item_id: String,
         episode_id: String,
+        cursor: String,
         result: Result<fp_protocol::DanmakuPage, String>,
     },
     Feedback(Result<(), String>),
@@ -2736,25 +3043,14 @@ enum Msg {
 }
 
 async fn prepare_home(next: Catalog) -> Result<SourceHome, String> {
-    let mut channels: Vec<(String, String)> = next
-        .ui()
-        .home_tabs
-        .iter()
-        .map(|tab| (tab.channel.clone(), tab.title.clone()))
-        .collect();
-    if channels.is_empty() {
-        channels.push((String::new(), "推荐".to_string()));
-    }
-    let channel = channels[0].0.clone();
-    let (feed, emoji_map) = tokio::join!(
-        next.feed(&channel, "", 30),
-        async {
-            match tokio::time::timeout(Duration::from_secs(3), next.emoji_map()).await {
-                Ok(Ok(map)) => map,
-                _ => HashMap::new(),
-            }
+    let channels = home_channels(next.ui());
+    let channel = channels[0].channel.clone();
+    let (feed, emoji_map) = tokio::join!(next.feed(&channel, "", 30), async {
+        match tokio::time::timeout(Duration::from_secs(3), next.emoji_map()).await {
+            Ok(Ok(map)) => map,
+            _ => HashMap::new(),
         }
-    );
+    });
     let feed = feed.map_err(|e| format!("读取首页失败：{e}"))?;
     let hero = if next.is_v2() {
         feed.items.iter().take(8).cloned().collect()
@@ -2769,7 +3065,7 @@ async fn prepare_home(next: Catalog) -> Result<SourceHome, String> {
         channels,
         feed,
         hero,
-        emoji_map,
+        emoji_map: Arc::new(emoji_map),
     })
 }
 struct Startup {
@@ -2793,6 +3089,7 @@ impl Startup {
         };
         this.start(&cc.egui_ctx);
         design::install_fonts(&cc.egui_ctx, "yahei");
+        design::apply_style(&cc.egui_ctx, 1.0, false);
         Ok(this)
     }
     fn start(&mut self, ctx: &egui::Context) {
@@ -2803,13 +3100,25 @@ impl Startup {
                 rt,
                 ctx.clone(),
                 Duration::from_secs(55),
-                async move { prepare_home(build_catalog(&args).await?).await },
+                async move {
+                    // Resolve ffmpeg alongside catalogue/feed loading so the
+                    // PATH probe (a child process) never delays the first frame.
+                    let ffmpeg_probe = tokio::task::spawn_blocking(ffmpeg::ensure_environment);
+                    let home = prepare_home(build_catalog(&args).await?).await;
+                    let _ = ffmpeg_probe.await;
+                    home
+                },
             ));
         }
     }
 }
 impl eframe::App for Startup {
-    fn on_exit(&mut self,_gl:Option<&glow::Context>){if let Some(app)=self.app.as_mut(){app.checkpoint_local();}}
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        if let Some(app) = self.app.as_mut() {
+            app.checkpoint_local();
+            app.persist_downloads_for_exit();
+        }
+    }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(app) = &mut self.app {
@@ -2865,10 +3174,14 @@ impl eframe::App for Startup {
         if drag.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        if ui
+        let close_response = ui
             .place(close, egui::Button::new("×").frame(false))
-            .clicked()
-        {
+            .on_hover_text("关闭")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if close_response.has_focus() {
+            design::paint_focus_ring(ui.painter(), close, 4.0);
+        }
+        if close_response.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let status =
@@ -2876,10 +3189,11 @@ impl eframe::App for Startup {
         if self.job.is_some() || self.app.is_some() {
             ui.place(status, egui::Spinner::new().size(22.).color(design::ACCENT));
         } else if self.rt.is_some() {
-            if ui
-                .place(status, egui::Button::new("加载失败，重试"))
-                .clicked()
-            {
+            let retry = ui.place(status, egui::Button::new("加载失败，重试"));
+            if retry.has_focus() {
+                design::paint_focus_ring(ui.painter(), status, 8.0);
+            }
+            if retry.clicked() {
                 self.start(&ctx);
             }
         } else {
@@ -2894,12 +3208,282 @@ impl eframe::App for Startup {
     }
 }
 
+type EmojiMap = Arc<HashMap<String, String>>;
+type RelatedGroups = Vec<(String, Vec<Item>)>;
+
+#[derive(Clone, Default)]
+struct HomeChannel {
+    channel: String,
+    title: String,
+    requires_auth: bool,
+}
+
+/// Copies the source-supplied home tab metadata instead of keeping only
+/// `(channel, title)`: `requires_auth` gates tabs that need a signed-in
+/// account before their feed can load.
+fn home_channels(ui: &UIManifest) -> Vec<HomeChannel> {
+    let mut channels: Vec<HomeChannel> = ui
+        .home_tabs
+        .iter()
+        .map(|tab| HomeChannel {
+            channel: tab.channel.clone(),
+            title: tab.title.clone(),
+            requires_auth: tab.requires_auth,
+        })
+        .collect();
+    if channels.is_empty() {
+        channels.push(HomeChannel {
+            title: "推荐".to_string(),
+            ..HomeChannel::default()
+        });
+    }
+    channels
+}
+
+#[derive(Clone, Default)]
+struct HotSearchRow {
+    word: String,
+    score: String,
+}
+
+#[derive(Clone, Default)]
+struct HotSearchBoard {
+    name: String,
+    rows: Vec<HotSearchRow>,
+}
+
+#[derive(Clone, Default)]
+struct HotSearchView {
+    guesses: Vec<HotSearchRow>,
+    boards: Vec<HotSearchBoard>,
+}
+
+fn hot_search_word(row: &Value) -> Option<String> {
+    if let Some(word) = row.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+        return Some(word.to_string());
+    }
+    for key in ["word", "keyword", "query", "title", "name"] {
+        if let Some(word) = row
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(word.to_string());
+        }
+    }
+    None
+}
+
+fn hot_search_score(row: &Value) -> String {
+    match row.get("score") {
+        Some(Value::String(score)) => score.trim().to_string(),
+        Some(Value::Number(score)) => score.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn hot_search_rows(value: Option<&Value>, limit: usize) -> Vec<HotSearchRow> {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(word) = hot_search_word(row) else {
+            continue;
+        };
+        if !seen.insert(word.clone()) {
+            continue;
+        }
+        out.push(HotSearchRow {
+            word,
+            score: hot_search_score(row),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Parses every common hot-search shape: numeric or string scores, object or
+/// string rows, and boards that nest their entries under `items` or `words`.
+fn parse_hot_search(value: &Value) -> HotSearchView {
+    let guesses = hot_search_rows(value.get("guesses"), 10);
+    let mut boards = Vec::new();
+    if let Some(rows) = value.get("boards").and_then(Value::as_array) {
+        for board in rows {
+            let name = board
+                .get("name")
+                .or_else(|| board.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("热搜榜")
+                .to_string();
+            let entries = board
+                .get("items")
+                .or_else(|| board.get("words"))
+                .or_else(|| board.get("list"));
+            let board_rows = hot_search_rows(entries, 10);
+            if board_rows.is_empty() {
+                continue;
+            }
+            boards.push(HotSearchBoard {
+                name,
+                rows: board_rows,
+            });
+        }
+    }
+    HotSearchView { guesses, boards }
+}
+
+#[derive(Clone)]
+enum PendingAction {
+    Like {
+        item_id: String,
+        episode_id: Option<String>,
+        desired: bool,
+    },
+    CloudFavorite {
+        item: Item,
+        desired: bool,
+    },
+    Follow {
+        item: Item,
+        desired: bool,
+    },
+    Reserve {
+        item: Item,
+        desired: bool,
+        online: bool,
+    },
+    UnlikeSeries {
+        item_id: String,
+        episodes: Vec<Option<String>>,
+        rows: Vec<Item>,
+    },
+}
+
+fn is_login_required_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    error.contains("40100")
+        || error.contains("请先登录")
+        || error.contains("需要登录")
+        || error.contains("登录后")
+        || lower.contains("unauthorized")
+        || lower.contains("login required")
+        || lower.contains("not logged in")
+}
+
+fn sanitize_search_history(values: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if value.is_empty() || !seen.insert(value.to_string()) {
+            continue;
+        }
+        out.push(value.to_string());
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+fn search_history_meta_key(source_key: &str) -> String {
+    format!("search_history|{source_key}")
+}
+
+fn parse_search_history_text(text: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .map(|values| {
+            values
+                .into_iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .map(sanitize_search_history)
+        .unwrap_or_default()
+}
+
+/// Search history is scoped by source so switching sources never shows another
+/// source's queries. The legacy global key is migrated once to the first source
+/// that reads it and then cleared.
+fn load_search_history(store: &mut LibraryDb, source_key: &str) -> Vec<String> {
+    let key = search_history_meta_key(source_key);
+    if let Some(text) = store.meta(&key).ok().flatten() {
+        return parse_search_history_text(&text);
+    }
+    let legacy = store
+        .meta("search_history")
+        .ok()
+        .flatten()
+        .map(|text| parse_search_history_text(&text))
+        .unwrap_or_default();
+    if !legacy.is_empty() {
+        let encoded = serde_json::to_string(&legacy).unwrap_or_else(|_| "[]".to_string());
+        let _ = store.set_meta(&key, &encoded);
+        let _ = store.set_meta("search_history", "[]");
+    }
+    legacy
+}
+
+fn sort_episodes_by_index(episodes: &mut [Episode]) {
+    if episodes.len() < 2 || episodes.iter().all(|episode| episode.index <= 0) {
+        return;
+    }
+    let mut keyed: Vec<(usize, Episode)> = episodes.iter().cloned().enumerate().collect();
+    keyed.sort_by_key(|(position, episode)| {
+        if episode.index > 0 {
+            episode.index
+        } else {
+            (*position + 1) as i64
+        }
+    });
+    for (slot, (_, episode)) in episodes.iter_mut().zip(keyed) {
+        *slot = episode;
+    }
+}
+
+fn extend_unique_episodes(
+    episodes: &mut Vec<Episode>,
+    seen: &mut HashSet<String>,
+    rows: impl IntoIterator<Item = Episode>,
+) -> usize {
+    let before = episodes.len();
+    for episode in rows {
+        if seen.insert(episode.id.clone()) {
+            episodes.push(episode);
+        }
+    }
+    episodes.len() - before
+}
+
+fn fallback_episodes(item: &Item) -> Vec<Episode> {
+    let vid = extra_str(item, "vid");
+    if vid.is_empty() {
+        Vec::new()
+    } else {
+        vec![Episode {
+            id: vid,
+            index: 1,
+            title: "第1集".to_string(),
+            ..Episode::default()
+        }]
+    }
+}
+
 struct SourceHome {
     catalog: Catalog,
-    channels: Vec<(String,String)>,
+    channels: Vec<HomeChannel>,
     feed: ItemPage,
     hero: Vec<Item>,
-    emoji_map: HashMap<String, String>,
+    emoji_map: EmojiMap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2913,6 +3497,9 @@ enum LibraryMoreKind {
 }
 
 const LIBRARY_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A pipeline that stays in loading/switch/buffering without any position
+/// movement is treated as stalled so playback can be re-resolved or failed.
+const PLAYER_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn with_timeout<T>(
     future: impl std::future::Future<Output = Result<T, String>>,
@@ -2941,7 +3528,11 @@ enum SwitchOrigin {
     Launch,
     Inner,
     Refresh,
-    External { url:String, kind:&'static str, editing:Option<String> },
+    External {
+        url: String,
+        kind: &'static str,
+        editing: Option<String>,
+    },
 }
 
 struct App {
@@ -2959,7 +3550,7 @@ struct App {
     back_stack: Vec<Screen>,
     last_screen: Screen,
     screen_fade_at: std::time::Instant,
-    channels: Vec<(String, String)>,
+    channels: Vec<HomeChannel>,
     channel: String,
     feed: Vec<Item>,
     hero_items: Vec<Item>,
@@ -2989,6 +3580,7 @@ struct App {
     feed_cache: HashMap<String, FeedSnapshot>,
     feed_loading: bool,
     feed_next: String,
+    feed_seen_cursors: HashSet<String>,
     feed_epoch: u64,
     feed_more_loading: bool,
     suggest_task: Option<tokio::task::JoinHandle<()>>,
@@ -2998,6 +3590,8 @@ struct App {
     search_filter: String,
     search_results: Vec<Item>,
     search_next: String,
+    search_seen_cursors: HashSet<String>,
+    search_error: Option<String>,
     search_loading: bool,
     search_loading_more: bool,
     search_done: bool,
@@ -3005,7 +3599,8 @@ struct App {
     search_suggest: Option<SuggestResult>,
     search_suggest_loading: bool,
     search_suggest_query: String,
-    hot_search: Option<Value>,
+    hot_search: Option<HotSearchView>,
+    hot_search_error: Option<String>,
     hot_search_loading: bool,
     hot_search_loaded: bool,
     person_user_id: String,
@@ -3023,20 +3618,25 @@ struct App {
     detail_job: Option<source_job::Job<(Item, Vec<Episode>)>>,
     liked_episodes: Option<source_job::Job<(String, String, Vec<Episode>)>>,
     plan_loading: bool,
+    plan_request: u64,
     detail: Option<DetailView>,
     detail_return: Screen,
     detail_favorite: bool,
     detail_followed: bool,
     detail_reserved: bool,
     detail_ep_page: usize,
+    detail_ep_located: bool,
     detail_reviews_all: bool,
     detail_scroll_reset: bool,
     album_items: Vec<Item>,
     related_items: Vec<Item>,
-    related_works: Option<Value>,
+    /// Parsed `related_works` groups, cached when the reply arrives instead of
+    /// rebuilding Items from JSON on every frame of the detail page.
+    related_groups: Option<Arc<RelatedGroups>>,
     detail_reviews: Vec<fp_protocol::Comment>,
     detail_review_score: String,
     detail_review_score_count: i64,
+    detail_review_total: i64,
     reviews_loading: bool,
     reviews_error: Option<String>,
     liked: HashSet<String>,
@@ -3047,7 +3647,19 @@ struct App {
     episodes_auto_scrolled: bool,
     player_controls_hidden: bool,
     player_controls_at: std::time::Instant,
+    seamless_pending: bool,
+    seamless_hidden: bool,
+    seamless_fullscreen: bool,
+    seamless_gesture_locked: bool,
+    seamless_gesture_saved_speed: Option<f64>,
+    auto_advancing_episode: bool,
     player_switch_guard: bool,
+    player_fade_start: Option<std::time::Instant>,
+    player_fade_ready: bool,
+    player_fade_from: f32,
+    player_fade_level: f32,
+    player_wait_at: std::time::Instant,
+    player_wait_pos: f64,
     player_pointer_inside: bool,
     player_volume_open: bool,
     player_seek_at: Option<std::time::Instant>,
@@ -3055,9 +3667,17 @@ struct App {
     gesture_exited: bool,
     player_context_menu: Option<egui::Pos2>,
     warm_plans: HashMap<String, PlaybackPlan>,
+    warm_plan_times: HashMap<String, std::time::Instant>,
     warm_proxies: HashMap<String, String>,
+    network_probe_at: Option<std::time::Instant>,
+    network_key: String,
+    play_recovery_count: u8,
+    pending_resume_pos: Option<f64>,
+    pending_resume_paused: Option<bool>,
     prefetch_token: Arc<AtomicU64>,
+    prefetch_job: u64,
     prefetch_key: String,
+    prefetch_window: PrefetchWindow,
     warm_inflight: HashSet<String>,
     player_fullscreen: bool,
     player_shortcuts_open: bool,
@@ -3099,12 +3719,17 @@ struct App {
     reservations_offline_next: String,
     reservations_online_next: String,
     library_more_loading: HashSet<LibraryMoreKind>,
+    library_more_failed: HashSet<LibraryMoreKind>,
     library_seen_cursors: HashMap<LibraryMoreKind, HashSet<String>>,
+    pending_actions: VecDeque<PendingAction>,
     account: Option<AccountUser>,
     downloads: Vec<DownloadRecord>,
     store: Arc<Mutex<LibraryDb>>,
     images: HashMap<String, egui::TextureHandle>,
-    emoji_map: HashMap<String, String>,
+    /// Resolved cover rendition per source URL and width. Rewriting URLs (and
+    /// parsing relative ones) on every frame of every poster added up quickly.
+    cover_keys: HashMap<String, HashMap<u32, Arc<str>>>,
+    emoji_map: EmojiMap,
     image_order: VecDeque<String>,
     image_bytes: usize,
     image_fade_at: HashMap<String, std::time::Instant>,
@@ -3163,6 +3788,7 @@ struct App {
     app_update_progress: Arc<AtomicU64>,
     app_update_total: Arc<AtomicU64>,
     app_update_error: Option<String>,
+    app_update_expected_sha: String,
     app_update_auto_at: std::time::Instant,
     app_update_auto_done: bool,
     file_assoc_registered: bool,
@@ -3204,6 +3830,7 @@ struct App {
     quality: String,
     light: bool,
     theme_watch_at: std::time::Instant,
+    reduce_motion: bool,
     settings: AppSettings,
     settings_section: usize,
     local_entries: Vec<LocalEntry>,
@@ -3227,6 +3854,7 @@ struct App {
     comments: Vec<fp_protocol::Comment>,
     comments_next: String,
     comments_loading: bool,
+    comments_error: Option<String>,
     comments_loading_more: bool,
     comments_item: String,
     comments_episode: Option<String>,
@@ -3234,6 +3862,7 @@ struct App {
     comments_revision: u64,
     comments_score: String,
     comments_score_count: i64,
+    comments_total: i64,
     comments_replies: std::collections::HashMap<String, Vec<fp_protocol::Comment>>,
     comments_replies_next: std::collections::HashMap<String, String>,
     comments_replies_open: std::collections::HashSet<String>,
@@ -3248,6 +3877,12 @@ struct App {
     comments_show_emoticons: bool,
     danmaku_on: bool,
     danmaku: Vec<fp_protocol::DanmakuLine>,
+    danmaku_request: u64,
+    danmaku_seen_cursors: HashSet<String>,
+    danmaku_pages: usize,
+    danmaku_track: danmaku::Track,
+    danmaku_block_words_src: String,
+    danmaku_block_words: Vec<String>,
     danmaku_input_open: bool,
     danmaku_settings_open: bool,
     danmaku_sheet_tab: usize,
@@ -3274,6 +3909,9 @@ struct App {
     account_loaded: bool,
     account_loading: bool,
     download_open: bool,
+    download_anim: f32,
+    login_anim: f32,
+    comments_anim: f32,
     download_item: Option<Item>,
     download_episodes: Vec<Episode>,
     download_selected: HashSet<String>,
@@ -3313,19 +3951,23 @@ impl App {
         gl: Option<Arc<glow::Context>>,
         args: Args,
         v2: Option<(tokio::runtime::Runtime, Catalog)>,
-        prepared: Option<(ItemPage, Vec<Item>, HashMap<String, String>)>,
+        prepared: Option<(ItemPage, Vec<Item>, EmojiMap)>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let startup_file = args.file.clone();
         let startup_login = startup_file
             .as_ref()
             .and_then(|path| path.to_str())
             .and_then(parse_login_return);
-        if prepared.is_none(){design::install_fonts(ctx, "yahei");}
+        if prepared.is_none() {
+            design::install_fonts(ctx, "yahei");
+        }
 
         let (rt, catalog) = if let Some(v2) = v2 {
             v2
         } else {
-            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
             let catalog = rt.block_on(build_catalog(&args))?;
             (rt, catalog)
         };
@@ -3334,16 +3976,8 @@ impl App {
         let initial_screen = Screen::Home;
         let source_url_input = catalog.base_url();
 
-        let mut channels: Vec<(String, String)> = catalog
-            .ui()
-            .home_tabs
-            .iter()
-            .map(|tab| (tab.channel.clone(), tab.title.clone()))
-            .collect();
-        if channels.is_empty() {
-            channels.push((String::new(), "推荐".to_string()));
-        }
-        let channel = channels[0].0.clone();
+        let channels = home_channels(catalog.ui());
+        let channel = channels[0].channel.clone();
         let (feed, hero_items, emoji_map) = if let Some(ready) = prepared {
             ready
         } else {
@@ -3368,10 +4002,10 @@ impl App {
             } else {
                 HashMap::new()
             };
-            (feed, hero_items, emoji_map)
+            (feed, hero_items, Arc::new(emoji_map))
         };
         let store_path = data_dir().join("library.db");
-        let store = LibraryDb::open(store_path)?;
+        let mut store = LibraryDb::open_recovering(store_path)?;
         let history = store.history().unwrap_or_default();
         let show_resume = !history.is_empty();
         let favorites = store.favorites().unwrap_or_default();
@@ -3403,19 +4037,6 @@ impl App {
             .get("history")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
-        let search_history: Vec<String> = store
-            .meta("search_history")
-            .ok()
-            .flatten()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| value.as_array().cloned())
-            .map(|values| {
-                values
-                    .into_iter()
-                    .filter_map(|value| value.as_str().map(str::to_string))
-                    .collect()
-            })
             .unwrap_or_default();
         let mut saved_sources: Vec<SavedSource> = store
             .meta("saved_sources")
@@ -3517,6 +4138,7 @@ impl App {
         } else {
             source_url_input.clone()
         };
+        let search_history = load_search_history(&mut store, &initial_source_key);
         if !any_v2
             && !saved_sources
                 .iter()
@@ -3536,7 +4158,8 @@ impl App {
         if settings.font_family != "yahei" {
             design::install_fonts(ctx, &settings.font_family);
         }
-        design::apply_style(ctx, settings.font_scale as f32, light);
+        let reduce_motion = !design::system_animations_enabled();
+        design::apply_style_with_motion(ctx, settings.font_scale as f32, light, !reduce_motion);
 
         let initial_local_path = args.local.as_ref().map(|path| path.display().to_string());
         let shots = args.shots.map(|dir| {
@@ -3567,8 +4190,6 @@ impl App {
             && shots.is_none()
             && args.file.is_none();
 
-        prune_cover_cache(384, 320);
-        prune_episode_cache(12);
         let (tx, rx) = mpsc::channel();
         let decrypt = if v2_fixture {
             None
@@ -3619,6 +4240,7 @@ impl App {
             feed_cache: HashMap::new(),
             feed_loading: false,
             feed_next: feed.next.clone(),
+            feed_seen_cursors: HashSet::new(),
             feed_epoch: 0,
             feed_more_loading: false,
             suggest_task: None,
@@ -3628,6 +4250,8 @@ impl App {
             search_filter: String::new(),
             search_results: Vec::new(),
             search_next: String::new(),
+            search_seen_cursors: HashSet::new(),
+            search_error: None,
             search_loading: false,
             search_loading_more: false,
             search_done: false,
@@ -3636,6 +4260,7 @@ impl App {
             search_suggest_loading: false,
             search_suggest_query: String::new(),
             hot_search: None,
+            hot_search_error: None,
             hot_search_loading: false,
             hot_search_loaded: false,
             person_user_id: String::new(),
@@ -3653,20 +4278,23 @@ impl App {
             detail_job: None,
             liked_episodes: None,
             plan_loading: false,
+            plan_request: 0,
             detail: None,
             detail_return: Screen::Home,
             detail_favorite: false,
             detail_followed: false,
             detail_reserved: false,
             detail_ep_page: 0,
+            detail_ep_located: false,
             detail_reviews_all: false,
             detail_scroll_reset: false,
             album_items: Vec::new(),
             related_items: Vec::new(),
-            related_works: None,
+            related_groups: None,
             detail_reviews: Vec::new(),
             detail_review_score: String::new(),
             detail_review_score_count: 0,
+            detail_review_total: 0,
             reviews_loading: false,
             reviews_error: None,
             liked: HashSet::new(),
@@ -3674,19 +4302,39 @@ impl App {
             player: None,
             player_menu: None,
             player_sheet_at: std::time::Instant::now(),
-            episodes_auto_scrolled: true,
+            episodes_auto_scrolled: false,
             player_controls_hidden: false,
             player_controls_at: std::time::Instant::now(),
+            seamless_pending: false,
+            seamless_hidden: false,
+            seamless_fullscreen: false,
+            seamless_gesture_locked: false,
+            seamless_gesture_saved_speed: None,
+            auto_advancing_episode: false,
             player_switch_guard: false,
+            player_fade_start: None,
+            player_fade_ready: false,
+            player_fade_from: 0.0,
+            player_fade_level: 0.0,
+            player_wait_at: std::time::Instant::now(),
+            player_wait_pos: 0.0,
             player_pointer_inside: true,
             player_volume_open: false,
             player_seek_at: None,
             player_return: None,
             player_context_menu: None,
             warm_plans: HashMap::new(),
+            warm_plan_times: HashMap::new(),
             warm_proxies: HashMap::new(),
+            network_probe_at: None,
+            network_key: String::new(),
+            play_recovery_count: 0,
+            pending_resume_pos: None,
+            pending_resume_paused: None,
             prefetch_token: Arc::new(AtomicU64::new(0)),
+            prefetch_job: 0,
             prefetch_key: String::new(),
+            prefetch_window: PrefetchWindow::default(),
             warm_inflight: HashSet::new(),
             player_fullscreen: false,
             player_shortcuts_open: false,
@@ -3729,11 +4377,14 @@ impl App {
             reservations_offline_next: String::new(),
             reservations_online_next: String::new(),
             library_more_loading: HashSet::new(),
+            library_more_failed: HashSet::new(),
             library_seen_cursors: HashMap::new(),
+            pending_actions: VecDeque::new(),
             account: None,
             downloads: Vec::new(),
             store: Arc::new(Mutex::new(store)),
             images: HashMap::new(),
+            cover_keys: HashMap::new(),
             emoji_map,
             image_order: VecDeque::new(),
             image_bytes: 0,
@@ -3742,7 +4393,11 @@ impl App {
             http: if v2_fixture {
                 None
             } else {
-                Some(reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?)
+                Some(
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(20))
+                        .build()?,
+                )
             },
             cover_slots: Arc::new(tokio::sync::Semaphore::new(6)),
             core_host: None,
@@ -3765,7 +4420,7 @@ impl App {
             media_prefetch: HashMap::new(),
             feed_prefetched: HashSet::new(),
             feed_warm: None,
-            download_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            download_gate: Arc::new(tokio::sync::Semaphore::new(3)),
             feed_cache_episode: None,
             core_base,
             source_key: initial_source_key,
@@ -3789,6 +4444,7 @@ impl App {
             app_update_progress: Arc::new(AtomicU64::new(0)),
             app_update_total: Arc::new(AtomicU64::new(0)),
             app_update_error: None,
+            app_update_expected_sha: String::new(),
             app_update_auto_at: std::time::Instant::now(),
             app_update_auto_done: v2_fixture,
             file_assoc_registered: file_assoc::is_registered(),
@@ -3830,6 +4486,7 @@ impl App {
             quality: settings.default_quality.clone(),
             light,
             theme_watch_at: std::time::Instant::now(),
+            reduce_motion,
             settings: settings.clone(),
             settings_section: 0,
             local_entries,
@@ -3853,6 +4510,7 @@ impl App {
             comments: Vec::new(),
             comments_next: String::new(),
             comments_loading: false,
+            comments_error: None,
             comments_loading_more: false,
             comments_item: String::new(),
             comments_episode: None,
@@ -3860,6 +4518,7 @@ impl App {
             comments_revision: 0,
             comments_score: String::new(),
             comments_score_count: 0,
+            comments_total: 0,
             comments_replies: std::collections::HashMap::new(),
             comments_replies_next: std::collections::HashMap::new(),
             comments_replies_open: std::collections::HashSet::new(),
@@ -3874,6 +4533,12 @@ impl App {
             comments_show_emoticons: false,
             danmaku_on: true,
             danmaku: Vec::new(),
+            danmaku_request: 0,
+            danmaku_seen_cursors: HashSet::new(),
+            danmaku_pages: 0,
+            danmaku_track: danmaku::Track::default(),
+            danmaku_block_words_src: settings.danmaku_block_words.clone(),
+            danmaku_block_words: parse_danmaku_block_words(&settings.danmaku_block_words),
             danmaku_input_open: false,
             danmaku_settings_open: false,
             danmaku_sheet_tab: 0,
@@ -3900,6 +4565,9 @@ impl App {
             account_loaded: false,
             account_loading: false,
             download_open: false,
+            download_anim: 0.0,
+            login_anim: 0.0,
+            comments_anim: 0.0,
             download_item: None,
             download_episodes: Vec::new(),
             download_selected: HashSet::new(),
@@ -3919,6 +4587,15 @@ impl App {
             device_model: String::new(),
             device_probe: false,
         };
+        // Restore download records before the first detail render so completed
+        // episodes are marked and interrupted jobs are resumable immediately.
+        app.load_downloads();
+        // Cover/episode cache pruning lists and deletes files; keep it off the
+        // first-frame path now that the window is about to be shown.
+        app.rt.spawn_blocking(|| {
+            prune_cover_cache(384, 320);
+            prune_episode_cache(12);
+        });
         if args.hero_repeat {
             app.hero_items = app.feed.iter().cycle().take(24).cloned().collect();
             app.filmstrip_start = 3;
@@ -3988,7 +4665,10 @@ impl App {
         if self.app_update_downloading {
             return;
         }
-        if info.download_url.is_empty() || info.download_sha256.is_empty() {
+        let expected_sha = info.download_sha256.to_ascii_lowercase();
+        let valid_sha =
+            expected_sha.len() == 64 && expected_sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if info.download_url.is_empty() || !valid_sha {
             if !info.manual_url.is_empty() {
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", &info.manual_url])
@@ -3996,6 +4676,15 @@ impl App {
             }
             return;
         }
+        if info.download_size > MAX_UPDATE_ARTIFACT_BYTES as u64 {
+            self.app_update_error = Some("更新安装包过大".to_string());
+            return;
+        }
+        let mut name = update_check::sanitize_download_name(&info.download_name);
+        if !name.to_ascii_lowercase().ends_with(".exe") {
+            name = "FreePlayer-Setup.exe".to_string();
+        }
+        self.app_update_expected_sha = expected_sha.clone();
         self.app_update_downloading = true;
         self.app_update_error = None;
         self.app_update_progress.store(0, Ordering::Relaxed);
@@ -4004,24 +4693,17 @@ impl App {
         let tx = self.tx.clone();
         let progress = self.app_update_progress.clone();
         let total = self.app_update_total.clone();
-        let name = Path::new(&info.download_name)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| "FreePlayer-Setup.exe".to_string());
         self.rt.spawn(async move {
             use sha2::{Digest, Sha256};
             use std::io::Write as _;
-            let dir = std::env::temp_dir().join("FreePlayer2").join("update");
+            let dir = app_update_dir();
             let mut urls = Vec::new();
             for url in [&info.download_url, &info.mirror_url] {
                 if !url.is_empty() && !urls.contains(url) {
                     urls.push(url.clone());
                 }
             }
-            let mut result: Result<PathBuf, String> =
-                Err("没有可用的更新下载地址".to_string());
+            let mut result: Result<PathBuf, String> = Err("没有可用的更新下载地址".to_string());
             for url in urls {
                 progress.store(0, Ordering::Relaxed);
                 total.store(info.download_size, Ordering::Relaxed);
@@ -4033,6 +4715,7 @@ impl App {
                     let _ = std::fs::remove_file(&part);
                     let response = http
                         .get(&url)
+                        .header(reqwest::header::ACCEPT_ENCODING, "identity")
                         .timeout(Duration::from_secs(900))
                         .send()
                         .await
@@ -4045,6 +4728,14 @@ impl App {
                     } else {
                         response.content_length().unwrap_or(0)
                     };
+                    if expected > MAX_UPDATE_ARTIFACT_BYTES {
+                        return Err("更新安装包过大".to_string());
+                    }
+                    let max_received = if expected > 0 {
+                        expected
+                    } else {
+                        MAX_UPDATE_ARTIFACT_BYTES
+                    };
                     total.store(expected, Ordering::Relaxed);
                     let mut file = std::fs::File::create(&part)
                         .map_err(|error| format!("写入失败：{error}"))?;
@@ -4056,15 +4747,21 @@ impl App {
                         .await
                         .map_err(|error| format!("下载安装包中断：{error}"))?
                     {
+                        let next = received.saturating_add(chunk.len() as u64);
+                        if next > max_received {
+                            let _ = std::fs::remove_file(&part);
+                            return Err("更新安装包过大".to_string());
+                        }
                         file.write_all(&chunk)
                             .map_err(|error| format!("写入失败：{error}"))?;
                         hasher.update(&chunk);
-                        received += chunk.len() as u64;
+                        received = next;
                         progress.store(received, Ordering::Relaxed);
                     }
                     file.flush().map_err(|error| format!("写入失败：{error}"))?;
                     drop(file);
                     if expected > 0 && received != expected {
+                        let _ = std::fs::remove_file(&part);
                         return Err(format!("安装包不完整：{received} / {expected} 字节"));
                     }
                     let digest = hasher
@@ -4072,7 +4769,8 @@ impl App {
                         .iter()
                         .map(|byte| format!("{byte:02x}"))
                         .collect::<String>();
-                    if digest != info.download_sha256 {
+                    if !digest.eq_ignore_ascii_case(&expected_sha) {
+                        let _ = std::fs::remove_file(&part);
                         return Err("安装包校验失败：SHA-256 不匹配".to_string());
                     }
                     let _ = std::fs::remove_file(&dest);
@@ -4088,6 +4786,9 @@ impl App {
                     }
                     Err(error) => result = Err(error),
                 }
+            }
+            if result.is_err() {
+                let _ = std::fs::remove_file(dir.join(&name).with_extension("exe.part"));
             }
             let _ = tx.send(Msg::AppUpdateReady(result));
         });
@@ -4106,6 +4807,27 @@ impl App {
     }
 
     fn launch_app_update(&mut self, installer: &Path, ctx: &egui::Context) {
+        let expected = self.app_update_expected_sha.to_ascii_lowercase();
+        let in_update_dir = path_below_root(&app_update_dir(), installer).is_some();
+        let digest_ok = expected.len() == 64
+            && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && core_update::sha256_file(installer)
+                .is_some_and(|digest| digest.eq_ignore_ascii_case(&expected));
+        if !in_update_dir || !digest_ok {
+            let _ = std::fs::remove_file(installer);
+            self.app_update_error = Some("安装包校验失败，已取消安装".to_string());
+            self.push_toast(
+                ToastKind::Error,
+                "安装包校验失败，已取消安装".to_string(),
+                None,
+            );
+            return;
+        }
+        // The installer force-kills this process (`taskkill /F`), so on_exit is
+        // not guaranteed to run: checkpoint progress and pause active downloads
+        // to the database first.
+        self.checkpoint_local();
+        self.persist_downloads_for_exit();
         #[cfg(windows)]
         {
             let pid = std::process::id();
@@ -4115,9 +4837,17 @@ impl App {
                 .arg("/FP_RESTART=1")
                 .spawn();
             match spawned {
-                Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(_) => {
+                    self.push_toast(
+                        ToastKind::Success,
+                        "安装包已下载，正在退出并安装…".to_string(),
+                        None,
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(error) => {
-                    self.push_toast(ToastKind::Error, format!("启动安装程序失败：{error}"), None)
+                    self.app_update_error = Some(format!("启动安装程序失败：{error}"));
+                    self.push_toast(ToastKind::Error, format!("启动安装程序失败：{error}"), None);
                 }
             }
         }
@@ -4164,31 +4894,26 @@ impl App {
         self.rt.spawn(async move {
             let mut found: Vec<PendingSourceUpdate> = Vec::new();
             for install in installs {
-                let Ok(response) = http
-                    .get(&install.origin)
-                    .header("Accept", "application/javascript, text/javascript, */*")
-                    .timeout(Duration::from_secs(20))
-                    .send()
-                    .await
-                else {
-                    continue;
-                };
-                if !response.status().is_success() {
-                    continue;
-                }
-                if response.content_length().is_some_and(|len| len > 2 * 1024 * 1024) {
-                    continue;
-                }
-                let Ok(bytes) = response.bytes().await else {
-                    continue;
-                };
-                if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-                    continue;
-                }
-                let digest = core_update::sha256_hex(&bytes);
                 let current_digest = std::fs::read(&install.path)
                     .map(|existing| core_update::sha256_hex(&existing))
-                    .unwrap_or_else(|_| install.sha256.clone());
+                    .unwrap_or_default();
+                // Light check: fetch only `<script>.sha256`; download the full
+                // script only when the announced digest differs. Old servers
+                // without a sidecar fall back to the full-script comparison.
+                let announced =
+                    fetch_source_sha256(&http, &install.origin, Duration::from_secs(10)).await;
+                if announced.as_deref() == Some(current_digest.as_str()) {
+                    continue;
+                }
+                let Some(bytes) = fetch_source_script(&http, &install.origin).await else {
+                    continue;
+                };
+                let digest = core_update::sha256_hex(&bytes);
+                if let Some(expected) = &announced {
+                    if digest != *expected {
+                        continue;
+                    }
+                }
                 if digest == current_digest {
                     continue;
                 }
@@ -4198,7 +4923,7 @@ impl App {
                     sha256: digest,
                     name: install.name,
                     source_id: install.source_id,
-                    bytes: bytes.to_vec(),
+                    bytes,
                 });
             }
             if !found.is_empty() {
@@ -4213,15 +4938,26 @@ impl App {
         if updates.is_empty() {
             return;
         }
-        let cloud_cache = data_dir().join("v2").join("hongguo-v2.js").display().to_string();
+        let cloud_cache = data_dir()
+            .join("v2")
+            .join("hongguo-v2.js")
+            .display()
+            .to_string();
         let active_local = self.active_local_path.clone().unwrap_or_default();
         let cloud_active = matches!(self.catalog, Catalog::LocalV2(..))
             && self.active_local_path.is_none()
             && self.source_key.contains(CLOUD_V2_PLUGIN);
         let mut active_reload: Option<String> = None;
         let mut applied = Vec::new();
+        let managed_sources = data_dir().join("sources");
+        let managed_v2 = data_dir().join("v2");
         for update in &updates {
             let path = PathBuf::from(&update.path);
+            let managed = path_below_root(&managed_sources, &path).is_some()
+                || path_below_root(&managed_v2, &path).is_some();
+            if !managed {
+                continue;
+            }
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -4277,7 +5013,10 @@ impl App {
                     install_hevc: false,
                     switch_bench: 0,
                 };
-                self.queue_source(SwitchOrigin::Refresh, async move { build_catalog(&args).await });
+                self.queue_source(
+                    SwitchOrigin::Refresh,
+                    async move { build_catalog(&args).await },
+                );
                 self.push_toast(
                     ToastKind::Success,
                     format!("已更新 {}，正在重载网关", applied.join("、")),
@@ -4305,12 +5044,16 @@ impl App {
             .iter()
             .map(|update| update.name.clone())
             .collect();
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_black_alpha(160));
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(160),
+            "source-update",
+        );
         let mut apply = false;
         let mut dismiss = false;
         egui::Area::new(egui::Id::unique("source-update-prompt"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(&ctx, |ui| {
                 egui::Frame::new()
@@ -4359,7 +5102,9 @@ impl App {
         let mut received = false;
         let mut upload_bytes = 0usize;
         let started = std::time::Instant::now();
-        while !received || (upload_bytes < 12 * 1024 * 1024 && started.elapsed() < Duration::from_millis(4)) {
+        while !received
+            || (upload_bytes < 12 * 1024 * 1024 && started.elapsed() < Duration::from_millis(4))
+        {
             let Ok(message) = self.rx.try_recv() else {
                 break;
             };
@@ -4369,7 +5114,7 @@ impl App {
                 Msg::CatalogReply(epoch, reply) if epoch == self.catalog_epoch => *reply,
                 Msg::DetailReply(epoch, reply) if epoch == self.detail_epoch => *reply,
                 Msg::SearchReply(revision, reply) if revision == self.search_revision => *reply,
-                Msg::LibraryReply(revision,reply) if revision==self.library_revision=> *reply,
+                Msg::LibraryReply(revision, reply) if revision == self.library_revision => *reply,
                 other => other,
             };
             match message {
@@ -4378,65 +5123,144 @@ impl App {
                 | Msg::DetailReply(..)
                 | Msg::SearchReply(..)
                 | Msg::LibraryReply(..) => continue,
-                Msg::Feed { channel, result } => {
-                    if channel != self.channel {
+                Msg::Feed {
+                    channel,
+                    epoch,
+                    result,
+                } => {
+                    if channel != self.channel || epoch != self.feed_epoch {
                         continue;
                     }
                     self.feed_loading = false;
                     match result {
                         Ok(page) => {
-                            self.feed = page.items;
+                            let mut seen = HashSet::new();
+                            self.feed = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
                             self.feed_next = page.next;
+                            self.feed_seen_cursors.clear();
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.feed_next.clear();
+                            if self.account.is_none()
+                                && is_login_required_error(&error)
+                                && self.supports_account()
+                            {
+                                self.open_login();
+                            } else {
+                                self.error = Some(error);
+                            }
+                        }
                     }
                 }
-                Msg::FeedMore { channel, epoch, result } => {
+                Msg::FeedMore {
+                    channel,
+                    epoch,
+                    cursor,
+                    result,
+                } => {
                     if channel != self.channel || epoch != self.feed_epoch {
                         continue;
                     }
                     self.feed_more_loading = false;
                     match result {
                         Ok(page) => {
-                            let seen: HashSet<String> =
+                            let mut seen: HashSet<String> =
                                 self.feed.iter().map(|item| item.id.clone()).collect();
-                            self.feed.extend(
-                                page.items
-                                    .into_iter()
-                                    .filter(|item| !seen.contains(&item.id)),
+                            let fresh: Vec<Item> = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
+                            let added = fresh.len();
+                            self.feed.extend(fresh);
+                            self.feed_next = next_library_cursor(
+                                &self.feed_seen_cursors,
+                                &cursor,
+                                &page.next,
+                                added,
                             );
-                            self.feed_next = page.next;
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.feed_seen_cursors.remove(&cursor);
+                            self.feed_next.clear();
+                            if self.account.is_none()
+                                && is_login_required_error(&error)
+                                && self.supports_account()
+                            {
+                                self.open_login();
+                            } else {
+                                self.error = Some(error);
+                            }
+                        }
                     }
                 }
                 Msg::Search(result) => {
                     self.search_loading = false;
+                    self.search_done = true;
                     match result {
                         Ok(page) => {
-                            self.search_results = page.items;
+                            self.search_error = None;
+                            let mut seen = HashSet::new();
+                            self.search_results = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
                             self.search_next = page.next;
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.search_results.clear();
+                            self.search_next.clear();
+                            self.search_error = Some(error);
+                        }
                     }
                 }
-                Msg::SearchMore(result) => {
+                Msg::SearchMore { cursor, result } => {
                     self.search_loading_more = false;
                     match result {
                         Ok(page) => {
-                            let seen: HashSet<String> = self
+                            self.search_error = None;
+                            let mut seen: HashSet<String> = self
                                 .search_results
                                 .iter()
                                 .map(|item| item.id.clone())
                                 .collect();
-                            self.search_results.extend(
-                                page.items
-                                    .into_iter()
-                                    .filter(|item| !seen.contains(&item.id)),
+                            let fresh: Vec<Item> = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
+                            let added = fresh.len();
+                            self.search_results.extend(fresh);
+                            self.search_seen_cursors.insert(cursor.clone());
+                            self.search_next = next_library_cursor(
+                                &self.search_seen_cursors,
+                                &cursor,
+                                &page.next,
+                                added,
                             );
-                            self.search_next = page.next;
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.search_seen_cursors.remove(&cursor);
+                            self.search_error = Some(error);
+                        }
+                    }
+                }
+                Msg::ActionFailed {
+                    action,
+                    error,
+                    retrying,
+                } => {
+                    self.rollback_action(&action);
+                    if is_login_required_error(&error) && !retrying && self.supports_account() {
+                        self.pending_actions.push_back(action);
+                        self.open_login();
+                    } else {
+                        self.error = Some(error);
                     }
                 }
                 Msg::Suggest(result) => {
@@ -4448,20 +5272,32 @@ impl App {
                 Msg::HotSearch(result) => {
                     self.hot_search_loading = false;
                     self.hot_search_loaded = true;
-                    if let Ok(value) = result {
-                        self.hot_search = Some(value);
+                    match result {
+                        Ok(value) => {
+                            self.hot_search_error = None;
+                            self.hot_search = Some(parse_hot_search(&value));
+                        }
+                        Err(error) => {
+                            self.hot_search_error = Some(error);
+                        }
                     }
                 }
                 Msg::Person { user_id, result } => {
                     if self.person_user_id == user_id {
                         if let Ok(value) = result {
-                            if let Some(name) = value.get("name").and_then(Value::as_str)
-                                .map(str::trim).filter(|text| !text.is_empty())
+                            if let Some(name) = value
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
                             {
                                 self.person_name = name.to_string();
                             }
-                            if let Some(avatar) = value.get("avatar").and_then(Value::as_str)
-                                .map(str::trim).filter(|text| !text.is_empty())
+                            if let Some(avatar) = value
+                                .get("avatar")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
                             {
                                 self.person_avatar = avatar.to_string();
                             }
@@ -4469,7 +5305,11 @@ impl App {
                         }
                     }
                 }
-                Msg::PersonWorks { user_id, reset, result } => {
+                Msg::PersonWorks {
+                    user_id,
+                    reset,
+                    result,
+                } => {
                     if self.person_user_id == user_id {
                         if reset {
                             self.person_loading = false;
@@ -4495,7 +5335,8 @@ impl App {
                                             .filter(|item| !seen.contains(&item.id)),
                                     );
                                     let mut next = page.next;
-                                    if self.person_items.len() == before && !next.is_empty()
+                                    if self.person_items.len() == before
+                                        && !next.is_empty()
                                         && next == self.person_next
                                     {
                                         next.clear();
@@ -4513,10 +5354,22 @@ impl App {
                         }
                     }
                 }
-                Msg::Plan { epoch, detail_epoch, item_id, episode_id, result, loopback } => {
-                    let current = epoch == self.catalog_epoch
+                Msg::Plan {
+                    epoch,
+                    detail_epoch,
+                    request,
+                    item_id,
+                    episode_id,
+                    result,
+                    loopback,
+                } => {
+                    let current = request == self.plan_request
+                        && epoch == self.catalog_epoch
                         && detail_epoch == self.detail_epoch
-                        && matches!(self.screen, Screen::Detail | Screen::Player | Screen::Library)
+                        && matches!(
+                            self.screen,
+                            Screen::Detail | Screen::Player | Screen::Library
+                        )
                         && self.detail.as_ref().is_some_and(|detail| {
                             detail.item.id == item_id
                                 && detail.selected.as_deref() == Some(episode_id.as_str())
@@ -4525,7 +5378,11 @@ impl App {
                         self.plan_loading = false;
                         match result {
                             Ok(plan) => self.start_playback(plan, loopback),
-                            Err(error) => self.error = Some(error),
+                            Err(error) => {
+                                self.auto_advancing_episode = false;
+                                self.seamless_pending = false;
+                                self.error = Some(error);
+                            }
                         }
                     }
                 }
@@ -4533,9 +5390,15 @@ impl App {
                     upload_bytes += image.pixels().len() * 4;
                     self.pending_images.remove(&url);
                     if image_failed_placeholder(&image) {
-                        self.failed_images.insert(url.clone(), std::time::Instant::now());
+                        self.failed_images
+                            .insert(url.clone(), std::time::Instant::now());
                         let _ = std::fs::remove_file(cover_cache_path(&url));
-                        if self.login_qr.as_ref().map(|qr| qr.image == url).unwrap_or(false) {
+                        if self
+                            .login_qr
+                            .as_ref()
+                            .map(|qr| qr.image == url)
+                            .unwrap_or(false)
+                        {
                             self.login_qr_texture = None;
                         }
                     } else {
@@ -4558,7 +5421,8 @@ impl App {
                     upload_bytes += image.pixels().len() * 4;
                     self.pending_images.remove(&url);
                     if image_failed_placeholder(&image) {
-                        self.failed_images.insert(url.clone(), std::time::Instant::now());
+                        self.failed_images
+                            .insert(url.clone(), std::time::Instant::now());
                         let _ = std::fs::remove_file(cover_cache_path(&url));
                     } else {
                         let texture =
@@ -4581,22 +5445,47 @@ impl App {
                     episode_id,
                     result,
                     warm_proxy,
+                    prefetch_rank,
+                    quality,
+                    token,
                 } => {
+                    if self.prefetch_token.load(Ordering::Acquire) != token {
+                        continue;
+                    }
                     self.warm_inflight.remove(&episode_id);
                     if let Ok(plan) = result {
                         if plan_fresh(&plan) {
+                            if prefetch_rank > 0 {
+                                let media_url = if let Some(input) = plan.direct_input() {
+                                    Some(input.media_url())
+                                } else if !plan.decryption.required {
+                                    playback_stream(&plan, &self.quality)
+                                        .map(|stream| stream.url)
+                                        .filter(|url| !url.is_empty() && !url.contains(".m3u8"))
+                                } else {
+                                    None
+                                };
+                                if let Some(url) = media_url {
+                                    self.start_media_prefetch(
+                                        &episode_id,
+                                        &url,
+                                        prefetch_rank,
+                                        &quality,
+                                    );
+                                }
+                            }
                             if warm_proxy
                                 && plan.direct_input().is_none()
                                 && plan.decryption.required
                                 && !plan.decryption.key_hex.is_empty()
                             {
                                 let stream = playback_stream(&plan, &self.quality);
-                                if let (Some(server), Some(stream)) =
-                                    (self.decrypt.clone(), stream)
+                                if let (Some(server), Some(stream)) = (self.decrypt.clone(), stream)
                                 {
                                     let key = plan.decryption.key_hex.clone();
                                     let tx = self.tx.clone();
                                     let warm_id = episode_id.clone();
+                                    let warm_quality = quality.clone();
                                     self.rt.spawn(async move {
                                         if let Ok((loopback, _warmed)) =
                                             server.warm_prefix(&stream.url, &key, 0.05).await
@@ -4604,11 +5493,16 @@ impl App {
                                             let _ = tx.send(Msg::PlayerWarm {
                                                 episode_id: warm_id,
                                                 loopback,
+                                                prefetch_rank,
+                                                quality: warm_quality,
+                                                token,
                                             });
                                         }
                                     });
                                 }
                             }
+                            self.warm_plan_times
+                                .insert(episode_id.clone(), std::time::Instant::now());
                             self.warm_plans.insert(episode_id, plan);
                         }
                     }
@@ -4616,23 +5510,47 @@ impl App {
                 Msg::PlayerWarm {
                     episode_id,
                     loopback,
+                    prefetch_rank,
+                    quality,
+                    token,
                 } => {
-                    if self.warm_proxies.len() >= 8 {
-                        if let Some(old) = self.warm_proxies.keys().next().cloned() {
-                            self.warm_proxies.remove(&old);
+                    if self.prefetch_token.load(Ordering::Acquire) != token {
+                        if let Some(server) = &self.decrypt {
+                            server.release(&loopback);
+                        }
+                        continue;
+                    }
+                    if let Some(previous) = self.warm_proxies.remove(&episode_id) {
+                        if previous != loopback {
+                            if let Some(server) = &self.decrypt {
+                                server.release(&previous);
+                            }
                         }
                     }
-                    self.warm_proxies.insert(episode_id, loopback);
+                    if self.warm_proxies.len() >= 8 {
+                        if let Some(old) = self.warm_proxies.keys().next().cloned() {
+                            if let Some(previous) = self.warm_proxies.remove(&old) {
+                                if let Some(server) = &self.decrypt {
+                                    server.release(&previous);
+                                }
+                            }
+                        }
+                    }
+                    self.warm_proxies
+                        .insert(episode_id.clone(), loopback.clone());
+                    if prefetch_rank > 0 {
+                        self.start_media_prefetch(&episode_id, &loopback, prefetch_rank, &quality);
+                    }
                 }
-                Msg::History(mut history) => {
-                    history.sort_by(|a, b| {
-                        history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at))
-                    });
-                    self.history = history;
+                Msg::History(history) => {
+                    self.history = sort_history_newest_first(history);
                 }
-                Msg::PreviewPlan { id, key, plan, loopback } => {
-                    self.accept_preview_plan(id, key, plan, loopback)
-                }
+                Msg::PreviewPlan {
+                    id,
+                    key,
+                    plan,
+                    loopback,
+                } => self.accept_preview_plan(id, key, plan, loopback),
                 Msg::List { epoch, page } => {
                     if epoch == self.list.epoch {
                         self.list.loading = false;
@@ -4665,17 +5583,25 @@ impl App {
                         }
                     }
                 }
-                Msg::RankMeta(result) => {
+                Msg::RankMeta { epoch, result } => {
+                    if epoch != self.list.rank.meta_epoch {
+                        continue;
+                    }
                     self.list.rank.meta_loading = false;
                     match result {
                         Ok(meta) => {
                             self.list.rank.meta_failed = false;
-                            self.apply_rank_meta(meta);
+                            if self.apply_rank_meta(meta) {
+                                self.reload_list();
+                            }
                         }
                         Err(_) => self.list.rank.meta_failed = true,
                     }
                 }
-                Msg::CategoryMeta(result) => {
+                Msg::CategoryMeta { epoch, result } => {
+                    if epoch != self.list.category.meta_epoch {
+                        continue;
+                    }
                     self.list.category.meta_loading = false;
                     match result {
                         Ok(groups) => {
@@ -4695,6 +5621,10 @@ impl App {
                         continue;
                     }
                     self.list.new.calendar_loading = false;
+                    // reload_list marks the tab loading before dispatching the
+                    // calendar request; clearing it here lets load-more run and
+                    // stops the frame loop from repainting forever.
+                    self.list.loading = false;
                     match result {
                         Ok(mut page) => {
                             self.list.new.calendar_error = None;
@@ -4732,9 +5662,19 @@ impl App {
                     self.library_pending = self.library_pending.saturating_sub(1);
                     match result {
                         Ok(page) => {
-                            self.follows = page.items;
+                            let mut seen = HashSet::new();
+                            self.follows = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
                             self.follows_next = page.next;
-                            self.library_error = None;
+                            if let Some(item) =
+                                self.detail.as_ref().map(|detail| detail.item.clone())
+                            {
+                                self.detail_followed = extra_bool(&item, "followed")
+                                    || self.follows.iter().any(|entry| entry.id == item.id);
+                            }
                         }
                         Err(error) => self.library_error = Some(error),
                     }
@@ -4742,16 +5682,37 @@ impl App {
                 Msg::Reservations { online, result } => {
                     self.library_pending = self.library_pending.saturating_sub(1);
                     match result {
-                        Ok(page) => match online {
-                            Some(true) => {
-                                self.reservations_online = page.items;
-                                self.reservations_online_next = page.next;
+                        Ok(page) => {
+                            let mut seen = HashSet::new();
+                            let rows: Vec<Item> = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
+                            match online {
+                                Some(true) => {
+                                    self.reservations_online = rows;
+                                    self.reservations_online_next = page.next;
+                                }
+                                _ => {
+                                    self.reservations_offline = rows;
+                                    self.reservations_offline_next = page.next;
+                                }
                             }
-                            _ => {
-                                self.reservations_offline = page.items;
-                                self.reservations_offline_next = page.next;
+                            if let Some(item) =
+                                self.detail.as_ref().map(|detail| detail.item.clone())
+                            {
+                                self.detail_reserved = extra_bool(&item, "reserved")
+                                    || self
+                                        .reservations_offline
+                                        .iter()
+                                        .any(|entry| entry.id == item.id)
+                                    || self
+                                        .reservations_online
+                                        .iter()
+                                        .any(|entry| entry.id == item.id);
                             }
-                        },
+                        }
                         Err(error) => self.library_error = Some(error),
                     }
                 }
@@ -4767,7 +5728,6 @@ impl App {
                                 .collect();
                             self.liked_next = page.next;
                             self.rebuild_liked_keys();
-                            self.library_error = None;
                         }
                         Err(error) => self.library_error = Some(error),
                     }
@@ -4776,9 +5736,21 @@ impl App {
                     self.library_pending = self.library_pending.saturating_sub(1);
                     match result {
                         Ok(page) => {
-                            self.cloud_favorites = page.items;
+                            let mut seen = HashSet::new();
+                            self.cloud_favorites = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
                             self.cloud_favorites_next = page.next;
-                            self.library_error = None;
+                            if let Some(detail) = &self.detail {
+                                if self.uses_cloud_favorites() {
+                                    self.detail_favorite = self
+                                        .cloud_favorites
+                                        .iter()
+                                        .any(|entry| entry.id == detail.item.id);
+                                }
+                            }
                         }
                         Err(error) => self.library_error = Some(error),
                     }
@@ -4787,20 +5759,36 @@ impl App {
                     self.library_pending = self.library_pending.saturating_sub(1);
                     match result {
                         Ok(page) => {
-                            self.merge_cloud_history_items(&page.items);
-                            self.cloud_history = page.items;
+                            let mut seen = HashSet::new();
+                            let rows: Vec<Item> = page
+                                .items
+                                .into_iter()
+                                .filter(|item| seen.insert(item.id.clone()))
+                                .collect();
+                            self.merge_cloud_history_items(&rows);
+                            self.cloud_history = rows;
                             self.cloud_history_next = page.next;
-                            self.library_error = None;
                             self.refresh_history();
                         }
                         Err(error) => self.library_error = Some(error),
                     }
                 }
-                Msg::LibraryMore { kind, cursor, result } => {
+                Msg::LibraryMore {
+                    kind,
+                    cursor,
+                    result,
+                } => {
                     self.library_more_loading.remove(&kind);
                     match result {
                         Ok(page) => {
-                            self.library_error = None;
+                            self.library_more_failed.remove(&kind);
+                            if self
+                                .library_error
+                                .as_deref()
+                                .is_some_and(|error| error.starts_with("加载更多失败"))
+                            {
+                                self.library_error = None;
+                            }
                             let next = page.next;
                             let items = page.items;
                             let fresh = match kind {
@@ -4810,7 +5798,10 @@ impl App {
                                         .iter()
                                         .map(|item| item.id.as_str())
                                         .collect();
-                                    items.iter().filter(|item| !seen.contains(item.id.as_str())).count()
+                                    items
+                                        .iter()
+                                        .filter(|item| !seen.contains(item.id.as_str()))
+                                        .count()
                                 }
                                 LibraryMoreKind::CloudFavorites => {
                                     let seen: HashSet<&str> = self
@@ -4818,7 +5809,10 @@ impl App {
                                         .iter()
                                         .map(|item| item.id.as_str())
                                         .collect();
-                                    items.iter().filter(|item| !seen.contains(item.id.as_str())).count()
+                                    items
+                                        .iter()
+                                        .filter(|item| !seen.contains(item.id.as_str()))
+                                        .count()
                                 }
                                 LibraryMoreKind::Likes => {
                                     let seen: HashSet<String> =
@@ -4831,7 +5825,10 @@ impl App {
                                 LibraryMoreKind::Follows => {
                                     let seen: HashSet<&str> =
                                         self.follows.iter().map(|item| item.id.as_str()).collect();
-                                    items.iter().filter(|item| !seen.contains(item.id.as_str())).count()
+                                    items
+                                        .iter()
+                                        .filter(|item| !seen.contains(item.id.as_str()))
+                                        .count()
                                 }
                                 LibraryMoreKind::ReservationsOffline => {
                                     let seen: HashSet<&str> = self
@@ -4839,7 +5836,10 @@ impl App {
                                         .iter()
                                         .map(|item| item.id.as_str())
                                         .collect();
-                                    items.iter().filter(|item| !seen.contains(item.id.as_str())).count()
+                                    items
+                                        .iter()
+                                        .filter(|item| !seen.contains(item.id.as_str()))
+                                        .count()
                                 }
                                 LibraryMoreKind::ReservationsOnline => {
                                     let seen: HashSet<&str> = self
@@ -4847,7 +5847,10 @@ impl App {
                                         .iter()
                                         .map(|item| item.id.as_str())
                                         .collect();
-                                    items.iter().filter(|item| !seen.contains(item.id.as_str())).count()
+                                    items
+                                        .iter()
+                                        .filter(|item| !seen.contains(item.id.as_str()))
+                                        .count()
                                 }
                             };
                             let seen = self.library_seen_cursors.entry(kind).or_default();
@@ -4856,41 +5859,83 @@ impl App {
                             match kind {
                                 LibraryMoreKind::CloudHistory => {
                                     self.merge_cloud_history_items(&items);
-                                    let mut seen: HashSet<String> = self.cloud_history.iter().map(|item| item.id.clone()).collect();
-                                    self.cloud_history.extend(items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                                    let mut seen: HashSet<String> = self
+                                        .cloud_history
+                                        .iter()
+                                        .map(|item| item.id.clone())
+                                        .collect();
+                                    self.cloud_history.extend(
+                                        items
+                                            .into_iter()
+                                            .filter(|item| seen.insert(item.id.clone())),
+                                    );
                                     self.cloud_history_next = next_cursor;
                                     self.refresh_history();
                                 }
                                 LibraryMoreKind::CloudFavorites => {
-                                    let mut seen: HashSet<String> = self.cloud_favorites.iter().map(|item| item.id.clone()).collect();
-                                    self.cloud_favorites.extend(items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                                    let mut seen: HashSet<String> = self
+                                        .cloud_favorites
+                                        .iter()
+                                        .map(|item| item.id.clone())
+                                        .collect();
+                                    self.cloud_favorites.extend(
+                                        items
+                                            .into_iter()
+                                            .filter(|item| seen.insert(item.id.clone())),
+                                    );
                                     self.cloud_favorites_next = next_cursor;
                                 }
                                 LibraryMoreKind::Likes => {
-                                    let mut seen: HashSet<String> = self.liked_items.iter().map(Self::liked_item_key).collect();
-                                    let fresh: Vec<Item> = items.into_iter().filter(|item| seen.insert(Self::liked_item_key(item))).collect();
+                                    let mut seen: HashSet<String> =
+                                        self.liked_items.iter().map(Self::liked_item_key).collect();
+                                    let fresh: Vec<Item> = items
+                                        .into_iter()
+                                        .filter(|item| seen.insert(Self::liked_item_key(item)))
+                                        .collect();
                                     self.liked_items.extend(fresh);
                                     self.liked_next = next_cursor;
                                     self.rebuild_liked_keys();
                                 }
                                 LibraryMoreKind::Follows => {
-                                    let mut seen: HashSet<String> = self.follows.iter().map(|item| item.id.clone()).collect();
-                                    self.follows.extend(items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                                    let mut seen: HashSet<String> =
+                                        self.follows.iter().map(|item| item.id.clone()).collect();
+                                    self.follows.extend(
+                                        items
+                                            .into_iter()
+                                            .filter(|item| seen.insert(item.id.clone())),
+                                    );
                                     self.follows_next = next_cursor;
                                 }
                                 LibraryMoreKind::ReservationsOffline => {
-                                    let mut seen: HashSet<String> = self.reservations_offline.iter().map(|item| item.id.clone()).collect();
-                                    self.reservations_offline.extend(items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                                    let mut seen: HashSet<String> = self
+                                        .reservations_offline
+                                        .iter()
+                                        .map(|item| item.id.clone())
+                                        .collect();
+                                    self.reservations_offline.extend(
+                                        items
+                                            .into_iter()
+                                            .filter(|item| seen.insert(item.id.clone())),
+                                    );
                                     self.reservations_offline_next = next_cursor;
                                 }
                                 LibraryMoreKind::ReservationsOnline => {
-                                    let mut seen: HashSet<String> = self.reservations_online.iter().map(|item| item.id.clone()).collect();
-                                    self.reservations_online.extend(items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                                    let mut seen: HashSet<String> = self
+                                        .reservations_online
+                                        .iter()
+                                        .map(|item| item.id.clone())
+                                        .collect();
+                                    self.reservations_online.extend(
+                                        items
+                                            .into_iter()
+                                            .filter(|item| seen.insert(item.id.clone())),
+                                    );
                                     self.reservations_online_next = next_cursor;
                                 }
                             }
                         }
                         Err(error) => {
+                            self.library_more_failed.insert(kind);
                             self.library_error = Some(format!("加载更多失败：{error}"));
                         }
                     }
@@ -4933,14 +5978,15 @@ impl App {
                                 let url = qr.image.clone();
                                 self.rt.spawn(async move {
                                     let bytes = match http.get(&url).send().await {
-                                        Ok(response) => response
-                                            .bytes()
-                                            .await
-                                            .map(|bytes| bytes.to_vec())
-                                            .unwrap_or_default(),
+                                        Ok(response) => {
+                                            read_limited_response(response, MAX_IMAGE_BYTES)
+                                                .await
+                                                .unwrap_or_default()
+                                        }
                                         Err(_) => Vec::new(),
                                     };
-                                    send_decoded_image(tx, url, bytes, 720, false, None, None).await;
+                                    send_decoded_image(tx, url, bytes, 720, false, None, None)
+                                        .await;
                                 });
                             }
                             self.login_poll_at = Some(std::time::Instant::now());
@@ -4964,7 +6010,11 @@ impl App {
                                     }
                                     self.login_confirmed_at = Some(std::time::Instant::now());
                                     self.login_status = "登录成功".to_string();
-                                    self.refresh_library();
+                                    if self.account.is_some() {
+                                        self.handle_login_success();
+                                    } else {
+                                        self.refresh_library();
+                                    }
                                 }
                                 "scanned" => {
                                     self.login_status = "已扫码，请在手机上确认".to_string();
@@ -4973,6 +6023,18 @@ impl App {
                                     self.login_status =
                                         "二维码已过期，请点击刷新二维码".to_string();
                                     self.login_poll_at = None;
+                                }
+                                "failed" | "cancelled" => {
+                                    if status.description.is_empty() {
+                                        self.login_status = if status.status == "cancelled" {
+                                            "已取消登录".to_string()
+                                        } else {
+                                            "登录失败，请刷新二维码重试".to_string()
+                                        };
+                                    }
+                                    self.login_poll_at = None;
+                                    self.login_qr = None;
+                                    self.login_qr_texture = None;
                                 }
                                 _ => {}
                             }
@@ -4990,7 +6052,7 @@ impl App {
                     match result {
                         Ok(user) if user.logged_in => {
                             self.account = Some(user);
-                            self.refresh_library();
+                            self.handle_login_success();
                             if login_attempt {
                                 self.login_status = "登录成功".to_string();
                                 self.login_confirmed_at = Some(std::time::Instant::now());
@@ -4998,12 +6060,14 @@ impl App {
                         }
                         Ok(_) => {
                             self.account = None;
+                            self.handle_account_cleared();
                             if login_attempt {
                                 self.login_status = "登录失败".to_string();
                             }
                         }
                         Err(error) => {
                             self.account = None;
+                            self.handle_account_cleared();
                             if login_attempt {
                                 self.login_status = error;
                             }
@@ -5016,6 +6080,7 @@ impl App {
                         self.login_session = None;
                         self.sms_poll_at = None;
                         self.login_status = "已退出登录".to_string();
+                        self.handle_account_cleared();
                         self.refresh_library();
                     } else if let Err(error) = result {
                         self.login_status = error;
@@ -5060,7 +6125,11 @@ impl App {
                                     self.notify(ToastKind::Success, "登录成功");
                                 }
                                 self.login_status = "登录成功".to_string();
-                                self.refresh_library();
+                                if self.account.is_some() {
+                                    self.handle_login_success();
+                                } else {
+                                    self.refresh_library();
+                                }
                             }
                             "expired" => {
                                 self.login_session = None;
@@ -5110,7 +6179,7 @@ impl App {
                             self.account = Some(user);
                             self.login_status = "登录成功".to_string();
                             self.login_confirmed_at = Some(std::time::Instant::now());
-                            self.refresh_library();
+                            self.handle_login_success();
                         }
                         Ok(_) => {
                             self.login_status = "登录失败：未获取到账号信息".to_string();
@@ -5128,33 +6197,66 @@ impl App {
                     done,
                     total,
                 } => {
-                    self.download_progress.insert(asset_id, (done, total));
+                    self.download_progress
+                        .insert(asset_id.clone(), (done, total));
+                    // Keep the in-memory bytes current for exit checkpoints and
+                    // for rows that become paused before the next report.
+                    for row in &mut self.downloads {
+                        if row.asset_id == asset_id {
+                            row.bytes = done as i64;
+                        }
+                    }
                 }
                 Msg::DownloadDone(record) => {
                     self.download_progress.remove(&record.asset_id);
-                    self.download_cancels.remove(&record.asset_id);
+                    let cancels = self.download_cancels.remove(&record.asset_id);
                     self.download_active.remove(&record.asset_id);
-                    self.downloads.retain(|row| row.asset_id != record.asset_id);
-                    self.downloads.insert(0, record.clone());
-                    if let Ok(mut store) = self.store.lock() {
-                        let _ = store.add_download(&record);
+                    self.download_jobs.remove(&record.asset_id);
+                    // A cancel/clear that raced the final rename still wins:
+                    // never resurrect a record the user removed.
+                    if cancels.is_some_and(|flag| flag.load(Ordering::Relaxed) == 1) {
+                        let _ = std::fs::remove_file(&record.path);
+                        self.downloads.retain(|row| row.asset_id != record.asset_id);
+                        if let Ok(mut store) = self.store.lock() {
+                            let _ = store.remove_download(&record.asset_id);
+                        }
+                        self.pump_downloads();
+                    } else {
+                        self.downloads.retain(|row| row.asset_id != record.asset_id);
+                        self.downloads.insert(0, record.clone());
+                        if let Ok(mut store) = self.store.lock() {
+                            let _ = store.add_download(&record);
+                        }
+                        let label = if record.episode_label.is_empty() {
+                            format!("第{}集", record.episode_index)
+                        } else {
+                            record.episode_label.clone()
+                        };
+                        self.notify(ToastKind::Success, format!("已下载：{label}"));
+                        self.enforce_download_quota();
+                        self.pump_downloads();
                     }
-                    self.enforce_download_quota();
-                    self.pump_downloads();
                 }
                 Msg::DownloadCancelled(asset_id) => {
                     self.download_progress.remove(&asset_id);
                     self.download_cancels.remove(&asset_id);
                     self.download_active.remove(&asset_id);
                     self.download_jobs.remove(&asset_id);
+                    let existed = self.downloads.iter().any(|row| row.asset_id == asset_id);
                     self.downloads.retain(|row| row.asset_id != asset_id);
                     if let Ok(mut store) = self.store.lock() {
                         let _ = store.remove_download(&asset_id);
                     }
-                    self.error = Some("已取消下载".to_string());
+                    if existed {
+                        self.error = Some("已取消下载".to_string());
+                    }
                     self.pump_downloads();
                 }
-                Msg::DownloadPaused { asset_id, bytes } => {
+                Msg::DownloadPaused {
+                    asset_id,
+                    bytes,
+                    partial,
+                } => {
                     self.download_progress.remove(&asset_id);
                     self.download_cancels.remove(&asset_id);
                     self.download_active.remove(&asset_id);
@@ -5162,31 +6264,41 @@ impl App {
                         if row.asset_id == asset_id {
                             row.state = "paused".to_string();
                             row.bytes = bytes as i64;
+                            if !partial.is_empty() {
+                                row.path = partial.clone();
+                            }
                         }
                     }
                     if let Some(row) = self.downloads.iter().find(|row| row.asset_id == asset_id) {
                         if let Ok(mut store) = self.store.lock() {
                             let _ = store.add_download(row);
                         }
+                        self.error = Some("已暂停下载".to_string());
                     }
-                    self.error = Some("已暂停下载".to_string());
                     self.pump_downloads();
                 }
-                Msg::DownloadFailed { asset_id, error } => {
+                Msg::DownloadFailed {
+                    asset_id,
+                    error,
+                    partial,
+                } => {
                     self.download_progress.remove(&asset_id);
                     self.download_cancels.remove(&asset_id);
                     self.download_active.remove(&asset_id);
                     for row in &mut self.downloads {
                         if row.asset_id == asset_id {
                             row.state = "error".to_string();
+                            if !partial.is_empty() {
+                                row.path = partial.clone();
+                            }
                         }
                     }
                     if let Some(row) = self.downloads.iter().find(|row| row.asset_id == asset_id) {
                         if let Ok(mut store) = self.store.lock() {
                             let _ = store.add_download(row);
                         }
+                        self.error = Some(format!("下载失败：{error}"));
                     }
-                    self.error = Some(format!("下载失败：{error}"));
                     self.pump_downloads();
                 }
                 Msg::Recommended(result) => {
@@ -5231,11 +6343,6 @@ impl App {
                     self.app_update_total.store(0, Ordering::Relaxed);
                     match result {
                         Ok(path) => {
-                            self.push_toast(
-                                ToastKind::Success,
-                                "安装包已下载，正在退出并安装…".to_string(),
-                                None,
-                            );
                             self.launch_app_update(&path, ctx);
                         }
                         Err(error) => {
@@ -5255,7 +6362,9 @@ impl App {
                     }
                 }
                 Msg::LocalScan(id, result) => {
-                    if id != self.local_scan_id {continue;}
+                    if id != self.local_scan_id {
+                        continue;
+                    }
                     self.local_scanning = false;
                     match result {
                         Ok(entries) => {
@@ -5289,19 +6398,32 @@ impl App {
                     self.core_total.store(0, Ordering::Relaxed);
                     match result {
                         Ok(state) if state.staged => {
-                            self.core_staged = core_update::staged_info(&data_dir());
-                            self.notify_action(
-                                ToastKind::Info,
-                                format!(
-                                    "资源核心 {} 已下载，重启后生效",
-                                    if state.version.is_empty() {
-                                        "新版本"
-                                    } else {
-                                        &state.version
-                                    }
-                                ),
-                                ToastAction::RestartForCore,
-                            );
+                            // The background staging thread has only just been
+                            // started here; only offer the restart once the
+                            // `.next` file and descriptor are actually ready.
+                            let staged = core_update::staged_info(&data_dir());
+                            let ready = staged.is_some();
+                            self.core_staged = staged;
+                            if ready {
+                                self.notify_action(
+                                    ToastKind::Info,
+                                    format!(
+                                        "资源核心 {} 已下载，重启后生效",
+                                        if state.version.is_empty() {
+                                            "新版本"
+                                        } else {
+                                            &state.version
+                                        }
+                                    ),
+                                    ToastAction::RestartForCore,
+                                );
+                            } else {
+                                self.push_toast(
+                                    ToastKind::Info,
+                                    "资源核心更新正在后台下载，完成后会提示重启".to_string(),
+                                    None,
+                                );
+                            }
                         }
                         Ok(_state) if self.core_host.is_some() || self.core_running => {
                             self.push_toast(ToastKind::Info, "资源核心已在运行".to_string(), None);
@@ -5414,26 +6536,55 @@ impl App {
                     }
                 }
                 Msg::PrefetchProgress {
-                    episode_id,
+                    key,
+                    job,
                     received,
                     total,
                 } => {
-                    if let Some(entry) = self.media_prefetch.get_mut(&episode_id) {
-                        entry.received = received;
-                        if total > 0 {
-                            entry.total = total;
+                    if let Some(entry) = self.media_prefetch.get_mut(&key) {
+                        if entry.job == job {
+                            entry.received = received;
+                            if total > 0 {
+                                entry.total = total;
+                            }
                         }
                     }
                 }
-                Msg::PrefetchDone { episode_id, path } => {
-                    if let Some(entry) = self.media_prefetch.get_mut(&episode_id) {
-                        entry.received = entry.total.max(entry.received);
-                        entry.done = true;
-                        entry.path = path;
+                Msg::PrefetchDone { key, job, path } => {
+                    let mut cached_episode = None;
+                    if let Some(entry) = self.media_prefetch.get_mut(&key) {
+                        if entry.job == job {
+                            entry.received = entry.total.max(entry.received);
+                            entry.done = true;
+                            entry.path = path;
+                            cached_episode = Some(entry.episode_id.clone());
+                        }
+                    }
+                    // The decrypted file is now on disk, so the loopback
+                    // proxy can release its header and warmed prefix. Keep it
+                    // while this episode is the one being actively played.
+                    if let Some(episode_id) = cached_episode {
+                        let playing = self
+                            .player
+                            .as_ref()
+                            .is_some_and(|view| view.episode_id == episode_id);
+                        if !playing {
+                            if let Some(loopback) = self.warm_proxies.remove(&episode_id) {
+                                if let Some(server) = &self.decrypt {
+                                    server.release(&loopback);
+                                }
+                            }
+                        }
                     }
                 }
-                Msg::PrefetchFailed { episode_id } => {
-                    self.media_prefetch.remove(&episode_id);
+                Msg::PrefetchFailed { key, job } => {
+                    if self
+                        .media_prefetch
+                        .get(&key)
+                        .is_some_and(|entry| entry.job == job)
+                    {
+                        self.media_prefetch.remove(&key);
+                    }
                 }
                 Msg::FeedWarmFinished { selection, warmed } => {
                     if self
@@ -5463,13 +6614,19 @@ impl App {
                 }
                 Msg::RelatedWorks(result) => {
                     if let Ok(works) = result {
-                        self.related_works = Some(works);
+                        let item_id = self
+                            .detail
+                            .as_ref()
+                            .map(|detail| detail.item.id.as_str())
+                            .unwrap_or("");
+                        self.related_groups = Some(Arc::new(related_work_groups(&works, item_id)));
                     }
                 }
                 Msg::Reviews(result) => {
                     self.reviews_loading = false;
                     match result {
                         Ok(page) => {
+                            self.detail_review_total = page.total.max(page.items.len() as i64);
                             self.detail_reviews = page.items;
                             self.detail_review_score = page.score;
                             self.detail_review_score_count = page.score_count;
@@ -5486,6 +6643,7 @@ impl App {
                     self.comments_loading_more = false;
                     match result {
                         Ok(page) => {
+                            self.comments_total = page.total.max(page.items.len() as i64);
                             self.comments = page.items;
                             self.comments_next = page.next;
                             self.comments_score = page.score;
@@ -5494,6 +6652,7 @@ impl App {
                         Err(error) => {
                             self.comments.clear();
                             self.comments_next.clear();
+                            self.comments_error = Some(error.clone());
                             self.error = Some(error);
                         }
                     }
@@ -5515,6 +6674,10 @@ impl App {
                                     .into_iter()
                                     .filter(|comment| seen.insert(comment.id.clone())),
                             );
+                            self.comments_total = self
+                                .comments_total
+                                .max(page.total)
+                                .max(self.comments.len() as i64);
                             self.comments_next = page.next;
                         }
                         Err(error) => self.error = Some(error),
@@ -5553,7 +6716,12 @@ impl App {
                     Ok(()) => self.notify(ToastKind::Success, "已提交举报"),
                     Err(error) => self.notify(ToastKind::Error, error),
                 },
-                Msg::CommentReplies { revision, comment_id, append, result } => {
+                Msg::CommentReplies {
+                    revision,
+                    comment_id,
+                    append,
+                    result,
+                } => {
                     if revision != self.comments_revision {
                         continue;
                     }
@@ -5561,16 +6729,19 @@ impl App {
                     match result {
                         Ok(page) => {
                             self.comments_replies_error.remove(&comment_id);
-                            let entry = self.comments_replies.entry(comment_id.clone()).or_default();
+                            let entry =
+                                self.comments_replies.entry(comment_id.clone()).or_default();
                             if !append {
                                 entry.clear();
                             }
-                            let seen: HashSet<String> = entry.iter().map(|c| c.id.clone()).collect();
+                            let seen: HashSet<String> =
+                                entry.iter().map(|c| c.id.clone()).collect();
                             entry.extend(page.items.into_iter().filter(|c| !seen.contains(&c.id)));
                             if page.next.is_empty() {
                                 self.comments_replies_next.remove(&comment_id);
                             } else {
-                                self.comments_replies_next.insert(comment_id.clone(), page.next);
+                                self.comments_replies_next
+                                    .insert(comment_id.clone(), page.next);
                             }
                         }
                         Err(error) => {
@@ -5578,7 +6749,13 @@ impl App {
                         }
                     }
                 }
-                Msg::DanmakuSent { item_id, episode_id, text, time, result } => {
+                Msg::DanmakuSent {
+                    item_id,
+                    episode_id,
+                    text,
+                    time,
+                    result,
+                } => {
                     self.danmaku_sending = false;
                     let current = self.player.as_ref().is_some_and(|view| {
                         view.item.id == item_id && view.episode_id == episode_id
@@ -5595,6 +6772,7 @@ impl App {
                                 user_name: "我".to_string(),
                                 ..Default::default()
                             });
+                            self.danmaku_track.set_lines(&self.danmaku);
                             self.danmaku_input.clear();
                             self.danmaku_input_open = false;
                             self.error = Some("已发送，审核通过后所有人可见".to_string());
@@ -5602,7 +6780,16 @@ impl App {
                         Err(error) => self.error = Some(error),
                     }
                 }
-                Msg::Danmaku { item_id, episode_id, result } => {
+                Msg::Danmaku {
+                    request,
+                    item_id,
+                    episode_id,
+                    cursor,
+                    result,
+                } => {
+                    if request != self.danmaku_request {
+                        continue;
+                    }
                     let current = self.player.as_ref().is_some_and(|view| {
                         view.item.id == item_id && view.episode_id == episode_id
                     });
@@ -5610,8 +6797,47 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok(page) => self.danmaku = page.items,
-                        Err(_) => self.danmaku.clear(),
+                        Ok(page) => {
+                            let mut seen: HashSet<String> = self
+                                .danmaku
+                                .iter()
+                                .map(|line| {
+                                    if line.id.is_empty() {
+                                        format!("{}|{}", line.time, line.text)
+                                    } else {
+                                        line.id.clone()
+                                    }
+                                })
+                                .collect();
+                            for line in page.items {
+                                let key = if line.id.is_empty() {
+                                    format!("{}|{}", line.time, line.text)
+                                } else {
+                                    line.id.clone()
+                                };
+                                if seen.insert(key) {
+                                    self.danmaku.push(line);
+                                }
+                            }
+                            self.danmaku.sort_by(|a, b| a.time.total_cmp(&b.time));
+                            self.danmaku_track.set_lines(&self.danmaku);
+                            let can_more = page.has_more
+                                && !page.next.is_empty()
+                                && page.next != cursor
+                                && self.danmaku_pages < 32
+                                && self.danmaku.len() < 8_000
+                                && self.danmaku_seen_cursors.insert(page.next.clone());
+                            if can_more {
+                                self.danmaku_pages += 1;
+                                self.spawn_danmaku_page(item_id, episode_id, page.next, request);
+                            }
+                        }
+                        Err(_) => {
+                            if self.danmaku.is_empty() {
+                                self.danmaku_request = self.danmaku_request.wrapping_add(1);
+                                self.clear_danmaku();
+                            }
+                        }
                     }
                 }
                 Msg::DeviceModel(model) => {
@@ -5637,13 +6863,53 @@ impl App {
     }
 
     fn start_playback(&mut self, plan: PlaybackPlan, loopback: Option<String>) {
+        let was_player = self.screen == Screen::Player;
+        let seamless = std::mem::take(&mut self.seamless_pending);
+        let keep_hidden = if seamless {
+            self.seamless_hidden
+        } else if was_player {
+            self.player_controls_hidden
+        } else {
+            false
+        };
+        let keep_fullscreen = if was_player {
+            if seamless {
+                self.seamless_fullscreen
+            } else {
+                self.player_fullscreen
+            }
+        } else {
+            false
+        };
+        let keep_controls_at = self.player_controls_at;
+        let keep_gesture_locked = if was_player {
+            if seamless {
+                self.seamless_gesture_locked
+            } else {
+                self.gesture_locked
+            }
+        } else {
+            false
+        };
+        let keep_gesture_speed = if was_player {
+            if seamless {
+                self.seamless_gesture_saved_speed
+            } else {
+                self.gesture_saved_speed
+            }
+        } else {
+            None
+        };
         let direct = plan.direct_input();
         let Some(stream) = playback_stream(&plan, &self.quality) else {
+            self.auto_advancing_episode = false;
+            self.seamless_pending = false;
             if plan.streams.is_empty() {
                 self.error = Some("播放计划没有可用流".to_string());
             } else if self.ffmpeg_path.is_none() {
-                // VVC needs the core's ffmpeg rebuild; ask for the tool instead
-                // of handing an undecodable stream to Media Foundation.
+                // VVC/H.266 cannot be decoded by Media Foundation. The software
+                // component is optional and never bundled; offer a one-time
+                // download instead of handing an undecodable stream to the player.
                 self.pending_play = self.detail.as_ref().and_then(|detail| {
                     detail
                         .episodes
@@ -5654,17 +6920,17 @@ impl App {
                 });
                 self.ffmpeg_prompt = true;
                 self.ffmpeg_error = None;
+                self.error = Some(
+                    "该剧集仅提供 VVC/H.266 编码；可按需下载软解组件转码播放，或切换清晰度/片源"
+                        .to_string(),
+                );
             } else {
                 self.error = Some("VVC 转码尚未完成，请稍后重试；如仍失败请重启应用".to_string());
             }
             return;
         };
-        // Only the episode on screen keeps a full cache; older downloads stop.
-        for (id, entry) in &self.media_prefetch {
-            if id != &plan.episode_id && !entry.done {
-                entry.cancel.stop();
-            }
-        }
+        // Upcoming preloads are managed as a sliding window by
+        // prefetch_player_plans; do not cancel the rest of that window here.
         // The full player can take over the same episode's cache; other feed
         // work must stop before opening a different player.
         if direct.is_none() && self.feed_cache_episode.as_deref() == Some(&plan.episode_id) {
@@ -5672,49 +6938,92 @@ impl App {
         }
         self.drop_preview();
         let mut url = stream.url.clone();
-        if direct.is_none() && plan.decryption.required && !plan.decryption.key_hex.is_empty() {
+        let mut cached_playback = None;
+        if direct.is_none() {
+            let cache_key = media_cache_key(&plan.episode_id, &stream.quality);
+            if let Some(cached) = self.media_prefetch.get(&cache_key) {
+                if cached.done && cached.path.is_file() {
+                    cached_playback = Some(cached.path.clone());
+                }
+            }
+        }
+        if let Some(path) = &cached_playback {
+            url = path.display().to_string();
+            // The decrypted file supersedes the loopback proxy; release it so
+            // its header/index and warmed prefix do not stay resident.
+            if let Some(loopback) = self.warm_proxies.remove(&plan.episode_id) {
+                if let Some(server) = &self.decrypt {
+                    server.release(&loopback);
+                }
+            }
+        } else if direct.is_none()
+            && plan.decryption.required
+            && !plan.decryption.key_hex.is_empty()
+        {
             if let Some(loopback) = self.warm_proxies.remove(&plan.episode_id).or(loopback) {
                 url = loopback;
             } else {
+                self.auto_advancing_episode = false;
+                self.seamless_pending = false;
                 self.error = Some("解密服务尚未就绪，请重试".to_string());
                 return;
             }
         }
 
-        // Plain (already decrypted) MP4 streams can be buffered to disk: the
-        // cache is both the visible buffer and the instant source for the next
-        // episode once it finishes.
-        let loopback = url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost");
+        // Completed episode files are served straight from disk, including
+        // encrypted plans whose decrypted copy was preloaded through loopback.
+        // Otherwise a plain remote stream is buffered in the background.
+        let loopback = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
         let plain = !plan.decryption.required || loopback;
-        if direct.is_none() && plain && !loopback {
-            if let Some(cached) = self.media_prefetch.get(&plan.episode_id) {
-                if cached.done && cached.path.is_file() {
-                    url = cached.path.display().to_string();
-                }
-            }
-            if !url.contains(".m3u8") {
-                self.start_media_prefetch(&plan.episode_id, &url);
-            }
+        if direct.is_none()
+            && cached_playback.is_none()
+            && plain
+            && !loopback
+            && !url.contains(".m3u8")
+        {
+            self.start_media_prefetch(&plan.episode_id, &url, 0, &stream.quality);
         }
+        let direct_cached = direct.map(|input| {
+            let cache_key = media_cache_key(&plan.episode_id, &stream.quality);
+            match self.media_prefetch.get(&cache_key) {
+                Some(entry) if entry.done && entry.path.is_file() => {
+                    input.clone().with_cache_file(entry.path.clone())
+                }
+                _ => input.clone(),
+            }
+        });
 
         let (item, episodes) = match &self.detail {
             Some(detail) => (detail.item.clone(), detail.episodes.as_ref().clone()),
-            None => return,
+            None => {
+                self.auto_advancing_episode = false;
+                self.seamless_pending = false;
+                self.pending_resume_pos = None;
+                self.pending_resume_paused = None;
+                self.error = Some("播放信息已失效，请重新打开".to_string());
+                return;
+            }
         };
-        let saved_position = if self.settings.remember_progress {
-            let key = self.series_key(&item);
-            self.store
-                .lock()
-                .ok()
-                .and_then(|store| store.episode_resume(&key, &plan.episode_id).ok())
-                .unwrap_or(0)
-        } else {
-            0
+        let recovery = self.pending_resume_pos.is_some();
+        if !recovery {
+            self.play_recovery_count = 0;
+        }
+        let saved_position = match self.pending_resume_pos.take() {
+            Some(position) => position.max(0.0),
+            None if self.settings.remember_progress => {
+                let key = self.series_key(&item);
+                self.store
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.episode_resume(&key, &plan.episode_id).ok())
+                    .unwrap_or(0) as f64
+            }
+            None => 0.0,
         };
-        self.online_seek_pos = saved_position as f64;
-        self.online_seek_done = saved_position <= 0;
-        self.last_progress_pos = saved_position as f64;
+        let resume_paused = self.pending_resume_paused.take().unwrap_or(false);
+        self.online_seek_pos = saved_position;
+        self.online_seek_done = saved_position <= 0.0;
+        self.last_progress_pos = saved_position;
         self.eof_handled = false;
         // Switching episodes/quality keeps the same native player; the backend
         // swaps the demuxer and flushes the decoder instead of rebuilding the
@@ -5737,6 +7046,9 @@ impl App {
             }
         }
         let Some(player) = self.ensure_render_player() else {
+            self.auto_advancing_episode = false;
+            self.seamless_pending = false;
+            self.player_switch_guard = false;
             return;
         };
         let rate_key = self.series_key(&item);
@@ -5752,13 +7064,28 @@ impl App {
                     .or_else(|| store.playback_rate().ok())
             })
             .unwrap_or(1.0);
-        let volume = (self.settings.volume.clamp(0.0, 1.0) * 100.0).round();
+        let (volume, muted) = if reuse {
+            self.player
+                .as_ref()
+                .map(|view| (view.volume, view.muted))
+                .unwrap_or_else(|| {
+                    (
+                        self.settings.startup_volume_percent(),
+                        self.settings.startup_mute,
+                    )
+                })
+        } else {
+            (
+                self.settings.startup_volume_percent(),
+                self.settings.startup_mute,
+            )
+        };
         if let Ok(player) = player.lock() {
             let _ = player.set_volume(volume);
-            let _ = player.set_mute(false);
+            let _ = player.set_mute(muted);
             let _ = player.set_speed(saved_rate);
-            let _ = player.set_desired_paused(false);
-            let loaded = if let Some(input) = direct {
+            let _ = player.set_desired_paused(resume_paused);
+            let loaded = if let Some(input) = &direct_cached {
                 player.load_direct(input.clone())
             } else if reuse {
                 player.switch_source(&url)
@@ -5766,8 +7093,13 @@ impl App {
                 player.load(&url)
             };
             if let Err(error) = loaded {
+                self.auto_advancing_episode = false;
+                self.seamless_pending = false;
                 self.error = Some(format!("播放失败：{error}"));
-                if direct.is_some() { return; }
+                if direct.is_some() {
+                    self.player_switch_guard = false;
+                    return;
+                }
             }
         }
         let thumbs = plan.thumbs();
@@ -5782,10 +7114,11 @@ impl App {
             next_id: plan.next_episode_id.clone(),
             player: Some(player),
             duration: 0.0,
-            position: saved_position as f64,
-            paused: false,
+            position: saved_position,
+            paused: resume_paused,
             eof: false,
             volume,
+            muted,
             speed: saved_rate,
             subtitles: false,
             quality: stream.quality.clone(),
@@ -5793,34 +7126,53 @@ impl App {
             episodes_open: false,
             thumbs,
         });
+        self.player_wait_at = std::time::Instant::now();
+        self.player_wait_pos = saved_position;
         self.screen = Screen::Player;
         self.player_menu = None;
         self.player_context_menu = None;
         self.player_shortcuts_open = false;
         self.player_volume_open = false;
-        self.player_controls_hidden = false;
-        self.player_controls_at = std::time::Instant::now();
-        self.player_fullscreen = false;
+        self.player_controls_hidden = if was_player { keep_hidden } else { false };
+        self.player_controls_at = if was_player {
+            keep_controls_at
+        } else {
+            std::time::Instant::now()
+        };
+        self.player_fullscreen = keep_fullscreen;
         self.gesture_edge = None;
         self.gesture_started = None;
-        self.gesture_saved_speed = None;
-        self.gesture_locked = false;
+        self.gesture_saved_speed = keep_gesture_speed;
+        self.gesture_locked = keep_gesture_locked;
         self.gesture_exited = false;
+        self.auto_advancing_episode = seamless;
         self.last_progress_at = std::time::Instant::now();
+        self.clear_danmaku();
         if self.catalog.manifest().supports("danmaku") {
             self.fetch_danmaku(&item.id, &plan.episode_id);
-        } else {
-            self.danmaku.clear();
         }
         self.danmaku_settings_open = false;
         self.danmaku_input_open = false;
         if let Some(url) = prefetch_sprite {
             self.ensure_sprite(&url);
         }
+        if was_player {
+            // Dissolve through a brief dark frame instead of cutting from the
+            // old episode texture to the new demuxer's first frame.
+            self.player_fade_start = Some(std::time::Instant::now());
+            self.player_fade_ready = false;
+            self.player_fade_from = 0.0;
+            self.player_fade_level = 0.0;
+        } else {
+            self.player_fade_start = None;
+            self.player_fade_ready = false;
+            self.player_fade_level = 0.0;
+        }
         // Automatic next-episode starts from a paint/EOF frame that returns
         // before the video callback; keep egui awake so the switch thread's
         // new player state is polled and painted even with the mouse idle.
-        self.egui_ctx.request_repaint_after(Duration::from_millis(30));
+        self.egui_ctx
+            .request_repaint_after(Duration::from_millis(30));
     }
 
     fn open_local_video(&mut self, path: &Path) {
@@ -5835,6 +7187,9 @@ impl App {
         self.local_play_path = None;
         self.local_captions = None;
         self.clear_recent_pending = false;
+        // Local files have no danmaku track; do not inherit the previous
+        // online episode's lines over the local picture.
+        self.clear_danmaku();
         let title = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -5867,10 +7222,13 @@ impl App {
             .ok()
             .and_then(|store| store.playback_rate().ok())
             .unwrap_or(1.0);
-        let volume = (self.settings.volume.clamp(0.0, 1.0) * 100.0).round();
+        let (volume, muted) = (
+            self.settings.startup_volume_percent(),
+            self.settings.startup_mute,
+        );
         if let Ok(player) = player.lock() {
             let _ = player.set_volume(volume);
-            let _ = player.set_mute(false);
+            let _ = player.set_mute(muted);
             let _ = player.set_speed(saved_rate);
             let _ = player.pause(false);
             if let Err(error) = player.load(&url) {
@@ -5889,6 +7247,7 @@ impl App {
             paused: false,
             eof: false,
             volume,
+            muted,
             speed: saved_rate,
             subtitles: true,
             quality: "本地".to_string(),
@@ -5897,6 +7256,8 @@ impl App {
             thumbs: None,
         });
         self.local_play_path = Some(url.clone());
+        self.player_wait_at = std::time::Instant::now();
+        self.player_wait_pos = 0.0;
         let path = path.to_owned();
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -5964,7 +7325,7 @@ impl App {
             duration_sec: duration.max(0.0).round() as i64,
             updated_at: now_iso(),
             episode_count: item.episode_count,
-            finished: duration > 0.0 && position >= duration - 5.0,
+            finished: record_reaches_end_seconds(position, duration),
             category: item.tags.first().cloned().unwrap_or_default(),
         }
     }
@@ -6004,7 +7365,11 @@ impl App {
                 .map(|row| (row.series_key.clone(), row))
                 .collect();
             let hidden = store.hidden_history().unwrap_or_default();
+            let mut processed = HashSet::new();
             for (index, entry) in items.iter().enumerate() {
+                if !processed.insert(entry.id.clone()) {
+                    continue;
+                }
                 let episode_id = {
                     let value = extra_str(entry, "episode_id");
                     if value.is_empty() {
@@ -6017,11 +7382,15 @@ impl App {
                     continue;
                 }
                 let shown = extra_int(entry, "episode_index").max(1);
-                let mut position = extra_int(entry, "position_sec");
-                let mut duration = extra_int(entry, "duration_sec");
+                let position = extra_int(entry, "position_sec");
+                let duration = extra_int(entry, "duration_sec");
                 let updated_raw = extra_int(entry, "updated_at");
                 let updated_secs = if updated_raw > 0 {
-                    if updated_raw > 100_000_000_000 { updated_raw / 1000 } else { updated_raw }
+                    if updated_raw > 100_000_000_000 {
+                        updated_raw / 1000
+                    } else {
+                        updated_raw
+                    }
                 } else {
                     (base_now - index as i64).max(0)
                 };
@@ -6030,17 +7399,8 @@ impl App {
                 if hidden.contains(&series_key) {
                     continue;
                 }
-                if let Some(local) = existing.get(&series_key) {
-                    if history_timestamp(&local.updated_at) > updated_secs {
-                        continue;
-                    }
-                    if local.episode_id == episode_id && local.position_sec > 0 && position <= 0 {
-                        position = local.position_sec;
-                        duration = duration.max(local.duration_sec);
-                    }
-                }
                 let record = SeriesRecord {
-                    series_key,
+                    series_key: series_key.clone(),
                     title: entry.title.clone(),
                     cover: entry.cover.clone(),
                     source_id: source_id.clone(),
@@ -6051,8 +7411,18 @@ impl App {
                     duration_sec: duration,
                     updated_at,
                     episode_count: entry.episode_count,
-                    finished: extra_bool(entry, "finished") || (duration > 0 && position >= duration - 5),
+                    finished: extra_bool(entry, "finished")
+                        || record_reaches_end(position, duration),
                     category: entry.tags.first().cloned().unwrap_or_default(),
+                };
+                let record = if let Some(local) = existing.get(&series_key) {
+                    let local_ts = history_timestamp(&local.updated_at);
+                    match merge_cloud_history_record(local, record, local_ts, updated_secs) {
+                        Some(merged) => merged,
+                        None => continue,
+                    }
+                } else {
+                    record
                 };
                 let _ = store.record_playback(
                     &record,
@@ -6077,7 +7447,9 @@ impl App {
     fn is_liked(&self, item_id: &str, episode_id: Option<&str>) -> bool {
         if self.catalog.is_v2() {
             if let Some(episode) = episode_id.filter(|value| !value.is_empty()) {
-                return self.liked.contains(&Self::liked_key(item_id, Some(episode)));
+                return self
+                    .liked
+                    .contains(&Self::liked_key(item_id, Some(episode)));
             }
         }
         self.liked.contains(item_id)
@@ -6096,20 +7468,14 @@ impl App {
 
     fn toggle_favorite(&mut self, item: &Item) {
         if self.uses_cloud_favorites() {
-            let favorite = !self.cloud_favorites.iter().any(|entry| entry.id == item.id);
-            self.detail_favorite = favorite;
-            if favorite {
-                if !self.cloud_favorites.iter().any(|entry| entry.id == item.id) {
-                    self.cloud_favorites.insert(0, item.clone());
-                }
-            } else {
-                self.cloud_favorites.retain(|entry| entry.id != item.id);
-            }
-            let item_id = item.id.clone();
-            let catalog = self.catalog.clone();
-            self.rt.spawn(async move {
-                let _ = catalog.set_favorite(&item_id, favorite).await;
-            });
+            let desired = !self.cloud_favorites.iter().any(|entry| entry.id == item.id);
+            self.perform_action(
+                PendingAction::CloudFavorite {
+                    item: item.clone(),
+                    desired,
+                },
+                false,
+            );
             return;
         }
         let record = self.series_record(item, "", 0.0, 0.0, 0);
@@ -6128,11 +7494,429 @@ impl App {
             && (!self.catalog.is_v2() || self.account.is_some());
         let item_id = item.id.clone();
         let catalog = self.catalog.clone();
+        let tx = self.tx.clone();
+        let epoch = self.catalog_epoch;
         self.rt.spawn(async move {
             if remote_ok {
-                let _ = catalog.set_favorite(&item_id, favorite).await;
+                if let Err(error) = catalog.set_favorite(&item_id, favorite).await {
+                    let _ = tx.send(Msg::CatalogReply(
+                        epoch,
+                        Box::new(Msg::Toast(format!(
+                            "收藏已保存在本地，但云端同步失败：{error}"
+                        ))),
+                    ));
+                }
             }
         });
+    }
+
+    fn apply_like_local(&mut self, item_id: &str, episode_id: Option<&str>, liked: bool) {
+        let key = if self.catalog.is_v2() {
+            Self::liked_key(item_id, episode_id)
+        } else {
+            item_id.to_string()
+        };
+        if liked {
+            self.liked.insert(key);
+        } else {
+            self.liked.remove(&key);
+        }
+    }
+
+    fn apply_cloud_favorite(&mut self, item: &Item, desired: bool) {
+        if desired {
+            if !self.cloud_favorites.iter().any(|entry| entry.id == item.id) {
+                self.cloud_favorites.insert(0, item.clone());
+            }
+        } else {
+            self.cloud_favorites.retain(|entry| entry.id != item.id);
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.item.id == item.id)
+        {
+            self.detail_favorite = desired;
+        }
+    }
+
+    fn apply_follow(&mut self, item: &Item, desired: bool) {
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.item.id == item.id)
+        {
+            self.detail_followed = desired;
+        }
+        if desired {
+            if !self.follows.iter().any(|entry| entry.id == item.id) {
+                self.follows.push(item.clone());
+            }
+        } else {
+            self.follows.retain(|entry| entry.id != item.id);
+        }
+        if matches!(self.catalog, Catalog::Local(_)) {
+            save_scoped_items(&self.store, "follows", &self.source_key, &self.follows);
+        }
+        self.feed_cache.remove("follow");
+        if self.channel == "follow" {
+            self.refresh_feed();
+        }
+    }
+
+    fn apply_reserve(&mut self, item: &Item, desired: bool, online: bool) {
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.item.id == item.id)
+        {
+            self.detail_reserved = desired;
+        }
+        if desired {
+            if online {
+                if !self
+                    .reservations_online
+                    .iter()
+                    .any(|entry| entry.id == item.id)
+                {
+                    self.reservations_online.push(item.clone());
+                }
+            } else {
+                self.reservations_offline
+                    .retain(|entry| entry.id != item.id);
+                self.reservations_offline.push(item.clone());
+            }
+        } else {
+            self.reservations_offline
+                .retain(|entry| entry.id != item.id);
+            self.reservations_online.retain(|entry| entry.id != item.id);
+        }
+        if matches!(self.catalog, Catalog::Local(_)) {
+            save_scoped_items(
+                &self.store,
+                "reservations_offline",
+                &self.source_key,
+                &self.reservations_offline,
+            );
+        }
+    }
+
+    fn toggle_like(&mut self, item_id: &str, episode_id: Option<String>) {
+        if !self.catalog.manifest().supports("like") {
+            return;
+        }
+        let desired = !self.is_liked(item_id, episode_id.as_deref());
+        let action = PendingAction::Like {
+            item_id: item_id.to_string(),
+            episode_id,
+            desired,
+        };
+        if self.catalog.is_v2() && self.account.is_none() {
+            self.pending_actions.push_back(action);
+            self.open_login();
+            return;
+        }
+        self.perform_action(action, false);
+    }
+
+    fn toggle_follow(&mut self, item: &Item) {
+        if !self.catalog.manifest().supports("follow") && !matches!(self.catalog, Catalog::Local(_))
+        {
+            return;
+        }
+        let current = self.detail_followed || self.follows.iter().any(|entry| entry.id == item.id);
+        let action = PendingAction::Follow {
+            item: item.clone(),
+            desired: !current,
+        };
+        if self.catalog.is_v2() && self.account.is_none() {
+            self.pending_actions.push_back(action);
+            self.open_login();
+            return;
+        }
+        self.perform_action(action, false);
+    }
+
+    fn toggle_reserve(&mut self, item: &Item) {
+        if !self.catalog.manifest().supports("reserve")
+            && !matches!(self.catalog, Catalog::Local(_))
+        {
+            return;
+        }
+        let online = self
+            .reservations_online
+            .iter()
+            .any(|entry| entry.id == item.id);
+        let current = self.detail_reserved
+            || online
+            || self
+                .reservations_offline
+                .iter()
+                .any(|entry| entry.id == item.id);
+        let action = PendingAction::Reserve {
+            item: item.clone(),
+            desired: !current,
+            online,
+        };
+        if self.catalog.is_v2() && self.account.is_none() {
+            self.pending_actions.push_back(action);
+            self.open_login();
+            return;
+        }
+        self.perform_action(action, false);
+    }
+
+    fn perform_action(&mut self, action: PendingAction, retrying: bool) {
+        match action.clone() {
+            PendingAction::Like {
+                item_id,
+                episode_id,
+                desired,
+            } => {
+                if !self.catalog.manifest().supports("like") {
+                    return;
+                }
+                self.apply_like_local(&item_id, episode_id.as_deref(), desired);
+                let catalog = self.catalog.clone();
+                let tx = self.tx.clone();
+                let epoch = self.catalog_epoch;
+                let reply_action = action;
+                self.rt.spawn(async move {
+                    if let Err(error) = catalog
+                        .set_like(&item_id, desired, episode_id.as_deref())
+                        .await
+                    {
+                        let _ = tx.send(Msg::CatalogReply(
+                            epoch,
+                            Box::new(Msg::ActionFailed {
+                                action: reply_action,
+                                error,
+                                retrying,
+                            }),
+                        ));
+                    }
+                });
+            }
+            PendingAction::CloudFavorite { item, desired } => {
+                if !self.uses_cloud_favorites() {
+                    return;
+                }
+                self.apply_cloud_favorite(&item, desired);
+                let catalog = self.catalog.clone();
+                let tx = self.tx.clone();
+                let epoch = self.catalog_epoch;
+                let reply_action = action;
+                let item_id = item.id.clone();
+                self.rt.spawn(async move {
+                    if let Err(error) = catalog.set_favorite(&item_id, desired).await {
+                        let _ = tx.send(Msg::CatalogReply(
+                            epoch,
+                            Box::new(Msg::ActionFailed {
+                                action: reply_action,
+                                error,
+                                retrying,
+                            }),
+                        ));
+                    }
+                });
+            }
+            PendingAction::Follow { item, desired } => {
+                let local_only = matches!(self.catalog, Catalog::Local(_));
+                if !local_only && !self.catalog.manifest().supports("follow") {
+                    return;
+                }
+                self.apply_follow(&item, desired);
+                if local_only {
+                    return;
+                }
+                let catalog = self.catalog.clone();
+                let tx = self.tx.clone();
+                let epoch = self.catalog_epoch;
+                let reply_action = action;
+                let item_id = item.id.clone();
+                self.rt.spawn(async move {
+                    if let Err(error) = catalog.set_follow(&item_id, desired).await {
+                        let _ = tx.send(Msg::CatalogReply(
+                            epoch,
+                            Box::new(Msg::ActionFailed {
+                                action: reply_action,
+                                error,
+                                retrying,
+                            }),
+                        ));
+                    }
+                });
+            }
+            PendingAction::Reserve {
+                item,
+                desired,
+                online,
+            } => {
+                let local_only = matches!(self.catalog, Catalog::Local(_));
+                if !local_only && !self.catalog.manifest().supports("reserve") {
+                    return;
+                }
+                self.apply_reserve(&item, desired, online);
+                if local_only {
+                    return;
+                }
+                let catalog = self.catalog.clone();
+                let tx = self.tx.clone();
+                let epoch = self.catalog_epoch;
+                let reply_action = action;
+                let item_id = item.id.clone();
+                let reserve_id = {
+                    let value = extra_str(&item, "reserve_id");
+                    if value.is_empty() {
+                        item.id.clone()
+                    } else {
+                        value
+                    }
+                };
+                self.rt.spawn(async move {
+                    let result = if desired {
+                        catalog.set_reservation(&item_id, true).await
+                    } else {
+                        catalog.delete_reservations(&[reserve_id], online).await
+                    };
+                    if let Err(error) = result {
+                        let _ = tx.send(Msg::CatalogReply(
+                            epoch,
+                            Box::new(Msg::ActionFailed {
+                                action: reply_action,
+                                error,
+                                retrying,
+                            }),
+                        ));
+                    }
+                });
+            }
+            PendingAction::UnlikeSeries {
+                item_id,
+                episodes,
+                rows: _,
+            } => {
+                self.liked_items.retain(|row| row.id != item_id);
+                self.rebuild_liked_keys();
+                let catalog = self.catalog.clone();
+                let tx = self.tx.clone();
+                let epoch = self.catalog_epoch;
+                let reply_action = action;
+                self.rt.spawn(async move {
+                    let episodes = if episodes.is_empty() {
+                        vec![None]
+                    } else {
+                        episodes
+                    };
+                    for episode in episodes {
+                        if let Err(error) =
+                            catalog.set_like(&item_id, false, episode.as_deref()).await
+                        {
+                            let _ = tx.send(Msg::CatalogReply(
+                                epoch,
+                                Box::new(Msg::ActionFailed {
+                                    action: reply_action,
+                                    error,
+                                    retrying,
+                                }),
+                            ));
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn rollback_action(&mut self, action: &PendingAction) {
+        match action {
+            PendingAction::Like {
+                item_id,
+                episode_id,
+                desired,
+            } => self.apply_like_local(item_id, episode_id.as_deref(), !*desired),
+            PendingAction::CloudFavorite { item, desired } => {
+                self.apply_cloud_favorite(item, !*desired)
+            }
+            PendingAction::Follow { item, desired } => self.apply_follow(item, !*desired),
+            PendingAction::Reserve {
+                item,
+                desired,
+                online,
+            } => self.apply_reserve(item, !*desired, *online),
+            PendingAction::UnlikeSeries { rows, .. } => {
+                for row in rows {
+                    let existing = self.liked_items.iter().any(|entry| {
+                        entry.id == row.id
+                            && Self::liked_item_key(entry) == Self::liked_item_key(row)
+                    });
+                    if !existing {
+                        self.liked_items.push(row.clone());
+                    }
+                }
+                self.rebuild_liked_keys();
+            }
+        }
+    }
+
+    fn retry_pending_actions(&mut self) {
+        let actions: Vec<PendingAction> = self.pending_actions.drain(..).collect();
+        for action in actions {
+            self.perform_action(action, true);
+        }
+    }
+
+    fn handle_login_success(&mut self) {
+        self.refresh_library();
+        self.feed_cache.clear();
+        if self.feed.is_empty() {
+            self.load_feed(self.channel.clone());
+        }
+        self.retry_pending_actions();
+    }
+
+    fn handle_account_cleared(&mut self) {
+        self.pending_actions.clear();
+        self.feed_cache.clear();
+        if self.channel_requires_auth(&self.channel) {
+            self.feed.clear();
+            self.hero_items.clear();
+            self.feed_next.clear();
+            self.feed_seen_cursors.clear();
+            self.feed_index = 0;
+            self.hero_index = 0;
+            self.hero_shown_index = 0;
+            self.hero_prev_index = None;
+            self.feed_loading = false;
+            self.feed_more_loading = false;
+        }
+    }
+
+    fn remove_liked_series(&mut self, item_id: &str) {
+        let rows: Vec<Item> = self
+            .liked_items
+            .iter()
+            .filter(|row| row.id == item_id)
+            .cloned()
+            .collect();
+        let episodes: Vec<Option<String>> = if rows.is_empty() {
+            vec![None]
+        } else {
+            rows.iter()
+                .map(|row| {
+                    let vid = extra_str(row, "vid");
+                    (!vid.is_empty()).then_some(vid)
+                })
+                .collect()
+        };
+        self.perform_action(
+            PendingAction::UnlikeSeries {
+                item_id: item_id.to_string(),
+                episodes,
+                rows,
+            },
+            false,
+        );
     }
 
     fn save_settings(&mut self) {
@@ -6164,7 +7948,7 @@ impl App {
     /// Rows for the source rack. Cloud packages are shown even when they only
     /// exist in `source_installs` (an install whose first activation failed, or
     /// one made before saved sources were written); otherwise the recommended
-    /// tile says "已添加" while the switch list never shows the source.
+    /// tile says "已安装" while the switch list never shows the source.
     fn source_entries(&self) -> Vec<SavedSource> {
         let mut entries: Vec<SavedSource> = self
             .saved_sources
@@ -6233,7 +8017,13 @@ impl App {
     fn apply_theme(&mut self, ctx: &egui::Context) {
         self.light = resolved_light_theme(&self.settings.theme_mode);
         self.theme_watch_at = std::time::Instant::now();
-        design::apply_style(ctx, self.settings.font_scale as f32, self.light);
+        self.reduce_motion = !design::system_animations_enabled();
+        design::apply_style_with_motion(
+            ctx,
+            self.settings.font_scale as f32,
+            self.light,
+            !self.reduce_motion,
+        );
     }
 
     fn record_progress(&self, item: &Item, episode_id: &str, position: f64, duration: f64) {
@@ -6245,11 +8035,18 @@ impl App {
         let episode_index = self
             .detail
             .as_ref()
-            .and_then(|detail| detail.episodes.iter().find(|episode| episode.id == episode_id))
+            .and_then(|detail| {
+                detail
+                    .episodes
+                    .iter()
+                    .find(|episode| episode.id == episode_id)
+            })
             .or_else(|| {
-                self.player
-                    .as_ref()
-                    .and_then(|view| view.episodes.iter().find(|episode| episode.id == episode_id))
+                self.player.as_ref().and_then(|view| {
+                    view.episodes
+                        .iter()
+                        .find(|episode| episode.id == episode_id)
+                })
             })
             .map(|episode| (episode.index.max(1) - 1) as i64)
             .unwrap_or(0);
@@ -6267,6 +8064,14 @@ impl App {
     fn open_detail(&mut self, item_id: String) {
         self.liked_episodes = None;
         self.error = None;
+        // Invalidate in-flight detail/plan work for the previous item before
+        // the new detail finishes loading; otherwise a late Plan could start
+        // the old episode while the new detail is being fetched.
+        self.detail_epoch = self.detail_epoch.wrapping_add(1);
+        self.plan_loading = false;
+        self.plan_request = self.plan_request.wrapping_add(1);
+        self.pending_resume_pos = None;
+        self.pending_resume_paused = None;
         if self.screen != Screen::Detail {
             self.detail_return = self.screen;
         }
@@ -6302,31 +8107,26 @@ impl App {
                     let (item, episodes) =
                         tokio::join!(catalog.detail(&item_id), catalog.episodes(&item_id),);
                     let item = item?;
-                    let episodes = episodes.unwrap_or_else(|_| {
-                        let vid = extra_str(&item, "vid");
-                        if vid.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![Episode {
-                                id: vid,
-                                index: 1,
-                                title: "第1集".to_string(),
-                                ..Episode::default()
-                            }]
-                        }
-                    });
+                    let mut episodes = episodes.unwrap_or_default();
+                    if episodes.is_empty() {
+                        episodes = fallback_episodes(&item);
+                    }
                     return Ok((item, episodes));
                 }
                 let item = catalog.detail(&item_id).await?;
-                let episodes = if !catalog.is_live_v2() || catalog.manifest().supports("episodes") {
-                    match catalog.episodes(&item_id).await {
-                        Ok(items) => items,
-                        Err(error) if catalog.is_live_v2() => return Err(error),
-                        Err(_) => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                };
+                let mut episodes =
+                    if !catalog.is_live_v2() || catalog.manifest().supports("episodes") {
+                        match catalog.episodes(&item_id).await {
+                            Ok(items) => items,
+                            Err(error) if catalog.is_live_v2() => return Err(error),
+                            Err(_) => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                if episodes.is_empty() {
+                    episodes = fallback_episodes(&item);
+                }
                 Ok((item, episodes))
             },
         ));
@@ -6357,8 +8157,8 @@ impl App {
         } else {
             self.is_favorite(&item)
         };
-        self.detail_followed = extra_bool(&item, "followed")
-            || self.follows.iter().any(|entry| entry.id == item.id);
+        self.detail_followed =
+            extra_bool(&item, "followed") || self.follows.iter().any(|entry| entry.id == item.id);
         self.detail_reserved = extra_bool(&item, "reserved")
             || self
                 .reservations_offline
@@ -6388,14 +8188,16 @@ impl App {
             self.liked.insert(item.id.clone());
         }
         self.detail_ep_page = 0;
+        self.detail_ep_located = false;
         self.detail_reviews_all = false;
         self.detail_scroll_reset = true;
         self.album_items.clear();
         self.related_items.clear();
-        self.related_works = None;
+        self.related_groups = None;
         self.detail_reviews.clear();
         self.detail_review_score.clear();
         self.detail_review_score_count = 0;
+        self.detail_review_total = 0;
         self.reviews_error = None;
         let can_comments = self.catalog.manifest().supports("comments");
         self.reviews_loading = can_comments;
@@ -6508,26 +8310,91 @@ impl App {
         self.autoplay_on_detail = false;
     }
 
-    /// Resolves the next episodes in one quiet background lane: the
-    /// immediate next plan starts at once, later episodes are spaced out so
-    /// they do not compete with the picture on screen. Only legacy plans may
-    /// warm the decryption proxy; V2 resolves plans without fetching media.
+    /// Resolves the configured number of upcoming episodes in one quiet
+    /// background lane and pre-downloads their media to disk. The immediate
+    /// next episode gets the fast lane; later preloads share a bounded lane so
+    /// switching ahead (or auto-next) opens without a network wait.
     fn prefetch_player_plans(
         &mut self,
         item: &Item,
         episodes: &[Episode],
         current: &str,
-        quality: &str,
+        stream_quality: &str,
     ) {
         let Some(index) = episodes.iter().position(|episode| episode.id == current) else {
             return;
         };
         let preload = self.settings.preload_ahead.clamp(1, 4) as usize;
-        let key = format!("{current}|{quality}|{preload}");
+        let quality_pref = {
+            let value = self.quality.trim();
+            if value.is_empty() {
+                "auto"
+            } else {
+                value
+            }
+        };
+        // Called every player frame; compare the window in place so the common
+        // no-change case allocates nothing.
+        if self
+            .prefetch_window
+            .matches(&item.id, current, quality_pref, preload, episodes, index)
+        {
+            return;
+        }
+        let key = prefetch_window_key(&item.id, current, quality_pref, preload, episodes, index);
         if self.prefetch_key == key {
+            self.prefetch_window
+                .record(&item.id, current, quality_pref, preload, episodes, index);
             return;
         }
         self.prefetch_key = key;
+        self.prefetch_window
+            .record(&item.id, current, quality_pref, preload, episodes, index);
+        let preference = quality_pref.to_string();
+        let mut keep_episodes: HashSet<String> = HashSet::new();
+        keep_episodes.insert(current.to_string());
+        for offset in 1..=preload {
+            if let Some(episode) = episodes.get(index + offset) {
+                keep_episodes.insert(episode.id.clone());
+            }
+        }
+        self.warm_plans
+            .retain(|episode, _| keep_episodes.contains(episode));
+        self.warm_plan_times
+            .retain(|episode, _| keep_episodes.contains(episode));
+        // Completed entries are kept for instant reuse, but a long binge must
+        // not grow the map without bound.
+        if self.media_prefetch.len() > 64 {
+            self.media_prefetch
+                .retain(|_, entry| !entry.done || keep_episodes.contains(&entry.episode_id));
+        }
+        // Stop downloads that fell behind the current preload window while
+        // keeping completed files for instant reuse.
+        for (_, entry) in &self.media_prefetch {
+            let keep_quality = preference.eq_ignore_ascii_case("auto")
+                || entry.quality.eq_ignore_ascii_case(&preference)
+                || (entry.episode_id == current
+                    && entry.quality.eq_ignore_ascii_case(stream_quality));
+            if !entry.done && !(keep_episodes.contains(&entry.episode_id) && keep_quality) {
+                entry.cancel.stop();
+            }
+        }
+        // Drop proxy registrations for episodes that are no longer in the
+        // upcoming window so their headers and warmed prefixes are freed.
+        let stale: Vec<String> = self
+            .warm_proxies
+            .keys()
+            .filter(|episode| !keep_episodes.contains(*episode))
+            .cloned()
+            .collect();
+        let server = self.decrypt.clone();
+        for episode in stale {
+            if let Some(loopback) = self.warm_proxies.remove(&episode) {
+                if let Some(server) = &server {
+                    server.release(&loopback);
+                }
+            }
+        }
         let token = self.prefetch_token.fetch_add(1, Ordering::AcqRel) + 1;
         let token_arc = self.prefetch_token.clone();
         let catalog = self.catalog.clone();
@@ -6535,7 +8402,6 @@ impl App {
         let item_id = item.id.clone();
         let content_type = extra_str(item, "content_type");
         let episodes = episodes.to_vec();
-        let quality = quality.to_string();
         let transcode = self.ffmpeg_path.is_some();
         self.rt.spawn(async move {
             for offset in 1..=preload {
@@ -6546,30 +8412,45 @@ impl App {
                     return;
                 }
                 if offset > 1 {
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     if token_arc.load(Ordering::Acquire) != token {
                         return;
                     }
                 }
                 let episode_id = episode.id.clone();
-                let prewarm = if catalog.is_v2() { offset == 1 } else { offset <= 3 };
+                let prewarm = if catalog.is_v2() {
+                    offset == 1
+                } else {
+                    offset <= 3
+                };
                 let mut request = PlayRequest::new(item_id.clone(), episode_id.clone());
                 request.content_type = content_type.clone();
-                if !quality.is_empty() && quality != "auto" {
-                    request.quality = quality.clone();
+                if !preference.is_empty() && preference != "auto" {
+                    request.quality = preference.clone();
                 }
                 request.prewarm = prewarm;
                 request.skip_warm = !prewarm;
                 request.transcode = transcode;
                 let result = catalog.play(&request).await;
+                let plan_quality = match &result {
+                    Ok(plan) => playback_stream(plan, &preference)
+                        .map(|stream| stream.quality)
+                        .unwrap_or_else(|| preference.clone()),
+                    Err(_) => preference.clone(),
+                };
+                let prefetch_rank = match offset {
+                    1 => 1,
+                    2 => 2,
+                    _ => 3,
+                };
                 let _ = tx.send(Msg::PlayerPlan {
                     episode_id,
                     result,
-                    warm_proxy: prewarm,
+                    warm_proxy: true,
+                    prefetch_rank,
+                    quality: plan_quality,
+                    token,
                 });
-                if offset < preload {
-                    tokio::time::sleep(Duration::from_millis(800)).await;
-                }
             }
         });
     }
@@ -6590,6 +8471,53 @@ impl App {
         };
         if self.screen == Screen::Library {
             self.detail_return = Screen::Library;
+        }
+        self.detail_job = None;
+        self.detail_loading = false;
+        self.detail_notice = None;
+        self.detail_epoch = self.detail_epoch.wrapping_add(1);
+        self.detail_ep_page = 0;
+        self.detail_ep_located = false;
+        self.detail_reviews_all = false;
+        self.detail_scroll_reset = true;
+        self.album_items.clear();
+        self.related_items.clear();
+        self.related_groups = None;
+        self.detail_reviews.clear();
+        self.detail_review_score.clear();
+        self.detail_review_score_count = 0;
+        self.detail_review_total = 0;
+        self.reviews_loading = false;
+        self.reviews_error = None;
+        self.detail_favorite = if self.uses_cloud_favorites() {
+            self.cloud_favorites.iter().any(|entry| entry.id == item.id)
+        } else {
+            self.is_favorite(item)
+        };
+        self.detail_followed =
+            extra_bool(item, "followed") || self.follows.iter().any(|entry| entry.id == item.id);
+        self.detail_reserved = extra_bool(item, "reserved")
+            || self
+                .reservations_offline
+                .iter()
+                .any(|entry| entry.id == item.id)
+            || self
+                .reservations_online
+                .iter()
+                .any(|entry| entry.id == item.id);
+        if self.catalog.is_v2() && self.account.is_some() {
+            let liked_cloud = self.liked_items.iter().any(|entry| {
+                entry.id == item.id
+                    && (extra_str(entry, "vid") == vid || extra_str(entry, "episode_id") == vid)
+            });
+            let key = Self::liked_key(&item.id, Some(vid.as_str()));
+            if liked_cloud {
+                self.liked.insert(key);
+            } else {
+                self.liked.remove(&key);
+            }
+        } else if extra_bool(item, "liked") {
+            self.liked.insert(item.id.clone());
         }
         self.detail = Some(DetailView {
             item: item.clone(),
@@ -6643,19 +8571,27 @@ impl App {
         if self.local_play_path.is_some() {
             return;
         }
-        let Some((item, episode_id, index, position, duration)) = self.player.as_ref().and_then(|view| {
-            let render = view.player.as_ref()?;
-            let state = render.lock().ok()?.state();
-            if state.position <= 0.0 && state.duration <= 0.5 {
-                return None;
-            }
-            let index = view
-                .episodes
-                .iter()
-                .position(|episode| episode.id == view.episode_id)
-                .unwrap_or(0) as i64;
-            Some((view.item.clone(), view.episode_id.clone(), index, state.position, state.duration))
-        }) else {
+        let Some((item, episode_id, index, position, duration)) =
+            self.player.as_ref().and_then(|view| {
+                let render = view.player.as_ref()?;
+                let state = render.lock().ok()?.state();
+                if state.position <= 0.0 && state.duration <= 0.5 {
+                    return None;
+                }
+                let index = view
+                    .episodes
+                    .iter()
+                    .position(|episode| episode.id == view.episode_id)
+                    .unwrap_or(0) as i64;
+                Some((
+                    view.item.clone(),
+                    view.episode_id.clone(),
+                    index,
+                    state.position,
+                    state.duration,
+                ))
+            })
+        else {
             return;
         };
         self.record_progress(&item, &episode_id, position, duration);
@@ -6674,7 +8610,124 @@ impl App {
         });
     }
 
+    fn sync_network_key(&mut self) -> bool {
+        let key = local_network_key();
+        if key.is_empty() {
+            return false;
+        }
+        if self.network_key.is_empty() {
+            self.network_key = key;
+            return false;
+        }
+        if self.network_key != key {
+            self.network_key = key;
+            return true;
+        }
+        false
+    }
+
+    fn invalidate_network_caches(&mut self) {
+        self.warm_plans.clear();
+        self.warm_plan_times.clear();
+        self.warm_inflight.clear();
+        self.release_warm_proxies();
+        self.prefetch_token.fetch_add(1, Ordering::AcqRel);
+        self.prefetch_key.clear();
+        self.prefetch_window.clear();
+        self.feed_prefetched.clear();
+        for entry in self.media_prefetch.values() {
+            if !entry.done {
+                entry.cancel.stop();
+            }
+        }
+        self.play_recovery_count = 0;
+    }
+
+    fn handle_network_change(&mut self) {
+        self.invalidate_network_caches();
+        // Home preview streams and feed warmups are bound to the old interface
+        // (and old signed URLs); rebuild them on the new network.
+        self.drop_preview();
+        if self.screen != Screen::Player || self.local_play_path.is_some() || self.plan_loading {
+            return;
+        }
+        let Some(view) = self.player.as_ref() else {
+            return;
+        };
+        let item = view.item.clone();
+        let episode_id = view.episode_id.clone();
+        let position = view.position.max(0.0);
+        let paused = view.paused;
+        let episode = view
+            .episodes
+            .iter()
+            .find(|episode| episode.id == episode_id)
+            .cloned()
+            .unwrap_or_else(|| Episode {
+                id: episode_id,
+                ..Default::default()
+            });
+        self.pending_resume_pos = Some(position);
+        self.pending_resume_paused = Some(paused);
+        self.play_episode(item, episode);
+    }
+
+    /// A signed CDN URL can stop working after a network change or expiry.
+    /// Re-resolve once or twice from the same position before showing an error.
+    fn try_recover_playback(&mut self, error: &str) -> bool {
+        if self.local_play_path.is_some() || self.plan_loading || self.screen != Screen::Player {
+            return false;
+        }
+        if self.play_recovery_count >= 2 {
+            return false;
+        }
+        let Some(view) = self.player.as_ref() else {
+            return false;
+        };
+        let item = view.item.clone();
+        let episode_id = view.episode_id.clone();
+        if episode_id.is_empty() {
+            return false;
+        }
+        let position = view.position.max(0.0);
+        let paused = view.paused;
+        let episode = view
+            .episodes
+            .iter()
+            .find(|episode| episode.id == episode_id)
+            .cloned()
+            .unwrap_or_else(|| Episode {
+                id: episode_id,
+                ..Default::default()
+            });
+        self.play_recovery_count += 1;
+        eprintln!(
+            "playback failed, refreshing plan ({}/2): {error}",
+            self.play_recovery_count
+        );
+        self.warm_plans.remove(&episode.id);
+        self.warm_plan_times.remove(&episode.id);
+        self.warm_inflight.remove(&episode.id);
+        for entry in self.media_prefetch.values() {
+            if entry.episode_id == episode.id && !entry.done {
+                entry.cancel.stop();
+            }
+        }
+        if let Some(loopback) = self.warm_proxies.remove(&episode.id) {
+            if let Some(server) = &self.decrypt {
+                server.release(&loopback);
+            }
+        }
+        self.pending_resume_pos = Some(position);
+        self.pending_resume_paused = Some(paused);
+        self.play_episode(item, episode);
+        true
+    }
+
     fn play_episode(&mut self, item: Item, episode: Episode) {
+        if self.sync_network_key() {
+            self.invalidate_network_caches();
+        }
         if self
             .player
             .as_ref()
@@ -6687,20 +8740,31 @@ impl App {
             detail.selected = Some(episode.id.clone());
         }
         if let Some(plan) = self.warm_plans.remove(&episode.id) {
-            let matches_request = plan.item_id == item.id
-                && plan.episode_id == episode.id
-                && (self.quality == "auto"
-                    || self.quality.is_empty()
-                    || plan.streams.iter().any(|stream| {
-                        stream.quality.trim().eq_ignore_ascii_case(self.quality.trim())
-                    }));
+            let warm_age = self.warm_plan_times.remove(&episode.id);
+            // A quality change clears warm_plans; otherwise start_playback
+            // selects the best playable stream for the current preference.
+            // Comparing quality strings here used to discard valid warm plans
+            // whenever the source labelled a stream differently (e.g. 720p
+            // fallback or localized labels).
+            let matches_request = plan.item_id == item.id && plan.episode_id == episode.id;
             let needs_proxy = plan.direct_input().is_none()
                 && plan.decryption.required
                 && !plan.decryption.key_hex.is_empty();
+            let cached = playback_stream(&plan, &self.quality).is_some_and(|stream| {
+                let key = media_cache_key(&plan.episode_id, &stream.quality);
+                self.media_prefetch
+                    .get(&key)
+                    .is_some_and(|entry| entry.done && entry.path.is_file())
+            });
+            // Keep the prefetched plan for the whole episode; plan_fresh()
+            // rejects it if its signed URL is near expiry. The old 90-second
+            // cutoff forced a fresh network round trip after long episodes.
+            let warm_fresh = warm_age.is_some();
             if matches_request
+                && warm_fresh
                 && plan_fresh(&plan)
                 && plan.best_stream().is_some()
-                && (!needs_proxy || self.warm_proxies.contains_key(&episode.id))
+                && (!needs_proxy || cached || self.warm_proxies.contains_key(&episode.id))
             {
                 self.plan_loading = false;
                 self.start_playback(plan, None);
@@ -6708,7 +8772,10 @@ impl App {
             }
         }
         self.plan_loading = true;
-        self.egui_ctx.request_repaint_after(Duration::from_millis(30));
+        self.plan_request = self.plan_request.wrapping_add(1);
+        let plan_request = self.plan_request;
+        self.egui_ctx
+            .request_repaint_after(Duration::from_millis(30));
         let repaint = self.egui_ctx.clone();
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
@@ -6732,6 +8799,7 @@ impl App {
                 Box::new(Msg::Plan {
                     epoch: reply_epoch,
                     detail_epoch: reply_detail_epoch,
+                    request: plan_request,
                     item_id: request_item,
                     episode_id: request_episode,
                     result,
@@ -6742,31 +8810,65 @@ impl App {
         });
     }
 
+    fn channel_requires_auth(&self, channel: &str) -> bool {
+        self.channels
+            .iter()
+            .find(|entry| entry.channel == channel)
+            .is_some_and(|entry| entry.requires_auth)
+    }
+
+    fn channel_needs_login(&self, channel: &str) -> bool {
+        self.channel_requires_auth(channel) && self.account.is_none()
+    }
+
     fn load_feed(&mut self, channel: String) {
         self.cancel_detail();
-        if channel == self.channel && !self.feed.is_empty() {
+        let blocked = self.channel_needs_login(&channel);
+        if channel == self.channel && !self.feed.is_empty() && !blocked {
             return;
         }
         self.feed_epoch = self.feed_epoch.wrapping_add(1);
         self.drop_preview();
-        if channel == "follow" && self.catalog.is_v2() {
-            self.fetch_feed(channel);
-            return;
-        }
-        if !self.feed.is_empty() {
+        if channel != self.channel && !self.feed.is_empty() {
             let previous = FeedSnapshot {
                 feed: std::mem::take(&mut self.feed),
                 next: std::mem::take(&mut self.feed_next),
+                seen: std::mem::take(&mut self.feed_seen_cursors),
                 hero: std::mem::take(&mut self.hero_items),
                 index: self.feed_index,
                 hero_index: self.hero_index,
             };
             self.feed_cache.insert(self.channel.clone(), previous);
         }
+        if blocked {
+            // Never restore another account's cached feed for a tab that
+            // requires login.
+            self.channel = channel;
+            self.feed.clear();
+            self.hero_items.clear();
+            self.feed_next.clear();
+            self.feed_seen_cursors.clear();
+            self.feed_index = 0;
+            self.hero_index = 0;
+            self.hero_shown_index = 0;
+            self.hero_prev_index = None;
+            self.filmstrip_start = 0;
+            self.hero_timer = 0.0;
+            self.feed_loading = false;
+            self.feed_more_loading = false;
+            return;
+        }
         if let Some(cached) = self.feed_cache.remove(&channel) {
+            let mut seen = cached.seen;
+            if !cached.next.is_empty() {
+                // The cursor was in flight when the snapshot was taken; allow
+                // the request to be retried instead of pretending it was read.
+                seen.remove(&cached.next);
+            }
             self.channel = channel;
             self.feed = cached.feed;
             self.feed_next = cached.next;
+            self.feed_seen_cursors = seen;
             self.hero_items = cached.hero;
             self.feed_index = cached.index.min(self.feed.len().saturating_sub(1));
             self.hero_index = cached.hero_index;
@@ -6787,42 +8889,50 @@ impl App {
     }
 
     fn fetch_feed(&mut self, channel: String) {
+        let channel_changed = self.channel != channel;
         self.channel = channel.clone();
         self.feed_epoch = self.feed_epoch.wrapping_add(1);
+        let feed_epoch = self.feed_epoch;
         self.feed_index = 0;
         self.hero_index = 0;
         self.hero_shown_index = 0;
         self.hero_prev_index = None;
         self.filmstrip_start = 0;
         self.feed_next.clear();
+        self.feed_seen_cursors.clear();
         self.feed_more_loading = false;
         self.feed_loading = true;
+        if channel_changed {
+            // The previous tab's items must not render (or request previews)
+            // under the new channel while the new feed is in flight.
+            self.feed.clear();
+            self.hero_items.clear();
+        }
+        if self.channel_needs_login(&channel) {
+            self.feed.clear();
+            self.hero_items.clear();
+            self.feed_next.clear();
+            self.feed_loading = false;
+            self.feed_more_loading = false;
+            return;
+        }
         if channel == "follow" && self.catalog.is_v2() {
             if self.account.is_some() && self.catalog.manifest().supports("follow") {
                 let catalog = self.catalog.clone();
                 let tx = self.tx.clone();
                 let reply_epoch = self.catalog_epoch;
-                let mut fallback = read_scoped_items(&self.store, "follows", &self.source_key);
-                let mut fallback_seen: HashSet<String> =
-                    fallback.iter().map(|item| item.id.clone()).collect();
-                for item in read_scoped_items(&self.store, "reservations_offline", &self.source_key) {
-                    if fallback_seen.insert(item.id.clone()) {
-                        fallback.push(item);
-                    }
-                }
+                let store = self.store.clone();
+                let source_key = self.source_key.clone();
                 self.feed_loading = true;
                 self.rt.spawn(async move {
                     let supports_reserve = catalog.manifest().supports("reserve");
-                    let (follows, reservess) = tokio::join!(
-                        catalog.follows(""),
-                        async {
-                            if supports_reserve {
-                                catalog.reservations(Some(false), "").await
-                            } else {
-                                Ok(ItemPage::default())
-                            }
+                    let (follows, reservess) = tokio::join!(catalog.follows(""), async {
+                        if supports_reserve {
+                            catalog.reservations(Some(false), "").await
+                        } else {
+                            Ok(ItemPage::default())
                         }
-                    );
+                    });
                     let result = match (follows, reservess) {
                         (Ok(follows), Ok(reserves)) => {
                             let mut items = follows.items;
@@ -6842,6 +8952,20 @@ impl App {
                         (Ok(follows), Err(_)) => Ok(follows),
                         (Err(_), Ok(reserves)) => Ok(reserves),
                         (Err(error), Err(_)) => {
+                            // Only touch the local library when the network
+                            // path actually failed; opening the follow tab used
+                            // to read and parse both shelves on the UI thread
+                            // before every successful request.
+                            let mut fallback = read_scoped_items(&store, "follows", &source_key);
+                            let mut fallback_seen: HashSet<String> =
+                                fallback.iter().map(|item| item.id.clone()).collect();
+                            for item in
+                                read_scoped_items(&store, "reservations_offline", &source_key)
+                            {
+                                if fallback_seen.insert(item.id.clone()) {
+                                    fallback.push(item);
+                                }
+                            }
                             if fallback.is_empty() {
                                 Err(error)
                             } else {
@@ -6857,6 +8981,7 @@ impl App {
                         reply_epoch,
                         Box::new(Msg::Feed {
                             channel: "follow".to_string(),
+                            epoch: feed_epoch,
                             result,
                         }),
                     ));
@@ -6884,6 +9009,7 @@ impl App {
                 reply_epoch,
                 Box::new(Msg::Feed {
                     channel: channel.clone(),
+                    epoch: feed_epoch,
                     result,
                 }),
             ));
@@ -6901,6 +9027,8 @@ impl App {
         self.search_loading = false;
         self.search_loading_more = false;
         self.search_done = false;
+        self.search_error = None;
+        self.search_seen_cursors.clear();
         self.search_next.clear();
         self.search_results.clear();
     }
@@ -6913,18 +9041,15 @@ impl App {
         }
         self.search_loading = true;
         self.search_loading_more = false;
-        self.search_done = true;
+        self.search_done = false;
+        self.search_error = None;
         self.search_next.clear();
+        self.search_seen_cursors.clear();
         self.search_suggest = None;
         self.search_history.retain(|entry| entry != &query);
         self.search_history.insert(0, query.clone());
         self.search_history.truncate(12);
-        if let Ok(mut store) = self.store.lock() {
-            let _ = store.set_meta(
-                "search_history",
-                &serde_json::to_string(&self.search_history).unwrap_or_default(),
-            );
-        }
+        self.persist_search_history();
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
         let filter = self.search_filter.clone();
@@ -6946,6 +9071,7 @@ impl App {
         {
             return;
         }
+        self.hot_search_error = None;
         self.hot_search_loading = true;
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
@@ -6956,6 +9082,26 @@ impl App {
                 Box::new(Msg::HotSearch(catalog.hot_search().await)),
             ));
         });
+    }
+
+    fn reload_search_history(&mut self) {
+        let source_key = self.source_key.clone();
+        self.search_history = self
+            .store
+            .lock()
+            .ok()
+            .map(|mut store| load_search_history(&mut store, &source_key))
+            .unwrap_or_default();
+    }
+
+    fn persist_search_history(&self) {
+        let key = search_history_meta_key(&self.source_key);
+        if let Ok(mut store) = self.store.lock() {
+            let _ = store.set_meta(
+                &key,
+                &serde_json::to_string(&self.search_history).unwrap_or_default(),
+            );
+        }
     }
 
     fn open_person(&mut self, user_id: String, name: String, avatar: String) {
@@ -7043,11 +9189,14 @@ impl App {
             } else {
                 catalog.search_filtered(&nm, &cursor, "").await
             };
-            let _ = tx.send(Msg::CatalogReply(reply_epoch,Box::new(Msg::PersonWorks {
-                user_id: uid,
-                reset: false,
-                result,
-            })));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::PersonWorks {
+                    user_id: uid,
+                    reset: false,
+                    result,
+                }),
+            ));
         });
     }
 
@@ -7059,24 +9208,24 @@ impl App {
         let screen = host.max_rect();
         let mut close = false;
         let palette = self.palette();
-        egui::Area::new(egui::Id::unique("download-backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(&ctx, |ui| {
-                let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().add(egui::Shape::rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_black_alpha(150),
-                ));
-                if response.clicked() {
-                    close = true;
-                }
-            });
+        let anim = self.download_anim;
+        let backdrop_clicked = design::modal_scrim_clicked(
+            &ctx,
+            screen,
+            egui::Color32::from_black_alpha((150.0 * anim) as u8),
+            "download-drawer",
+        );
+        if anim > 0.9 && backdrop_clicked {
+            close = true;
+        }
         egui::Area::new(egui::Id::unique("download-card"))
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0.0, (1.0 - anim) * 44.0),
+            )
             .show(&ctx, |ui| {
+                ui.set_opacity(anim);
                 egui::Frame::new()
                     .fill(palette.surface)
                     .stroke(egui::Stroke::new(1.0, palette.border))
@@ -7096,9 +9245,14 @@ impl App {
                                 );
                                 if let Some(item) = &self.download_item {
                                     ui.label(
-                                        egui::RichText::new(&item.title)
-                                            .size(11.0)
-                                            .color(palette.text3),
+                                        egui::RichText::new(design::ellipsize(
+                                            ui,
+                                            &item.title,
+                                            11.0,
+                                            ui.available_width().min(520.0),
+                                        ))
+                                        .size(11.0)
+                                        .color(palette.text3),
                                     );
                                 }
                             });
@@ -7135,10 +9289,23 @@ impl App {
                             }
                         });
                         ui.add_space(8.0);
+                        let current_series = self
+                            .download_item
+                            .as_ref()
+                            .map(|item| format!("{}:{}", self.catalog.source_id(), item.id));
                         let downloaded: HashSet<String> = self
                             .downloads
                             .iter()
-                            .filter(|record| record.state == "done")
+                            .filter(|record| {
+                                record.state == "done"
+                                    && !record.path.is_empty()
+                                    && Path::new(&record.path).is_file()
+                            })
+                            .filter(|record| {
+                                current_series
+                                    .as_ref()
+                                    .is_none_or(|key| &record.series_key == key)
+                            })
                             .map(|record| record.episode_id.clone())
                             .collect();
                         ui.label(
@@ -7199,14 +9366,42 @@ impl App {
                                                 egui::Sense::click()
                                             },
                                         );
+                                        if !done {
+                                            let label = if episode.index > 0 {
+                                                episode.index.to_string()
+                                            } else {
+                                                episode.title.clone()
+                                            };
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::selected(
+                                                    egui::Role::CheckBox,
+                                                    true,
+                                                    selected,
+                                                    &label,
+                                                )
+                                            });
+                                        }
+                                        let response = if done {
+                                            response
+                                        } else {
+                                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        };
                                         let hovered = response.hovered() && !done;
+                                        let hover = if done {
+                                            0.0
+                                        } else {
+                                            design::hover_amount(ui, &response)
+                                        };
                                         ui.painter().rect_filled(
                                             rect,
                                             egui::CornerRadius::same(5),
                                             if selected {
                                                 design::with_alpha(palette.accent, 0.16)
-                                            } else if hovered {
-                                                design::with_alpha(palette.text, 0.06)
+                                            } else if hover > 0.01 {
+                                                design::with_alpha(
+                                                    palette.text,
+                                                    0.04 + 0.05 * hover,
+                                                )
                                             } else {
                                                 design::with_alpha(palette.surface2, 0.6)
                                             },
@@ -7218,12 +9413,17 @@ impl App {
                                                 1.0,
                                                 if selected {
                                                     palette.accent
+                                                } else if hovered {
+                                                    design::mix(palette.border, palette.text, 0.2)
                                                 } else {
                                                     palette.border
                                                 },
                                             ),
                                             egui::StrokeKind::Inside,
                                         );
+                                        if !done && response.has_focus() {
+                                            design::paint_focus_ring(ui.painter(), rect, 5.0);
+                                        }
                                         if done {
                                             ui.painter().text(
                                                 rect.center(),
@@ -7300,25 +9500,22 @@ impl App {
         let ctx = host.ctx().clone();
         let screen = host.max_rect();
         let mut close = false;
+        let anim = self.login_anim;
         let custom_flow = self.custom_login_flow();
-        egui::Area::new(egui::Id::unique("login-backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(&ctx, |ui| {
-                let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().add(egui::Shape::rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_black_alpha(150),
-                ));
-                if response.clicked() {
-                    close = true;
-                }
-            });
+        let backdrop_clicked = design::modal_scrim_clicked(
+            &ctx,
+            screen,
+            egui::Color32::from_black_alpha((150.0 * anim) as u8),
+            "login-drawer",
+        );
+        if anim > 0.9 && backdrop_clicked {
+            close = true;
+        }
         egui::Area::new(egui::Id::unique("login-card"))
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, (1.0 - anim) * 44.0))
             .show(&ctx, |ui| {
+                ui.set_opacity(anim);
                 let palette = self.palette();
                 egui::Frame::new()
                     .fill(palette.surface)
@@ -7331,7 +9528,7 @@ impl App {
                     })
                     .inner_margin(egui::Margin::symmetric(26, 20))
                     .show(ui, |ui| {
-                        ui.set_width(520.0);
+                        ui.set_width(520.0_f32.min((screen.width() - 48.0).max(280.0)));
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(if self.account.is_some() {
@@ -7374,10 +9571,14 @@ impl App {
                                 if design::ghost_pill_p(ui, "退出登录", palette).clicked() {
                                     let catalog = self.catalog.clone();
                                     let tx = self.tx.clone();
+                                    let reply_epoch = self.catalog_epoch;
                                     self.account = None;
                                     ui.ctx().request_repaint();
                                     self.rt.spawn(async move {
-                                        let _ = tx.send(Msg::Logout(catalog.logout().await));
+                                        let _ = tx.send(Msg::CatalogReply(
+                                            reply_epoch,
+                                            Box::new(Msg::Logout(catalog.logout().await)),
+                                        ));
                                     });
                                 }
                                 if design::ghost_pill_p(ui, "切换账号", palette).clicked() {
@@ -7484,7 +9685,10 @@ impl App {
                                 if field.field_type == "password" {
                                     edit = edit.password(true);
                                 }
-                                ui.add(edit);
+                                let response = ui.add(edit);
+                                if response.has_focus() {
+                                    design::paint_focus_ring(ui.painter(), response.rect, 8.0);
+                                }
                                 ui.add_space(6.0);
                             }
                             ui.add_space(4.0);
@@ -7652,6 +9856,7 @@ impl App {
             self.login_open = false;
             self.login_qr = None;
             self.login_qr_texture = None;
+            self.pending_actions.clear();
         }
     }
 
@@ -7660,22 +9865,25 @@ impl App {
             return;
         }
         let screen = ui.max_rect();
+        let anim = self.comments_anim;
         let height = (screen.height() * 0.68).max(360.0);
+        let offset = (1.0 - anim) * 44.0;
         let rect = egui::Rect::from_min_max(
-            egui::pos2(screen.left(), screen.bottom() - height),
-            screen.max,
+            egui::pos2(screen.left(), screen.bottom() - height + offset),
+            egui::pos2(screen.right(), screen.bottom() + offset),
         );
         let backdrop = egui::Rect::from_min_max(
             egui::pos2(screen.left(), screen.top() + design::TITLE_BAR),
             egui::pos2(screen.right(), rect.top()),
         );
-        if ui
-            .interact(
-                backdrop,
-                egui::Id::unique("comments-backdrop"),
-                egui::Sense::click(),
-            )
-            .clicked()
+        if anim > 0.9
+            && ui
+                .interact(
+                    backdrop,
+                    egui::Id::unique("comments-backdrop"),
+                    egui::Sense::click(),
+                )
+                .clicked()
         {
             self.comments_open = false;
             return;
@@ -7684,7 +9892,7 @@ impl App {
         ui.painter().add(egui::Shape::rect_filled(
             screen,
             0.0,
-            egui::Color32::from_black_alpha(90),
+            egui::Color32::from_black_alpha((90.0 * anim) as u8),
         ));
         ui.painter().add(egui::Shape::rect_filled(
             rect,
@@ -7712,6 +9920,7 @@ impl App {
                 .max_rect(rect.shrink2(egui::vec2(26.0, 16.0)))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
+        child.set_opacity(anim);
         child.horizontal(|ui| {
             let mut heading = format!(
                 "{} · {}",
@@ -7720,7 +9929,7 @@ impl App {
                 } else {
                     "评论"
                 },
-                self.comments.len()
+                self.comments_total.max(self.comments.len() as i64)
             );
             if self.comments_kind == "review" && !self.comments_score.is_empty() {
                 heading.push_str(&format!(" · {} 分", self.comments_score));
@@ -7728,11 +9937,7 @@ impl App {
                     heading.push_str(&format!("（{} 人评分）", self.comments_score_count));
                 }
             }
-            ui.label(
-                egui::RichText::new(heading)
-                    .size(15.0)
-                    .color(palette.text),
-            );
+            ui.label(egui::RichText::new(heading).size(15.0).color(palette.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if design::ghost_pill_p(ui, "关闭", palette).clicked() {
                     self.comments_open = false;
@@ -7743,7 +9948,8 @@ impl App {
             let mut switch_kind: Option<String> = None;
             child.horizontal(|ui| {
                 for (kind, label) in [("comment", "本集评论"), ("review", "剧评")] {
-                    if design::choice_pill(ui, label, self.comments_kind == kind, palette).clicked() {
+                    if design::choice_pill(ui, label, self.comments_kind == kind, palette).clicked()
+                    {
                         switch_kind = Some(kind.to_string());
                     }
                 }
@@ -7763,11 +9969,14 @@ impl App {
                     .map(|(_, name)| format!("回复 @{name}"))
                     .unwrap_or_else(|| "说点什么…".to_string());
                 let width = if can_emoticons { 210.0 } else { 150.0 };
-                ui.add(
+                let input = ui.add(
                     egui::TextEdit::singleline(&mut self.comments_input)
                         .hint_text(hint)
                         .desired_width((ui.available_width() - width).max(120.0)),
                 );
+                if input.has_focus() {
+                    design::paint_focus_ring(ui.painter(), input.rect, 8.0);
+                }
                 if can_emoticons && design::ghost_pill_p(ui, "表情", palette).clicked() {
                     self.comments_show_emoticons = !self.comments_show_emoticons;
                     if self.comments_show_emoticons
@@ -7777,8 +9986,12 @@ impl App {
                         self.comments_emoticons_loading = true;
                         let catalog = self.catalog.clone();
                         let tx = self.tx.clone();
+                        let reply_epoch = self.catalog_epoch;
                         self.rt.spawn(async move {
-                            let _ = tx.send(Msg::Emoticons(catalog.emoticons().await));
+                            let _ = tx.send(Msg::CatalogReply(
+                                reply_epoch,
+                                Box::new(Msg::Emoticons(catalog.emoticons().await)),
+                            ));
                         });
                     }
                 }
@@ -7798,11 +10011,14 @@ impl App {
             });
             if self.comments_show_emoticons && can_emoticons {
                 if self.comments_emoticons_loading {
-                    child.label(egui::RichText::new("正在加载表情…").size(11.0).color(palette.text3));
+                    child.label(
+                        egui::RichText::new("正在加载表情…")
+                            .size(11.0)
+                            .color(palette.text3),
+                    );
                 } else if !self.comments_emoticons.is_empty() {
                     let items = self.comments_emoticons.clone();
-                    let emoji_map = self.emoji_map.clone();
-                    let ids = self.emoji_art(items.iter().map(|(_, url)| url.clone()));
+                    let ids = self.emoji_art(items.iter().map(|(_, url)| url.as_str()));
                     let mut picked: Option<String> = None;
                     egui::ScrollArea::vertical()
                         .max_height(96.0)
@@ -7815,7 +10031,23 @@ impl App {
                                             egui::vec2(24.0, 24.0),
                                             egui::Sense::click(),
                                         );
-                                        let response = response.on_hover_text(token);
+                                        let response = response
+                                            .on_hover_text(token)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                token,
+                                            )
+                                        });
+                                        if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect.expand(2.0),
+                                                egui::CornerRadius::same(6),
+                                                design::with_alpha(palette.text, 0.08),
+                                            );
+                                        }
                                         ui.painter().image(
                                             *id,
                                             rect,
@@ -7825,6 +10057,13 @@ impl App {
                                             ),
                                             egui::Color32::WHITE,
                                         );
+                                        if response.has_focus() {
+                                            design::paint_focus_ring(
+                                                ui.painter(),
+                                                rect.expand(2.0),
+                                                6.0,
+                                            );
+                                        }
                                         if response.clicked() {
                                             picked = Some(token.clone());
                                         }
@@ -7834,7 +10073,6 @@ impl App {
                                 }
                             });
                         });
-                    let _ = emoji_map;
                     if let Some(token) = picked {
                         self.comments_input.push_str(&token);
                         self.comments_show_emoticons = false;
@@ -7855,11 +10093,27 @@ impl App {
         }
         child.add_space(8.0);
         if self.comments_loading {
-            child.label(
-                egui::RichText::new("正在加载…")
-                    .size(12.0)
-                    .color(palette.text3),
-            );
+            child.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(palette.accent));
+                ui.label(
+                    egui::RichText::new("正在加载评论…")
+                        .size(12.0)
+                        .color(palette.text3),
+                );
+            });
+            return;
+        }
+        if let Some(error) = self.comments_error.clone() {
+            child.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("评论加载失败：{error}"))
+                        .size(12.0)
+                        .color(palette.text3),
+                );
+                if design::ghost_pill_p(ui, "重试", palette).clicked() {
+                    self.reload_comments();
+                }
+            });
             return;
         }
         if self.comments.is_empty() {
@@ -7890,15 +10144,17 @@ impl App {
         let replies_open_snapshot = self.comments_replies_open.clone();
         let replies_loading_snapshot = self.comments_replies_loading.clone();
         let replies_error_snapshot = self.comments_replies_error.clone();
-        let emoji_map = self.emoji_map.clone();
-        let mut emoji_texts: Vec<String> = comments_snapshot
-            .iter()
-            .map(|comment| comment.text.clone())
-            .collect();
-        for replies in replies_snapshot.values() {
-            emoji_texts.extend(replies.iter().map(|reply| reply.text.clone()));
-        }
-        let emoji_ids = self.emoji_art(emoji_texts);
+        let emoji_map = Arc::clone(&self.emoji_map);
+        let emoji_ids = self.emoji_art(
+            comments_snapshot
+                .iter()
+                .map(|comment| comment.text.as_str())
+                .chain(
+                    replies_snapshot
+                        .values()
+                        .flat_map(|replies| replies.iter().map(|reply| reply.text.as_str())),
+                ),
+        );
         let mut image_urls: Vec<String> = Vec::new();
         for comment in &comments_snapshot {
             for image in &comment.images {
@@ -7924,11 +10180,19 @@ impl App {
             .show(&mut child, |ui| {
                 for comment in &comments_snapshot {
                     let expanded = replies_open_snapshot.contains(&comment.id);
-                    let replies = replies_snapshot.get(&comment.id).cloned().unwrap_or_default();
-                    let reply_next = replies_next_snapshot.get(&comment.id).cloned().unwrap_or_default();
+                    let replies = replies_snapshot
+                        .get(&comment.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let reply_next = replies_next_snapshot
+                        .get(&comment.id)
+                        .cloned()
+                        .unwrap_or_default();
                     let reply_loading = replies_loading_snapshot.contains(&comment.id);
                     let reply_error = replies_error_snapshot.get(&comment.id).cloned();
-                    let can_expand = comment.reply_count > 0 || !replies.is_empty() || replies_snapshot.contains_key(&comment.id);
+                    let can_expand = comment.reply_count > 0
+                        || !replies.is_empty()
+                        || replies_snapshot.contains_key(&comment.id);
                     let row_width = ui.available_width();
                     let text_width = (row_width - 160.0 - 46.0).max(120.0);
                     let reply_text_width = (row_width - 160.0 - 64.0).max(120.0);
@@ -8000,8 +10264,10 @@ impl App {
                         palette.text2,
                     );
                     let text_left = avatar.right() + 10.0;
+                    let name_max = (row.right() - 156.0 - text_left - 8.0 - 110.0).max(48.0);
+                    let name_text = design::ellipsize(ui, &comment.user_name, 12.0, name_max);
                     let name = ui.painter().layout_no_wrap(
-                        comment.user_name.clone(),
+                        name_text,
                         egui::FontId::proportional(12.0),
                         palette.text,
                     );
@@ -8042,7 +10308,8 @@ impl App {
                         let edge = 58.0f32;
                         let img_y = row.top() + images_top;
                         let available = text_width.max(edge);
-                        let max_images = (((available + 6.0) / (edge + 6.0)).floor() as usize).max(1);
+                        let max_images =
+                            (((available + 6.0) / (edge + 6.0)).floor() as usize).max(1);
                         for (index, image) in comment.images.iter().take(max_images).enumerate() {
                             let img_rect = egui::Rect::from_min_size(
                                 egui::pos2(text_left + index as f32 * (edge + 6.0), img_y),
@@ -8077,11 +10344,31 @@ impl App {
                         egui::pos2(row.right() - 92.0, row.top() + 8.0),
                         egui::vec2(64.0, 24.0),
                     );
-                    let like_response = ui.interact(
-                        like_rect,
-                        egui::Id::unique(("comment-like", comment.id.as_str())),
-                        egui::Sense::click(),
-                    );
+                    let like_response = ui
+                        .interact(
+                            like_rect,
+                            egui::Id::unique(("comment-like", comment.id.as_str())),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    like_response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            comment.liked,
+                            "点赞评论",
+                        )
+                    });
+                    if like_response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), like_rect, 6.0);
+                    }
+                    if like_response.hovered() {
+                        ui.painter().rect_filled(
+                            like_rect,
+                            egui::CornerRadius::same(6),
+                            design::with_alpha(palette.text, 0.06),
+                        );
+                    }
                     ui.painter().text(
                         like_rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -8105,11 +10392,26 @@ impl App {
                             egui::pos2(row.right() - 92.0, row.top() + 34.0),
                             egui::vec2(64.0, 22.0),
                         );
-                        let reply_response = ui.interact(
-                            reply_rect,
-                            egui::Id::unique(("comment-reply", comment.id.as_str())),
-                            egui::Sense::click(),
-                        );
+                        let reply_response = ui
+                            .interact(
+                                reply_rect,
+                                egui::Id::unique(("comment-reply", comment.id.as_str())),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        reply_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "回复评论")
+                        });
+                        if reply_response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), reply_rect, 6.0);
+                        }
+                        if reply_response.hovered() {
+                            ui.painter().rect_filled(
+                                reply_rect,
+                                egui::CornerRadius::same(6),
+                                design::with_alpha(palette.text, 0.06),
+                            );
+                        }
                         ui.painter().text(
                             reply_rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -8130,11 +10432,26 @@ impl App {
                             egui::pos2(row.right() - 156.0, row.top() + 8.0),
                             egui::vec2(48.0, 22.0),
                         );
-                        let report_response = ui.interact(
-                            report_rect,
-                            egui::Id::unique(("comment-report", comment.id.as_str())),
-                            egui::Sense::click(),
-                        );
+                        let report_response = ui
+                            .interact(
+                                report_rect,
+                                egui::Id::unique(("comment-report", comment.id.as_str())),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        report_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "举报评论")
+                        });
+                        if report_response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), report_rect, 6.0);
+                        }
+                        if report_response.hovered() {
+                            ui.painter().rect_filled(
+                                report_rect,
+                                egui::CornerRadius::same(6),
+                                design::with_alpha(palette.text, 0.06),
+                            );
+                        }
                         ui.painter().text(
                             report_rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -8151,18 +10468,38 @@ impl App {
                             egui::pos2(row.right() - 16.0, row.top() + 16.0),
                             egui::vec2(22.0, 22.0),
                         );
+                        let delete_response = ui
+                            .interact(
+                                delete_rect,
+                                egui::Id::unique(("comment-delete", comment.id.as_str())),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text("删除评论")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        delete_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "删除评论")
+                        });
+                        if delete_response.hovered() {
+                            ui.painter().rect_filled(
+                                delete_rect,
+                                egui::CornerRadius::same(6),
+                                design::with_alpha(palette.text, 0.06),
+                            );
+                        }
                         ui.painter().text(
                             delete_rect.center(),
                             egui::Align2::CENTER_CENTER,
                             "×",
                             egui::FontId::proportional(12.0),
-                            palette.text3,
+                            if delete_response.hovered() {
+                                palette.text
+                            } else {
+                                palette.text3
+                            },
                         );
-                        let delete_response = ui.interact(
-                            delete_rect,
-                            egui::Id::unique(("comment-delete", comment.id.as_str())),
-                            egui::Sense::click(),
-                        );
+                        if delete_response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), delete_rect, 6.0);
+                        }
                         if delete_response.clicked() {
                             delete_action = Some(comment.id.clone());
                         }
@@ -8173,11 +10510,19 @@ impl App {
                             egui::pos2(text_left, footer_y),
                             egui::vec2(150.0, 20.0),
                         );
-                        let expand_response = ui.interact(
-                            expand_rect,
-                            egui::Id::unique(("comment-expand", comment.id.as_str())),
-                            egui::Sense::click(),
-                        );
+                        let expand_response = ui
+                            .interact(
+                                expand_rect,
+                                egui::Id::unique(("comment-expand", comment.id.as_str())),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        expand_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "展开或收起回复")
+                        });
+                        if expand_response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), expand_rect, 5.0);
+                        }
                         ui.painter().text(
                             egui::pos2(expand_rect.left(), expand_rect.center().y),
                             egui::Align2::LEFT_CENTER,
@@ -8209,13 +10554,21 @@ impl App {
                             } else {
                                 format!("{} ▸ {}", reply.user_name, reply.reply_to)
                             };
+                            let reply_name_max =
+                                (row.right() - 76.0 - reply_left - 8.0 - 110.0).max(48.0);
+                            let reply_name =
+                                design::ellipsize(ui, &reply_name, 11.0, reply_name_max);
                             let name_galley = ui.painter().layout_no_wrap(
                                 reply_name,
                                 egui::FontId::proportional(11.0),
                                 palette.text2,
                             );
                             let mut rx = reply_left;
-                            ui.painter().galley(egui::pos2(rx, ry + 1.0), name_galley.clone(), palette.text2);
+                            ui.painter().galley(
+                                egui::pos2(rx, ry + 1.0),
+                                name_galley.clone(),
+                                palette.text2,
+                            );
                             rx += name_galley.size().x + 8.0;
                             if !reply.score.is_empty() {
                                 ui.painter().text(
@@ -8250,17 +10603,13 @@ impl App {
                                 let edge = 48.0f32;
                                 let img_y = ry + 17.0 + reply_text_h + 3.0;
                                 let available = reply_text_width.max(edge);
-                                let max_images = (((available + 6.0) / (edge + 6.0)).floor()
-                                    as usize)
-                                    .max(1);
+                                let max_images =
+                                    (((available + 6.0) / (edge + 6.0)).floor() as usize).max(1);
                                 for (index, image) in
                                     reply.images.iter().take(max_images).enumerate()
                                 {
                                     let img_rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            reply_left + index as f32 * (edge + 6.0),
-                                            img_y,
-                                        ),
+                                        egui::pos2(reply_left + index as f32 * (edge + 6.0), img_y),
                                         egui::vec2(edge, edge),
                                     );
                                     ui.painter().rect_filled(img_rect, 5.0, palette.surface2);
@@ -8321,11 +10670,19 @@ impl App {
                                 egui::pos2(text_left + 18.0, more_y),
                                 egui::vec2(120.0, 18.0),
                             );
-                            let more_response = ui.interact(
-                                more_rect,
-                                egui::Id::unique(("comment-replies-more", comment.id.as_str())),
-                                egui::Sense::click(),
-                            );
+                            let more_response = ui
+                                .interact(
+                                    more_rect,
+                                    egui::Id::unique(("comment-replies-more", comment.id.as_str())),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            more_response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, "展开更多回复")
+                            });
+                            if more_response.has_focus() {
+                                design::paint_focus_ring(ui.painter(), more_rect, 5.0);
+                            }
                             ui.painter().text(
                                 egui::pos2(more_rect.left(), more_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
@@ -8334,7 +10691,8 @@ impl App {
                                 palette.accent,
                             );
                             if more_response.clicked() {
-                                more_replies_action = Some((comment.id.clone(), reply_next.clone()));
+                                more_replies_action =
+                                    Some((comment.id.clone(), reply_next.clone()));
                             }
                         }
                     }
@@ -8376,13 +10734,21 @@ impl App {
             });
         }
         if let Some(id) = delete_action {
-            let is_reply = self.comments_replies.values().flatten().any(|row| row.id == id);
+            let is_reply = self
+                .comments_replies
+                .values()
+                .flatten()
+                .any(|row| row.id == id);
             self.comments.retain(|row| row.id != id);
             for replies in self.comments_replies.values_mut() {
                 replies.retain(|row| row.id != id);
             }
             let catalog = self.catalog.clone();
-            let kind = if is_reply { "reply".to_string() } else { self.comments_kind.clone() };
+            let kind = if is_reply {
+                "reply".to_string()
+            } else {
+                self.comments_kind.clone()
+            };
             self.rt.spawn(async move {
                 let _ = catalog.delete_comment(&id, &kind).await;
             });
@@ -8391,9 +10757,13 @@ impl App {
             let catalog = self.catalog.clone();
             let tx = self.tx.clone();
             let kind = self.comments_kind.clone();
+            let reply_epoch = self.catalog_epoch;
             self.rt.spawn(async move {
-                let _ = tx.send(Msg::Reported(
-                    catalog.report_comment(&id, &kind, "1", "违规内容").await,
+                let _ = tx.send(Msg::CatalogReply(
+                    reply_epoch,
+                    Box::new(Msg::Reported(
+                        catalog.report_comment(&id, &kind, "1", "违规内容").await,
+                    )),
                 ));
             });
         }
@@ -8420,7 +10790,9 @@ impl App {
                 .iter()
                 .find(|item| !item.cover.trim().is_empty())
                 .map(|item| item.cover.clone())
-                .or_else(|| (!self.person_avatar.trim().is_empty()).then(|| self.person_avatar.clone())),
+                .or_else(|| {
+                    (!self.person_avatar.trim().is_empty()).then(|| self.person_avatar.clone())
+                }),
             Screen::List => self
                 .list
                 .items
@@ -8538,7 +10910,10 @@ impl App {
                     .await
                     .map_err(|error| format!("网络错误：{error}"))?;
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
+                let body = read_limited_response(response, 512 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&body).into_owned();
                 if !status.is_success() {
                     let reason = serde_json::from_str::<Value>(&body)
                         .ok()
@@ -8619,13 +10994,16 @@ impl App {
                     .hint_text("描述你遇到的问题：哪一步、什么现象、能否复现。")
                     .font(egui::FontId::proportional(14.0))
                     .text_color(palette.text);
-                ui.add_sized(
+                let editor_response = ui.add_sized(
                     egui::vec2(
                         ui.available_width(),
                         300.0_f32.min(ui.available_height() - 10.0).max(180.0),
                     ),
                     editor,
                 );
+                if editor_response.has_focus() {
+                    design::paint_focus_ring(ui.painter(), editor_response.rect, 8.0);
+                }
             });
         area.add_space(8.0);
         let count = self.feedback_text.chars().count();
@@ -8666,7 +11044,7 @@ impl App {
             area.label(
                 egui::RichText::new("已收到，感谢反馈。")
                     .size(12.0)
-                    .color(design::ACCENT),
+                    .color(palette.accent),
             );
         }
     }
@@ -8921,13 +11299,67 @@ impl App {
                                 changed |= ui
                                     .checkbox(&mut self.settings.remember_progress, "进度记忆")
                                     .changed();
+                                ui.add_space(10.0);
+                                row(ui, "启动音量", "记住上次，或每次进入播放时使用固定音量");
+                                ui.horizontal_wrapped(|ui| {
+                                    for (id, label) in
+                                        [("remember", "记住上次"), ("fixed", "固定音量")]
+                                    {
+                                        if design::choice_pill(
+                                            ui,
+                                            label,
+                                            self.settings.startup_volume_mode == id,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.settings.startup_volume_mode = id.to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                if self.settings.startup_volume_mode == "fixed" {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("固定音量")
+                                                .size(12.0)
+                                                .color(palette.text2),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.settings.startup_volume,
+                                                    0.01..=1.0,
+                                                )
+                                                .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.label(format!(
+                                            "{:.0}%",
+                                            self.settings.startup_volume * 100.0
+                                        ));
+                                    });
+                                }
                                 ui.add_space(6.0);
-                                row(ui, "预加载数量", "预先请求后续集数的播放计划");
+                                changed |= ui
+                                    .checkbox(&mut self.settings.startup_mute, "启动时静音")
+                                    .changed();
+                                ui.label(
+                                    egui::RichText::new("进入播放时先静音，取消静音后恢复设定音量")
+                                        .size(10.5)
+                                        .color(palette.text3),
+                                );
+                                ui.add_space(6.0);
+                                row(ui, "预加载数量", "预先解析并缓存后续集数，切换时无需重新加载");
                                 ui.horizontal(|ui| {
                                     for value in 1..=4 {
                                         if design::choice_pill(
                                             ui,
-                                            &format!("{value} 部/集"),
+                                            &format!("{value} 集"),
                                             self.settings.preload_ahead == value,
                                             palette,
                                         )
@@ -9041,6 +11473,9 @@ impl App {
                                         .hint_text("D:\\Videos")
                                         .desired_width(360.0),
                                 );
+                                if response.has_focus() {
+                                    design::paint_focus_ring(ui.painter(), response.rect, 8.0);
+                                }
                                 if response.changed() {
                                     self.settings.download_directory =
                                         self.download_dir_edit.clone();
@@ -9204,33 +11639,6 @@ impl App {
                                     .size(10.5)
                                     .color(palette.text3),
                                 );
-                                ui.add_space(8.0);
-                                row(
-                                    ui,
-                                    "FFmpeg",
-                                    &self
-                                        .ffmpeg_path
-                                        .as_ref()
-                                        .map(|path| path.display().to_string())
-                                        .unwrap_or_else(|| "未安装 · VVC 剧集需要".to_string()),
-                                );
-                                if self.ffmpeg_path.is_none() {
-                                    if self.ffmpeg_downloading {
-                                        ui.label(
-                                            egui::RichText::new("正在下载 FFmpeg…")
-                                                .size(10.5)
-                                                .color(palette.text3),
-                                        );
-                                    } else if design::ghost_pill_p(
-                                        ui,
-                                        "下载 FFmpeg",
-                                        palette,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.start_ffmpeg_download();
-                                    }
-                                }
                                 ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -9720,17 +12128,8 @@ impl App {
             self.pending_images.clear();
         }
         if clear_downloads {
-            let ids: Vec<String> = self
-                .downloads
-                .iter()
-                .map(|record| record.asset_id.clone())
-                .collect();
-            if let Ok(mut store) = self.store.lock() {
-                for id in &ids {
-                    let _ = store.remove_download(id);
-                }
-            }
-            self.downloads.clear();
+            self.clear_download_records(None);
+            self.download_group_open = None;
         }
         if theme_changed {
             self.apply_theme(ui.ctx());
@@ -9793,6 +12192,7 @@ impl App {
         let current = self.screen;
         if current == Screen::Library {
             self.end_library_selection();
+            self.download_group_open = None;
         }
         self.focus_search = screen == Screen::Search && record;
         if screen == Screen::Sources && current != screen {
@@ -9905,7 +12305,7 @@ impl App {
                 return;
             }
         };
-        let channel = channels[0].0.clone();
+        let channel = channels[0].channel.clone();
         match origin {
             SwitchOrigin::Launch => {
                 self.source_key = next.source_id();
@@ -9946,8 +12346,11 @@ impl App {
         self.drop_preview();
         self.search_filter.clear();
         self.hot_search = None;
+        self.hot_search_error = None;
         self.hot_search_loaded = false;
         self.hot_search_loading = false;
+        self.pending_actions.clear();
+        self.feed_seen_cursors.clear();
         self.person_items.clear();
         self.person_next.clear();
         self.person_loading = false;
@@ -9965,9 +12368,10 @@ impl App {
         self.plan_loading = false;
         self.warm_plans.clear();
         self.warm_inflight.clear();
-        self.warm_proxies.clear();
+        self.release_warm_proxies();
         self.prefetch_token.fetch_add(1, Ordering::AcqRel);
         self.prefetch_key.clear();
+        self.prefetch_window.clear();
         self.cloud_history_at = None;
         self.library_revision = self.library_revision.wrapping_add(1);
         self.library_pending = 0;
@@ -9984,6 +12388,9 @@ impl App {
         self.cloud_history_at = None;
         self.catalog_epoch = self.catalog_epoch.wrapping_add(1);
         self.emoji_map = emoji_map;
+        // Relative cover URLs resolve against the source base; drop the
+        // resolved URL cache when the source changes.
+        self.cover_keys.clear();
         self.catalog = next;
         self.accent = parse_accent(
             self.catalog
@@ -9997,6 +12404,7 @@ impl App {
         self.source_menu = None;
         self.search_query.clear();
         self.invalidate_search();
+        self.reload_search_history();
         self.channels = channels;
         self.channel = channel;
         self.feed = feed.items;
@@ -10020,6 +12428,15 @@ impl App {
         self.detail_return = Screen::Home;
         self.account = None;
         self.account_loaded = false;
+        // Replies owned by the old catalog epoch are discarded, so their
+        // completion handlers never clear in-flight auth flags.
+        self.account_loading = false;
+        self.login_loading = false;
+        self.sms_sending = false;
+        self.login_sms_sending = false;
+        self.login_custom_pending = false;
+        self.login_custom_fields.clear();
+        self.login_status.clear();
     }
 
     fn switch_inner_source(&mut self, id: &str) {
@@ -10136,6 +12553,10 @@ impl App {
             self.error = Some("文件不存在或不是支持的格式".to_string());
             return;
         }
+        if self.player.is_some() {
+            self.leave_player();
+        }
+        self.drop_preview();
         let title = path
             .file_stem()
             .map(|name| name.to_string_lossy().to_string())
@@ -10164,10 +12585,13 @@ impl App {
             .ok()
             .and_then(|store| store.playback_rate().ok())
             .unwrap_or(1.0);
-        let volume = (self.settings.volume.clamp(0.0, 1.0) * 100.0).round();
+        let (volume, muted) = (
+            self.settings.startup_volume_percent(),
+            self.settings.startup_mute,
+        );
         if let Ok(player) = player.lock() {
             let _ = player.set_volume(volume);
-            let _ = player.set_mute(false);
+            let _ = player.set_mute(muted);
             let _ = player.set_speed(saved_rate);
             let _ = player.pause(false);
             if let Err(error) = player.load(&id) {
@@ -10179,6 +12603,8 @@ impl App {
         self.local_play_path = Some(id.clone());
         self.local_captions = None;
         self.clear_recent_pending = false;
+        self.player_wait_at = std::time::Instant::now();
+        self.player_wait_pos = 0.0;
         self.local_seek_pos = if self.settings.remember_progress {
             local_recent::resume(&self.local_history, &id)
         } else {
@@ -10196,6 +12622,7 @@ impl App {
             paused: false,
             eof: false,
             volume,
+            muted,
             speed: saved_rate,
             subtitles: false,
             quality: "local".to_string(),
@@ -10203,7 +12630,7 @@ impl App {
             episodes_open: false,
             thumbs: None,
         });
-        self.danmaku.clear();
+        self.clear_danmaku();
         if self.screen != Screen::Player {
             self.player_return = Some(self.screen);
         }
@@ -10228,14 +12655,18 @@ impl App {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let result = async {
-                let value = http
+                let response = http
                     .get(core_update::RECOMMENDED_ENDPOINT)
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .send()
                     .await
-                    .map_err(|error| error.to_string())?
-                    .json::<Value>()
-                    .await
                     .map_err(|error| error.to_string())?;
+                if !response.status().is_success() {
+                    return Err(format!("HTTP {}", response.status()));
+                }
+                let bytes = read_limited_response(response, 2 * 1024 * 1024).await?;
+                let value: Value =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
                 let mut items = Vec::new();
                 if let Some(list) = value.get("sources").and_then(Value::as_array) {
                     for entry in list {
@@ -10426,26 +12857,35 @@ impl App {
             ListKind::Rank => {
                 let (kind, sub, panel) = self.rank_query();
                 let reply_epoch = self.catalog_epoch;
-        self.rt.spawn(async move {
+                self.rt.spawn(async move {
                     let page = catalog.rank(&kind, &sub, &panel, &cursor).await;
-                    let _ = tx.send(Msg::CatalogReply(reply_epoch,Box::new(Msg::ListMore { epoch, page })));
+                    let _ = tx.send(Msg::CatalogReply(
+                        reply_epoch,
+                        Box::new(Msg::ListMore { epoch, page }),
+                    ));
                 });
             }
             ListKind::New => {
                 let gender = self.list.new.gender.clone();
                 let reply_epoch = self.catalog_epoch;
-        self.rt.spawn(async move {
+                self.rt.spawn(async move {
                     let page = catalog.new_items(&gender, &cursor).await;
-                    let _ = tx.send(Msg::CatalogReply(reply_epoch,Box::new(Msg::ListMore { epoch, page })));
+                    let _ = tx.send(Msg::CatalogReply(
+                        reply_epoch,
+                        Box::new(Msg::ListMore { epoch, page }),
+                    ));
                 });
             }
             ListKind::Category => {
                 let tag = self.category_tag();
                 let selected = self.list.category.selected.clone();
                 let reply_epoch = self.catalog_epoch;
-        self.rt.spawn(async move {
+                self.rt.spawn(async move {
                     let page = catalog.category(&tag, &selected, &cursor).await;
-                    let _ = tx.send(Msg::CatalogReply(reply_epoch,Box::new(Msg::ListMore { epoch, page })));
+                    let _ = tx.send(Msg::CatalogReply(
+                        reply_epoch,
+                        Box::new(Msg::ListMore { epoch, page }),
+                    ));
                 });
             }
         }
@@ -10456,23 +12896,37 @@ impl App {
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
         let reply_epoch = self.catalog_epoch;
+        let meta_epoch = self.list.rank.meta_epoch.wrapping_add(1);
+        self.list.rank.meta_epoch = meta_epoch;
         self.rt.spawn(async move {
+            let result = catalog.rank_meta(&kind, &sub).await;
             let _ = tx.send(Msg::CatalogReply(
                 reply_epoch,
-                Box::new(Msg::RankMeta(catalog.rank_meta(&kind, &sub).await)),
+                Box::new(Msg::RankMeta {
+                    epoch: meta_epoch,
+                    result,
+                }),
             ));
         });
     }
 
     fn load_category_meta(&mut self) {
         let tag = self.list.category.tag.clone();
+        let selected = self.list.category.selected.clone();
+        let meta_epoch = self.list.category.meta_epoch.wrapping_add(1);
+        self.list.category.meta_epoch = meta_epoch;
+        self.list.category.meta_loading = true;
+        self.list.category.meta_failed = false;
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
         let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
             let _ = tx.send(Msg::CatalogReply(
                 reply_epoch,
-                Box::new(Msg::CategoryMeta(catalog.category_meta(&tag).await)),
+                Box::new(Msg::CategoryMeta {
+                    epoch: meta_epoch,
+                    result: catalog.category_meta(&tag, &selected).await,
+                }),
             ));
         });
     }
@@ -10660,7 +13114,8 @@ impl App {
         self.reload_list();
     }
 
-    fn apply_rank_meta(&mut self, meta: RankMeta) {
+    fn apply_rank_meta(&mut self, meta: RankMeta) -> bool {
+        let before = self.list.rank.selected.clone();
         let keys: HashSet<String> = meta.groups.iter().map(|group| group.key.clone()).collect();
         self.list.rank.selected.retain(|key, _| keys.contains(key));
         let selected = self.list.rank.selected.clone();
@@ -10721,8 +13176,10 @@ impl App {
                 }
             }
         }
+        let changed = before != next;
         self.list.rank.selected = next;
         self.list.rank.meta = Some(meta);
+        changed
     }
 
     fn category_tag(&self) -> String {
@@ -10757,16 +13214,18 @@ impl App {
                     .insert(key.to_string(), BTreeSet::from([value.to_string()]));
             }
         }
+        if category_meta_depends_on(key) {
+            self.load_category_meta();
+        }
         self.reload_list();
     }
 
     fn apply_category_meta(&mut self, groups: Vec<FilterGroup>) {
-        let keys: HashSet<String> = groups.iter().map(|group| group.key.clone()).collect();
-        self.list
-            .category
-            .selected
-            .retain(|key, _| keys.contains(key));
+        let (pruned, pruned_changed) =
+            prune_category_selection(&self.list.category.selected, &groups);
+        self.list.category.selected = pruned;
         let mut resolved = false;
+        let mut resolved_scene = false;
         if !self.list.category.initial_applied && !self.list.category.initial_tags.is_empty() {
             for tag in self.list.category.initial_tags.clone() {
                 for group in &groups {
@@ -10784,6 +13243,7 @@ impl App {
                             self.list.category.selected.insert(group.key.clone(), set);
                         }
                         resolved = true;
+                        resolved_scene |= category_meta_depends_on(&group.key);
                     }
                 }
             }
@@ -10795,7 +13255,10 @@ impl App {
             self.list.category.initial_applied = true;
         }
         self.list.category.groups = groups;
-        if resolved {
+        if resolved_scene {
+            self.load_category_meta();
+        }
+        if resolved || pruned_changed {
             self.reload_list();
         }
     }
@@ -10946,38 +13409,24 @@ impl App {
         });
 
         // Feedback sits in the footer, between the nav and the account card.
+        let feedback_active = self.screen == Screen::Feedback;
         if compact {
             let feedback = egui::Rect::from_center_size(
                 egui::pos2(rect.center().x, rect.bottom() - 116.0),
                 egui::vec2(34.0, 30.0),
             );
-            let response = ui
-                .interact(
-                    feedback,
-                    egui::Id::unique("sidebar-feedback"),
-                    egui::Sense::click(),
-                )
-                .on_hover_text("问题反馈")
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() {
-                ui.painter().rect_filled(
-                    feedback.shrink(2.0),
-                    egui::CornerRadius::same(8),
-                    design::with_alpha(palette.text, 0.08),
-                );
-            }
-            ui.painter().text(
-                feedback.center(),
-                egui::Align2::CENTER_CENTER,
+            if sidebar_action(
+                ui,
+                feedback,
+                egui::Id::unique("sidebar-feedback"),
                 design::icon::COMMENT,
-                design::icon_font(18.0),
-                if response.hovered() || self.screen == Screen::Feedback {
-                    palette.text
-                } else {
-                    palette.text2
-                },
-            );
-            if response.clicked() {
+                "问题反馈",
+                false,
+                feedback_active,
+                palette,
+            )
+            .clicked()
+            {
                 self.open_feedback();
             }
         } else {
@@ -10985,43 +13434,18 @@ impl App {
                 egui::pos2(rect.left() + 14.0, rect.bottom() - 94.0),
                 egui::vec2(sidebar_w - 28.0, 32.0),
             );
-            let response = ui
-                .interact(
-                    feedback,
-                    egui::Id::unique("sidebar-feedback"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() || self.screen == Screen::Feedback {
-                ui.painter().rect_filled(
-                    feedback,
-                    egui::CornerRadius::same(8),
-                    design::with_alpha(palette.text, if response.hovered() { 0.06 } else { 0.04 }),
-                );
-            }
-            ui.painter().text(
-                egui::pos2(feedback.left() + 18.0, feedback.center().y),
-                egui::Align2::CENTER_CENTER,
+            if sidebar_action(
+                ui,
+                feedback,
+                egui::Id::unique("sidebar-feedback"),
                 design::icon::COMMENT,
-                design::icon_font(16.0),
-                if response.hovered() || self.screen == Screen::Feedback {
-                    palette.text
-                } else {
-                    palette.text2
-                },
-            );
-            ui.painter().text(
-                egui::pos2(feedback.left() + 40.0, feedback.center().y),
-                egui::Align2::LEFT_CENTER,
                 "问题反馈",
-                egui::FontId::proportional(11.5),
-                if response.hovered() || self.screen == Screen::Feedback {
-                    palette.text
-                } else {
-                    palette.text2
-                },
-            );
-            if response.clicked() {
+                true,
+                feedback_active,
+                palette,
+            )
+            .clicked()
+            {
                 self.open_feedback();
             }
         }
@@ -11038,49 +13462,54 @@ impl App {
                 design::icon_font(18.0),
                 palette.text2,
             );
-            if ui
+            let account = ui
                 .interact(
                     egui::Rect::from_center_size(avatar_center, egui::vec2(48.0, 44.0)),
                     egui::Id::unique("sidebar-account"),
                     egui::Sense::click(),
                 )
                 .on_hover_text("账号")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            account.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    if self.account.is_some() {
+                        "查看账号"
+                    } else {
+                        "登录"
+                    },
+                )
+            });
+            if account.hovered() {
+                ui.painter().circle_stroke(
+                    avatar_center,
+                    17.0,
+                    egui::Stroke::new(1.0, design::with_alpha(palette.accent, 0.7)),
+                );
+            }
+            if account.has_focus() {
+                design::paint_focus_ring(ui.painter(), account.rect.shrink(2.0), 10.0);
+            }
+            if account.clicked() {
                 self.open_login();
             }
             let gear = egui::Rect::from_center_size(
                 egui::pos2(rect.center().x, rect.bottom() - 28.0),
                 egui::vec2(34.0, 30.0),
             );
-            let gear_response = ui
-                .interact(
-                    gear,
-                    egui::Id::unique("sidebar-settings"),
-                    egui::Sense::click(),
-                )
-                .on_hover_text("设置")
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if gear_response.hovered() {
-                ui.painter().rect_filled(
-                    gear.shrink(2.0),
-                    egui::CornerRadius::same(8),
-                    design::with_alpha(palette.text, 0.08),
-                );
-            }
-            ui.painter().text(
-                gear.center(),
-                egui::Align2::CENTER_CENTER,
+            if sidebar_action(
+                ui,
+                gear,
+                egui::Id::unique("sidebar-settings"),
                 design::icon::SETTINGS,
-                design::icon_font(18.0),
-                if gear_response.hovered() {
-                    palette.text
-                } else {
-                    palette.text2
-                },
-            );
-            if gear_response.clicked() {
+                "设置",
+                false,
+                self.screen == Screen::Settings,
+                palette,
+            )
+            .clicked()
+            {
                 self.go(Screen::Settings);
             }
             return;
@@ -11135,34 +13564,44 @@ impl App {
         );
         let account_hit =
             egui::Rect::from_min_max(card.min, egui::pos2(gear.left() - 4.0, card.bottom()));
-        if can_account
-            && ui
+        if can_account {
+            let account_response = ui
                 .interact(
                     account_hit,
                     egui::Id::unique("sidebar-account"),
                     egui::Sense::click(),
                 )
-                .clicked()
-        {
-            self.open_login();
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            account_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    if self.account.is_some() {
+                        "查看账号"
+                    } else {
+                        "登录"
+                    },
+                )
+            });
+            if account_response.has_focus() {
+                design::paint_focus_ring(ui.painter(), account_hit, 8.0);
+            }
+            if account_response.clicked() {
+                self.open_login();
+            }
         }
-        let gear_response = ui.interact(
+        if sidebar_action(
+            ui,
             gear,
             egui::Id::unique("sidebar-settings"),
-            egui::Sense::click(),
-        );
-        painter.text(
-            gear.center(),
-            egui::Align2::CENTER_CENTER,
             design::icon::SETTINGS,
-            design::icon_font(18.0),
-            if gear_response.hovered() {
-                palette.text
-            } else {
-                palette.text2
-            },
-        );
-        if gear_response.clicked() {
+            "设置",
+            false,
+            self.screen == Screen::Settings,
+            palette,
+        )
+        .clicked()
+        {
             self.go(Screen::Settings);
         }
     }
@@ -11262,6 +13701,7 @@ impl App {
             String,
             Option<ToastAction>,
             std::time::Instant,
+            Duration,
         )> = self
             .toasts
             .iter()
@@ -11274,6 +13714,7 @@ impl App {
                     toast.message.clone(),
                     toast.action.clone(),
                     toast.created,
+                    toast.ttl(),
                 )
             })
             .collect();
@@ -11290,23 +13731,28 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
                 ui.vertical(|ui| {
-                    for (index, kind, message, toast_action, created) in items {
-                        let entrance = (created.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-                        let t = 1.0 - (1.0 - entrance).powi(3);
+                    for (index, kind, message, toast_action, created, ttl) in items {
+                        let elapsed = created.elapsed().as_secs_f32();
+                        let total = ttl.as_secs_f32();
+                        let entrance = design::eased_progress(ui.ctx(), elapsed, 0.18);
+                        let exit =
+                            design::eased_progress(ui.ctx(), (total - elapsed).max(0.0), 0.16);
+                        let t = (entrance * exit).clamp(0.0, 1.0);
+                        // Repaint per frame only while the toast is fading in
+                        // or out; otherwise the 200 ms cadence is enough for
+                        // TTL removal.
+                        if elapsed < 0.18 || elapsed > total - 0.16 {
+                            ui.ctx().request_repaint_after(Duration::from_millis(16));
+                        }
                         ui.add_space((1.0 - t) * 6.0);
                         let (glyph, color) = match kind {
                             ToastKind::Info => ("i", design::TEXT2),
-                            ToastKind::Success => ("✓", egui::Color32::from_rgb(0x6F, 0xCF, 0x97)),
-                            ToastKind::Warning => ("!", egui::Color32::from_rgb(0xE5, 0xB5, 0x67)),
+                            ToastKind::Success => ("✓", design::SUCCESS),
+                            ToastKind::Warning => ("!", design::WARNING),
                             ToastKind::Error => ("!", design::LIKE),
                         };
                         egui::Frame::new()
-                            .fill(egui::Color32::from_rgba_premultiplied(
-                                0x1B,
-                                0x1D,
-                                0x22,
-                                ((0xF5 as f32) * t) as u8,
-                            ))
+                            .fill(design::with_alpha(design::TOAST_BG, 0.96 * t))
                             .stroke(egui::Stroke::new(
                                 1.0,
                                 design::with_alpha(design::BORDER, t),
@@ -11345,7 +13791,7 @@ impl App {
                                             action = Some(toast_action.clone());
                                         }
                                     }
-                                    if ui.small_button("×").clicked() {
+                                    if ui.small_button("×").on_hover_text("关闭").clicked() {
                                         dismiss = Some(index);
                                     }
                                 });
@@ -11375,29 +13821,46 @@ impl App {
         self.cover_texture_at(url, 640)
     }
 
+    fn resolved_cover(&mut self, url: &str, width: u32) -> Arc<str> {
+        if let Some(full) = self
+            .cover_keys
+            .get(url)
+            .and_then(|by_width| by_width.get(&width).cloned())
+        {
+            return full;
+        }
+        let full: Arc<str> = Arc::from(jpeg_image_url(&self.cover_url(url), width));
+        if self.cover_keys.len() >= 2048 && !self.cover_keys.contains_key(url) {
+            self.cover_keys.clear();
+        }
+        self.cover_keys
+            .entry(url.to_string())
+            .or_default()
+            .insert(width, Arc::clone(&full));
+        full
+    }
+
     fn cover_texture_at(
         &mut self,
         url: &str,
         width: u32,
     ) -> Option<(egui::TextureId, egui::Vec2, f32)> {
         let width = width.clamp(96, 1920);
-        let full = jpeg_image_url(&self.cover_url(url), width);
-        self.cover_by_key(&full, width)?;
+        let full = self.resolved_cover(url, width);
+        let full = full.as_ref();
+        self.cover_by_key(full, width)?;
         let alpha = self
             .image_fade_at
-            .get(&full)
-            .map(|at| {
-                let t = (at.elapsed().as_secs_f32() / 0.24).min(1.0);
-                1.0 - (1.0 - t).powi(3)
-            })
+            .get(full)
+            .map(|at| design::eased_progress(&self.egui_ctx, at.elapsed().as_secs_f32(), 0.24))
             .unwrap_or(1.0);
         if alpha < 0.999 {
             self.egui_ctx.request_repaint();
         } else {
-            self.image_fade_at.remove(&full);
+            self.image_fade_at.remove(full);
         }
         self.images
-            .get(&full)
+            .get(full)
             .map(|texture| (texture.id(), texture.resolution_vec2(), alpha))
     }
 
@@ -11406,7 +13869,7 @@ impl App {
             source: self.source_key.clone(),
             channel: self.channel.clone(),
             item: item.id.clone(),
-            quality: self.preview_quality(),
+            quality: self.preview_quality().to_string(),
         }
     }
 
@@ -11419,18 +13882,27 @@ impl App {
         if !self.is_short_home() || self.detail_loading {
             return;
         }
+        let matches = {
+            let quality = self.preview_quality();
+            let slot = if standby {
+                &self.preview_next
+            } else {
+                &self.preview
+            };
+            slot.matches_parts(&self.source_key, &self.channel, &item.id, quality)
+        };
+        if matches {
+            return;
+        }
         let key = self.preview_key(item);
         let slot = if standby {
             &mut self.preview_next
         } else {
             &mut self.preview
         };
-        if slot.matches(&key) {
-            return;
-        }
         if slot.player.is_none() {
             slot.player = self.gl.as_ref().and_then(|gl| {
-                RenderPlayer::new(gl.clone(), 1280, 760, false)
+                RenderPlayer::new(gl.clone(), 1280, 760, true)
                     .ok()
                     .map(|player| Arc::new(Mutex::new(player)))
             });
@@ -11447,7 +13919,7 @@ impl App {
             slot.load = Some(load);
             return;
         }
-        slot.clear();
+        self.clear_preview_slot(standby);
         self.request_preview(key, extra_str(item, "vid"), standby, 0);
     }
 
@@ -11494,7 +13966,12 @@ impl App {
                 Ok(plan) => playback_loopback(plan, &key.quality, decrypt.as_ref()).await,
                 Err(_) => None,
             };
-            let _ = tx.send(Msg::PreviewPlan { id, key, plan, loopback });
+            let _ = tx.send(Msg::PreviewPlan {
+                id,
+                key,
+                plan,
+                loopback,
+            });
             ctx.request_repaint();
         }));
         let slot = if standby {
@@ -11513,6 +13990,24 @@ impl App {
         loopback: Option<String>,
     ) {
         use feed_preview::Phase;
+        let decrypt = self.decrypt.clone();
+        let orphan = loopback.clone();
+        let shared = orphan.as_deref().is_some_and(|url| {
+            self.warm_proxies.values().any(|proxy| proxy == url)
+                || [&self.preview, &self.preview_next].iter().any(|slot| {
+                    slot.load
+                        .as_ref()
+                        .and_then(|load| load.media.as_ref())
+                        .is_some_and(|(_, media)| media == url)
+                })
+        });
+        let release_orphan = || {
+            if let (Some(server), Some(url)) = (&decrypt, &orphan) {
+                if !shared {
+                    server.release(url);
+                }
+            }
+        };
         if self.screen != Screen::Home
             || !self.is_short_home()
             || self.detail_loading
@@ -11520,6 +14015,7 @@ impl App {
             || key.channel != self.channel
             || key.quality != self.preview_quality()
         {
+            release_orphan();
             return;
         }
         let standby = if self.preview.accepts(id, &key) {
@@ -11527,6 +14023,7 @@ impl App {
         } else if self.preview_next.accepts(id, &key) {
             true
         } else {
+            release_orphan();
             return;
         };
         let selected = self.feed.get(self.feed_index).map(|item| item.id.as_str());
@@ -11536,6 +14033,7 @@ impl App {
             .map(|item| item.id.as_str());
         if selected != Some(key.item.as_str()) && (!standby || adjacent != Some(key.item.as_str()))
         {
+            release_orphan();
             return;
         }
         let slot = if standby {
@@ -11544,12 +14042,14 @@ impl App {
             &mut self.preview
         };
         let Some(load) = slot.load.as_mut() else {
+            release_orphan();
             return;
         };
         load.task = None;
         let retries = load.retries;
         let Ok(plan) = plan else {
             load.fail();
+            release_orphan();
             return;
         };
         let direct = plan.direct_input();
@@ -11559,6 +14059,7 @@ impl App {
             } else {
                 load.fail();
             }
+            release_orphan();
             return;
         };
         let mut url = stream.url.clone();
@@ -11567,6 +14068,7 @@ impl App {
                 Some(loopback) => url = loopback,
                 None => {
                     load.fail();
+                    release_orphan();
                     return;
                 }
             }
@@ -11577,6 +14079,7 @@ impl App {
             &mut self.preview
         };
         let Some(load) = slot.load.as_mut() else {
+            release_orphan();
             return;
         };
         let volume = (self.settings.volume.clamp(0.0, 1.0) * 100.0).round();
@@ -11599,6 +14102,7 @@ impl App {
             }
         } else {
             load.fail();
+            release_orphan();
         }
     }
 
@@ -11608,13 +14112,65 @@ impl App {
         }
     }
 
+    fn release_warm_proxies(&mut self) {
+        let proxies: Vec<String> = self
+            .warm_proxies
+            .drain()
+            .map(|(_, loopback)| loopback)
+            .collect();
+        if let Some(server) = &self.decrypt {
+            for loopback in proxies {
+                server.release(&loopback);
+            }
+        }
+    }
+
+    /// Releases a loopback registration owned only by one preview slot. Shared
+    /// warm-proxy registrations and the other preview slot are left intact.
+    fn release_loopback_proxy(&self, url: &str) {
+        if !(url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
+            return;
+        }
+        if self.warm_proxies.values().any(|proxy| proxy == url) {
+            return;
+        }
+        let used_by_preview = [&self.preview, &self.preview_next].iter().any(|slot| {
+            slot.load
+                .as_ref()
+                .and_then(|load| load.media.as_ref())
+                .is_some_and(|(_, media)| media == url)
+        });
+        if used_by_preview {
+            return;
+        }
+        if let Some(server) = &self.decrypt {
+            server.release(url);
+        }
+    }
+
+    fn clear_preview_slot(&mut self, standby: bool) {
+        let media = {
+            let slot = if standby {
+                &mut self.preview_next
+            } else {
+                &mut self.preview
+            };
+            let media = slot
+                .load
+                .as_ref()
+                .and_then(|load| load.media.as_ref().map(|(_, url)| url.clone()));
+            slot.clear();
+            media
+        };
+        if let Some(url) = media {
+            self.release_loopback_proxy(&url);
+        }
+    }
+
     fn cancel_feed_cache(&mut self) {
         if let Some(episode) = self.feed_cache_episode.take() {
-            if let Some(entry) = self
-                .media_prefetch
-                .get(&episode)
-                .filter(|entry| !entry.done)
-            {
+            let key = media_cache_key(&episode, self.preview_quality());
+            if let Some(entry) = self.media_prefetch.get(&key).filter(|entry| !entry.done) {
                 entry.cancel.stop();
             }
         }
@@ -11625,10 +14181,11 @@ impl App {
         self.report_preview(feed_preview::Outcome::Superseded);
         self.preview_selection = None;
         self.preview_selected_at = None;
-        self.preview.clear();
-        self.preview_next.clear();
+        // Stop any feed cache reader before releasing the proxy it may be using.
         self.cancel_feed_warm();
         self.cancel_feed_cache();
+        self.clear_preview_slot(false);
+        self.clear_preview_slot(true);
         self.feed_prefetched.clear();
         self.preview_paused = false;
         self.preview_standby_idle = false;
@@ -11648,7 +14205,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|load| load.phase != feed_preview::Phase::Failed);
         let preloaded = promote && self.preview_next.uploaded();
-        self.preview.clear();
+        self.clear_preview_slot(false);
         if promote {
             std::mem::swap(&mut self.preview, &mut self.preview_next);
             if let Some(player) = &self.preview.player {
@@ -11660,7 +14217,7 @@ impl App {
                 }
             }
         } else {
-            self.preview_next.clear();
+            self.clear_preview_slot(true);
         }
         let initial = !std::mem::replace(&mut self.preview_seen, true);
         let id = self.next_preview_id();
@@ -11734,12 +14291,12 @@ impl App {
     /// Previews are a fast first frame, not a reference render: cap them at 720p.
     /// At 1080p each card pulled ~2 MB before it could decode, so a 1.6 s swipe
     /// outran the preload chain.
-    fn preview_quality(&self) -> String {
+    fn preview_quality(&self) -> &str {
         let quality = self.settings.default_quality.trim();
         if quality.is_empty() || quality == "auto" || quality == "1080p" {
-            "720p".to_string()
+            "720p"
         } else {
-            quality.to_string()
+            quality
         }
     }
 
@@ -11827,13 +14384,15 @@ impl App {
         }
         let index = self.feed_index.min(self.feed.len() - 1);
         let item = self.feed[index].clone();
-        let key = self.preview_key(&item);
         if !self.detail_loading {
-            if !self
-                .preview_selection
-                .as_ref()
-                .is_some_and(|selection| selection.key == key)
-            {
+            let selected = self.preview_selection.as_ref().is_some_and(|selection| {
+                selection.key.source == self.source_key
+                    && selection.key.channel == self.channel
+                    && selection.key.item == item.id
+                    && selection.key.quality == self.preview_quality()
+            });
+            if !selected {
+                let key = self.preview_key(&item);
                 self.begin_feed_selection(key, bench_switch);
             }
             self.ensure_preview(&item, false);
@@ -11878,12 +14437,17 @@ impl App {
             // A long dwell needs only the playing decoder. Release the hidden
             // standby decoder (and its frame pool) after 15 s; the next swipe
             // re-arms standby through begin_feed_selection.
-            if presented
-                && visible_for >= Duration::from_secs(15)
-                && !self.preview_standby_idle
-            {
+            if presented && visible_for >= Duration::from_secs(15) && !self.preview_standby_idle {
                 self.preview_standby_idle = true;
+                let media = self
+                    .preview_next
+                    .load
+                    .as_ref()
+                    .and_then(|load| load.media.as_ref().map(|(_, url)| url.clone()));
                 self.preview_next.clear();
+                if let Some(url) = media {
+                    self.release_loopback_proxy(&url);
+                }
                 if let Some(player) = &self.preview_next.player {
                     if let Ok(render) = player.lock() {
                         render.trim_idle_storage();
@@ -11896,41 +14460,62 @@ impl App {
             }
             let dwell_due =
                 !selection.dwell_started && presented && visible_for >= Duration::from_millis(2500);
-            let media = self
-                .preview
-                .load
-                .as_ref()
-                .and_then(|load| load.media.clone());
-            if let Some((episode, url)) = media {
-                if dwell_due && self.start_media_prefetch(&episode, &url) {
-                    self.feed_cache_episode = Some(episode.clone());
-                    if let Some(selection) = &mut self.preview_selection {
-                        selection.dwell_started = true;
+            if dwell_due {
+                // Only clone the media pair when the dwell actually starts;
+                // previously every preview frame cloned both Strings.
+                let media = self
+                    .preview
+                    .load
+                    .as_ref()
+                    .and_then(|load| load.media.clone());
+                if let Some((episode, url)) = media {
+                    let preview_quality = self.preview_quality().to_string();
+                    if self.start_media_prefetch(&episode, &url, 0, &preview_quality) {
+                        self.feed_cache_episode = Some(episode);
+                        if let Some(selection) = &mut self.preview_selection {
+                            selection.dwell_started = true;
+                        }
                     }
                 }
-                if let Some(entry) = self.media_prefetch.get(&episode) {
+            }
+            if let Some(episode) = &self.feed_cache_episode {
+                let preview_key = media_cache_key(episode, self.preview_quality());
+                if let Some(entry) = self.media_prefetch.get(&preview_key) {
                     entry
                         .throttle
                         .store(!self.preview_paused, Ordering::Relaxed);
                 }
             }
             let full_busy = self.feed_cache_episode.as_ref().is_some_and(|episode| {
+                let key = media_cache_key(episode, self.preview_quality());
                 self.media_prefetch
-                    .get(episode)
+                    .get(&key)
                     .is_some_and(|entry| !entry.done && !entry.cancel.is_cancelled())
             });
             if !self.preview_standby_idle
                 && feed_preview::allow_standby(presented, visible_for, full_busy)
             {
-                if let Some(next) = self
+                let next_differs = self
                     .feed
                     .get(index + 1)
-                    .cloned()
-                    .filter(|next| next.id != item.id)
-                {
-                    self.ensure_preview(&next, true);
+                    .is_some_and(|next| next.id != item.id);
+                if next_differs {
+                    let armed = self.feed.get(index + 1).is_some_and(|next| {
+                        self.preview_next.matches_parts(
+                            &self.source_key,
+                            &self.channel,
+                            &next.id,
+                            self.preview_quality(),
+                        )
+                    });
+                    if !armed {
+                        // Clone the next Item only when the standby slot has to
+                        // change; this branch runs on most preview frames.
+                        let next = self.feed[index + 1].clone();
+                        self.ensure_preview(&next, true);
+                    }
                 } else {
-                    self.preview_next.clear();
+                    self.clear_preview_slot(true);
                 }
             }
             if self.preview_next.uploaded() {
@@ -12058,7 +14643,7 @@ impl App {
         let video_response = ui.interact(
             video_hit,
             egui::Id::unique("feed-video"),
-            egui::Sense::click(),
+            egui::Sense::CLICK,
         );
         let home_shortcuts = !self.comments_open
             && !self.download_open
@@ -12066,7 +14651,9 @@ impl App {
             && !self.source_add_open
             && !self.source_local_open
             && ui.ctx().memory(|memory| memory.focused().is_none());
-        if video_response.clicked() || (home_shortcuts && ui.input(|input| input.key_pressed(egui::Key::Space))) {
+        if video_response.clicked()
+            || (home_shortcuts && ui.input(|input| input.key_pressed(egui::Key::Space)))
+        {
             if failed {
                 self.begin_feed_selection(self.preview_key(&item), false);
                 self.ensure_preview(&item, false);
@@ -12108,11 +14695,12 @@ impl App {
         // or full-page mask at all.
         let content_left = body.left() + design::sidebar_width(body.width());
         let content_width = (body.width() - design::sidebar_width(body.width())).max(320.0);
-        let tabs: Vec<(String, String)> = self.channels.clone();
-        let tab_width = tabs
+        let tab_widths: Vec<f32> = self
+            .channels
             .iter()
-            .map(|(_, title)| design::text_width(ui, title, 14.0) + 26.0)
-            .sum::<f32>();
+            .map(|entry| design::text_width(ui, &entry.title, 14.0) + 26.0)
+            .collect();
+        let tab_width: f32 = tab_widths.iter().sum();
         let mut tab_rect = egui::Rect::from_min_size(
             egui::pos2(
                 content_left + (content_width - tab_width) / 2.0,
@@ -12120,18 +14708,21 @@ impl App {
             ),
             egui::vec2(tab_width, 38.0),
         );
-        for (channel, title) in tabs {
-            let width = design::text_width(ui, &title, 14.0) + 26.0;
+        let mut picked_channel = None;
+        for (entry, width) in self.channels.iter().zip(tab_widths) {
             let cell = egui::Rect::from_min_size(tab_rect.min, egui::vec2(width, 38.0));
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(cell)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            if design::feed_tab(&mut child, &title, self.channel == channel).clicked() {
-                self.load_feed(channel);
+            if design::feed_tab(&mut child, &entry.title, self.channel == entry.channel).clicked() {
+                picked_channel = Some(entry.channel.clone());
             }
             tab_rect.min.x += width;
+        }
+        if let Some(channel) = picked_channel {
+            self.load_feed(channel);
         }
 
         // Caption block, bottom-left of the content column. The reference
@@ -12146,13 +14737,25 @@ impl App {
                 .max_rect(info)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        let title_response = info_ui.add(
-            egui::Label::new(design::page_title(
-                design::ellipsize(&info_ui, &item.title, 24.0, info_width),
-                egui::Color32::WHITE,
-            ))
-            .sense(egui::Sense::click()),
-        );
+        let title_response = info_ui
+            .add(
+                egui::Label::new(design::page_title(
+                    design::ellipsize_font(
+                        &info_ui,
+                        &item.title,
+                        design::display_font(24.0),
+                        info_width,
+                    ),
+                    egui::Color32::WHITE,
+                ))
+                .sense(egui::Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        title_response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title));
+        if title_response.has_focus() {
+            design::paint_focus_ring(info_ui.painter(), title_response.rect, 4.0);
+        }
         if title_response.clicked() {
             self.open_detail(item.id.clone());
             return;
@@ -12193,17 +14796,19 @@ impl App {
             egui::pos2(body.right() - 140.0, body.bottom() - 41.0),
             egui::vec2(124.0, 34.0),
         );
-        let watch = ui.interact(
-            watch_rect,
-            egui::Id::unique("watch-cta"),
-            egui::Sense::click(),
-        );
-        let watch_hover = ui.ctx().animate_bool_with_time_and_easing(
-            watch.id.with("hover"),
-            watch.hovered(),
-            0.14,
-            egui::emath::easing::cubic_out,
-        );
+        let watch = ui
+            .interact(
+                watch_rect,
+                egui::Id::unique("watch-cta"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        watch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "点击观看"));
+        let watch_hover =
+            design::animate_bool(ui.ctx(), watch.id.with("hover"), watch.hovered(), 0.14);
+        if watch.has_focus() {
+            design::paint_focus_ring(ui.painter(), watch_rect, 8.0);
+        }
         ui.painter().text(
             egui::pos2(watch_rect.left() + 8.0, watch_rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -12298,13 +14903,29 @@ impl App {
                         egui::FontId::proportional(13.0),
                         egui::Color32::from_white_alpha(150),
                     );
-                    let close_response = ui.interact(
-                        close,
-                        egui::Id::unique("resume-close"),
-                        egui::Sense::click(),
-                    );
-                    let card_response =
-                        ui.interact(rect, egui::Id::unique("resume-card"), egui::Sense::click());
+                    let close_response = ui
+                        .interact(
+                            close,
+                            egui::Id::unique("resume-close"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("关闭")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    close_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, "关闭")
+                    });
+                    if close_response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), close, 6.0);
+                    }
+                    let card_response = ui
+                        .interact(rect, egui::Id::unique("resume-card"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    card_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, "继续观看")
+                    });
+                    if card_response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), rect, 12.0);
+                    }
                     if close_response.clicked() {
                         self.resume_card_until = None;
                     } else if card_response.clicked() {
@@ -12318,7 +14939,9 @@ impl App {
             }
         }
 
-        self.action_rail(ui, body, &item, None);
+        let feed_vid = extra_str(&item, "vid");
+        let target_episode = (!feed_vid.is_empty()).then_some(feed_vid);
+        self.action_rail(ui, body, &item, target_episode.as_deref());
 
         // Thin playback progress line along the bottom edge, as in the
         // reference's feed.
@@ -12354,9 +14977,15 @@ impl App {
         // Wheel / arrow keys move through the feed like the reference's
         // vertical pager.
         let mut next = index;
-        let scroll = if home_shortcuts { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let scroll = if home_shortcuts {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
         let down = home_shortcuts
-            && ui.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::PageDown));
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::PageDown)
+            });
         let up = home_shortcuts
             && ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::PageUp));
         if down {
@@ -12380,40 +15009,51 @@ impl App {
         }
         self.feed_index = next;
         if next + 2 >= self.feed.len() && !self.feed_next.is_empty() && !self.feed_more_loading {
-            self.feed_more_loading = true;
-            let catalog = self.catalog.clone();
-            let tx = self.tx.clone();
-            let channel = self.channel.clone();
             let cursor = self.feed_next.clone();
-            let reply_epoch = self.catalog_epoch;
-            let feed_epoch = self.feed_epoch;
-            self.rt.spawn(async move {
-                let result = catalog.feed(&channel, &cursor, 30).await;
-                let _ = tx.send(Msg::CatalogReply(
-                    reply_epoch,
-                    Box::new(Msg::FeedMore {
-                        channel,
-                        epoch: feed_epoch,
-                        result,
-                    }),
-                ));
-            });
-            ui.ctx().request_repaint();
+            if self.feed_seen_cursors.contains(&cursor) {
+                self.feed_next.clear();
+            } else {
+                self.feed_more_loading = true;
+                self.feed_seen_cursors.insert(cursor.clone());
+                let catalog = self.catalog.clone();
+                let tx = self.tx.clone();
+                let channel = self.channel.clone();
+                let requested = cursor.clone();
+                let reply_epoch = self.catalog_epoch;
+                let feed_epoch = self.feed_epoch;
+                self.rt.spawn(async move {
+                    let result = catalog.feed(&channel, &cursor, 30).await;
+                    let _ = tx.send(Msg::CatalogReply(
+                        reply_epoch,
+                        Box::new(Msg::FeedMore {
+                            channel,
+                            epoch: feed_epoch,
+                            cursor: requested,
+                            result,
+                        }),
+                    ));
+                });
+                ui.ctx().request_repaint();
+            }
         }
     }
 
     /// Non-short-drama sources: full-bleed key art, smoked stage, filmstrip.
     fn showcase_home(&mut self, ui: &mut egui::Ui) {
         let body = Self::body_rect(ui);
-        let slides: Vec<Item> = if self.hero_items.is_empty() {
-            self.feed.clone()
-        } else {
-            self.hero_items.clone()
-        };
-        if slides.is_empty() {
+        // The slide list is only read this frame; borrow it out of `self`
+        // instead of cloning every hero/feed item on each frame. It is put
+        // back before returning below.
+        let using_hero = !self.hero_items.is_empty();
+        if !using_hero && self.feed.is_empty() {
             self.home_empty(ui, body);
             return;
         }
+        let slides = if using_hero {
+            std::mem::take(&mut self.hero_items)
+        } else {
+            std::mem::take(&mut self.feed)
+        };
         let dt = ui.input(|i| i.stable_dt) as f64;
         if slides.len() > 1 {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -12437,8 +15077,7 @@ impl App {
             self.hero_fade_at = std::time::Instant::now();
         }
         let fade = if self.hero_prev_index.is_some() {
-            let t = (self.hero_fade_at.elapsed().as_secs_f32() / 0.4).min(1.0);
-            1.0 - (1.0 - t).powi(3)
+            design::eased_progress(ui.ctx(), self.hero_fade_at.elapsed().as_secs_f32(), 0.4)
         } else {
             1.0
         };
@@ -12497,20 +15136,24 @@ impl App {
 
         // Top-right utilities.
         let mut action_x = body.right() - 92.0;
-        for (glyph, id) in [
-            (design::icon::SEARCH, "home-search"),
-            (design::icon::REFRESH, "home-refresh"),
+        for (glyph, id, label) in [
+            (design::icon::SEARCH, "home-search", "搜索"),
+            (design::icon::REFRESH, "home-refresh", "刷新推荐"),
         ] {
             let rect = egui::Rect::from_min_size(
                 egui::pos2(action_x, body.top() + 12.0),
                 egui::vec2(38.0, 38.0),
             );
-            let response = ui.interact(rect, egui::Id::unique(id), egui::Sense::click());
-            let hover = ui.ctx().animate_bool_with_time_and_easing(
+            let response = ui
+                .interact(rect, egui::Id::unique(id), egui::Sense::click())
+                .on_hover_text(label)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let hover = design::animate_bool(
+                ui.ctx(),
                 response.id.with("hover"),
                 response.hovered(),
                 0.14,
-                egui::emath::easing::cubic_out,
             );
             if hover > 0.01 {
                 ui.painter().circle_filled(
@@ -12530,6 +15173,9 @@ impl App {
                     hover,
                 ),
             );
+            if response.has_focus() {
+                design::paint_focus_ring(ui.painter(), rect, 10.0);
+            }
             if response.clicked() {
                 if id == "home-search" {
                     self.go(Screen::Search);
@@ -12581,7 +15227,7 @@ impl App {
             painter.text(
                 egui::pos2(copy_x, top),
                 egui::Align2::LEFT_BOTTOM,
-                meta,
+                design::ellipsize_font(ui, &meta, egui::FontId::monospace(10.0), copy_width),
                 egui::FontId::monospace(10.0),
                 egui::Color32::from_white_alpha(190),
             );
@@ -12591,7 +15237,7 @@ impl App {
         painter.text(
             egui::pos2(copy_x, top),
             egui::Align2::LEFT_BOTTOM,
-            design::ellipsize(ui, &item.title, 40.0, copy_width),
+            design::ellipsize_font(ui, &item.title, design::display_font(40.0), copy_width),
             design::display_font(40.0),
             egui::Color32::WHITE,
         );
@@ -12608,7 +15254,7 @@ impl App {
             painter.text(
                 egui::pos2(copy_x, top),
                 egui::Align2::LEFT_BOTTOM,
-                categories,
+                design::ellipsize_font(ui, &categories, egui::FontId::monospace(9.5), copy_width),
                 egui::FontId::monospace(9.5),
                 egui::Color32::from_white_alpha(200),
             );
@@ -12709,7 +15355,7 @@ impl App {
                 let response = ui.interact(
                     tick.expand(4.0),
                     egui::Id::unique(("hero-tick", i)),
-                    egui::Sense::click(),
+                    egui::Sense::CLICK,
                 );
                 if response.clicked() {
                     self.hero_index = i;
@@ -12730,10 +15376,22 @@ impl App {
                 egui::pos2(body.right() - 30.0, arrow_y)
             };
             let rect = egui::Rect::from_center_size(center, egui::vec2(40.0, 56.0));
-            let response = ui.interact(rect, egui::Id::unique(id), egui::Sense::click());
-            if response.hovered() {
-                ui.painter()
-                    .circle_filled(center, 20.0, egui::Color32::from_black_alpha(80));
+            let label = if side < 0 { "上一部" } else { "下一部" };
+            let response = ui
+                .interact(rect, egui::Id::unique(id), egui::Sense::click())
+                .on_hover_text(label)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let hover = design::hover_amount(ui, &response);
+            if hover > 0.01 {
+                ui.painter().circle_filled(
+                    center,
+                    20.0,
+                    egui::Color32::from_black_alpha((80.0 * hover) as u8),
+                );
+            }
+            if response.has_focus() {
+                design::paint_focus_ring(ui.painter(), rect.shrink(6.0), 12.0);
             }
             let _ = glyph;
             if response.clicked() && slides.len() > 1 {
@@ -12903,15 +15561,29 @@ impl App {
                     strip.top() + 44.0,
                 );
                 let hit = egui::Rect::from_center_size(center, egui::vec2(30.0, 44.0));
+                let label = if forward {
+                    "向右滚动"
+                } else {
+                    "向左滚动"
+                };
+                let sense = if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
                 let response = strip_ui
-                    .interact(
-                        hit,
-                        egui::Id::unique(("strip-arrow", forward)),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    .interact(hit, egui::Id::unique(("strip-arrow", forward)), sense)
+                    .on_hover_text(label);
+                let response = if enabled {
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    response
+                };
+                response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
                 if enabled {
-                    let alpha = if response.hovered() { 150 } else { 90 };
+                    let hover = design::hover_amount(&strip_ui, &response);
+                    let alpha = (90.0 + 60.0 * hover) as u8;
                     strip_ui.painter().circle_filled(
                         center,
                         13.0,
@@ -12924,6 +15596,9 @@ impl App {
                         egui::FontId::proportional(18.0),
                         egui::Color32::WHITE,
                     );
+                    if response.has_focus() {
+                        design::paint_focus_ring(strip_ui.painter(), hit.shrink(4.0), 10.0);
+                    }
                     if response.clicked() {
                         self.filmstrip_start = if forward {
                             (start + 3).min(max_start)
@@ -12937,11 +15612,30 @@ impl App {
         if fade < 0.999 {
             ui.set_opacity(1.0);
         }
+        if using_hero {
+            self.hero_items = slides;
+        } else {
+            self.feed = slides;
+        }
     }
 
     fn home_empty(&mut self, ui: &mut egui::Ui, body: egui::Rect) {
         ui.painter()
             .add(egui::Shape::rect_filled(body, 0.0, egui::Color32::BLACK));
+        if self.channel_needs_login(&self.channel) {
+            if empty_state(
+                ui,
+                body,
+                design::icon::FIBER_NEW,
+                "登录后查看此频道",
+                "该频道需要登录账号后加载内容。",
+                Some("登录账号"),
+                design::DARK,
+            ) {
+                self.open_login();
+            }
+            return;
+        }
         let loading = self.feed_loading;
         if empty_state(
             ui,
@@ -13001,7 +15695,7 @@ impl App {
         };
         let liked = self.is_liked(&item.id, episode_id);
         let like_count = extra_int(item, "like_count") + i64::from(liked);
-        let comment_count = extra_int(item, "comment_count");
+        let comment_count = extra_int(item, "comment_count").max(self.detail_review_total);
         let favorite_count = {
             let count = extra_int(item, "favorite_count");
             if count > 0 {
@@ -13055,11 +15749,11 @@ impl App {
         for (glyph, label, color, action) in entries {
             let hit = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(48.0, 60.0));
             let response = ui.interact(hit, egui::Id::unique(("rail", action)), egui::Sense::CLICK);
-            let hover = ui.ctx().animate_bool_with_time_and_easing(
+            let hover = design::animate_bool(
+                ui.ctx(),
                 response.id.with("hover"),
                 response.hovered(),
                 0.14,
-                egui::emath::easing::cubic_out,
             );
             ui.painter().circle_filled(
                 egui::pos2(x, y - 6.0),
@@ -13097,29 +15791,7 @@ impl App {
             );
             if response.clicked() {
                 match action {
-                    "like" => {
-                        if self.catalog.manifest().supports("like") {
-                            if self.catalog.is_v2() && self.account.is_none() {
-                                self.open_login();
-                            } else {
-                                let key = Self::liked_key(&item.id, episode_id);
-                                let now = !self.is_liked(&item.id, episode_id);
-                                if now {
-                                    self.liked.insert(key);
-                                } else {
-                                    self.liked.remove(&key);
-                                }
-                                let catalog = self.catalog.clone();
-                                let item_id = item.id.clone();
-                                let episode_id = episode_id.map(str::to_string);
-                                self.rt.spawn(async move {
-                                    let _ = catalog
-                                        .set_like(&item_id, now, episode_id.as_deref())
-                                        .await;
-                                });
-                            }
-                        }
-                    }
+                    "like" => self.toggle_like(&item.id, episode_id.map(str::to_string)),
                     "favorite" => self.toggle_favorite(item),
                     "comment" => self.open_comments(item, episode_id.map(str::to_string)),
                     _ => {}
@@ -13189,12 +15861,6 @@ impl App {
             painter.line_segment([origin, origin + egui::vec2(0.0, 12.0 * dy)], mark);
         }
 
-        if self.recommended_sources.is_empty()
-            && !self.recommended_loaded
-            && !self.recommended_loading
-        {
-            self.load_recommended();
-        }
         let wide = body.width() >= 900.0;
         let pad = if wide { 48.0 } else { 18.0 };
         let width = (body.width() - pad * 2.0).min(1360.0);
@@ -13644,6 +16310,35 @@ impl App {
     fn source_recommended_rail(&mut self, ui: &mut egui::Ui, wide: bool) {
         use design::console as c;
         ui.add_space(if wide { 26.0 } else { 20.0 });
+        if !self.recommended_loaded && !self.recommended_loading {
+            // The official catalog is fetched only after an explicit tap; the
+            // source page itself stays local and does not issue this request.
+            ui.horizontal(|ui| {
+                let (line, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [line.left_center(), line.right_center()],
+                    egui::Stroke::new(1.0, c::SIGNAL),
+                );
+                ui.label(
+                    egui::RichText::new("官方推荐")
+                        .font(c::mono(8.5))
+                        .color(c::FOG),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("默认不加载官方推荐源，点击查看后才会获取推荐列表。")
+                        .font(c::mono(9.0))
+                        .color(c::FAINT),
+                );
+            });
+            ui.add_space(6.0);
+            if console_key(ui, "查看官方推荐源", 132.0, 38.0, false).clicked() {
+                self.load_recommended();
+            }
+            return;
+        }
         if self.recommended_collapsed {
             ui.horizontal(|ui| {
                 let (line, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
@@ -13713,9 +16408,10 @@ impl App {
         let installs = self.source_installs.clone();
         let core_installed = core_update::installed_core(&data_dir()).is_some();
         let mut add: Option<usize> = None;
+        let mut remove: Option<usize> = None;
         egui::ScrollArea::horizontal()
             .id_salt("recommended-rail")
-            .max_height(92.0)
+            .max_height(112.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -13729,17 +16425,26 @@ impl App {
                         }) || (entry.source_id == core_update::CORE_SOURCE_ID
                             && core_installed);
                         let tile_width = if wide { 292.0 } else { 262.0 };
-                        let response = console_incoming_tile(
-                            ui,
-                            &entry.name,
-                            &entry.summary,
-                            &entry.kind,
-                            added,
-                            tile_width,
-                        );
-                        if response.clicked() && !added {
-                            add = Some(index);
-                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let response = console_incoming_tile(
+                                ui,
+                                &entry.name,
+                                &entry.summary,
+                                &entry.kind,
+                                added,
+                                tile_width,
+                            );
+                            if response.clicked() && !added {
+                                add = Some(index);
+                            }
+                            if added
+                                && entry.source_id != core_update::CORE_SOURCE_ID
+                                && console_text_key(ui, "卸载", c::FAINT).clicked()
+                            {
+                                remove = Some(index);
+                            }
+                        });
                     }
                 });
             });
@@ -13750,10 +16455,36 @@ impl App {
                     .color(c::SIGNAL),
             );
         }
+        if let Some(index) = remove {
+            if let Some(entry) = entries.get(index).cloned() {
+                self.remove_recommended_source(&entry);
+            }
+        }
         if let Some(index) = add {
             if let Some(entry) = entries.get(index).cloned() {
                 self.add_recommended_source(entry);
             }
+        }
+    }
+
+    fn remove_recommended_source(&mut self, entry: &RecommendedSource) {
+        let saved_before = self.saved_sources.len();
+        self.saved_sources.retain(|source| {
+            !(same_source_url(&source.url, &entry.url)
+                || (!entry.name.is_empty() && source.name == entry.name))
+        });
+        let installs_before = self.source_installs.len();
+        self.source_installs.retain(|install| {
+            !((!entry.url.is_empty()
+                && (same_source_url(&install.origin, &entry.url)
+                    || same_source_url(&install.path, &entry.url)))
+                || (!entry.name.is_empty() && install.name == entry.name))
+        });
+        if self.saved_sources.len() != saved_before {
+            self.save_saved_sources();
+        }
+        if self.source_installs.len() != installs_before {
+            self.save_source_installs();
         }
     }
 
@@ -13793,6 +16524,7 @@ impl App {
             async move {
                 let response = http
                     .get(&url)
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .timeout(Duration::from_secs(20))
                     .send()
                     .await
@@ -13800,11 +16532,7 @@ impl App {
                 let response = response
                     .error_for_status()
                     .map_err(|error| error.to_string())?;
-                response
-                    .bytes()
-                    .await
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|error| error.to_string())
+                read_limited_response(response, 2 * 1024 * 1024).await
             },
         );
         self.package_job = Some((entry, job));
@@ -13829,9 +16557,16 @@ impl App {
         };
         let path = dir.join(format!("{stem}.js"));
         let url = entry.url.clone();
-        if !entry.package_sha256.is_empty()
-            && core_update::sha256_hex(&bytes) != entry.package_sha256
-        {
+        let expected_sha = entry.package_sha256.trim().to_ascii_lowercase();
+        if expected_sha.len() != 64 || !expected_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            self.error = Some(format!("「{}」缺少有效的 SHA-256 校验值", entry.name));
+            return;
+        }
+        if bytes.len() > 2 * 1024 * 1024 {
+            self.error = Some(format!("「{}」下载内容过大", entry.name));
+            return;
+        }
+        if core_update::sha256_hex(&bytes) != expected_sha {
             self.error = Some(format!("「{}」校验失败：云端 SHA-256 不匹配", entry.name));
             return;
         }
@@ -13986,39 +16721,50 @@ impl App {
         });
     }
 
-    /// Downloads a plain (already decrypted) episode to the cache in the
-    /// background. The player still streams the network copy, so playback
-    /// starts immediately; the completed file may be used on replay.
-    fn start_media_prefetch(&mut self, episode_id: &str, url: &str) -> bool {
+    /// Downloads a plain (or loopback-decrypted) episode to the cache in the
+    /// background. The player still streams while the file is filled, and a
+    /// completed file becomes the instant local source for that episode.
+    fn start_media_prefetch(
+        &mut self,
+        episode_id: &str,
+        url: &str,
+        priority: u8,
+        quality: &str,
+    ) -> bool {
         let Some(http) = self.http.clone() else {
             return false;
         };
         if url.is_empty() || url.contains(".m3u8") {
             return false;
         }
-        if let Some(entry) = self.media_prefetch.get(episode_id) {
-            return !entry.cancel.is_cancelled();
+        let quality = quality.trim();
+        let quality = if quality.is_empty() { "auto" } else { quality };
+        let key = media_cache_key(episode_id, quality);
+        if let Some(entry) = self.media_prefetch.get(&key) {
+            if entry.done || !entry.cancel.is_cancelled() {
+                return true;
+            }
+            // A cancelled job may still be unwinding; replace its entry and
+            // use a fresh part file/job id so its cleanup cannot touch ours.
         }
         let dir = data_dir().join("cache").join("episodes");
         if std::fs::create_dir_all(&dir).is_err() {
             return false;
         }
-        let stem: String = episode_id
-            .chars()
-            .map(|ch| {
-                if ch.is_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let stem = format!(
+            "{}__{}",
+            cache_stem(episode_id),
+            cache_stem(&quality.to_ascii_lowercase())
+        );
         let path = dir.join(format!("{stem}.mp4"));
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > 0 {
                 self.media_prefetch.insert(
-                    episode_id.to_string(),
+                    key.clone(),
                     MediaPrefetch {
+                        episode_id: episode_id.to_string(),
+                        quality: quality.to_string(),
+                        job: 0,
                         received: meta.len(),
                         total: meta.len(),
                         done: true,
@@ -14030,17 +16776,22 @@ impl App {
                 return true;
             }
         }
-        let part = path.with_extension("mp4.part");
+        self.prefetch_job = self.prefetch_job.wrapping_add(1).max(1);
+        let job = self.prefetch_job;
+        let part = path.with_extension(format!("{job}.part"));
         let tx = self.tx.clone();
-        let eid = episode_id.to_string();
+        let job_key = key.clone();
         let url = url.to_string();
         let throttle = Arc::new(AtomicBool::new(true));
         let cancel = Arc::new(feed_preview::Cancel::default());
         let gate = self.download_gate.clone();
         self.cancel_feed_warm();
         self.media_prefetch.insert(
-            eid.clone(),
+            key,
             MediaPrefetch {
+                episode_id: episode_id.to_string(),
+                quality: quality.to_string(),
+                job,
                 path: path.clone(),
                 throttle: throttle.clone(),
                 cancel: cancel.clone(),
@@ -14049,10 +16800,16 @@ impl App {
         );
         self.rt.spawn(async move {
             use std::io::Write;
+            let (delay, rate) = match priority {
+                1 => (Duration::from_millis(100), 6_000_000.0),
+                2 => (Duration::from_millis(300), 3_000_000.0),
+                3 => (Duration::from_millis(600), 2_000_000.0),
+                _ => (Duration::from_secs(2), 600_000.0),
+            };
             let result = cancel
                 .run(async {
                     // Do not compete with initial playback or an obsolete warmup.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(delay).await;
                     let _permit = gate
                         .acquire_owned()
                         .await
@@ -14080,12 +16837,12 @@ impl App {
                         file.write_all(&chunk).map_err(|error| error.to_string())?;
                         received += chunk.len() as u64;
                         while throttle.load(Ordering::Relaxed) {
-                            // Keep playback in front: ~0.6 MB/s while it streams,
-                            // unlimited while paused.
-                            const RATE: f64 = 600_000.0;
-                            let allowed = (started.elapsed().as_secs_f64() * RATE) as u64;
+                            // Normal cache yields to the playing stream (~0.6 MB/s);
+                            // upcoming preloads use faster lanes so the window is
+                            // ready before the viewer presses next.
+                            let allowed = (started.elapsed().as_secs_f64() * rate) as u64;
                             if received > allowed {
-                                let wait = ((received - allowed) as f64 / RATE).min(0.25);
+                                let wait = ((received - allowed) as f64 / rate).min(0.25);
                                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                             } else {
                                 break;
@@ -14093,7 +16850,8 @@ impl App {
                         }
                         if last_report.elapsed() >= Duration::from_millis(250) {
                             let _ = tx.send(Msg::PrefetchProgress {
-                                episode_id: eid.clone(),
+                                key: job_key.clone(),
+                                job,
                                 received,
                                 total,
                             });
@@ -14107,12 +16865,14 @@ impl App {
                     drop(file);
                     std::fs::rename(&part, &path).map_err(|error| error.to_string())?;
                     let _ = tx.send(Msg::PrefetchProgress {
-                        episode_id: eid.clone(),
+                        key: job_key.clone(),
+                        job,
                         received,
                         total,
                     });
                     let _ = tx.send(Msg::PrefetchDone {
-                        episode_id: eid.clone(),
+                        key: job_key.clone(),
+                        job,
                         path,
                     });
                     Ok::<(), String>(())
@@ -14120,7 +16880,7 @@ impl App {
                 .await;
             if !matches!(result, Some(Ok(()))) {
                 let _ = std::fs::remove_file(&part);
-                let _ = tx.send(Msg::PrefetchFailed { episode_id: eid });
+                let _ = tx.send(Msg::PrefetchFailed { key: job_key, job });
             }
         });
         true
@@ -14239,9 +16999,13 @@ impl App {
 
     fn source_overlay(&mut self, ui: &mut egui::Ui) {
         use design::console as c;
-        let body = Self::body_rect(ui);
-        ui.painter()
-            .rect_filled(body, 0.0, egui::Color32::from_black_alpha(170));
+        let ctx = ui.ctx().clone();
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(170),
+            "source-add",
+        );
         let mut submit = false;
         let mut cancel = false;
         let heading = if self.source_editing.is_some() {
@@ -14250,9 +17014,9 @@ impl App {
             "接入内容源"
         };
         egui::Area::new(egui::Id::unique("source-add-panel"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -24.0))
-            .show(ui.ctx(), |ui| {
+            .show(&ctx, |ui| {
                 egui::Frame::new()
                     .fill(c::INK)
                     .stroke(egui::Stroke::new(1.0, c::LINE))
@@ -14271,12 +17035,10 @@ impl App {
                                 .color(c::FOG),
                         );
                         ui.add_space(10.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.source_url_input)
-                                .hint_text("http://127.0.0.1:8787")
-                                .desired_width(f32::INFINITY)
-                                .font(egui::TextStyle::Monospace),
-                        );
+                        ui.add(console_edit(
+                            &mut self.source_url_input,
+                            "http://127.0.0.1:8787",
+                        ));
                         if let Some(error) = self.error.clone() {
                             ui.add_space(6.0);
                             ui.label(
@@ -14308,15 +17070,19 @@ impl App {
 
     fn local_overlay(&mut self, ui: &mut egui::Ui) {
         use design::console as c;
-        let body = Self::body_rect(ui);
-        ui.painter()
-            .rect_filled(body, 0.0, egui::Color32::from_black_alpha(170));
+        let ctx = ui.ctx().clone();
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(170),
+            "source-local",
+        );
         let mut submit = false;
         let mut cancel = false;
         egui::Area::new(egui::Id::unique("source-local-panel"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -24.0))
-            .show(ui.ctx(), |ui| {
+            .show(&ctx, |ui| {
                 egui::Frame::new()
                     .fill(c::INK)
                     .stroke(egui::Stroke::new(1.0, c::LINE))
@@ -14335,12 +17101,10 @@ impl App {
                                 .color(c::FOG),
                         );
                         ui.add_space(10.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.local_file_input)
-                                .hint_text("D:\\Videos\\movie.mp4")
-                                .desired_width(f32::INFINITY)
-                                .font(egui::TextStyle::Monospace),
-                        );
+                        ui.add(console_edit(
+                            &mut self.local_file_input,
+                            "D:\\Videos\\movie.mp4",
+                        ));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if console_key(ui, "打开本机视频", 132.0, 38.0, true).clicked() {
@@ -14657,6 +17421,9 @@ impl App {
             egui::vec2(width, poster_height + 46.0),
             egui::Sense::click(),
         );
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title));
+        let hover = design::hover_amount(ui, &response);
         let poster = egui::Rect::from_min_size(rect.min, egui::vec2(width, poster_height));
         let texture = self.cover_texture_at(&item.cover, 300);
         if let Some((texture, size, alpha)) = texture {
@@ -14733,13 +17500,16 @@ impl App {
                 ],
                 egui::Stroke::new(1.0, color),
             );
-        } else if response.hovered() {
+        } else if hover > 0.01 {
             ui.painter().add(egui::Shape::rect_stroke(
                 poster,
                 egui::CornerRadius::same(6),
-                egui::Stroke::new(1.0, design::with_alpha(design::ACCENT, 0.55)),
+                egui::Stroke::new(1.0, design::with_alpha(palette.accent, 0.55 * hover)),
                 egui::StrokeKind::Inside,
             ));
+        }
+        if response.has_focus() {
+            design::paint_focus_ring(ui.painter(), poster, 6.0);
         }
         let label = egui::Rect::from_min_size(
             egui::pos2(poster.left(), poster.bottom() - 26.0),
@@ -14755,7 +17525,7 @@ impl App {
             egui::Align2::LEFT_CENTER,
             format!("{rank:02}"),
             egui::FontId::proportional(12.0),
-            metal.unwrap_or(palette.text),
+            metal.unwrap_or(egui::Color32::WHITE),
         );
         let score = extra_int(item, "score");
         if score > 0 {
@@ -14764,7 +17534,7 @@ impl App {
                 egui::Align2::RIGHT_CENTER,
                 format!("{score} 分"),
                 egui::FontId::proportional(10.5),
-                palette.text2,
+                egui::Color32::from_white_alpha(200),
             );
         }
         ui.painter().text(
@@ -14772,11 +17542,7 @@ impl App {
             egui::Align2::LEFT_TOP,
             design::ellipsize(ui, &item.title, 14.5, width),
             egui::FontId::proportional(14.5),
-            if response.hovered() {
-                palette.text
-            } else {
-                palette.text2
-            },
+            design::mix(palette.text2, palette.text, hover),
         );
         let meta = if item.tags.is_empty() {
             if item.episode_count > 0 {
@@ -14946,16 +17712,36 @@ impl App {
                         let active = *date == data.target_date;
                         let (rect, response) =
                             ui.allocate_exact_size(egui::vec2(58.0, 52.0), egui::Sense::click());
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let top = if *date == data.current_date {
                             "今天".to_string()
                         } else {
                             calendar_weekday(date)
                         };
-                        let day = if date.is_ascii() && date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+                        let day = if date.is_ascii()
+                            && date.len() == 8
+                            && date.bytes().all(|b| b.is_ascii_digit())
+                        {
                             format!("{}.{}", &date[4..6], &date[6..8])
                         } else {
                             String::new()
                         };
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                active,
+                                format!("{top} {day}"),
+                            )
+                        });
+                        let hover = design::hover_amount(ui, &response);
+                        if hover > 0.01 && !active {
+                            ui.painter().rect_filled(
+                                rect.shrink(1.0),
+                                egui::CornerRadius::same(7),
+                                design::with_alpha(palette.text, 0.05 * hover),
+                            );
+                        }
                         ui.painter().text(
                             egui::pos2(rect.center().x, rect.top() + 14.0),
                             egui::Align2::CENTER_CENTER,
@@ -14964,7 +17750,7 @@ impl App {
                             if active {
                                 palette.accent
                             } else {
-                                palette.text3
+                                design::mix(palette.text3, palette.text2, hover)
                             },
                         );
                         ui.painter().text(
@@ -14972,17 +17758,30 @@ impl App {
                             egui::Align2::CENTER_CENTER,
                             day,
                             egui::FontId::proportional(13.0),
-                            if active { palette.text } else { palette.text2 },
+                            design::mix(
+                                palette.text2,
+                                palette.text,
+                                hover.max(if active { 1.0 } else { 0.0 }),
+                            ),
                         );
-                        if active {
+                        let on = design::animate_bool(
+                            ui.ctx(),
+                            response.id.with("selected"),
+                            active,
+                            0.15,
+                        );
+                        if on > 0.01 {
                             ui.painter().add(egui::Shape::rect_filled(
                                 egui::Rect::from_center_size(
                                     egui::pos2(rect.center().x, rect.bottom() - 2.0),
-                                    egui::vec2(18.0, 2.0),
+                                    egui::vec2(18.0 * on, 2.0),
                                 ),
                                 egui::CornerRadius::same(1),
                                 palette.accent,
                             ));
+                        }
+                        if response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), rect, 6.0);
                         }
                         if response.clicked() && !active {
                             self.load_calendar(date, true);
@@ -15032,12 +17831,27 @@ impl App {
                         egui::vec2(ui.available_width(), 86.0),
                         egui::Sense::click(),
                     );
-                    if response.hovered() {
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title)
+                    });
+                    let hover = design::hover_amount(ui, &response);
+                    if hover > 0.01 || response.is_pointer_button_down_on() {
                         ui.painter().add(egui::Shape::rect_filled(
                             rect,
                             egui::CornerRadius::same(8),
-                            egui::Color32::from_white_alpha(6),
+                            design::with_alpha(
+                                palette.text,
+                                0.05 * hover.max(if response.is_pointer_button_down_on() {
+                                    0.6
+                                } else {
+                                    0.0
+                                }),
+                            ),
                         ));
+                    }
+                    if response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), rect.shrink(2.0), 8.0);
                     }
                     let thumb = egui::Rect::from_min_size(
                         rect.left_top() + egui::vec2(8.0, 8.0),
@@ -15073,7 +17887,7 @@ impl App {
                     ui.painter().text(
                         egui::pos2(thumb.right() + 12.0, rect.top() + 50.0),
                         egui::Align2::LEFT_CENTER,
-                        badges,
+                        design::ellipsize(ui, &badges, 11.0, rect.width() - 90.0),
                         egui::FontId::proportional(11.0),
                         palette.text3,
                     );
@@ -15187,7 +18001,7 @@ impl App {
         }
         if self.list.category.filters_open && !groups.is_empty() {
             egui::Frame::new()
-                .fill(egui::Color32::from_black_alpha(61))
+                .fill(design::with_alpha(palette.surface2, 0.55))
                 .stroke(egui::Stroke::new(1.0, palette.border))
                 .corner_radius(egui::CornerRadius::same(design::CARD_RADIUS))
                 .inner_margin(egui::Margin::symmetric(14, 8))
@@ -15331,13 +18145,21 @@ impl App {
             ui.painter().text(
                 body.center(),
                 egui::Align2::CENTER_CENTER,
-                if self.detail_loading { "正在加载…" } else { "页面已关闭，点击返回" },
+                if self.detail_loading {
+                    "正在加载…"
+                } else {
+                    "页面已关闭，点击返回"
+                },
                 egui::FontId::proportional(13.0),
                 design::TEXT2,
             );
             if !self.detail_loading
                 && ui
-                    .interact(body, egui::Id::unique("detail-closed"), egui::Sense::click())
+                    .interact(
+                        body,
+                        egui::Id::unique("detail-closed"),
+                        egui::Sense::click(),
+                    )
                     .clicked()
             {
                 self.go_back();
@@ -15345,17 +18167,21 @@ impl App {
             return;
         };
         let palette = self.palette();
-        let DetailView { item, episodes, selected } = detail;
-        let album = self.album_items.clone();
-        let related = self.related_items.clone();
-        let related_works = self.related_works.clone();
-        let reviews = self.detail_reviews.clone();
-        let detail_review_score = self.detail_review_score.clone();
+        let DetailView {
+            item,
+            episodes,
+            selected,
+        } = detail;
+        let album = std::mem::take(&mut self.album_items);
+        let related = std::mem::take(&mut self.related_items);
+        let related_groups = self.related_groups.clone();
+        let reviews = std::mem::take(&mut self.detail_reviews);
+        let detail_review_score = std::mem::take(&mut self.detail_review_score);
         let detail_review_score_count = self.detail_review_score_count;
         let reviews_loading = self.reviews_loading;
-        let reviews_error = self.reviews_error.clone();
-        let emoji_map = self.emoji_map.clone();
-        let emoji_ids = self.emoji_art(reviews.iter().map(|review| review.text.clone()));
+        let reviews_error = self.reviews_error.take();
+        let emoji_map = Arc::clone(&self.emoji_map);
+        let emoji_ids = self.emoji_art(reviews.iter().map(|review| review.text.as_str()));
         let art = {
             let own = extra_str(&item, "backdrop");
             if own.is_empty() {
@@ -15421,7 +18247,10 @@ impl App {
         }
 
         let source_id = self.catalog.manifest().id.clone();
-        let resume = self.history.iter().find(|row| row.source_id == source_id && row.item_id == item.id)
+        let resume = self
+            .history
+            .iter()
+            .find(|row| row.source_id == source_id && row.item_id == item.id)
             .and_then(|row| {
                 episodes
                     .iter()
@@ -15542,14 +18371,16 @@ impl App {
                             egui::Align2::LEFT_BOTTOM,
                             &score,
                             egui::FontId::proportional(26.0),
-                            palette.accent,
+                            // The poster bottom is always dark-scrimmed, even in
+                            // the light theme; palette text would be unreadable.
+                            design::ACCENT,
                         );
                         painter.text(
                             egui::pos2(poster_rect.left() + 16.0, poster_rect.bottom() - 13.0),
                             egui::Align2::LEFT_TOP,
                             "分",
                             egui::FontId::proportional(10.0),
-                            design::with_alpha(palette.text, 0.7),
+                            egui::Color32::from_white_alpha(190),
                         );
                     }
                 }
@@ -15640,14 +18471,22 @@ impl App {
                             },
                         );
                     }
-                    if let Some(novel) = item.extra.get("related_novel").filter(|value| value.is_object()) {
-                        let title = ["title", "short_title"].iter()
+                    if let Some(novel) = item
+                        .extra
+                        .get("related_novel")
+                        .filter(|value| value.is_object())
+                    {
+                        let title = ["title", "short_title"]
+                            .iter()
                             .find_map(|key| novel.get(*key).and_then(Value::as_str))
-                            .map(str::trim).filter(|text| !text.is_empty());
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty());
                         if let Some(title) = title {
                             let mut meta = Vec::new();
                             let reads = novel.get("reads").and_then(Value::as_i64).unwrap_or(0);
-                            if reads > 0 { meta.push(format!("人气 {reads}")); }
+                            if reads > 0 {
+                                meta.push(format!("人气 {reads}"));
+                            }
                             match novel.get("status").and_then(Value::as_i64).unwrap_or(-1) {
                                 0 => meta.push("已完结".to_string()),
                                 1 => meta.push("连载中".to_string()),
@@ -15655,17 +18494,32 @@ impl App {
                                 _ => {}
                             }
                             if let Some(tags) = novel.get("tags").and_then(Value::as_array) {
-                                let words: Vec<&str> = tags.iter().filter_map(Value::as_str).take(4).collect();
-                                if !words.is_empty() { meta.push(words.join(" / ")); }
+                                let words: Vec<&str> =
+                                    tags.iter().filter_map(Value::as_str).take(4).collect();
+                                if !words.is_empty() {
+                                    meta.push(words.join(" / "));
+                                }
                             }
                             ui.add_space(14.0);
-                            ui.label(egui::RichText::new("原著小说").size(11.5).color(palette.text3));
+                            ui.label(
+                                egui::RichText::new("原著小说")
+                                    .size(11.5)
+                                    .color(palette.text3),
+                            );
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(title).font(design::display_font(17.0)).color(palette.text));
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .font(design::display_font(17.0))
+                                        .color(palette.text),
+                                );
                                 if !meta.is_empty() {
                                     ui.add_space(10.0);
-                                    ui.label(egui::RichText::new(meta.join("  ·  ")).size(12.0).color(palette.text3));
+                                    ui.label(
+                                        egui::RichText::new(meta.join("  ·  "))
+                                            .size(12.0)
+                                            .color(palette.text3),
+                                    );
                                 }
                             });
                         }
@@ -15674,26 +18528,40 @@ impl App {
                     ui.horizontal(|ui| {
                         let (button, response) =
                             ui.allocate_exact_size(egui::vec2(236.0, 48.0), egui::Sense::click());
-                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let response = if has_episodes {
+                            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        } else {
+                            response
+                        };
                         let enabled = has_episodes;
-                        let hover = ui.ctx().animate_bool_with_time_and_easing(
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, enabled, &play_label)
+                        });
+                        let hover = design::animate_bool(
+                            ui.ctx(),
                             response.id.with("hover"),
                             response.hovered() && enabled,
                             0.14,
-                            egui::emath::easing::cubic_out,
                         );
-                        let fill = if response.is_pointer_button_down_on() && enabled {
-                            design::mix(design::ACCENT, egui::Color32::BLACK, 0.14)
+                        let fill = if !enabled {
+                            design::mix(palette.accent_fill, palette.surface2, 0.65)
+                        } else if response.is_pointer_button_down_on() {
+                            design::mix(palette.accent_fill, egui::Color32::BLACK, 0.14)
                         } else if hover > 0.01 {
-                            design::mix(design::ACCENT, egui::Color32::WHITE, 0.08 * hover)
+                            design::mix(palette.accent_fill, egui::Color32::WHITE, 0.08 * hover)
                         } else {
-                            design::ACCENT
+                            palette.accent_fill
                         };
                         ui.painter().rect_filled(button, 24.0, fill);
+                        let ink = if enabled {
+                            egui::Color32::WHITE
+                        } else {
+                            design::with_alpha(egui::Color32::WHITE, 0.5)
+                        };
                         let galley = ui.painter().layout_no_wrap(
                             play_label.clone(),
                             design::display_font(14.5),
-                            egui::Color32::WHITE,
+                            ink,
                         );
                         let icon_width = 18.0;
                         let total = icon_width + 8.0 + galley.size().x;
@@ -15711,17 +18579,20 @@ impl App {
                                 egui::Align2::LEFT_CENTER,
                                 design::icon::PLAY,
                                 design::icon_font(17.0),
-                                egui::Color32::WHITE,
+                                ink,
                             );
                         }
-                        ui.painter().galley(
+                        ui.painter().galley_with_override_text_color(
                             egui::pos2(
                                 start + icon_width + 8.0,
                                 button.center().y - galley.size().y * 0.5,
                             ),
                             galley,
-                            egui::Color32::WHITE,
+                            ink,
                         );
+                        if enabled && response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), button, 24.0);
+                        }
                         if response.clicked() && enabled && !self.plan_loading {
                             self.plan_loading = true;
                             ui.ctx().request_repaint();
@@ -15758,11 +18629,11 @@ impl App {
                             let (cell, response) = ui
                                 .allocate_exact_size(egui::vec2(46.0, 58.0), egui::Sense::click());
                             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let hover = ui.ctx().animate_bool_with_time_and_easing(
+                            let hover = design::animate_bool(
+                                ui.ctx(),
                                 response.id.with("hover"),
                                 response.hovered(),
                                 0.14,
-                                egui::emath::easing::cubic_out,
                             );
                             if hover > 0.01 {
                                 ui.painter().rect_filled(
@@ -15781,11 +18652,11 @@ impl App {
                             if response.has_focus() {
                                 design::paint_focus_ring(ui.painter(), cell, 8.0);
                             }
-                            let on = ui.ctx().animate_bool_with_time_and_easing(
+                            let on = design::animate_bool(
+                                ui.ctx(),
                                 response.id.with("action-on"),
                                 active,
                                 0.18,
-                                egui::emath::easing::cubic_out,
                             );
                             let color = design::mix(
                                 design::mix(palette.text2, palette.text, 0.5 * hover),
@@ -15896,6 +18767,17 @@ impl App {
             // ---------------------------------------------------- 选集
             let total = episodes.len();
             let pages = total.div_ceil(30).max(1);
+            if !self.detail_ep_located && total > 0 {
+                self.detail_ep_located = true;
+                let active_index = resume.as_ref().map(|(_, index)| *index).or_else(|| {
+                    selected
+                        .as_deref()
+                        .and_then(|id| episodes.iter().position(|episode| episode.id == id))
+                });
+                if let Some(index) = active_index {
+                    self.detail_ep_page = index / 30;
+                }
+            }
             let page = self.detail_ep_page.min(pages - 1);
             let page_start = page * 30;
             let page_end = (page_start + 30).min(total);
@@ -15906,7 +18788,12 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.add_space(48.0);
-                let watched = resume.as_ref().map(|(_, index)| format!("上次看到第 {} 集", episode_number(&episodes, *index))).unwrap_or_else(|| "尚未观看".to_string());
+                let watched = resume
+                    .as_ref()
+                    .map(|(_, index)| {
+                        format!("上次看到第 {} 集", episode_number(&episodes, *index))
+                    })
+                    .unwrap_or_else(|| "尚未观看".to_string());
                 ui.label(
                     egui::RichText::new(format!("{watched} · 可选 {total} 集"))
                         .size(11.0)
@@ -15915,7 +18802,11 @@ impl App {
                 let range = if total == 0 {
                     "0".to_string()
                 } else {
-                    format!("{}–{}", episode_number(&episodes,page_start),episode_number(&episodes,page_end-1))
+                    format!(
+                        "{}–{}",
+                        episode_number(&episodes, page_start),
+                        episode_number(&episodes, page_end - 1)
+                    )
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(48.0);
@@ -15953,35 +18844,75 @@ impl App {
                                 ),
                             egui::vec2(cell_w, cell_h),
                         );
-                        let response = ui.interact(
-                            rect,
-                            egui::Id::unique(("detail-episode", item.id.as_str(), index)),
-                            egui::Sense::click(),
+                        let response = ui
+                            .interact(
+                                rect,
+                                egui::Id::unique(("detail-episode", item.id.as_str(), index)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let number = episode_number(&episodes, index);
+                        let selected = selected_index == Some(index);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                selected,
+                                format!("第{number}集"),
+                            )
+                        });
+                        let hover = design::hover_amount(ui, &response);
+                        let on = design::animate_bool(
+                            ui.ctx(),
+                            response.id.with("selected"),
+                            selected,
+                            0.15,
                         );
-                        if response.hovered() {
+                        if hover > 0.01 || response.is_pointer_button_down_on() || on > 0.01 {
                             ui.painter().rect_filled(
                                 rect,
                                 0.0,
-                                design::with_alpha(palette.text, 0.07),
+                                if selected || on > 0.01 {
+                                    design::with_alpha(palette.accent, 0.10 * on.max(0.35))
+                                } else {
+                                    design::with_alpha(
+                                        palette.text,
+                                        if response.is_pointer_button_down_on() {
+                                            0.12
+                                        } else {
+                                            0.07 * hover
+                                        },
+                                    )
+                                },
                             );
                         }
                         ui.painter().rect_stroke(
                             rect,
                             0.0,
-                            egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.14)),
+                            egui::Stroke::new(
+                                1.0,
+                                design::mix(
+                                    design::with_alpha(palette.text, 0.14),
+                                    palette.accent,
+                                    on,
+                                ),
+                            ),
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            episode_number(&episodes,index).to_string(),
+                            number.to_string(),
                             egui::FontId::proportional(12.5),
-                            if selected_index == Some(index) {
+                            if selected {
                                 palette.accent
                             } else {
-                                palette.text2
+                                design::mix(palette.text2, palette.text, hover)
                             },
                         );
+                        if response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), rect, 0.0);
+                        }
                         if response.clicked() {
                             play_index = Some(index);
                         }
@@ -16010,8 +18941,14 @@ impl App {
                         let response = response
                             .on_hover_text(&entry.title)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.title)
+                        });
+                        let hover = design::hover_amount(ui, &response);
                         let poster = egui::Rect::from_min_size(card.min, egui::vec2(104.0, 146.0));
-                        if let Some((texture, size, alpha)) = self.cover_texture_at(&entry.cover, 240) {
+                        if let Some((texture, size, alpha)) =
+                            self.cover_texture_at(&entry.cover, 240)
+                        {
                             design::paint_cover(
                                 ui.painter(),
                                 texture,
@@ -16026,9 +18963,19 @@ impl App {
                         ui.painter().rect_stroke(
                             poster,
                             0.0,
-                            egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.20)),
+                            egui::Stroke::new(
+                                1.0,
+                                design::mix(
+                                    design::with_alpha(palette.text, 0.20),
+                                    palette.accent,
+                                    0.8 * hover,
+                                ),
+                            ),
                             egui::StrokeKind::Inside,
                         );
+                        if response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), poster, 0.0);
+                        }
                         if entry.id == item.id {
                             ui.painter().text(
                                 egui::pos2(poster.left() + 6.0, poster.bottom() - 5.0),
@@ -16043,7 +18990,7 @@ impl App {
                             egui::Align2::LEFT_TOP,
                             design::ellipsize(ui, &entry.title, 11.5, 100.0),
                             egui::FontId::proportional(11.5),
-                            palette.text2,
+                            design::mix(palette.text2, palette.text, hover),
                         );
                         if response.clicked() {
                             open_item = Some(entry.id.clone());
@@ -16057,21 +19004,19 @@ impl App {
             if self.catalog.manifest().supports("comments") {
                 let review_total = extra_int(&item, "review_count")
                     .max(extra_int(&item, "comment_count"))
+                    .max(self.detail_review_total)
                     .max(reviews.len() as i64);
                 let review_meta = if detail_review_score.is_empty() {
                     format!("全部 {review_total} 条")
                 } else if detail_review_score_count > 0 {
-                    format!("{} 分 · {} 人评分 · 全部 {} 条", detail_review_score, detail_review_score_count, review_total)
+                    format!(
+                        "{} 分 · {} 人评分 · 全部 {} 条",
+                        detail_review_score, detail_review_score_count, review_total
+                    )
                 } else {
                     format!("{} 分 · 全部 {} 条", detail_review_score, review_total)
                 };
-                if detail_header(
-                    ui,
-                    "剧评",
-                    Some(&review_meta),
-                    true,
-                    palette,
-                ) {
+                if detail_header(ui, "剧评", Some(&review_meta), true, palette) {
                     let episode_id = episodes.first().map(|episode| episode.id.clone());
                     self.open_comments_kind(&item, episode_id, "review");
                 }
@@ -16103,7 +19048,7 @@ impl App {
                             .size(11.5)
                             .color(palette.text3),
                         );
-                        if needs_login && console_text_key(ui, "登录", palette.accent).clicked() {
+                        if needs_login && design::text_link(ui, "登录", palette).clicked() {
                             login_now = true;
                         }
                     });
@@ -16150,8 +19095,10 @@ impl App {
                             palette.text2,
                         );
                         let name_x = avatar.right() + 10.0;
+                        let name_max = (row.right() - 60.0 - name_x - 8.0 - 110.0).max(48.0);
+                        let name_text = design::ellipsize(ui, &review.user_name, 12.0, name_max);
                         let name = painter.layout_no_wrap(
-                            review.user_name.clone(),
+                            name_text,
                             egui::FontId::proportional(12.0),
                             palette.text,
                         );
@@ -16205,7 +19152,13 @@ impl App {
                     if reviews.len() > shown {
                         ui.horizontal(|ui| {
                             ui.add_space(48.0);
-                            if console_text_key(ui, &format!("查看全部 {} 条剧评 →", review_total), palette.accent).clicked() {
+                            if design::text_link(
+                                ui,
+                                &format!("查看全部 {} 条剧评 →", review_total),
+                                palette,
+                            )
+                            .clicked()
+                            {
                                 let episode_id = episodes.first().map(|episode| episode.id.clone());
                                 self.open_comments_kind(&item, episode_id, "review");
                             }
@@ -16216,60 +19169,16 @@ impl App {
             ui.add_space(30.0);
 
             // ---------------------------------------------- 相关作品 / 相关推荐
-            let mut groups: Vec<(String, Vec<Item>)> = Vec::new();
-            if let Some(works) = related_works.as_ref() {
-                let has_novel = works.get("novel").is_some_and(Value::is_object);
-                let mut seen: HashSet<String> = HashSet::new();
-                seen.insert(item.id.clone());
-                let mut seasons: Vec<Item> = Vec::new();
-                let mut adaptations: Vec<Item> = Vec::new();
-                if let Some(rows) = works.get("adaptations").and_then(Value::as_array) {
-                    for row in rows {
-                        if row.get("current").and_then(Value::as_bool) == Some(true) {
-                            continue;
-                        }
-                        let Some(entry) = row.get("item").map(Item::from_json) else {
-                            continue;
-                        };
-                        if entry.id.is_empty() || entry.id == item.id || !seen.insert(entry.id.clone()) {
-                            continue;
-                        }
-                        if row.get("kind").and_then(Value::as_str) == Some("season") {
-                            seasons.push(entry);
-                        } else {
-                            adaptations.push(entry);
-                        }
+            let mut fallback_groups: Vec<(String, Vec<Item>)> = Vec::new();
+            let groups: &[(String, Vec<Item>)] = match related_groups.as_deref() {
+                Some(groups) => groups,
+                None => {
+                    if !related.is_empty() {
+                        fallback_groups.push(("相关推荐".to_string(), related.clone()));
                     }
+                    &fallback_groups
                 }
-                if !seasons.is_empty() {
-                    groups.push(("作品系列".to_string(), seasons));
-                }
-                if !adaptations.is_empty() {
-                    groups.push((
-                        if has_novel { "原著 → 改编作品".to_string() } else { "相关作品".to_string() },
-                        adaptations,
-                    ));
-                }
-                let mut add_group = |key: &str, title: &str, groups: &mut Vec<(String, Vec<Item>)>| {
-                    let rows: Vec<Item> = works
-                        .get(key)
-                        .and_then(Value::as_array)
-                        .map(|rows| {
-                            rows.iter()
-                                .map(Item::from_json)
-                                .filter(|entry| !entry.id.is_empty() && entry.id != item.id && seen.insert(entry.id.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !rows.is_empty() {
-                        groups.push((title.to_string(), rows));
-                    }
-                };
-                add_group("comics", "同类型漫剧推荐", &mut groups);
-                add_group("recommends", "相关推荐", &mut groups);
-            } else if !related.is_empty() {
-                groups.push(("相关推荐".to_string(), related.clone()));
-            }
+            };
             for (group_index, (title, entries)) in groups.iter().enumerate() {
                 detail_header(
                     ui,
@@ -16296,7 +19205,9 @@ impl App {
                         );
                         let poster =
                             egui::Rect::from_min_size(card.min, egui::vec2(card_w, card_h));
-                        if let Some((texture, size, alpha)) = self.cover_texture_at(&entry.cover, 320) {
+                        if let Some((texture, size, alpha)) =
+                            self.cover_texture_at(&entry.cover, 320)
+                        {
                             design::paint_cover(
                                 ui.painter(),
                                 texture,
@@ -16319,11 +19230,41 @@ impl App {
                             egui::FontId::proportional(11.5),
                             palette.text2,
                         );
-                        let response = ui.interact(
-                            poster,
-                            egui::Id::unique(("detail-related", item.id.as_str(), group_index, index)),
-                            egui::Sense::click(),
-                        );
+                        let response = ui
+                            .interact(
+                                poster,
+                                egui::Id::unique((
+                                    "detail-related",
+                                    item.id.as_str(),
+                                    group_index,
+                                    index,
+                                )),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text(&entry.title)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.title)
+                        });
+                        let hover = design::hover_amount(ui, &response);
+                        if hover > 0.01 {
+                            ui.painter().rect_stroke(
+                                poster,
+                                egui::CornerRadius::same(4),
+                                egui::Stroke::new(
+                                    1.0 + hover,
+                                    design::mix(
+                                        design::with_alpha(palette.text, 0.10),
+                                        palette.accent,
+                                        hover,
+                                    ),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), poster, 4.0);
+                        }
                         if response.clicked() {
                             open_item = Some(entry.id.clone());
                         }
@@ -16335,108 +19276,43 @@ impl App {
             let _ = width;
         });
 
+        // Restore the borrowed detail collections before running actions, which
+        // may replace them through a new navigation or playback state.
+        self.album_items = album;
+        self.related_items = related;
+        self.detail_reviews = reviews;
+        self.detail_review_score = detail_review_score;
+        self.reviews_error = reviews_error;
+
         if toggle_favorite {
             self.toggle_favorite(&item);
         }
         if toggle_like {
-            if self.catalog.is_v2() && self.account.is_none() {
-                self.open_login();
-            } else if self.catalog.manifest().supports("like") {
-                let key = Self::liked_key(&item.id, selected.as_deref());
-                let now_liked = !self.is_liked(&item.id, selected.as_deref());
-                if now_liked {
-                    self.liked.insert(key);
-                } else {
-                    self.liked.remove(&key);
-                }
-                let catalog = self.catalog.clone();
-                let item_id = item.id.clone();
-                let episode = selected.clone();
-                self.rt.spawn(async move {
-                    let _ = catalog
-                        .set_like(&item_id, now_liked, episode.as_deref())
-                        .await;
-                });
-            }
+            self.toggle_like(&item.id, selected.clone());
         }
         if toggle_follow {
-            if self.catalog.is_v2() && self.account.is_none() {
-                self.open_login();
-            } else {
-                let now = !self.detail_followed;
-                self.detail_followed = now;
-                let local_only = matches!(self.catalog, Catalog::Local(_));
-                let update_arrays = !self.is_short_home() || local_only || self.catalog.is_v2();
-                if update_arrays {
-                    if now {
-                        if !self.follows.iter().any(|entry| entry.id == item.id) {
-                            self.follows.push(item.clone());
-                        }
-                    } else {
-                        self.follows.retain(|entry| entry.id != item.id);
-                    }
-                    if local_only {
-                        save_scoped_items(&self.store, "follows", &self.source_key, &self.follows);
-                    }
-                }
-                if !local_only {
-                    let catalog = self.catalog.clone();
-                    let item_id = item.id.clone();
-                    self.rt.spawn(async move {
-                        let _ = catalog.set_follow(&item_id, now).await;
-                    });
-                }
-                if self.catalog.is_v2() || local_only {
-                    self.feed_cache.remove("follow");
-                    if self.channel == "follow" {
-                        self.refresh_feed();
-                    }
-                }
-            }
+            self.toggle_follow(&item);
         }
         if toggle_reserve {
-            if self.catalog.is_v2() && self.account.is_none() {
-                self.open_login();
-            } else {
-                let now = !self.detail_reserved;
-                self.detail_reserved = now;
-                let local_only = matches!(self.catalog, Catalog::Local(_));
-                let update_arrays = !self.is_short_home() || local_only || self.catalog.is_v2();
-                if update_arrays {
-                    self.reservations_offline.retain(|entry| entry.id != item.id);
-                    if now {
-                        self.reservations_offline.push(item.clone());
-                    }
-                    if local_only {
-                        save_scoped_items(
-                            &self.store,
-                            "reservations_offline",
-                            &self.source_key,
-                            &self.reservations_offline,
-                        );
-                    }
-                }
-                if !local_only {
-                    let catalog = self.catalog.clone();
-                    let item_id = item.id.clone();
-                    self.rt.spawn(async move {
-                        let _ = catalog.set_reservation(&item_id, now).await;
-                    });
-                }
-            }
+            self.toggle_reserve(&item);
         }
         if share_now {
             let catalog = self.catalog.clone();
             let tx = self.tx.clone();
             let item_id = item.id.clone();
             let episode_id = selected.clone().unwrap_or_default();
+            let reply_epoch = self.catalog_epoch;
             self.rt.spawn(async move {
                 match catalog.share_link(&item_id, &episode_id).await {
                     Ok(link) => {
-                        let _ = tx.send(Msg::ShareLink(link));
+                        let _ = tx.send(Msg::CatalogReply(
+                            reply_epoch,
+                            Box::new(Msg::ShareLink(link)),
+                        ));
                     }
                     Err(error) => {
-                        let _ = tx.send(Msg::Toast(error));
+                        let _ =
+                            tx.send(Msg::CatalogReply(reply_epoch, Box::new(Msg::Toast(error))));
                     }
                 }
             });
@@ -16532,8 +19408,50 @@ impl App {
             self.player_seek_at = Some(std::time::Instant::now());
         }
         if let Some(error) = open_error {
-            self.error = Some(format!("播放失败：{error}"));
             self.player_switch_guard = false;
+            self.auto_advancing_episode = false;
+            self.seamless_pending = false;
+            self.player_fade_start = None;
+            self.player_fade_ready = false;
+            self.player_fade_level = 0.0;
+            if !self.plan_loading {
+                if self.try_recover_playback(&error) {
+                    return;
+                }
+                self.error = Some(format!("播放失败：{error}"));
+            }
+        }
+        let (player_present, waiting, wait_position) = match &self.player {
+            Some(view) => (
+                view.player.is_some(),
+                view.player.is_some()
+                    && !view.paused
+                    && !view.eof
+                    && !self.plan_loading
+                    && (loading || buffering || self.player_switch_guard),
+                view.position,
+            ),
+            None => (false, false, 0.0),
+        };
+        if player_present {
+            if waiting {
+                if (wait_position - self.player_wait_pos).abs() >= 0.05 {
+                    self.player_wait_pos = wait_position;
+                    self.player_wait_at = std::time::Instant::now();
+                } else if self.player_wait_at.elapsed() >= PLAYER_STALL_TIMEOUT {
+                    self.player_wait_at = std::time::Instant::now();
+                    self.player_switch_guard = false;
+                    if self.try_recover_playback("播放缓冲超时") {
+                        return;
+                    }
+                    if self.error.is_none() {
+                        self.error = Some("播放超时，请检查网络后重试".to_string());
+                    }
+                }
+            } else {
+                self.player_wait_pos = wait_position;
+                self.player_wait_at = std::time::Instant::now();
+            }
         }
         let Some(player) = self.player.as_ref() else {
             return;
@@ -16557,21 +19475,25 @@ impl App {
         let position = player.position;
         let duration = player.duration.max(0.01);
         let paused = player.paused;
-        if let Some(entry) = self.media_prefetch.get(&current) {
+        let quality = player.quality.clone();
+        let media_key = media_cache_key(&current, &quality);
+        if let Some(entry) = self.media_prefetch.get(&media_key) {
             // Playing: the cache yields to the stream. Paused: it runs at
             // full speed until the whole episode is on disk.
             entry.throttle.store(!paused, Ordering::Relaxed);
         }
+        if self.auto_advancing_episode && !self.plan_loading && !loading && !buffering && !paused {
+            self.auto_advancing_episode = false;
+        }
         let eof = player.eof;
         let volume = player.volume;
+        let muted = player.muted;
         let speed = player.speed;
         let subtitles = player.subtitles;
-        let quality = player.quality.clone();
-        let streams = player.streams.clone();
         let episodes_open = player.episodes_open;
         let thumbs = player.thumbs.clone();
         let sprite_url = thumbs.as_ref().map(|strip| strip.url.clone());
-        if position > 1.0 && !self.plan_loading {
+        if !self.plan_loading {
             self.prefetch_player_plans(&item, &episodes, &current, &quality);
         }
 
@@ -16610,15 +19532,27 @@ impl App {
                 egui::Key::ArrowRight,
                 egui::Key::ArrowUp,
                 egui::Key::ArrowDown,
+                egui::Key::Escape,
+                egui::Key::F,
+                egui::Key::M,
+                egui::Key::Questionmark,
             ]
             .iter()
             .any(|key| input.key_pressed(*key))
         });
         if keyboard_active {
+            self.auto_advancing_episode = false;
             self.player_controls_hidden = false;
             self.player_controls_at = std::time::Instant::now();
         }
-        if pointer_inside || local_scrubbing {
+        if self.auto_advancing_episode && pointer_active {
+            self.auto_advancing_episode = false;
+        }
+        if self.auto_advancing_episode {
+            // Automatic next keeps the chrome hidden: no hover, focus ring,
+            // title bar or loading overlay flashes between episodes.
+            self.player_controls_hidden = true;
+        } else if pointer_inside || local_scrubbing {
             if !self.player_pointer_inside || local_scrubbing {
                 self.player_controls_hidden = false;
                 self.player_controls_at = std::time::Instant::now();
@@ -16644,7 +19578,11 @@ impl App {
             return;
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.go_back();
+            // Drawer/modal overlays sit above the player: Escape must close
+            // them before it leaves the player screen.
+            if !self.dismiss_global_overlay() {
+                self.go_back();
+            }
             return;
         }
         let shortcuts_enabled = !overlay_open
@@ -16687,10 +19625,12 @@ impl App {
             let next = (volume + 5.0).min(100.0);
             if let Some(player) = &mut self.player {
                 player.volume = next;
+                player.muted = false;
             }
             if let Some(render) = &render_handle {
                 if let Ok(render) = render.lock() {
                     let _ = render.set_volume(next);
+                    let _ = render.set_mute(false);
                 }
             }
             self.settings.volume = (next / 100.0).clamp(0.0, 1.0);
@@ -16700,10 +19640,12 @@ impl App {
             let next = (volume - 5.0).max(0.0);
             if let Some(player) = &mut self.player {
                 player.volume = next;
+                player.muted = next <= 0.0;
             }
             if let Some(render) = &render_handle {
                 if let Ok(render) = render.lock() {
                     let _ = render.set_volume(next);
+                    let _ = render.set_mute(next <= 0.0);
                 }
             }
             self.settings.volume = (next / 100.0).clamp(0.0, 1.0);
@@ -16715,19 +19657,35 @@ impl App {
                 .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.player_fullscreen));
         }
         if shortcuts_enabled && ui.input(|input| input.key_pressed(egui::Key::M)) {
-            let muted = volume <= 0.5;
-            let next = if muted { 100.0 } else { 0.0 };
+            let currently_muted = muted || volume <= 0.5;
+            let next_muted = !currently_muted;
+            let next_volume = if currently_muted && volume <= 0.5 {
+                let restore = if self.settings.volume > 0.0 {
+                    (self.settings.volume * 100.0).round()
+                } else {
+                    100.0
+                };
+                restore.max(1.0)
+            } else {
+                volume
+            };
+            let changed_volume = (next_volume - volume).abs() > 0.5;
             if let Some(player) = &mut self.player {
-                player.volume = next;
+                player.volume = next_volume;
+                player.muted = next_muted;
             }
             if let Some(render) = &render_handle {
                 if let Ok(render) = render.lock() {
-                    let _ = render.set_mute(!muted);
-                    let _ = render.set_volume(next);
+                    let _ = render.set_mute(next_muted);
+                    if changed_volume {
+                        let _ = render.set_volume(next_volume);
+                    }
                 }
             }
-            self.settings.volume = (next / 100.0).clamp(0.0, 1.0);
-            self.save_settings();
+            if changed_volume {
+                self.settings.volume = (next_volume / 100.0).clamp(0.0, 1.0);
+                self.save_settings();
+            }
         }
         if ui.input(|input| input.key_pressed(egui::Key::Questionmark))
             && (shortcuts_enabled || self.player_shortcuts_open)
@@ -16755,8 +19713,43 @@ impl App {
             self.eof_handled = false;
         } else if !self.plan_loading && !self.eof_handled {
             self.eof_handled = true;
+            if self.settings.remember_progress {
+                let finished_position = duration.max(position);
+                if local_playback {
+                    self.record_local_history(&item, finished_position, duration);
+                } else if finished_position > 0.0 {
+                    self.record_progress(&item, &current, finished_position, duration);
+                    let index = episodes
+                        .iter()
+                        .position(|episode| episode.id == current)
+                        .unwrap_or(0) as i64;
+                    let catalog = self.catalog.clone();
+                    let item_id = item.id.clone();
+                    let episode_id = current.clone();
+                    self.rt.spawn(async move {
+                        let _ = catalog
+                            .save_progress(
+                                &item_id,
+                                &episode_id,
+                                index,
+                                finished_position as i64,
+                                duration as i64,
+                            )
+                            .await;
+                    });
+                }
+            }
             if self.settings.auto_play_next {
                 if let Some(next) = player_controls::adjacent(&episodes, &current, &next_id, true) {
+                    if self.screen == Screen::Player {
+                        self.seamless_pending = true;
+                        self.seamless_hidden =
+                            self.player_controls_hidden || self.player_fullscreen;
+                        self.seamless_fullscreen = self.player_fullscreen;
+                        self.seamless_gesture_locked = self.gesture_locked;
+                        self.seamless_gesture_saved_speed = self.gesture_saved_speed;
+                        self.auto_advancing_episode = true;
+                    }
                     ui.ctx().request_repaint();
                     self.play_episode(item.clone(), next.clone());
                     return;
@@ -16847,7 +19840,56 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             );
         }
-        if loading || buffering || self.plan_loading {
+        let mut fade_alpha = 0.0f32;
+        if self.error.is_some() || self.screen != Screen::Player {
+            self.player_fade_start = None;
+            self.player_fade_ready = false;
+            self.player_fade_level = 0.0;
+        } else if let Some(start) = self.player_fade_start {
+            let elapsed = start.elapsed().as_secs_f32();
+            if !self.player_fade_ready {
+                let can_reveal = player_present
+                    && !self.plan_loading
+                    && !waiting
+                    && !loading
+                    && !buffering
+                    && !self.player_switch_guard;
+                if can_reveal {
+                    self.player_fade_ready = true;
+                    self.player_fade_from = self.player_fade_level.max(0.35);
+                    self.player_fade_start = Some(std::time::Instant::now());
+                } else {
+                    self.player_fade_level = (elapsed / 0.14 * 0.86).min(0.86);
+                    fade_alpha = self.player_fade_level;
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
+            }
+            if self.player_fade_ready {
+                if let Some(start) = self.player_fade_start {
+                    let t = (start.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        self.player_fade_start = None;
+                        self.player_fade_ready = false;
+                        self.player_fade_level = 0.0;
+                        fade_alpha = 0.0;
+                    } else {
+                        fade_alpha = self.player_fade_from * (1.0 - t);
+                        self.player_fade_level = fade_alpha;
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
+                }
+            }
+        }
+        if fade_alpha > 0.002 {
+            ui.painter().add(egui::Shape::rect_filled(
+                full,
+                0.0,
+                egui::Color32::from_black_alpha((fade_alpha * 255.0).round() as u8),
+            ));
+        }
+        if self.auto_advancing_episode {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if (loading || buffering || self.plan_loading) && self.player_fade_start.is_none() {
             let center = body.center();
             ui.painter()
                 .circle_filled(center, 34.0, egui::Color32::from_black_alpha(135));
@@ -16868,72 +19910,95 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
-        if self.danmaku_on && !self.danmaku.is_empty() {
-            let emoji_map = self.emoji_map.clone();
-            let danmaku_texts: Vec<String> = self
-                .danmaku
-                .iter()
-                .filter(|line| {
-                    let delta = position - line.time;
-                    delta >= 0.0 && delta <= 20.0
-                })
-                .map(|line| line.text.clone())
-                .collect();
-            let emoji_ids = self.emoji_art(danmaku_texts);
+        if self.danmaku_on && !self.danmaku_track.is_empty() {
             let font_size = self.settings.danmaku_font_size as f32;
-            let lane = font_size + 14.0;
+            let lane_height = font_size * 1.35 + 8.0;
             let configured = self.settings.danmaku_rows;
             let base_rows = if configured >= 2 {
                 configured.min(12) as usize
             } else {
-                ((body.height() * 0.35) / lane).floor().clamp(2.0, 12.0) as usize
+                ((full.height() * 0.35) / lane_height)
+                    .floor()
+                    .clamp(2.0, 12.0) as usize
             };
-            let max_rows = ((base_rows as f64 * self.settings.danmaku_density.clamp(0.3, 1.0)).round() as usize).max(1);
-            let top = if self.settings.danmaku_anti_occlusion {
-                body.top() + 64.0
+            let max_rows = ((base_rows as f64 * self.settings.danmaku_density.clamp(0.3, 1.0))
+                .round() as usize)
+                .max(1);
+            // Flush to the video/window top. Only "avoid occlusion" reserves the
+            // visible title/controls band; the old body.top()+40 left a whole
+            // title-bar row of empty space above the first lane.
+            let top = if self.settings.danmaku_anti_occlusion && !self.player_controls_hidden {
+                full.top() + design::TITLE_BAR + 14.0
             } else {
-                body.top() + 40.0
+                full.top() + 10.0
             };
-            let alpha = (self.settings.danmaku_opacity.clamp(0.25, 1.0) * 220.0) as u8;
-            let scroll = 130.0 * self.settings.danmaku_speed as f32;
-            let mut row = 0;
-            let mut seen = HashSet::new();
-            let blocked: Vec<String> = self
-                .settings
-                .danmaku_block_words
-                .split(|c: char| matches!(c, ',' | '，' | ';' | '；' | ' ' | '\n' | '\r' | '\t'))
-                .map(str::trim)
-                .filter(|word| !word.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            for line in self.danmaku.iter() {
-                let delta = position - line.time;
-                if delta < 0.0 || delta > 20.0 || row >= max_rows {
-                    continue;
-                }
-                if self.settings.danmaku_hide_duplicate && !seen.insert(line.text.clone()) {
-                    continue;
-                }
-                if !blocked.is_empty() {
-                    let lower = line.text.to_lowercase();
-                    if blocked.iter().any(|word| lower.contains(word)) {
+            // Blocked words are edited from settings; re-parse only when the
+            // text actually changes instead of splitting the list per frame.
+            if self.danmaku_block_words_src != self.settings.danmaku_block_words {
+                self.danmaku_block_words_src
+                    .clone_from(&self.settings.danmaku_block_words);
+                self.danmaku_block_words = parse_danmaku_block_words(&self.danmaku_block_words_src);
+            }
+            let config = danmaku::Config {
+                viewport_w: full.width(),
+                lane_height,
+                top,
+                max_rows,
+                speed: self.settings.danmaku_speed as f32,
+                rate: speed.clamp(0.25, 4.0),
+                dedupe: self.settings.danmaku_hide_duplicate,
+                block_words: &self.danmaku_block_words,
+            };
+            let draws: Vec<(usize, f32, f32)> = {
+                let painter = ui.painter().clone();
+                let map = &self.emoji_map;
+                let active = self.danmaku_track.tick(position, &config, |text| {
+                    measure_danmaku_width(&painter, text, font_size, map)
+                });
+                active
+                    .iter()
+                    .map(|bullet| (bullet.index, bullet.x, bullet.y))
+                    .collect()
+            };
+            let urls = {
+                let map = &self.emoji_map;
+                let mut urls = Vec::new();
+                let mut seen = HashSet::new();
+                for (index, _, _) in &draws {
+                    let line = self.danmaku_track.bullet(*index);
+                    if map.is_empty() || !line.text.contains('[') {
                         continue;
                     }
+                    for part in rich_segments(&line.text, map) {
+                        if let RichSegment::Emoji { url, .. } = part {
+                            if seen.insert(url.clone()) {
+                                urls.push(url);
+                            }
+                        }
+                    }
                 }
-                let x = body.right() - design::PAGE_SIDE - delta as f32 * scroll;
+                urls
+            };
+            let emoji_ids = self.emoji_ids_for_urls(&urls);
+            let alpha = (self.settings.danmaku_opacity.clamp(0.25, 1.0) * 220.0).round() as u8;
+            let font = egui::FontId::proportional(font_size);
+            let painter = ui.painter();
+            let map = &self.emoji_map;
+            for (index, x, y) in draws {
+                let line = self.danmaku_track.bullet(index);
+                let color = danmaku_color(&line.color, alpha);
                 paint_rich_text(
-                    ui.painter(),
+                    painter,
                     &line.text,
-                    egui::pos2(x, top + row as f32 * lane),
+                    egui::pos2(x, y),
                     f32::INFINITY,
-                    egui::FontId::proportional(font_size),
-                    egui::Color32::from_white_alpha(alpha),
-                    &emoji_map,
+                    font.clone(),
+                    color,
+                    map,
                     &emoji_ids,
-                    egui::Color32::from_white_alpha(alpha),
+                    color,
                     true,
                 );
-                row += 1;
             }
         }
 
@@ -17106,12 +20171,16 @@ impl App {
             }
         }
 
-        let controls_alpha = ui.ctx().animate_bool_with_time_and_easing(
-            egui::Id::unique("p-controls-opacity"),
-            !self.player_controls_hidden,
-            0.16,
-            egui::emath::easing::cubic_out,
-        );
+        let controls_alpha = if self.auto_advancing_episode {
+            0.0
+        } else {
+            design::animate_bool(
+                ui.ctx(),
+                egui::Id::unique("p-controls-opacity"),
+                !self.player_controls_hidden,
+                0.16,
+            )
+        };
         if subtitles && local_playback && !loading && !eof {
             if let Some(captions) = &self.local_captions {
                 captions.paint(ui, full, design::caption_bottom(body), position);
@@ -17125,7 +20194,13 @@ impl App {
             && self.player_context_menu.is_none()
         {
             if !paused {
-                ui.ctx().request_repaint_after(Duration::from_millis(40));
+                let frame_ms = if self.danmaku_on && !self.danmaku_track.is_empty() {
+                    16
+                } else {
+                    33
+                };
+                ui.ctx()
+                    .request_repaint_after(Duration::from_millis(frame_ms));
             }
             return;
         }
@@ -17172,12 +20247,8 @@ impl App {
         let scrub = ui
             .interact(track, scrub_id, egui::Sense::CLICK | egui::Sense::DRAG)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let scrub_hover = ui.ctx().animate_bool_with_time_and_easing(
-            scrub.id.with("hover"),
-            scrub.hovered(),
-            0.14,
-            egui::emath::easing::cubic_out,
-        );
+        let scrub_hover =
+            design::animate_bool(ui.ctx(), scrub.id.with("hover"), scrub.hovered(), 0.14);
         let scrub_h = 3.0 + 1.5 * scrub_hover;
         let line = egui::Rect::from_center_size(track.center(), egui::vec2(track.width(), scrub_h));
         ui.painter().add(egui::Shape::rect_filled(
@@ -17206,7 +20277,7 @@ impl App {
         let progress = (shown_position / duration).clamp(0.0, 1.0) as f32;
         let buffered = self
             .media_prefetch
-            .get(&current)
+            .get(&media_key)
             .map(|entry| {
                 if entry.total > 0 {
                     (entry.received as f32 / entry.total as f32).clamp(0.0, 1.0)
@@ -17227,7 +20298,7 @@ impl App {
             egui::CornerRadius::same(2),
             design::ACCENT,
         ));
-        if let Some(entry) = self.media_prefetch.get(&current) {
+        if let Some(entry) = self.media_prefetch.get(&media_key) {
             if entry.total > 0 {
                 let label = if entry.done {
                     "已缓冲".to_string()
@@ -17282,9 +20353,11 @@ impl App {
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
                 let mut sprite_texture = None;
                 let mut tip_h = 0.0f32;
+                let mut tip_w = 168.0f32;
                 if let Some(strip) = &thumbs {
                     let ratio = strip.tile_height as f32 / strip.tile_width.max(1) as f32;
                     tip_h = (168.0 * ratio).clamp(60.0, 200.0);
+                    tip_w = if ratio > 0.0 { tip_h / ratio } else { 168.0 };
                     let count = strip.count.max(1);
                     let index = if strip.interval_sec > 0.0 {
                         (time / strip.interval_sec).floor() as i64
@@ -17311,12 +20384,12 @@ impl App {
                 // Never substitute the poster as a fake progress thumbnail:
                 // either a real sprite tile exists or only the time is shown.
                 let (width, height) = if sprite_texture.is_some() {
-                    (168.0, tip_h + 22.0)
+                    (tip_w.clamp(84.0, 240.0), tip_h + 22.0)
                 } else {
                     (58.0, 24.0)
                 };
-                let left = (pos.x - width / 2.0)
-                    .clamp(body.left() + 8.0, body.right() - width - 8.0);
+                let left =
+                    (pos.x - width / 2.0).clamp(body.left() + 8.0, body.right() - width - 8.0);
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(left, track.top() - height - 10.0),
                     egui::vec2(width, height),
@@ -17327,10 +20400,7 @@ impl App {
                         egui::CornerRadius::same(8),
                         egui::Color32::from_black_alpha(230),
                     ));
-                    let image_rect = egui::Rect::from_min_size(
-                        rect.min,
-                        egui::vec2(width, tip_h),
-                    );
+                    let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, tip_h));
                     ui.painter()
                         .image(texture, image_rect, sprite_uv, egui::Color32::WHITE);
                     ui.painter().text(
@@ -17393,7 +20463,7 @@ impl App {
 
         let row = body.bottom() - 32.0;
         let mut x = body.left() + 32.0;
-        let volume_icon = if volume <= 0.0 {
+        let volume_icon = if volume <= 0.0 || muted {
             design::icon::VOLUME_OFF
         } else {
             design::icon::VOLUME
@@ -17422,11 +20492,11 @@ impl App {
                     _ => "下一集",
                 })
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let hover = ui.ctx().animate_bool_with_time_and_easing(
+            let hover = design::animate_bool(
+                ui.ctx(),
                 response.id.with("hover"),
                 response.hovered(),
                 0.14,
-                egui::emath::easing::cubic_out,
             );
             if hover > 0.01 {
                 ui.painter().circle_filled(
@@ -17466,7 +20536,7 @@ impl App {
         let episode_index = episodes
             .iter()
             .position(|episode| episode.id == current)
-            .map(|index| episode_number(&episodes,index))
+            .map(|index| episode_number(&episodes, index))
             .unwrap_or(0);
         ui.painter().text(
             egui::pos2(x + 2.0, row),
@@ -17498,8 +20568,7 @@ impl App {
         let mut speed_hit = egui::Rect::NOTHING;
         let mut volume_hit: Option<egui::Rect> = None;
         let mut volume_hovered = false;
-        let can_download =
-            !local_playback && self.catalog.manifest().supports("download");
+        let can_download = !local_playback && self.catalog.manifest().supports("download");
         let can_danmaku = !local_playback && self.catalog.manifest().supports("danmaku");
         let can_subtitles = local_playback
             && self
@@ -17554,11 +20623,11 @@ impl App {
                 response
             }
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let hover = ui.ctx().animate_bool_with_time_and_easing(
+            let hover = design::animate_bool(
+                ui.ctx(),
                 response.id.with("hover"),
                 response.hovered(),
                 0.14,
-                egui::emath::easing::cubic_out,
             );
             if hover > 0.01 && !is_icon {
                 ui.painter().add(egui::Shape::rect_filled(
@@ -17662,7 +20731,7 @@ impl App {
                 ui.painter().text(
                     egui::pos2(panel.center().x, panel.bottom() - 18.0),
                     egui::Align2::CENTER_CENTER,
-                    if volume <= 0.0 {
+                    if volume <= 0.0 || muted {
                         design::icon::VOLUME_OFF
                     } else {
                         design::icon::VOLUME
@@ -17682,6 +20751,7 @@ impl App {
                             * 100.0;
                         if let Some(player) = &mut self.player {
                             player.volume = next;
+                            player.muted = next <= 0.0;
                         }
                         if let Some(render) = &render_handle {
                             if let Ok(render) = render.lock() {
@@ -17752,11 +20822,12 @@ impl App {
                     egui::vec2(child.available_width(), row_h),
                     egui::Sense::click(),
                 );
-                let row_hover = child.ctx().animate_bool_with_time_and_easing(
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let row_hover = design::animate_bool(
+                    child.ctx(),
                     response.id.with("hover"),
                     response.hovered(),
                     0.14,
-                    egui::emath::easing::cubic_out,
                 );
                 if row_hover > 0.01 {
                     child.painter().rect_filled(
@@ -17772,6 +20843,10 @@ impl App {
                     egui::FontId::proportional(12.0),
                     design::TEXT,
                 );
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                if response.has_focus() {
+                    design::paint_focus_ring(child.painter(), row.shrink(1.0), 6.0);
+                }
                 if response.clicked() {
                     action = Some(id);
                     self.player_context_menu = None;
@@ -17826,19 +20901,35 @@ impl App {
                 ui.ctx().request_repaint();
             }
             Some("volume") => {
-                let muted = volume <= 0.5;
-                let next = if muted { 100.0 } else { 0.0 };
+                let currently_muted = muted || volume <= 0.5;
+                let next_muted = !currently_muted;
+                let next_volume = if currently_muted && volume <= 0.5 {
+                    let restore = if self.settings.volume > 0.0 {
+                        (self.settings.volume * 100.0).round()
+                    } else {
+                        100.0
+                    };
+                    restore.max(1.0)
+                } else {
+                    volume
+                };
+                let changed_volume = (next_volume - volume).abs() > 0.5;
                 if let Some(player) = &mut self.player {
-                    player.volume = next;
+                    player.volume = next_volume;
+                    player.muted = next_muted;
                 }
                 if let Some(render) = &render_handle {
                     if let Ok(render) = render.lock() {
-                        let _ = render.set_mute(!muted);
-                        let _ = render.set_volume(next);
+                        let _ = render.set_mute(next_muted);
+                        if changed_volume {
+                            let _ = render.set_volume(next_volume);
+                        }
                     }
                 }
-                self.settings.volume = (next / 100.0).clamp(0.0, 1.0);
-                self.save_settings();
+                if changed_volume {
+                    self.settings.volume = (next_volume / 100.0).clamp(0.0, 1.0);
+                    self.save_settings();
+                }
             }
             Some("download") => {
                 self.open_download_sheet(&item, &episodes);
@@ -17871,14 +20962,17 @@ impl App {
             }
             Some("danmaku") => {
                 self.danmaku_on = !self.danmaku_on;
+                self.danmaku_track.reset_playback();
             }
             Some("episodes") => {
+                let next_open = !episodes_open;
                 if let Some(player) = &mut self.player {
-                    player.episodes_open = !episodes_open;
+                    player.episodes_open = next_open;
                 }
-                if !episodes_open {
-                    self.player_sheet_at = std::time::Instant::now();
+                if next_open {
                     self.episodes_auto_scrolled = false;
+                } else {
+                    self.player_sheet_at = std::time::Instant::now();
                 }
             }
             Some("speed") => {
@@ -17932,10 +21026,11 @@ impl App {
                 }
             } else if menu == "quality" {
                 let height = (body.height() * 0.62).max(360.0);
-                let sheet_t = {
-                    let t = (self.player_sheet_at.elapsed().as_secs_f32() / 0.22).min(1.0);
-                    1.0 - (1.0 - t).powi(3)
-                };
+                let sheet_t = design::eased_progress(
+                    ui.ctx(),
+                    self.player_sheet_at.elapsed().as_secs_f32(),
+                    0.22,
+                );
                 if sheet_t < 0.999 {
                     ui.ctx().request_repaint();
                 }
@@ -17976,6 +21071,13 @@ impl App {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 child.set_opacity(sheet_t);
+                // Quality streams are only needed while the sheet is open; do
+                // not clone the stream list on every playing frame.
+                let streams = self
+                    .player
+                    .as_ref()
+                    .map(|player| player.streams.clone())
+                    .unwrap_or_default();
                 let options = quality_choices(&streams);
                 let option_count = options.len().saturating_sub(1);
                 let quality_count = if option_count == 0 {
@@ -18010,16 +21112,19 @@ impl App {
                         egui::vec2(child.available_width(), 44.0),
                         egui::Sense::click(),
                     );
-                    let row_hover = child.ctx().animate_bool_with_time_and_easing(
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let row_hover = design::animate_bool(
+                        child.ctx(),
                         response.id.with("hover"),
                         response.hovered(),
                         0.14,
-                        egui::emath::easing::cubic_out,
                     );
                     let active = if option.value == "auto" {
                         auto_active
                     } else {
-                        !auto_active && option.label.eq_ignore_ascii_case(quality.trim())
+                        !auto_active
+                            && (option.value.eq_ignore_ascii_case(quality.trim())
+                                || option.label.eq_ignore_ascii_case(quality.trim()))
                     };
                     if active || row_hover > 0.01 {
                         child.painter().rect_filled(
@@ -18057,6 +21162,12 @@ impl App {
                             design::ACCENT,
                         );
                     }
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, active, &option.label)
+                    });
+                    if response.has_focus() {
+                        design::paint_focus_ring(child.painter(), row_rect, 0.0);
+                    }
                     child.painter().line_segment(
                         [row_rect.left_bottom(), row_rect.right_bottom()],
                         egui::Stroke::new(1.0, design::with_alpha(design::TEXT, 0.08)),
@@ -18072,9 +21183,10 @@ impl App {
                     self.player_menu = None;
                     self.warm_plans.clear();
                     self.warm_inflight.clear();
-                    self.warm_proxies.clear();
+                    self.release_warm_proxies();
                     self.prefetch_token.fetch_add(1, Ordering::AcqRel);
                     self.prefetch_key.clear();
+                    self.prefetch_window.clear();
                     if let Some(episode) = episodes.iter().find(|episode| episode.id == current) {
                         self.play_episode(item.clone(), episode.clone());
                     }
@@ -18086,6 +21198,7 @@ impl App {
         }
 
         if self.danmaku_settings_open {
+            let danmaku_on_before = self.danmaku_on;
             let height = (body.height() * 0.74).clamp(480.0, 680.0);
             let rect =
                 egui::Rect::from_min_max(egui::pos2(body.left(), body.bottom() - height), body.max);
@@ -18142,6 +21255,9 @@ impl App {
                     ui.checkbox(&mut self.danmaku_on, "显示");
                 });
             });
+            if self.danmaku_on != danmaku_on_before {
+                self.danmaku_track.reset_playback();
+            }
             child.add_space(8.0);
             child.horizontal(|ui| {
                 for (index, label) in [(0usize, "弹幕列表"), (1usize, "显示设置")] {
@@ -18337,11 +21453,14 @@ impl App {
                             .size(11.5)
                             .color(design::TEXT2),
                     );
-                    if ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.danmaku_block_words)
-                            .hint_text("含以下词的弹幕不显示，逗号分隔，仅保存在本机")
-                            .desired_width(ui.available_width()),
-                    ).changed() {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.danmaku_block_words)
+                                .hint_text("含以下词的弹幕不显示，逗号分隔，仅保存在本机")
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
+                    {
                         changed = true;
                     }
                 };
@@ -18410,11 +21529,11 @@ impl App {
             }
         }
 
-        let drawer_anim = ui.ctx().animate_bool_with_time_and_easing(
+        let drawer_anim = design::animate_bool(
+            ui.ctx(),
             egui::Id::unique("p-episodes-drawer"),
             episodes_open,
             0.24,
-            egui::emath::easing::cubic_out,
         );
         if episodes_open || drawer_anim > 0.01 {
             let slide = (1.0 - drawer_anim) * 380.0;
@@ -18457,7 +21576,7 @@ impl App {
                 let position = episodes
                     .iter()
                     .position(|episode| episode.id == current)
-                    .map(|index| episode_number(&episodes,index))
+                    .map(|index| episode_number(&episodes, index))
                     .unwrap_or(0);
                 ui.label(
                     egui::RichText::new(if position > 0 {
@@ -18505,7 +21624,11 @@ impl App {
                         ui.painter().text(
                             egui::pos2(rect.left() + 4.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}–{} 集", episode_number(&episodes,start), episode_number(&episodes,end-1)),
+                            format!(
+                                "{}–{} 集",
+                                episode_number(&episodes, start),
+                                episode_number(&episodes, end - 1)
+                            ),
                             egui::FontId::proportional(12.0),
                             design::TEXT2,
                         );
@@ -18541,11 +21664,11 @@ impl App {
                             egui::Sense::click(),
                         );
                         let active = current == episode.id;
-                        let hover = ui.ctx().animate_bool_with_time_and_easing(
+                        let hover = design::animate_bool(
+                            ui.ctx(),
                             response.id.with("hover"),
                             response.hovered(),
                             0.14,
-                            egui::emath::easing::cubic_out,
                         );
                         ui.painter().add(egui::Shape::rect_filled(
                             chip,
@@ -18569,7 +21692,7 @@ impl App {
                             ));
                         }
                         let label = if episode.title.is_empty() {
-                            episode_number(&episodes,index).to_string()
+                            episode_number(&episodes, index).to_string()
                         } else {
                             design::ellipsize(ui, &episode.title, 10.5, chip_w - 8.0)
                         };
@@ -18649,7 +21772,13 @@ impl App {
         }
 
         if !paused {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            let frame_ms = if self.danmaku_on && !self.danmaku_track.is_empty() {
+                16
+            } else {
+                33
+            };
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(frame_ms));
         }
     }
 
@@ -18682,11 +21811,7 @@ impl App {
             egui::CornerRadius::same(design::CARD_RADIUS),
             egui::Stroke::new(
                 1.0 + hover,
-                design::mix(
-                    design::with_alpha(egui::Color32::WHITE, 0.10),
-                    egui::Color32::WHITE,
-                    hover,
-                ),
+                design::mix(design::with_alpha(palette.text, 0.10), palette.text, hover),
             ),
             egui::StrokeKind::Inside,
         ));
@@ -18733,9 +21858,9 @@ impl App {
         if self.library_selecting {
             let check = egui::pos2(cover.right() - 16.0, cover.top() + 16.0);
             ui.painter()
-                .circle_stroke(check, 9.0, egui::Stroke::new(1.5, design::TEXT2));
+                .circle_stroke(check, 9.0, egui::Stroke::new(1.5, palette.text2));
             if self.library_selected.contains(&key) {
-                ui.painter().circle_filled(check, 9.0, design::ACCENT);
+                ui.painter().circle_filled(check, 9.0, palette.accent);
                 ui.painter().text(
                     check,
                     egui::Align2::CENTER_CENTER,
@@ -18818,7 +21943,7 @@ impl App {
                 self.run_search();
             }
         }
-        if let Some(query) = suggest_request.filter(|_| !self.search_done) {
+        if let Some(query) = suggest_request.filter(|_| !self.search_done && !self.search_loading) {
             if query != self.search_suggest_query {
                 self.search_suggest_query = query.clone();
                 self.search_suggest_loading = true;
@@ -18839,134 +21964,6 @@ impl App {
         let query = self.search_query.trim().to_string();
         if query.is_empty() {
             self.ensure_hot_search();
-            if self.hot_search_loading && self.hot_search.is_none() {
-                area.label(
-                    egui::RichText::new("正在加载热搜…")
-                        .size(11.0)
-                        .color(palette.text3),
-                );
-                area.add_space(6.0);
-            }
-            if let Some(hot) = self.hot_search.clone() {
-                let mut picked_hot: Option<String> = None;
-                if let Some(guesses) = hot.get("guesses").and_then(Value::as_array) {
-                    let words: Vec<(String, String)> = guesses
-                        .iter()
-                        .filter_map(|row| {
-                            let word = row.get("word").and_then(Value::as_str)?.trim();
-                            if word.is_empty() {
-                                return None;
-                            }
-                            let score =
-                                row.get("score").and_then(Value::as_str).unwrap_or_default();
-                            Some((word.to_string(), score.to_string()))
-                        })
-                        .take(10)
-                        .collect();
-                    if !words.is_empty() {
-                        area.label(
-                            egui::RichText::new("猜你想搜")
-                                .size(9.5)
-                                .color(palette.text2),
-                        );
-                        area.add_space(6.0);
-                        area.horizontal_wrapped(|ui| {
-                            for (word, _) in &words {
-                                if design::ghost_pill_p(ui, word, palette).clicked() {
-                                    picked_hot = Some(word.clone());
-                                }
-                            }
-                        });
-                        area.add_space(10.0);
-                    }
-                }
-                if let Some(boards) = hot.get("boards").and_then(Value::as_array) {
-                    for board in boards {
-                        let name = board
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|text| !text.is_empty())
-                            .unwrap_or("热搜榜");
-                        let rows: Vec<(String, String)> = board
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(|row| {
-                                        let word = row.get("word").and_then(Value::as_str)?.trim();
-                                        if word.is_empty() {
-                                            return None;
-                                        }
-                                        let score = row
-                                            .get("score")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default();
-                                        Some((word.to_string(), score.to_string()))
-                                    })
-                                    .take(10)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if rows.is_empty() {
-                            continue;
-                        }
-                        area.label(egui::RichText::new(name).size(9.5).color(palette.text2));
-                        area.add_space(4.0);
-                        for (index, (word, score)) in rows.iter().enumerate() {
-                            let (rect, response) = area.allocate_exact_size(
-                                egui::vec2(area.available_width().min(760.0), 42.0),
-                                egui::Sense::click(),
-                            );
-                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if response.hovered() {
-                                area.painter().rect_filled(
-                                    rect,
-                                    0.0,
-                                    design::with_alpha(palette.text, 0.04),
-                                );
-                            }
-                            area.painter().text(
-                                egui::pos2(rect.left() + 4.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!("{:02}", index + 1),
-                                egui::FontId::monospace(9.0),
-                                palette.text3,
-                            );
-                            area.painter().text(
-                                egui::pos2(rect.left() + 42.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                design::ellipsize(&area, word, 18.0, rect.width() - 220.0),
-                                egui::FontId::proportional(17.0),
-                                palette.text,
-                            );
-                            if !score.is_empty() {
-                                area.painter().text(
-                                    egui::pos2(rect.right() - 14.0, rect.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    score,
-                                    egui::FontId::monospace(9.5),
-                                    palette.text3,
-                                );
-                            }
-                            area.painter().line_segment(
-                                [rect.left_bottom(), rect.right_bottom()],
-                                egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.07)),
-                            );
-                            if response.clicked() {
-                                picked_hot = Some(word.clone());
-                            }
-                        }
-                        area.add_space(8.0);
-                    }
-                }
-                if let Some(word) = picked_hot {
-                    self.search_query = word;
-                    self.run_search();
-                    return;
-                }
-            }
             let history = self.search_history.clone();
             let mut pick: Option<String> = None;
             let mut remove: Option<String> = None;
@@ -18996,12 +21993,19 @@ impl App {
                         egui::vec2(area.available_width(), 54.0),
                         egui::Sense::click(),
                     );
-                    if response.hovered() {
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, entry));
+                    let hover = design::hover_amount(&area, &response);
+                    if hover > 0.01 {
                         area.painter().rect_filled(
                             row,
                             0.0,
-                            design::with_alpha(palette.text, 0.04),
+                            design::with_alpha(palette.text, 0.05 * hover),
                         );
+                    }
+                    if response.has_focus() {
+                        design::paint_focus_ring(area.painter(), row.shrink(2.0), 4.0);
                     }
                     area.painter().text(
                         egui::pos2(row.left() + 4.0, row.center().y),
@@ -19036,11 +22040,20 @@ impl App {
                         egui::FontId::proportional(14.0),
                         palette.text3,
                     );
-                    let close_response = area.interact(
-                        close,
-                        egui::Id::unique(("search-history-remove", index)),
-                        egui::Sense::click(),
-                    );
+                    let close_response = area
+                        .interact(
+                            close,
+                            egui::Id::unique(("search-history-remove", index)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("移除这条搜索记录")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    close_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, "移除这条搜索记录")
+                    });
+                    if close_response.has_focus() {
+                        design::paint_focus_ring(area.painter(), close, 6.0);
+                    }
                     if close_response.clicked() {
                         remove = Some(entry.clone());
                     } else if response.clicked() {
@@ -19055,21 +22068,130 @@ impl App {
             if let Some(entry) = pick {
                 self.search_query = entry;
                 self.run_search();
+                return;
             }
             if let Some(entry) = remove {
                 self.search_history.retain(|value| value != &entry);
-                if let Ok(mut store) = self.store.lock() {
-                    let _ = store.set_meta(
-                        "search_history",
-                        &serde_json::to_string(&self.search_history).unwrap_or_default(),
-                    );
-                }
+                self.persist_search_history();
             }
             if clear {
                 self.search_history.clear();
-                if let Ok(mut store) = self.store.lock() {
-                    let _ = store.set_meta("search_history", "[]");
+                self.persist_search_history();
+            }
+            if self.hot_search_loading && self.hot_search.is_none() {
+                area.label(
+                    egui::RichText::new("正在加载热搜…")
+                        .size(11.0)
+                        .color(palette.text3),
+                );
+                area.add_space(6.0);
+            }
+            let mut retry_hot = false;
+            if let Some(error) = self.hot_search_error.clone() {
+                area.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("热搜加载失败：{error}"))
+                            .size(11.0)
+                            .color(palette.text3),
+                    );
+                    if design::ghost_pill_p(ui, "重试", palette).clicked() {
+                        retry_hot = true;
+                    }
+                });
+                area.add_space(6.0);
+            }
+            if let Some(hot) = self.hot_search.clone() {
+                let mut picked_hot: Option<String> = None;
+                if !hot.guesses.is_empty() {
+                    area.label(
+                        egui::RichText::new("猜你想搜")
+                            .size(9.5)
+                            .color(palette.text2),
+                    );
+                    area.add_space(6.0);
+                    area.horizontal_wrapped(|ui| {
+                        for row in &hot.guesses {
+                            if design::ghost_pill_p(ui, &row.word, palette).clicked() {
+                                picked_hot = Some(row.word.clone());
+                            }
+                        }
+                    });
+                    area.add_space(10.0);
                 }
+                for board in &hot.boards {
+                    area.label(
+                        egui::RichText::new(&board.name)
+                            .size(9.5)
+                            .color(palette.text2),
+                    );
+                    area.add_space(4.0);
+                    for (index, row) in board.rows.iter().enumerate() {
+                        let (rect, response) = area.allocate_exact_size(
+                            egui::vec2(area.available_width().min(760.0), 42.0),
+                            egui::Sense::click(),
+                        );
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &row.word)
+                        });
+                        let hover = design::hover_amount(&area, &response);
+                        if hover > 0.01 {
+                            area.painter().rect_filled(
+                                rect,
+                                0.0,
+                                design::with_alpha(palette.text, 0.05 * hover),
+                            );
+                        }
+                        if response.has_focus() {
+                            design::paint_focus_ring(area.painter(), rect, 4.0);
+                        }
+                        area.painter().text(
+                            egui::pos2(rect.left() + 4.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{:02}", index + 1),
+                            egui::FontId::monospace(9.0),
+                            palette.text3,
+                        );
+                        area.painter().text(
+                            egui::pos2(rect.left() + 42.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            design::ellipsize_font(
+                                &area,
+                                &row.word,
+                                egui::FontId::proportional(17.0),
+                                rect.width() - 220.0,
+                            ),
+                            egui::FontId::proportional(17.0),
+                            palette.text,
+                        );
+                        if !row.score.is_empty() {
+                            area.painter().text(
+                                egui::pos2(rect.right() - 14.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                &row.score,
+                                egui::FontId::monospace(9.5),
+                                palette.text3,
+                            );
+                        }
+                        area.painter().line_segment(
+                            [rect.left_bottom(), rect.right_bottom()],
+                            egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.07)),
+                        );
+                        if response.clicked() {
+                            picked_hot = Some(row.word.clone());
+                        }
+                    }
+                    area.add_space(8.0);
+                }
+                if let Some(word) = picked_hot {
+                    self.search_query = word;
+                    self.run_search();
+                    return;
+                }
+            }
+            if retry_hot {
+                self.hot_search_loaded = false;
+                self.hot_search_error = None;
             }
             return;
         }
@@ -19093,10 +22215,25 @@ impl App {
                             egui::vec2(area.available_width().min(620.0), 30.0),
                             egui::Sense::click(),
                         );
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let label = format!("{} · {}", item.title, item.tags.join(" / "));
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+                        });
+                        if response.hovered() {
+                            area.painter().rect_filled(
+                                rect,
+                                4.0,
+                                design::with_alpha(palette.text, 0.05),
+                            );
+                        }
+                        if response.has_focus() {
+                            design::paint_focus_ring(area.painter(), rect, 4.0);
+                        }
                         area.painter().text(
                             egui::pos2(rect.left() + 4.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            format!("{} · {}", item.title, item.tags.join(" / ")),
+                            design::ellipsize(&area, &label, 12.0, rect.width() - 12.0),
                             egui::FontId::proportional(12.0),
                             if response.hovered() {
                                 palette.text
@@ -19112,8 +22249,12 @@ impl App {
             }
         }
 
-        let mut items = self.search_results.clone();
-        if self.search_loading {
+        // Borrow the result list out for this frame instead of cloning every
+        // Item on each repaint; it is restored before returning.
+        let mut items = std::mem::take(&mut self.search_results);
+        let loading = self.search_loading;
+        let search_error = self.search_error.clone();
+        if loading {
             area.label(
                 egui::RichText::new("正在搜索…")
                     .size(12.0)
@@ -19122,12 +22263,28 @@ impl App {
             items.clear();
         }
         if items.is_empty() {
-            if self.search_done && !self.search_loading {
+            let mut retry_search = false;
+            if let Some(error) = search_error {
+                if !loading {
+                    area.label(
+                        egui::RichText::new(format!("搜索失败：{error}"))
+                            .size(12.0)
+                            .color(palette.text3),
+                    );
+                    if design::ghost_pill_p(&mut area, "重试", palette).clicked() {
+                        retry_search = true;
+                    }
+                }
+            } else if self.search_done && !loading {
                 area.label(
                     egui::RichText::new("没有找到结果，换个关键词试试")
                         .size(12.0)
                         .color(palette.text3),
                 );
+            }
+            self.search_results = items;
+            if retry_search {
+                self.run_search();
             }
             return;
         }
@@ -19142,6 +22299,7 @@ impl App {
         );
         area.add_space(4.0);
         let mut open: Option<Item> = None;
+        let mut retry_more = false;
         egui::ScrollArea::vertical()
             .id_salt("search-results")
             .auto_shrink([false, false])
@@ -19191,7 +22349,12 @@ impl App {
                     ui.painter().text(
                         egui::pos2(row.left() + 100.0, row.top() + 26.0),
                         egui::Align2::LEFT_CENTER,
-                        design::ellipsize(ui, &item.title, 20.0, row.width() - 180.0),
+                        design::ellipsize_font(
+                            ui,
+                            &item.title,
+                            design::display_font(20.0),
+                            row.width() - 180.0,
+                        ),
                         design::display_font(20.0),
                         palette.text,
                     );
@@ -19226,7 +22389,19 @@ impl App {
                     }
                     ui.add_space(2.0);
                 }
-                if !self.search_next.is_empty() && self.search_loading_more {
+                if let Some(error) = search_error.clone() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("加载更多失败：{error}"))
+                                .size(12.0)
+                                .color(palette.text3),
+                        );
+                        if design::ghost_pill_p(ui, "重试", palette).clicked() {
+                            retry_more = true;
+                        }
+                    });
+                } else if !self.search_next.is_empty() && self.search_loading_more {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(
@@ -19236,13 +22411,19 @@ impl App {
                         );
                     });
                 }
-                if !self.search_next.is_empty()
+                if search_error.is_none()
+                    && !self.search_next.is_empty()
                     && !self.search_loading_more
                     && ui.min_rect().bottom() - ui.clip_rect().bottom() < 320.0
                 {
                     self.load_search_more();
                 }
             });
+        self.search_results = items;
+        if retry_more {
+            self.search_error = None;
+            self.load_search_more();
+        }
         if let Some(item) = open {
             self.open_item(&item);
         }
@@ -19267,7 +22448,14 @@ impl App {
         let loading_more = self.person_loading_more;
         let error = self.person_error.clone();
         let has_next = !self.person_next.is_empty();
-        area.label(design::page_title(if name.is_empty() { "演员主页" } else { &name }, palette.text));
+        area.label(design::page_title(
+            if name.is_empty() {
+                "演员主页"
+            } else {
+                &name
+            },
+            palette.text,
+        ));
         area.add_space(10.0);
         area.horizontal(|ui| {
             let avatar_size = egui::vec2(88.0, 110.0);
@@ -19315,7 +22503,10 @@ impl App {
                     if !titles.is_empty() {
                         meta.push(titles.join(" · "));
                     }
-                    let followers = profile.get("followers").and_then(Value::as_i64).unwrap_or(0);
+                    let followers = profile
+                        .get("followers")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
                     if followers > 0 {
                         meta.push(format!("粉丝 {}", format_count(followers)));
                     }
@@ -19350,9 +22541,13 @@ impl App {
         });
         area.add_space(16.0);
         area.label(
-            egui::RichText::new(format!("参演作品 {}{}", items.len(), if has_next { "+" } else { "" }))
-                .size(9.5)
-                .color(palette.text3),
+            egui::RichText::new(format!(
+                "参演作品 {}{}",
+                items.len(),
+                if has_next { "+" } else { "" }
+            ))
+            .size(9.5)
+            .color(palette.text3),
         );
         area.add_space(4.0);
         if loading && items.is_empty() {
@@ -19365,11 +22560,7 @@ impl App {
         }
         if let Some(error) = error {
             if items.is_empty() {
-                area.label(
-                    egui::RichText::new(error)
-                        .size(12.0)
-                        .color(palette.text2),
-                );
+                area.label(egui::RichText::new(error).size(12.0).color(palette.text2));
                 if design::ghost_pill_p(&mut area, "重试", palette).clicked() {
                     self.open_person(user_id, name, avatar);
                 }
@@ -19427,7 +22618,12 @@ impl App {
                     ui.painter().text(
                         egui::pos2(row.left() + 62.0, row.top() + 26.0),
                         egui::Align2::LEFT_CENTER,
-                        design::ellipsize(ui, &item.title, 20.0, row.width() - 130.0),
+                        design::ellipsize_font(
+                            ui,
+                            &item.title,
+                            design::display_font(20.0),
+                            row.width() - 130.0,
+                        ),
                         design::display_font(20.0),
                         palette.text,
                     );
@@ -19489,17 +22685,28 @@ impl App {
         if self.search_loading || self.search_loading_more || self.search_next.is_empty() {
             return;
         }
+        let cursor = self.search_next.clone();
+        if self.search_seen_cursors.contains(&cursor) {
+            self.search_next.clear();
+            return;
+        }
+        self.search_error = None;
         self.search_loading_more = true;
         let query = self.search_query.trim().to_string();
-        let cursor = self.search_next.clone();
+        self.search_seen_cursors.insert(cursor.clone());
+        let requested = cursor.clone();
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
         let filter = self.search_filter.clone();
         let reply_epoch = self.search_revision;
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::SearchReply(reply_epoch,Box::new(Msg::SearchMore(
-                catalog.search_filtered(&query, &cursor, &filter).await,
-            ))));
+            let _ = tx.send(Msg::SearchReply(
+                reply_epoch,
+                Box::new(Msg::SearchMore {
+                    cursor: requested,
+                    result: catalog.search_filtered(&query, &cursor, &filter).await,
+                }),
+            ));
         });
     }
 
@@ -19525,6 +22732,7 @@ impl App {
         self.downloads_clear_confirm = false;
         self.failed_images.clear();
         self.library_more_loading.clear();
+        self.library_more_failed.clear();
         self.library_seen_cursors.clear();
         self.cloud_history_next.clear();
         self.cloud_favorites_next.clear();
@@ -19548,36 +22756,15 @@ impl App {
             .ok()
             .and_then(|store| store.favorites().ok())
             .unwrap_or_default();
-        self.downloads = self
-            .store
-            .lock()
-            .ok()
-            .and_then(|store| store.downloads().ok())
-            .unwrap_or_default();
-        let mut normalized = Vec::new();
-        for row in &mut self.downloads {
-            if (row.state == "downloading" || row.state == "queued")
-                && !self.download_active.contains(&row.asset_id)
-            {
-                row.state = if row.bytes > 0 {
-                    "paused".to_string()
-                } else {
-                    "error".to_string()
-                };
-                normalized.push(row.clone());
-            }
-        }
-        if let Ok(mut store) = self.store.lock() {
-            for row in &normalized {
-                let _ = store.add_download(row);
-            }
-        }
+        self.load_downloads();
         let local_only = matches!(self.catalog, Catalog::Local(_))
             || (self.catalog.is_v2() && self.account.is_none());
         if !self.is_short_home() || local_only {
             self.follows = read_scoped_items(&self.store, "follows", &self.source_key);
-            self.reservations_offline = read_scoped_items(&self.store, "reservations_offline", &self.source_key);
-            self.reservations_online = read_scoped_items(&self.store, "reservations_online", &self.source_key);
+            self.reservations_offline =
+                read_scoped_items(&self.store, "reservations_offline", &self.source_key);
+            self.reservations_online =
+                read_scoped_items(&self.store, "reservations_online", &self.source_key);
             self.liked_items.clear();
             self.cloud_favorites.clear();
             self.cloud_history.clear();
@@ -19588,6 +22775,7 @@ impl App {
             self.reservations_offline_next.clear();
             self.reservations_online_next.clear();
             self.library_more_loading.clear();
+            self.library_more_failed.clear();
             self.library_seen_cursors.clear();
             self.library_pending = 0;
             self.library_refresh_at = None;
@@ -19624,7 +22812,9 @@ impl App {
             self.rt.spawn(async move {
                 let _ = tx.send(Msg::LibraryReply(
                     revision,
-                    Box::new(Msg::CloudFavorites(with_timeout(catalog.cloud_favorites("")).await)),
+                    Box::new(Msg::CloudFavorites(
+                        with_timeout(catalog.cloud_favorites("")).await,
+                    )),
                 ));
             });
         }
@@ -19634,7 +22824,9 @@ impl App {
             self.rt.spawn(async move {
                 let _ = tx.send(Msg::LibraryReply(
                     revision,
-                    Box::new(Msg::CloudHistory(with_timeout(catalog.cloud_history("")).await)),
+                    Box::new(Msg::CloudHistory(
+                        with_timeout(catalog.cloud_history("")).await,
+                    )),
                 ));
             });
         }
@@ -19680,6 +22872,7 @@ impl App {
         if cursor.is_empty() || !self.library_more_loading.insert(kind) {
             return;
         }
+        self.library_more_failed.remove(&kind);
         if self
             .library_seen_cursors
             .get(&kind)
@@ -19701,9 +22894,7 @@ impl App {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let result = match kind {
-                LibraryMoreKind::CloudHistory => {
-                    with_timeout(catalog.cloud_history(&cursor)).await
-                }
+                LibraryMoreKind::CloudHistory => with_timeout(catalog.cloud_history(&cursor)).await,
                 LibraryMoreKind::CloudFavorites => {
                     with_timeout(catalog.cloud_favorites(&cursor)).await
                 }
@@ -19718,7 +22909,11 @@ impl App {
             };
             let _ = tx.send(Msg::LibraryReply(
                 revision,
-                Box::new(Msg::LibraryMore { kind, cursor, result }),
+                Box::new(Msg::LibraryMore {
+                    kind,
+                    cursor,
+                    result,
+                }),
             ));
         });
     }
@@ -19785,8 +22980,12 @@ impl App {
         self.login_confirmed_at = None;
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
+        let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::LoginQr(catalog.login_qr().await));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::LoginQr(catalog.login_qr().await)),
+            ));
         });
     }
 
@@ -19798,8 +22997,12 @@ impl App {
         self.account_loading = true;
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
+        let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::Account(catalog.account().await));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::Account(catalog.account().await)),
+            ));
         });
     }
 
@@ -19827,8 +23030,12 @@ impl App {
                     let catalog = self.catalog.clone();
                     let tx = self.tx.clone();
                     let token = qr.token.clone();
+                    let reply_epoch = self.catalog_epoch;
                     self.rt.spawn(async move {
-                        let _ = tx.send(Msg::LoginStatus(catalog.login_qr_status(&token).await));
+                        let _ = tx.send(Msg::CatalogReply(
+                            reply_epoch,
+                            Box::new(Msg::LoginStatus(catalog.login_qr_status(&token).await)),
+                        ));
                     });
                 }
             }
@@ -19849,8 +23056,12 @@ impl App {
                 let catalog = self.catalog.clone();
                 let tx = self.tx.clone();
                 let session_id = session.session_id.clone();
+                let reply_epoch = self.catalog_epoch;
                 self.rt.spawn(async move {
-                    let _ = tx.send(Msg::SmsStatus(catalog.sms_login_status(&session_id).await));
+                    let _ = tx.send(Msg::CatalogReply(
+                        reply_epoch,
+                        Box::new(Msg::SmsStatus(catalog.sms_login_status(&session_id).await)),
+                    ));
                 });
             }
         }
@@ -19869,8 +23080,12 @@ impl App {
         self.login_status = "正在发送验证码…".to_string();
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
+        let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::SmsCodeSent(catalog.send_sms_code(&mobile).await));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::SmsCodeSent(catalog.send_sms_code(&mobile).await)),
+            ));
         });
     }
 
@@ -19892,8 +23107,14 @@ impl App {
         self.login_status = "正在登录…".to_string();
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
+        let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::SmsCodeLogin(catalog.sms_code_login(&mobile, &code).await));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::SmsCodeLogin(
+                    catalog.sms_code_login(&mobile, &code).await,
+                )),
+            ));
         });
     }
 
@@ -19907,8 +23128,12 @@ impl App {
         self.login_status = "正在打开验证页面…".to_string();
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
+        let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
-            let _ = tx.send(Msg::SmsSent(catalog.start_sms_login().await));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::SmsSent(catalog.start_sms_login().await)),
+            ));
         });
     }
 
@@ -19965,9 +23190,13 @@ impl App {
         } else {
             flow.method.clone()
         };
+        let reply_epoch = self.catalog_epoch;
         self.rt.spawn(async move {
             let result = catalog.login_custom(&method, &fields).await;
-            let _ = tx.send(Msg::Account(result));
+            let _ = tx.send(Msg::CatalogReply(
+                reply_epoch,
+                Box::new(Msg::Account(result)),
+            ));
         });
     }
 
@@ -19984,6 +23213,117 @@ impl App {
         }
         self.download_quality = self.settings.download_quality.clone();
         self.download_open = true;
+    }
+
+    fn download_root(&self) -> PathBuf {
+        download_root(&self.settings.download_directory)
+    }
+
+    fn download_source_prefix(&self) -> String {
+        format!("{}:", self.catalog.source_id())
+    }
+
+    fn has_scoped_downloads(&self) -> bool {
+        let prefix = self.download_source_prefix();
+        self.downloads
+            .iter()
+            .any(|row| row.series_key.starts_with(&prefix))
+    }
+
+    /// Loads download rows from the store and normalizes stale states. Called
+    /// at startup (before the first detail render / duplicate check) and when
+    /// the library shelf is refreshed.
+    fn load_downloads(&mut self) {
+        self.downloads = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.downloads().ok())
+            .unwrap_or_default();
+        let active = self.download_active.clone();
+        let queue = self.download_queue.clone();
+        let changed = normalize_downloads(&mut self.downloads, &|id| {
+            active.contains(id) || queue.iter().any(|queued| queued == id)
+        });
+        if !changed.is_empty() {
+            if let Ok(mut store) = self.store.lock() {
+                for row in &changed {
+                    let _ = store.add_download(row);
+                }
+            }
+        }
+    }
+
+    /// Persists live downloads as paused before closing/relaunching so the next
+    /// launch does not show them as still running or failed. Only the database
+    /// is updated, so a failed relaunch leaves the live UI state untouched.
+    fn persist_downloads_for_exit(&mut self) {
+        let mut changed = Vec::new();
+        for row in &self.downloads {
+            if row.state != "downloading" && row.state != "queued" {
+                continue;
+            }
+            let live = self.download_active.contains(&row.asset_id)
+                || self.download_queue.iter().any(|id| id == &row.asset_id);
+            if !live {
+                continue;
+            }
+            let mut paused = row.clone();
+            paused.state = "paused".to_string();
+            if let Some((done, _)) = self.download_progress.get(&row.asset_id) {
+                if *done as i64 > paused.bytes {
+                    paused.bytes = *done as i64;
+                }
+            }
+            changed.push(paused);
+        }
+        if !changed.is_empty() {
+            if let Ok(mut store) = self.store.lock() {
+                for row in &changed {
+                    let _ = store.add_download(row);
+                }
+            }
+        }
+    }
+
+    /// Removes download records (optionally scoped to one source) while keeping
+    /// completed videos on disk. Live/queued work is cancelled so it cannot
+    /// resurrect a cleared row; unfinished temp files are cleaned.
+    fn clear_download_records(&mut self, source_prefix: Option<&str>) {
+        let root = self.download_root();
+        let affected: Vec<DownloadRecord> = self
+            .downloads
+            .iter()
+            .filter(|row| source_prefix.is_none_or(|prefix| row.series_key.starts_with(prefix)))
+            .cloned()
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = affected.iter().map(|row| row.asset_id.clone()).collect();
+        for row in &affected {
+            let active = self.download_cancels.get(&row.asset_id);
+            if let Some(flag) = active {
+                flag.store(1, Ordering::Relaxed);
+            }
+            self.download_queue.retain(|id| id != &row.asset_id);
+            self.download_jobs.remove(&row.asset_id);
+            self.download_progress.remove(&row.asset_id);
+            if row.state != "done" && active.is_none() {
+                remove_download_temp(row, &root);
+            }
+            if let Ok(mut store) = self.store.lock() {
+                let _ = store.remove_download(&row.asset_id);
+            }
+        }
+        self.downloads.retain(|row| !ids.contains(&row.asset_id));
+        if self
+            .download_group_open
+            .as_ref()
+            .is_some_and(|key| !self.downloads.iter().any(|row| &row.series_key == key))
+        {
+            self.download_group_open = None;
+        }
     }
 
     fn start_downloads(&mut self) {
@@ -20003,22 +23343,45 @@ impl App {
         let quality = self.download_quality.clone();
         let source_id = self.catalog.source_id();
         let series_key = format!("{source_id}:{}", item.id);
-        let root = if self.settings.download_directory.is_empty() {
-            data_dir().join("downloads")
-        } else {
-            PathBuf::from(&self.settings.download_directory)
-        };
+        let root = self.download_root();
         self.download_open = false;
-        self.error = Some(format!("已加入下载队列 · {} 集", selected.len()));
+        let mut added = 0usize;
+        let mut skipped = 0usize;
         for episode in selected {
             let asset_id = format!("{series_key}|{}", episode.id);
-            if self
+            let existing = self
                 .downloads
                 .iter()
-                .any(|row| row.asset_id == asset_id && row.state == "done")
-            {
-                continue;
+                .find(|row| row.asset_id == asset_id)
+                .cloned();
+            if let Some(row) = &existing {
+                let done_file =
+                    row.state == "done" && !row.path.is_empty() && Path::new(&row.path).is_file();
+                if done_file {
+                    skipped += 1;
+                    continue;
+                }
+                let live = (row.state == "downloading" && self.download_active.contains(&asset_id))
+                    || (row.state == "queued"
+                        && self.download_queue.iter().any(|id| id == &asset_id));
+                if live {
+                    // Re-opening the sheet must not reset an active/queued
+                    // episode back to "queued" or enqueue a duplicate.
+                    skipped += 1;
+                    continue;
+                }
+                if row.state != "done" && row.quality != quality {
+                    // A partial from another quality cannot be resumed with a
+                    // different stream/playlist.
+                    remove_download_temp(row, &root);
+                }
             }
+            let carried_path = existing
+                .as_ref()
+                .filter(|row| row.state == "paused" || row.state == "error")
+                .filter(|row| row.quality == quality)
+                .map(|row| row.path.clone())
+                .unwrap_or_default();
             let label = if episode.title.is_empty() {
                 format!("第{}集", episode.index)
             } else {
@@ -20028,7 +23391,7 @@ impl App {
                 asset_id: asset_id.clone(),
                 series_key: series_key.clone(),
                 title: item.title.clone(),
-                path: String::new(),
+                path: carried_path,
                 bytes: 0,
                 state: "queued".to_string(),
                 created_at: SystemTime::now()
@@ -20058,9 +23421,15 @@ impl App {
                     series_key: series_key.clone(),
                 },
             );
-            if !self.download_queue.contains(&asset_id) {
+            if !self.download_queue.iter().any(|id| id == &asset_id) {
                 self.download_queue.push_back(asset_id);
             }
+            added += 1;
+        }
+        if added > 0 {
+            self.error = Some(format!("已加入下载队列 · {added} 集"));
+        } else if skipped > 0 {
+            self.error = Some("所选剧集已下载或正在下载".to_string());
         }
         self.pump_downloads();
     }
@@ -20077,10 +23446,18 @@ impl App {
         else {
             return false;
         };
+        // Match the current source prefix instead of splitting on the last
+        // colon: V2 source ids and item ids may themselves contain colons.
+        let prefix = self.download_source_prefix();
         let item_id = row
             .series_key
-            .rsplit_once(':')
-            .map(|(_, id)| id.to_string())
+            .strip_prefix(&prefix)
+            .map(str::to_string)
+            .or_else(|| {
+                row.series_key
+                    .rsplit_once(':')
+                    .map(|(_, id)| id.to_string())
+            })
             .unwrap_or_else(|| row.series_key.clone());
         let item = Item {
             id: item_id,
@@ -20096,11 +23473,7 @@ impl App {
             duration_sec: 0,
             extra: Default::default(),
         };
-        let root = if self.settings.download_directory.is_empty() {
-            data_dir().join("downloads")
-        } else {
-            PathBuf::from(&self.settings.download_directory)
-        };
+        let root = self.download_root();
         self.download_jobs.insert(
             asset_id.to_string(),
             DownloadJob {
@@ -20115,28 +23488,45 @@ impl App {
     }
 
     fn enforce_download_quota(&mut self) {
-        let limit = self.settings.offline_quota_gb.max(1) * 1024 * 1024 * 1024;
-        let mut total: i64 = self
+        let limit = self
+            .settings
+            .offline_quota_gb
+            .max(1)
+            .saturating_mul(1024 * 1024 * 1024);
+        let mut candidates: Vec<(i64, usize, DownloadRecord)> = self
             .downloads
             .iter()
-            .filter(|row| row.state == "done")
-            .map(|row| row.bytes)
-            .sum();
+            .enumerate()
+            .filter(|(_, row)| row.state == "done")
+            .map(|(index, row)| {
+                (
+                    row.created_at.parse::<i64>().unwrap_or(0),
+                    index,
+                    row.clone(),
+                )
+            })
+            .collect();
+        let mut total: i64 = candidates.iter().fold(0i64, |sum, (_, _, row)| {
+            sum.saturating_add(row.bytes.max(0))
+        });
         if total <= limit {
             return;
         }
+        let root = self.download_root();
+        // Oldest creation time first; rows are normally newest-first so a
+        // later index wins ties within the same second.
+        candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
         let mut evicted = Vec::new();
-        for row in self.downloads.iter().rev() {
-            if row.state != "done" {
-                continue;
-            }
+        for (_, _, row) in candidates {
             if total <= limit {
                 break;
             }
-            total -= row.bytes;
+            total = total.saturating_sub(row.bytes.max(0));
             evicted.push(row.asset_id.clone());
+            self.download_jobs.remove(&row.asset_id);
+            self.download_progress.remove(&row.asset_id);
             if !row.path.is_empty() {
-                let _ = std::fs::remove_file(&row.path);
+                let _ = remove_download_file(&row, &root);
             }
         }
         if evicted.is_empty() {
@@ -20190,6 +23580,7 @@ impl App {
             let catalog = self.catalog.clone();
             let tx = self.tx.clone();
             let segments = self.settings.download_segments.clamp(1, 12) as usize;
+            let transcode = self.ffmpeg_path.is_some();
             self.rt.spawn(async move {
                 let _ = download_episode(
                     catalog,
@@ -20201,38 +23592,32 @@ impl App {
                     job.series_key,
                     control,
                     segments,
+                    transcode,
                 )
                 .await;
             });
         }
     }
 
-    fn remove_follow(&mut self, item_id: String) {
-        self.follows.retain(|item| item.id != item_id);
-        let catalog = self.catalog.clone();
-        self.rt.spawn(async move {
-            let _ = catalog.set_follow(&item_id, false).await;
-        });
+    fn remove_follow(&mut self, item: Item) {
+        self.perform_action(
+            PendingAction::Follow {
+                item,
+                desired: false,
+            },
+            false,
+        );
     }
 
     fn remove_reservation(&mut self, item: Item, online: bool) {
-        if online {
-            self.reservations_online.retain(|row| row.id != item.id);
-        } else {
-            self.reservations_offline.retain(|row| row.id != item.id);
-        }
-        let reserve_id = {
-            let value = extra_str(&item, "reserve_id");
-            if value.is_empty() {
-                item.id.clone()
-            } else {
-                value
-            }
-        };
-        let catalog = self.catalog.clone();
-        self.rt.spawn(async move {
-            let _ = catalog.delete_reservations(&[reserve_id], online).await;
-        });
+        self.perform_action(
+            PendingAction::Reserve {
+                item,
+                desired: false,
+                online,
+            },
+            false,
+        );
     }
 
     fn delete_library_selection(&mut self) {
@@ -20268,22 +23653,21 @@ impl App {
                     .iter()
                     .filter(|row| {
                         row.source_id == active_source
-                            && (selected.contains(&row.series_key) || selected.contains(&row.item_id))
+                            && (selected.contains(&row.series_key)
+                                || selected.contains(&row.item_id))
                     })
                     .map(|row| row.series_key.clone())
                     .collect();
                 let mut keys: BTreeSet<String> = BTreeSet::new();
                 for key in &selected {
-                    if let Some(row) = self
-                        .favorites
-                        .iter()
-                        .find(|row| {
-                            row.source_id == active_source
-                                && (&row.series_key == key || &row.item_id == key)
-                        })
-                    {
+                    if let Some(row) = self.favorites.iter().find(|row| {
+                        row.source_id == active_source
+                            && (&row.series_key == key || &row.item_id == key)
+                    }) {
                         keys.insert(row.item_id.clone());
-                    } else if let Some(item) = self.cloud_favorites.iter().find(|item| &item.id == key) {
+                    } else if let Some(item) =
+                        self.cloud_favorites.iter().find(|item| &item.id == key)
+                    {
                         keys.insert(item.id.clone());
                     } else {
                         keys.insert(key.clone());
@@ -20296,88 +23680,86 @@ impl App {
                     row.source_id != active_source
                         || (!selected.contains(&row.series_key) && !selected.contains(&row.item_id))
                 });
+                let cloud_removed: Vec<Item> = self
+                    .cloud_favorites
+                    .iter()
+                    .filter(|item| selected.contains(&item.id))
+                    .cloned()
+                    .collect();
+                let cloud_ids: HashSet<String> =
+                    cloud_removed.iter().map(|item| item.id.clone()).collect();
+                if self.uses_cloud_favorites() && !cloud_removed.is_empty() {
+                    for item in cloud_removed {
+                        self.perform_action(
+                            PendingAction::CloudFavorite {
+                                item,
+                                desired: false,
+                            },
+                            false,
+                        );
+                    }
+                }
                 self.cloud_favorites
                     .retain(|item| !selected.contains(&item.id));
+                let remote_ids: Vec<String> = keys
+                    .into_iter()
+                    .filter(|id| !cloud_ids.contains(id))
+                    .collect();
                 let catalog = self.catalog.clone();
                 self.rt.spawn(async move {
-                    for id in keys {
+                    for id in remote_ids {
                         let _ = catalog.set_favorite(&id, false).await;
                     }
                 });
             }
             1 => {
-                let mut removals: Vec<(String, Option<String>)> = Vec::new();
                 for series in &selected {
-                    let episodes: Vec<Item> = self
-                        .liked_items
-                        .iter()
-                        .filter(|item| &item.id == series)
-                        .cloned()
-                        .collect();
-                    if episodes.is_empty() {
-                        removals.push((series.clone(), None));
-                    } else {
-                        for episode in episodes {
-                            let vid = extra_str(&episode, "vid");
-                            removals.push((series.clone(), (!vid.is_empty()).then_some(vid)));
-                        }
-                    }
+                    self.remove_liked_series(series);
                 }
-                self.liked_items.retain(|item| !selected.contains(&item.id));
-                self.rebuild_liked_keys();
-                let catalog = self.catalog.clone();
-                self.rt.spawn(async move {
-                    for (id, episode) in removals {
-                        let _ = catalog.set_like(&id, false, episode.as_deref()).await;
-                    }
-                });
             }
             2 => {
-                let online = self.library_sub == 2;
                 let sub = self.library_sub;
-                let mut ids: Vec<String> = Vec::new();
-                for id in &selected {
+                let online = sub == 2;
+                let rows: Vec<Item> = match sub {
+                    0 => self
+                        .follows
+                        .iter()
+                        .filter(|item| selected.contains(&item.id))
+                        .cloned()
+                        .collect(),
+                    1 => self
+                        .reservations_offline
+                        .iter()
+                        .filter(|item| selected.contains(&item.id))
+                        .cloned()
+                        .collect(),
+                    _ => self
+                        .reservations_online
+                        .iter()
+                        .filter(|item| selected.contains(&item.id))
+                        .cloned()
+                        .collect(),
+                };
+                for item in rows {
                     if sub == 0 {
-                        ids.push(id.clone());
+                        self.perform_action(
+                            PendingAction::Follow {
+                                item,
+                                desired: false,
+                            },
+                            false,
+                        );
                     } else {
-                        let source = if sub == 2 {
-                            &self.reservations_online
-                        } else {
-                            &self.reservations_offline
-                        };
-                        if let Some(item) = source.iter().find(|item| &item.id == id) {
-                            let reserve_id = extra_str(item, "reserve_id");
-                            ids.push(if reserve_id.is_empty() { id.clone() } else { reserve_id });
-                        } else {
-                            ids.push(id.clone());
-                        }
+                        self.perform_action(
+                            PendingAction::Reserve {
+                                item,
+                                desired: false,
+                                online,
+                            },
+                            false,
+                        );
                     }
                 }
-                if online {
-                    self.reservations_online
-                        .retain(|item| !selected.contains(&item.id));
-                } else if sub == 1 {
-                    self.reservations_offline
-                        .retain(|item| !selected.contains(&item.id));
-                } else {
-                    self.follows.retain(|item| !selected.contains(&item.id));
-                }
-                let catalog = self.catalog.clone();
-                self.rt.spawn(async move {
-                    for id in ids {
-                        match sub {
-                            0 => {
-                                let _ = catalog.set_follow(&id, false).await;
-                            }
-                            1 => {
-                                let _ = catalog.delete_reservations(&[id], false).await;
-                            }
-                            _ => {
-                                let _ = catalog.delete_reservations(&[id], true).await;
-                            }
-                        }
-                    }
-                });
             }
             _ => {
                 let affected: Vec<DownloadRecord> = self
@@ -20388,13 +23770,20 @@ impl App {
                     })
                     .cloned()
                     .collect();
+                let root = self.download_root();
                 for record in affected {
-                    if !record.path.is_empty() {
-                        let _ = std::fs::remove_file(&record.path);
-                    }
-                    if let Some(flag) = self.download_cancels.get(&record.asset_id) {
+                    let active = self.download_cancels.get(&record.asset_id);
+                    if let Some(flag) = active {
                         flag.store(1, Ordering::Relaxed);
                     }
+                    if record.state == "done" {
+                        if !record.path.is_empty() {
+                            let _ = remove_download_file(&record, &root);
+                        }
+                    } else if active.is_none() {
+                        remove_download_temp(&record, &root);
+                    }
+                    self.download_progress.remove(&record.asset_id);
                     self.download_queue.retain(|id| id != &record.asset_id);
                     self.download_jobs.remove(&record.asset_id);
                     if let Ok(mut store) = self.store.lock() {
@@ -20412,23 +23801,47 @@ impl App {
     }
 
     fn remove_like(&mut self, item: &Item) {
-        self.liked_items.retain(|row| row.id != item.id);
-        self.rebuild_liked_keys();
-        let episode = extra_str(item, "vid");
-        let item_id = item.id.clone();
-        let catalog = self.catalog.clone();
-        self.rt.spawn(async move {
-            let _ = catalog.set_like(&item_id, false, non_empty(&episode)).await;
-        });
+        self.remove_liked_series(&item.id);
     }
 
     fn dismiss_global_overlay(&mut self) -> bool {
+        let splash_active = self.shots.is_none()
+            && !self.welcome_skip
+            && self.started.elapsed().as_secs_f32() < 2.05;
+        if !splash_active {
+            // Topmost modal prompts first, matching the paint order in `ui`.
+            if self.source_update_prompt && !self.pending_source_updates.is_empty() {
+                self.source_update_prompt = false;
+                return true;
+            }
+            if self.ffmpeg_prompt {
+                if !self.ffmpeg_downloading {
+                    self.ffmpeg_prompt = false;
+                    self.pending_play = None;
+                }
+                return true;
+            }
+            if self.hevc_prompt {
+                if !self.hevc_installing {
+                    self.hevc_prompt = false;
+                }
+                return true;
+            }
+            if self.core_installing {
+                return true;
+            }
+            if self.onboarding {
+                self.finish_onboarding();
+                return true;
+            }
+        }
         if self.download_open {
             self.download_open = false;
             return true;
         }
         if self.login_open {
             self.login_open = false;
+            self.pending_actions.clear();
             return true;
         }
         if self.comments_open {
@@ -20460,11 +23873,17 @@ impl App {
             self.local_path_open = false;
             return true;
         }
-        if self.screen==Screen::Local && self.clear_recent_pending {self.clear_recent_pending=false;return true;}
+        if self.screen == Screen::Local && self.clear_recent_pending {
+            self.clear_recent_pending = false;
+            return true;
+        }
         if self.screen == Screen::Library {
             if self.library_confirm_delete || self.downloads_clear_confirm {
                 self.library_confirm_delete = false;
                 self.downloads_clear_confirm = false;
+                return true;
+            }
+            if self.download_group_open.take().is_some() {
                 return true;
             }
             if self.library_selecting {
@@ -20472,11 +23891,33 @@ impl App {
                 return true;
             }
         }
+        if self.screen == Screen::List {
+            match self.list.kind {
+                ListKind::Rank if self.list.rank.filters_open => {
+                    self.list.rank.filters_open = false;
+                    return true;
+                }
+                ListKind::Category if self.list.category.filters_open => {
+                    self.list.category.filters_open = false;
+                    return true;
+                }
+                _ => {}
+            }
+        }
         self.source_menu.take().is_some()
     }
 
     fn leave_player(&mut self) {
         self.liked_episodes = None;
+        // Drop any in-flight plan/recovery state: a late Plan reply must not
+        // reopen the player after the user left, and a stale resume position
+        // must not leak into the next unrelated playback.
+        self.plan_loading = false;
+        self.plan_request = self.plan_request.wrapping_add(1);
+        self.pending_resume_pos = None;
+        self.pending_resume_paused = None;
+        self.player_switch_guard = false;
+        self.eof_handled = false;
         let return_target = self.player_return.take();
         let return_to_local = self.local_play_path.is_some();
         let mut snapshot = None;
@@ -20527,7 +23968,9 @@ impl App {
         }
         if let Some(view) = &self.player {
             let volume = view.volume;
-            if (self.settings.volume * 100.0 - volume).abs() > 0.5 {
+            if self.settings.startup_volume_mode != "fixed"
+                && (self.settings.volume * 100.0 - volume).abs() > 0.5
+            {
                 self.settings.volume = (volume / 100.0).clamp(0.0, 1.0);
                 self.save_settings();
             }
@@ -20540,6 +23983,8 @@ impl App {
         self.player_context_menu = None;
         self.player_menu = None;
         self.player_volume_open = false;
+        self.auto_advancing_episode = false;
+        self.seamless_pending = false;
         // Keep the shared loopback decrypt server alive across player sessions:
         // shutting it down here forced every later preview/episode to spawn a
         // fresh detached server whose registry could never be reused.
@@ -20548,9 +23993,15 @@ impl App {
         self.trim_player_on_next_frame = true;
         self.warm_plans.clear();
         self.warm_inflight.clear();
-        self.warm_proxies.clear();
+        self.release_warm_proxies();
+        for (_, entry) in &self.media_prefetch {
+            if !entry.done {
+                entry.cancel.stop();
+            }
+        }
         self.prefetch_token.fetch_add(1, Ordering::AcqRel);
         self.prefetch_key.clear();
+        self.prefetch_window.clear();
         self.screen = return_target.unwrap_or_else(|| {
             if return_to_local {
                 Screen::Local
@@ -20581,7 +24032,6 @@ impl App {
         url.to_string()
     }
 
-
     fn queue_artwork(&self, full: String, key: String, width: u32, backdrop: bool) {
         let Some(http) = self.http.clone() else {
             return;
@@ -20597,12 +24047,23 @@ impl App {
             let cache = cover_cache_path(&full);
             match std::fs::read(&cache) {
                 Ok(bytes) => {
-                    send_decoded_image(tx, key, bytes, width, backdrop, Some(permit), ffmpeg.clone()).await
+                    send_decoded_image(
+                        tx,
+                        key,
+                        bytes,
+                        width,
+                        backdrop,
+                        Some(permit),
+                        ffmpeg.clone(),
+                    )
+                    .await
                 }
                 Err(_) => {
                     let bytes = match http.get(&full).send().await {
                         Ok(response) if response.status().is_success() => {
-                            response.bytes().await.unwrap_or_default()
+                            read_limited_response(response, MAX_IMAGE_BYTES)
+                                .await
+                                .unwrap_or_default()
                         }
                         _ => Default::default(),
                     };
@@ -20640,15 +24101,21 @@ impl App {
         None
     }
 
-    fn emoji_art(&mut self, texts: impl IntoIterator<Item = String>) -> HashMap<String, egui::TextureId> {
+    fn emoji_art<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, egui::TextureId> {
         let mut ids = HashMap::new();
         if self.emoji_map.is_empty() {
             return ids;
         }
-        let map = self.emoji_map.clone();
+        let map = Arc::clone(&self.emoji_map);
         let mut seen = HashSet::new();
         for text in texts {
-            for part in rich_segments(&text, &map) {
+            if !text.contains('[') {
+                continue;
+            }
+            for part in rich_segments(text, &map) {
                 let RichSegment::Emoji { url, .. } = part else {
                     continue;
                 };
@@ -20667,6 +24134,37 @@ impl App {
                 }
                 self.cover_by_key(&url, 64);
             }
+        }
+        ids
+    }
+
+    fn set_danmaku_lines(&mut self, lines: Vec<fp_protocol::DanmakuLine>) {
+        self.danmaku = lines;
+        self.danmaku_track.set_lines(&self.danmaku);
+    }
+
+    fn clear_danmaku(&mut self) {
+        self.danmaku.clear();
+        self.danmaku_seen_cursors.clear();
+        self.danmaku_pages = 0;
+        self.danmaku_track.set_lines(&[]);
+    }
+
+    fn emoji_ids_for_urls(&mut self, urls: &[String]) -> HashMap<String, egui::TextureId> {
+        let mut ids = HashMap::with_capacity(urls.len());
+        for url in urls {
+            let loaded = self.images.get(url).map(|texture| {
+                let size = texture.resolution();
+                (size[0], size[1], texture.id())
+            });
+            if let Some((width, height, id)) = loaded {
+                if width > 1 && height > 1 {
+                    self.touch_image(url);
+                    ids.insert(url.clone(), id);
+                    continue;
+                }
+            }
+            self.cover_by_key(url, 64);
         }
         ids
     }
@@ -20699,12 +24197,17 @@ impl App {
 
     fn ensure_backdrop(&mut self, url: &str) -> Option<(egui::TextureId, egui::Vec2)> {
         self.http.as_ref()?;
-        let full = jpeg_image_url(&self.cover_url(url), 640);
+        let full = self.resolved_cover(url, 640);
+        let full = full.as_ref();
         if full.is_empty() {
             return None;
         }
         let key = format!("blur:{full}");
-        if self.failed_images.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        if self
+            .failed_images
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
             return None;
         }
         if self.images.contains_key(&key) {
@@ -20716,7 +24219,7 @@ impl App {
         }
         if !self.pending_images.contains(&key) {
             self.pending_images.insert(key.clone());
-            self.queue_artwork(full, key, 360, true);
+            self.queue_artwork(full.to_string(), key, 360, true);
         }
         None
     }
@@ -20727,11 +24230,15 @@ impl App {
         };
         let original = self.cover_url(url);
         let full = jpeg_image_url(&original, 1600);
-        if full.is_empty() || self.failed_images.get(&full).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        if full.is_empty()
+            || self
+                .failed_images
+                .get(&full)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
             return;
         }
-        if self.images.contains_key(&full) || self.pending_images.contains(&full)
-        {
+        if self.images.contains_key(&full) || self.pending_images.contains(&full) {
             if self.images.contains_key(&full) {
                 self.touch_image(&full);
             }
@@ -20755,7 +24262,9 @@ impl App {
                     Some(bytes) => bytes,
                     None => match http.get(&candidate).send().await {
                         Ok(response) if response.status().is_success() => {
-                            response.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
+                            read_limited_response(response, MAX_IMAGE_BYTES)
+                                .await
+                                .unwrap_or_default()
                         }
                         _ => Vec::new(),
                     },
@@ -20789,9 +24298,8 @@ impl App {
                     break;
                 }
             }
-            let image = preview.unwrap_or_else(|| {
-                egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
-            });
+            let image = preview
+                .unwrap_or_else(|| egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
             let _ = tx.send(Msg::Sprite { url: key, image });
             ctx.request_repaint();
         });
@@ -20970,7 +24478,8 @@ impl App {
         let drag = ui.interact(
             drag_rect,
             egui::Id::unique("title-drag"),
-            egui::Sense::click_and_drag(),
+            // A pure drag surface must not become an invisible tab stop.
+            egui::Sense::CLICK | egui::Sense::DRAG,
         );
         if drag.double_clicked() {
             let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -20980,22 +24489,33 @@ impl App {
         }
         let mut x = rect.right() - design::WIN_W;
         let buttons = [
-            (design::icon::CLOSE, "close"),
-            (design::icon::MAXIMIZE, "max"),
-            (design::icon::REMOVE, "min"),
+            (design::icon::CLOSE, "close", "关闭"),
+            (design::icon::MAXIMIZE, "max", "最大化 / 还原"),
+            (design::icon::REMOVE, "min", "最小化"),
         ];
-        for (glyph, action) in buttons {
+        for (glyph, action, label) in buttons {
             let hit = egui::Rect::from_min_size(
                 egui::pos2(x, rect.top()),
                 egui::vec2(design::WIN_W, rect.height()),
             );
-            let response =
-                ui.interact(hit, egui::Id::unique(("win", action)), egui::Sense::click());
-            if response.hovered() {
+            let response = ui
+                .interact(hit, egui::Id::unique(("win", action)), egui::Sense::click())
+                .on_hover_text(label)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+            });
+            let hover = design::hover_amount(ui, &response);
+            let down = response.is_pointer_button_down_on();
+            if hover > 0.01 || down {
                 let fill = if action == "close" {
-                    egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
+                    if down {
+                        egui::Color32::from_rgb(0xA8, 0x23, 0x16)
+                    } else {
+                        egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
+                    }
                 } else {
-                    design::with_alpha(palette.text, 0.08)
+                    design::with_alpha(palette.text, if down { 0.16 } else { 0.08 * hover })
                 };
                 ui.painter().add(egui::Shape::rect_filled(hit, 0.0, fill));
             }
@@ -21004,12 +24524,19 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 glyph,
                 design::icon_font(14.0),
-                if action == "close" && response.hovered() {
-                    egui::Color32::WHITE
+                if action == "close" {
+                    design::mix(
+                        palette.text2,
+                        egui::Color32::WHITE,
+                        if down { 1.0 } else { hover },
+                    )
                 } else {
                     palette.text2
                 },
             );
+            if response.has_focus() {
+                design::paint_focus_ring(ui.painter(), hit.shrink(3.0), 4.0);
+            }
             if response.clicked() {
                 match action {
                     "close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -21031,6 +24558,7 @@ impl App {
     fn open_comments_kind(&mut self, item: &Item, episode_id: Option<String>, kind: &str) {
         self.comments_open = true;
         self.comments_loading = true;
+        self.comments_error = None;
         self.comments_next.clear();
         self.comments_loading_more = false;
         self.comments_revision = self.comments_revision.wrapping_add(1);
@@ -21039,6 +24567,7 @@ impl App {
         self.comments_kind = kind.to_string();
         self.comments_score.clear();
         self.comments_score_count = 0;
+        self.comments_total = 0;
         self.comments_replies.clear();
         self.comments_replies_next.clear();
         self.comments_replies_open.clear();
@@ -21065,6 +24594,7 @@ impl App {
             return;
         }
         self.comments_loading = true;
+        self.comments_error = None;
         self.comments_loading_more = false;
         self.comments_next.clear();
         self.comments_revision = self.comments_revision.wrapping_add(1);
@@ -21095,11 +24625,13 @@ impl App {
         }
         self.comments_kind = kind.to_string();
         self.comments_loading = true;
+        self.comments_error = None;
         self.comments_loading_more = false;
         self.comments_next.clear();
         self.comments_revision = self.comments_revision.wrapping_add(1);
         self.comments_score.clear();
         self.comments_score_count = 0;
+        self.comments_total = 0;
         self.comments_replies.clear();
         self.comments_replies_next.clear();
         self.comments_replies_open.clear();
@@ -21174,7 +24706,12 @@ impl App {
             let result = catalog
                 .comment_replies(&item_id, episode.as_deref(), &kind, &comment_id, &cursor)
                 .await;
-            let _ = tx.send(Msg::CommentReplies { revision, comment_id, append, result });
+            let _ = tx.send(Msg::CommentReplies {
+                revision,
+                comment_id,
+                append,
+                result,
+            });
         });
     }
 
@@ -21209,20 +24746,38 @@ impl App {
 
     fn fetch_danmaku(&mut self, item_id: &str, episode_id: &str) {
         if !self.catalog.manifest().supports("danmaku") {
-            self.danmaku.clear();
+            self.danmaku_request = self.danmaku_request.wrapping_add(1);
+            self.clear_danmaku();
             return;
         }
+        self.danmaku_request = self.danmaku_request.wrapping_add(1);
+        self.danmaku_seen_cursors.clear();
+        self.danmaku_pages = 0;
+        let request = self.danmaku_request;
+        self.spawn_danmaku_page(
+            item_id.to_string(),
+            episode_id.to_string(),
+            String::new(),
+            request,
+        );
+    }
+
+    fn spawn_danmaku_page(
+        &self,
+        item_id: String,
+        episode_id: String,
+        cursor: String,
+        request: u64,
+    ) {
         let catalog = self.catalog.clone();
         let tx = self.tx.clone();
-        let item_id = item_id.to_string();
-        let episode_id = episode_id.to_string();
-        let msg_item = item_id.clone();
-        let msg_episode = episode_id.clone();
         self.rt.spawn(async move {
-            let result = catalog.danmaku(&item_id, &episode_id, 0).await;
+            let result = catalog.danmaku(&item_id, &episode_id, 0, &cursor).await;
             let _ = tx.send(Msg::Danmaku {
-                item_id: msg_item,
-                episode_id: msg_episode,
+                request,
+                item_id,
+                episode_id,
+                cursor,
                 result,
             });
         });
@@ -21238,8 +24793,14 @@ impl App {
         let total = self.core_total.load(Ordering::Relaxed);
         let palette = self.palette();
         let accent = self.accent;
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(120),
+            "core-download",
+        );
         egui::Area::new(egui::Id::unique("core-download-overlay"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(&ctx, |ui| {
                 egui::Frame::new()
@@ -21300,12 +24861,16 @@ impl App {
         let progress = self.hevc_progress.load(Ordering::Relaxed);
         let installing = self.hevc_installing;
         let error = self.hevc_error.clone();
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_black_alpha(160));
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(160),
+            "hevc-install",
+        );
         let mut start = false;
         let mut dismiss = false;
         egui::Area::new(egui::Id::unique("hevc-install-prompt"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(&ctx, |ui| {
                 egui::Frame::new()
@@ -21396,12 +24961,16 @@ impl App {
         let total = self.ffmpeg_total.load(Ordering::Relaxed);
         let downloading = self.ffmpeg_downloading;
         let error = self.ffmpeg_error.clone();
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_black_alpha(160));
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(160),
+            "ffmpeg-install",
+        );
         let mut start = false;
         let mut dismiss = false;
         egui::Area::new(egui::Id::unique("ffmpeg-install-prompt"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(&ctx, |ui| {
                 egui::Frame::new()
@@ -21412,7 +24981,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(460.0);
                         ui.label(
-                            egui::RichText::new("需要 FFmpeg 处理 VVC 剧集")
+                            egui::RichText::new("需要按需软解组件处理 VVC 剧集")
                                 .size(17.0)
                                 .color(palette.text),
                         );
@@ -21420,7 +24989,7 @@ impl App {
                         ui.label(
                             egui::RichText::new(
                                 "该剧集使用 VVC/H.266 编码，系统播放器不能直接解码。\n\
-                                 下载 FFmpeg 后，核心会把它转成 H.264 副本并缓存，\
+                                 软解组件不随安装包内置；按需下载后，核心会把它转成 H.264 副本并缓存，\
                                  之后播放仍然走硬件解码。",
                             )
                             .size(11.5)
@@ -21429,7 +24998,7 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(
-                                "约 119 MB · 来自 gyan.dev 的 FFmpeg 9.1 essentials（含 VVC 解码器与 x264）",
+                                "约 119 MB · 来自 gyan.dev 的 FFmpeg 9.1 essentials（含 VVC 解码器与 x264，仅在需要时下载）",
                             )
                             .size(9.5)
                             .color(palette.text3),
@@ -21467,7 +25036,7 @@ impl App {
                         }
                         ui.horizontal(|ui| {
                             if !downloading {
-                                if design::primary_pill(ui, "下载并安装 FFmpeg").clicked() {
+                                if design::primary_pill(ui, "下载软解组件").clicked() {
                                     start = true;
                                 }
                                 if design::ghost_pill_p(ui, "稍后", palette).clicked() {
@@ -21576,11 +25145,15 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let palette = self.palette();
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_black_alpha(150));
+        design::modal_scrim(
+            &ctx,
+            ui.max_rect(),
+            egui::Color32::from_black_alpha(150),
+            "onboarding",
+        );
         let mut choice = "";
         egui::Area::new(egui::Id::unique("first-run-source"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(&ctx, |ui| {
                 egui::Frame::new()
@@ -21605,11 +25178,7 @@ impl App {
                         );
                         ui.add_space(14.0);
                         let options = [
-                            (
-                                "core",
-                                "红果短剧 · 云端核心",
-                                "推荐 · 已内置，无需配置",
-                            ),
+                            ("core", "红果短剧 · 云端核心", "推荐 · 已内置，无需配置"),
                             ("gateway", "添加网关", "填写自己的 SourceProtocol 地址"),
                             ("local", "本地 JS 源", "选择一个本地 .js 源文件"),
                         ];
@@ -21638,14 +25207,32 @@ impl App {
                                     });
                                 })
                                 .response;
-                            let response = response.interact(egui::Sense::click());
-                            if response.hovered() {
+                            let response = response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, title)
+                            });
+                            let hover = design::hover_amount(ui, &response);
+                            let down = response.is_pointer_button_down_on();
+                            if hover > 0.01 || down {
+                                ui.painter().rect_filled(
+                                    response.rect,
+                                    egui::CornerRadius::same(10),
+                                    design::with_alpha(
+                                        palette.accent,
+                                        if down { 0.12 } else { 0.06 * hover },
+                                    ),
+                                );
                                 ui.painter().rect_stroke(
                                     response.rect,
                                     10.0,
                                     egui::Stroke::new(1.0, palette.accent),
                                     egui::StrokeKind::Inside,
                                 );
+                            }
+                            if response.has_focus() {
+                                design::paint_focus_ring(ui.painter(), response.rect, 10.0);
                             }
                             if response.clicked() {
                                 choice = key;
@@ -21780,14 +25367,22 @@ impl App {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             match spawned {
-                Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(_) => {
+                    self.checkpoint_local();
+                    self.persist_downloads_for_exit();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(error) => self.push_toast(ToastKind::Error, format!("重启失败：{error}"), None),
             }
         }
         #[cfg(not(windows))]
         {
             match std::process::Command::new(exe).spawn() {
-                Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(_) => {
+                    self.checkpoint_local();
+                    self.persist_downloads_for_exit();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(error) => self.push_toast(ToastKind::Error, format!("重启失败：{error}"), None),
             }
         }
@@ -22051,6 +25646,9 @@ impl App {
                         .hint_text("粘贴本机视频文件路径")
                         .desired_width((ui.available_width() - 186.).max(140.)),
                 );
+                if response.has_focus() {
+                    design::paint_focus_ring(ui.painter(), response.rect, 8.0);
+                }
                 let submit = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if design::action_button(ui, "播放", palette, true).clicked() || submit {
                     self.local_picker
@@ -22267,21 +25865,12 @@ impl App {
                 {
                     self.refresh_library();
                 }
-                if self.library_tab == 3 && !self.downloads.is_empty() {
+                if self.library_tab == 3 && self.has_scoped_downloads() {
                     if self.downloads_clear_confirm {
                         if design::primary_pill(ui, "确认清空").clicked() {
                             self.downloads_clear_confirm = false;
-                            let ids: Vec<String> = self
-                                .downloads
-                                .iter()
-                                .map(|record| record.asset_id.clone())
-                                .collect();
-                            if let Ok(mut store) = self.store.lock() {
-                                for id in &ids {
-                                    let _ = store.remove_download(id);
-                                }
-                            }
-                            self.downloads.clear();
+                            let prefix = self.download_source_prefix();
+                            self.clear_download_records(Some(&prefix));
                             self.download_group_open = None;
                         }
                         if design::ghost_pill_p(ui, "取消", palette).clicked() {
@@ -22297,11 +25886,7 @@ impl App {
                             self.downloads_clear_confirm = true;
                         }
                         if design::ghost_pill_p(ui, "打开目录", palette).clicked() {
-                            let root = if self.settings.download_directory.is_empty() {
-                                data_dir().join("downloads")
-                            } else {
-                                PathBuf::from(&self.settings.download_directory)
-                            };
+                            let root = self.download_root();
                             let _ = std::fs::create_dir_all(&root);
                             #[cfg(target_os = "windows")]
                             {
@@ -22345,7 +25930,7 @@ impl App {
                         }
                     }
                 } else if !(self.library_tab == 0 && self.catalog.is_v2() && self.account.is_some())
-                    && !(self.library_tab == 3 && self.downloads.is_empty())
+                    && !(self.library_tab == 3 && !self.has_scoped_downloads())
                     && design::shelf_tool(ui, design::ShelfTool::Select, palette, false).clicked()
                 {
                     self.history_delete_arm = None;
@@ -22369,11 +25954,16 @@ impl App {
         area.add_space(8.0);
         if let Some(error) = self.library_error.clone() {
             if !error.contains("登录") {
-                area.label(
-                    egui::RichText::new(format!("加载失败：{error}"))
-                        .size(11.0)
-                        .color(palette.text3),
-                );
+                area.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("加载失败：{error}"))
+                            .size(11.0)
+                            .color(palette.text3),
+                    );
+                    if design::ghost_pill_p(ui, "重试", palette).clicked() {
+                        self.refresh_library();
+                    }
+                });
             }
         }
         match self.library_tab {
@@ -22405,23 +25995,36 @@ impl App {
             let width = design::text_width(ui, label, 14.0) + 18.0;
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let active = self.library_sub == index;
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, active, label)
+            });
+            let hover = design::hover_amount(ui, &response);
             ui.painter().text(
                 egui::pos2(rect.center().x, rect.center().y),
                 egui::Align2::CENTER_CENTER,
                 *label,
                 egui::FontId::proportional(14.0),
-                if active { palette.text } else { palette.text3 },
+                if active {
+                    palette.text
+                } else {
+                    design::mix(palette.text3, palette.text, hover)
+                },
             );
-            if active {
+            let on = design::animate_bool(ui.ctx(), response.id.with("selected"), active, 0.15);
+            if on > 0.01 {
                 ui.painter().add(egui::Shape::rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 8.0, rect.bottom() - 2.0),
-                        egui::vec2(rect.width() - 16.0, 2.0),
+                    egui::Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.bottom() - 2.0),
+                        egui::vec2((rect.width() - 16.0) * on, 2.0),
                     ),
                     0.0,
-                    design::ACCENT,
+                    palette.accent,
                 ));
+            }
+            if response.has_focus() {
+                design::paint_focus_ring(ui.painter(), rect, 5.0);
             }
             if response.clicked() && self.library_sub != index {
                 self.library_sub = index;
@@ -22440,7 +26043,9 @@ impl App {
             .cloned()
             .collect::<Vec<_>>();
         rows.retain(|row| !row.cover.trim().is_empty());
-        rows.sort_by(|a, b| history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at)));
+        rows.sort_by(|a, b| {
+            history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at))
+        });
         rows.retain(|row| match self.library_sub {
             1 => !record_finished(row),
             2 => record_finished(row),
@@ -22526,11 +26131,11 @@ impl App {
                     {
                         continue;
                     }
-                    let row_hover = ui.ctx().animate_bool_with_time_and_easing(
+                    let row_hover = design::animate_bool(
+                        ui.ctx(),
                         response.id.with("row-hover"),
                         response.hovered(),
                         0.14,
-                        egui::emath::easing::cubic_out,
                     );
                     if row_hover > 0.01 || response.is_pointer_button_down_on() {
                         let alpha = if response.is_pointer_button_down_on() {
@@ -22552,8 +26157,7 @@ impl App {
                         egui::vec2(80.0, 104.0),
                     );
                     if ui.is_rect_visible(thumb) {
-                        if let Some((texture, size, alpha)) =
-                            self.cover_texture_at(&row.cover, 160)
+                        if let Some((texture, size, alpha)) = self.cover_texture_at(&row.cover, 160)
                         {
                             design::paint_cover(
                                 ui.painter(),
@@ -22616,7 +26220,7 @@ impl App {
                     ui.painter().add(egui::Shape::rect_filled(
                         egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction, 2.0)),
                         0.0,
-                        design::ACCENT,
+                        palette.accent,
                     ));
                     let right_label = if finished {
                         "已看完"
@@ -22684,6 +26288,20 @@ impl App {
                             "从历史记录移除"
                         })
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    close_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            if armed {
+                                "再次点击删除"
+                            } else {
+                                "从历史记录移除"
+                            },
+                        )
+                    });
+                    if close_response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), close, 7.0);
+                    }
                     ui.painter().text(
                         egui::pos2(rect.right() - 34.0 + 3.0 * row_hover, rect.top() + 40.0),
                         egui::Align2::CENTER_CENTER,
@@ -22712,12 +26330,24 @@ impl App {
                 }
                 if cloud_v2 && !self.cloud_history_next.is_empty() {
                     ui.add_space(8.0);
-                    if self.library_more_loading.contains(&LibraryMoreKind::CloudHistory) {
-                        ui.label(egui::RichText::new("正在加载…").size(11.0).color(palette.text3));
+                    if self
+                        .library_more_loading
+                        .contains(&LibraryMoreKind::CloudHistory)
+                    {
+                        ui.label(
+                            egui::RichText::new("正在加载…")
+                                .size(11.0)
+                                .color(palette.text3),
+                        );
                     } else if design::ghost_pill_p(ui, "加载更多历史", palette).clicked() {
                         self.load_library_more(LibraryMoreKind::CloudHistory);
                     }
-                    if !self.library_more_loading.contains(&LibraryMoreKind::CloudHistory)
+                    if !self
+                        .library_more_loading
+                        .contains(&LibraryMoreKind::CloudHistory)
+                        && !self
+                            .library_more_failed
+                            .contains(&LibraryMoreKind::CloudHistory)
                         && ui.min_rect().bottom() - ui.clip_rect().bottom() < 160.0
                         && !self
                             .library_seen_cursors
@@ -22772,7 +26402,16 @@ impl App {
                 } else {
                     Some((LibraryMoreKind::CloudFavorites, "加载更多收藏"))
                 };
-                self.poster_item_grid(area, &items, palette, 16.0, true, None, more, "cloud-favorites");
+                self.poster_item_grid(
+                    area,
+                    &items,
+                    palette,
+                    16.0,
+                    true,
+                    None,
+                    more,
+                    "cloud-favorites",
+                );
                 return;
             }
         }
@@ -22783,7 +26422,9 @@ impl App {
             .filter(|row| row.source_id == source_id)
             .cloned()
             .collect();
-        rows.sort_by(|a, b| history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at)));
+        rows.sort_by(|a, b| {
+            history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at))
+        });
         if rows.is_empty() {
             if !self.cloud_favorites.is_empty() {
                 let items = self.cloud_favorites.clone();
@@ -22825,7 +26466,16 @@ impl App {
                 },
             })
             .collect();
-        self.poster_item_grid(area, &items, palette, gap, true, None, None, "local-favorites");
+        self.poster_item_grid(
+            area,
+            &items,
+            palette,
+            gap,
+            true,
+            None,
+            None,
+            "local-favorites",
+        );
     }
 
     fn library_likes_ui(&mut self, area: &mut egui::Ui, palette: design::Palette) {
@@ -22853,15 +26503,16 @@ impl App {
             }
             return;
         }
-        let mut groups: BTreeMap<String, (Item, Vec<Item>)> = BTreeMap::new();
+        let mut group_slots: HashMap<String, usize> = HashMap::new();
+        let mut groups: Vec<(Item, Vec<Item>)> = Vec::new();
         for item in items {
-            groups
-                .entry(item.id.clone())
-                .or_insert_with(|| (item.clone(), Vec::new()))
-                .1
-                .push(item);
+            if let Some(&slot) = group_slots.get(&item.id) {
+                groups[slot].1.push(item);
+            } else {
+                group_slots.insert(item.id.clone(), groups.len());
+                groups.push((item.clone(), vec![item]));
+            }
         }
-        let groups: Vec<(Item, Vec<Item>)> = groups.into_values().collect();
         let mut open_item: Option<Item> = None;
         let mut play_episode: Option<(Item, String, i64)> = None;
         let mut delete_series: Option<String> = None;
@@ -22963,18 +26614,38 @@ impl App {
                                 egui::pos2(card.right() - 16.0, card.top() + 156.0),
                                 egui::vec2(24.0, 24.0),
                             );
+                            let delete_response = ui
+                                .interact(
+                                    delete_rect,
+                                    egui::Id::unique(("likes-delete", item.id.as_str())),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_text("移除点赞记录")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            delete_response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, "移除点赞记录")
+                            });
+                            if delete_response.hovered() {
+                                ui.painter().rect_filled(
+                                    delete_rect,
+                                    egui::CornerRadius::same(6),
+                                    design::with_alpha(palette.text, 0.08),
+                                );
+                            }
                             ui.painter().text(
                                 delete_rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 "×",
                                 egui::FontId::proportional(13.0),
-                                palette.text3,
+                                if delete_response.hovered() {
+                                    palette.text
+                                } else {
+                                    palette.text3
+                                },
                             );
-                            let delete_response = ui.interact(
-                                delete_rect,
-                                egui::Id::unique(("likes-delete", item.id.as_str())),
-                                egui::Sense::click(),
-                            );
+                            if delete_response.has_focus() {
+                                design::paint_focus_ring(ui.painter(), delete_rect, 6.0);
+                            }
                             if delete_response.clicked() && !self.library_selecting {
                                 delete_series = Some(item.id.clone());
                             }
@@ -22988,7 +26659,7 @@ impl App {
                                     "已赞".to_string()
                                 };
                                 let galley = ui.painter().layout_no_wrap(
-                                    label,
+                                    label.clone(),
                                     egui::FontId::proportional(10.0),
                                     palette.text2,
                                 );
@@ -23021,11 +26692,30 @@ impl App {
                                     galley,
                                     palette.text2,
                                 );
-                                let response = ui.interact(
-                                    chip,
-                                    egui::Id::unique(("likes-chip", item.id.as_str(), index)),
-                                    egui::Sense::click(),
-                                );
+                                let response = ui
+                                    .interact(
+                                        chip,
+                                        egui::Id::unique(("likes-chip", item.id.as_str(), index)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+                                });
+                                if response.hovered() {
+                                    ui.painter().rect_stroke(
+                                        chip,
+                                        egui::CornerRadius::same(4),
+                                        egui::Stroke::new(
+                                            1.0,
+                                            design::with_alpha(palette.accent, 0.75),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if response.has_focus() {
+                                    design::paint_focus_ring(ui.painter(), chip, 4.0);
+                                }
                                 if response.clicked() && !self.library_selecting {
                                     let vid = extra_str(episode, "vid");
                                     if !vid.is_empty() {
@@ -23034,20 +26724,46 @@ impl App {
                                 }
                                 chip_x = chip.right() + 5.0;
                             }
-                            let poster_response = ui.interact(
-                                poster,
-                                egui::Id::unique(("likes-open", item.id.as_str())),
-                                egui::Sense::click(),
-                            );
+                            let poster_response = ui
+                                .interact(
+                                    poster,
+                                    egui::Id::unique(("likes-open", item.id.as_str())),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            poster_response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title)
+                            });
+                            if poster_response.has_focus() {
+                                design::paint_focus_ring(ui.painter(), poster, 6.0);
+                            }
+                            if poster_response.hovered() && !self.library_selecting {
+                                ui.painter().rect_stroke(
+                                    poster,
+                                    egui::CornerRadius::same(6),
+                                    egui::Stroke::new(
+                                        1.0,
+                                        design::with_alpha(palette.accent, 0.65),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             if self.library_selecting {
                                 let selected = self.library_selected.contains(&item.id);
                                 let check = egui::pos2(poster.right() - 16.0, poster.top() + 16.0);
-                                ui.painter().circle_stroke(check, 9.0, egui::Stroke::new(1.5, design::TEXT2));
+                                ui.painter().circle_stroke(
+                                    check,
+                                    9.0,
+                                    egui::Stroke::new(1.5, palette.text2),
+                                );
                                 if selected {
-                                    ui.painter().circle_filled(check, 9.0, design::ACCENT);
+                                    ui.painter().circle_filled(check, 9.0, palette.accent);
                                     ui.painter().text(
-                                        check, egui::Align2::CENTER_CENTER, "✓",
-                                        egui::FontId::proportional(11.0), egui::Color32::WHITE,
+                                        check,
+                                        egui::Align2::CENTER_CENTER,
+                                        "✓",
+                                        egui::FontId::proportional(11.0),
+                                        egui::Color32::WHITE,
                                     );
                                 }
                                 if poster_response.clicked() {
@@ -23073,7 +26789,11 @@ impl App {
                 if !self.liked_next.is_empty() {
                     ui.add_space(4.0);
                     if self.library_more_loading.contains(&LibraryMoreKind::Likes) {
-                        ui.label(egui::RichText::new("正在加载…").size(11.0).color(palette.text3));
+                        ui.label(
+                            egui::RichText::new("正在加载…")
+                                .size(11.0)
+                                .color(palette.text3),
+                        );
                     } else if design::ghost_pill_p(ui, "加载更多点赞", palette).clicked() {
                         self.load_library_more(LibraryMoreKind::Likes);
                     }
@@ -23086,23 +26806,7 @@ impl App {
             self.play_feed_item(&item, vid, index);
         }
         if let Some(series) = delete_series {
-            let episodes: Vec<Item> = self
-                .liked_items
-                .iter()
-                .filter(|item| item.id == series)
-                .cloned()
-                .collect();
-            self.liked_items.retain(|item| item.id != series);
-            self.rebuild_liked_keys();
-            let catalog = self.catalog.clone();
-            self.rt.spawn(async move {
-                for episode in episodes {
-                    let vid = extra_str(&episode, "vid");
-                    let _ = catalog
-                        .set_like(&series, false, (!vid.is_empty()).then_some(vid.as_str()))
-                        .await;
-                }
-            });
+            self.remove_liked_series(&series);
         }
     }
 
@@ -23136,9 +26840,11 @@ impl App {
                     } else {
                         "当前内容源不提供账号同步。"
                     },
-                    (self.account.is_none() && self.is_short_home()
+                    (self.account.is_none()
+                        && self.is_short_home()
                         && can_follow
-                        && !matches!(self.catalog, Catalog::Local(_))).then_some("登录账号"),
+                        && !matches!(self.catalog, Catalog::Local(_)))
+                    .then_some("登录账号"),
                 ),
                 1 => (
                     "没有待上线的预约",
@@ -23173,9 +26879,7 @@ impl App {
             return;
         }
         let more = match self.library_sub {
-            0 if !self.follows_next.is_empty() => {
-                Some((LibraryMoreKind::Follows, "加载更多追更"))
-            }
+            0 if !self.follows_next.is_empty() => Some((LibraryMoreKind::Follows, "加载更多追更")),
             1 if !self.reservations_offline_next.is_empty() => {
                 Some((LibraryMoreKind::ReservationsOffline, "加载更多待上线"))
             }
@@ -23203,12 +26907,20 @@ impl App {
                         egui::vec2(ui.available_width(), 84.0),
                         egui::Sense::click(),
                     );
-                    if response.hovered() {
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title)
+                    });
+                    let hover = design::hover_amount(ui, &response);
+                    if hover > 0.01 {
                         ui.painter().add(egui::Shape::rect_filled(
                             rect,
                             0.0,
-                            design::with_alpha(palette.text, 0.035),
+                            design::with_alpha(palette.text, 0.045 * hover),
                         ));
+                    }
+                    if response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), rect.shrink(2.0), 6.0);
                     }
                     let latest = extra_int(item, "vid_index");
                     let has_update = !extra_bool(item, "up_to_date") && latest > 0;
@@ -23302,29 +27014,68 @@ impl App {
                             palette.accent,
                         );
                     }
+                    if self.library_selecting {
+                        let check = egui::pos2(rect.right() - 24.0, rect.top() + 24.0);
+                        ui.painter().circle_stroke(
+                            check,
+                            9.0,
+                            egui::Stroke::new(1.5, palette.text2),
+                        );
+                        if self.library_selected.contains(&item.id) {
+                            ui.painter().circle_filled(check, 9.0, palette.accent);
+                            ui.painter().text(
+                                check,
+                                egui::Align2::CENTER_CENTER,
+                                "✓",
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
                     let remove_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.right() - 58.0, rect.center().y),
                         egui::vec2(28.0, 28.0),
                     );
-                    ui.painter().text(
-                        remove_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "×",
-                        egui::FontId::proportional(15.0),
-                        palette.text3,
-                    );
-                    ui.painter().text(
-                        egui::pos2(rect.right() - 26.0, rect.center().y),
-                        egui::Align2::CENTER_CENTER,
-                        "→",
-                        egui::FontId::proportional(15.0),
-                        palette.text3,
-                    );
+                    if !self.library_selecting {
+                        ui.painter().text(
+                            remove_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            egui::FontId::proportional(15.0),
+                            palette.text3,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.right() - 26.0, rect.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            "→",
+                            egui::FontId::proportional(15.0),
+                            palette.text3,
+                        );
+                    }
                     let remove_response = ui.interact(
                         remove_rect,
                         egui::Id::unique(("follow-remove", item.id.as_str())),
-                        egui::Sense::click(),
+                        if self.library_selecting {
+                            egui::Sense::hover()
+                        } else {
+                            egui::Sense::click()
+                        },
                     );
+                    let remove_response = if self.library_selecting {
+                        remove_response
+                    } else {
+                        remove_response
+                            .on_hover_text("取消追更")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
+                    if !self.library_selecting {
+                        remove_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "取消追更")
+                        });
+                        if remove_response.has_focus() {
+                            design::paint_focus_ring(ui.painter(), remove_rect, 6.0);
+                        }
+                    }
                     ui.painter().line_segment(
                         [rect.left_bottom(), rect.right_bottom()],
                         egui::Stroke::new(1.0, design::with_alpha(palette.text, 0.07)),
@@ -23349,7 +27100,11 @@ impl App {
                 if let Some((kind, label)) = more {
                     ui.add_space(8.0);
                     if self.library_more_loading.contains(&kind) {
-                        ui.label(egui::RichText::new("正在加载…").size(11.0).color(palette.text3));
+                        ui.label(
+                            egui::RichText::new("正在加载…")
+                                .size(11.0)
+                                .color(palette.text3),
+                        );
                     } else if design::ghost_pill_p(ui, label, palette).clicked() {
                         self.load_library_more(kind);
                     }
@@ -23357,14 +27112,14 @@ impl App {
             });
         if let Some(item) = remove {
             match online {
-                None => self.remove_follow(item.id.clone()),
+                None => self.remove_follow(item),
                 Some(online) => self.remove_reservation(item, online),
             }
         }
     }
 
     fn library_downloads_ui(&mut self, area: &mut egui::Ui, palette: design::Palette) {
-        let source_prefix = format!("{}:", self.catalog.manifest().id);
+        let source_prefix = format!("{}:", self.catalog.source_id());
         let downloads: Vec<DownloadRecord> = self
             .downloads
             .iter()
@@ -23377,7 +27132,11 @@ impl App {
                 area,
                 area.max_rect(),
                 design::icon::DOWNLOAD,
-                if can_download { "还没有下载" } else { "当前内容源不提供下载" },
+                if can_download {
+                    "还没有下载"
+                } else {
+                    "当前内容源不提供下载"
+                },
                 if can_download {
                     "下载后的剧集会保存在这里，离线也能看。"
                 } else {
@@ -23429,14 +27188,23 @@ impl App {
                         .count();
                     let queued = records.iter().filter(|row| row.state == "queued").count();
                     let paused = records.iter().filter(|row| row.state == "paused").count();
-                    let percent = if records.is_empty() {
+                    let pending = active + queued;
+                    let progress_known = records.iter().any(|row| {
+                        (row.state == "downloading" || row.state == "queued")
+                            && self
+                                .download_progress
+                                .get(&row.asset_id)
+                                .is_some_and(|(_, total)| *total > 0)
+                    });
+                    let percent = if pending == 0 {
                         0.0
                     } else {
                         records
                             .iter()
+                            .filter(|row| row.state == "downloading" || row.state == "queued")
                             .map(|row| {
-                                if row.state == "done" {
-                                    1.0
+                                if row.state == "queued" {
+                                    0.0
                                 } else {
                                     self.download_progress
                                         .get(&row.asset_id)
@@ -23451,7 +27219,7 @@ impl App {
                                 }
                             })
                             .sum::<f64>()
-                            / records.len() as f64
+                            / pending as f64
                     };
                     let bytes: i64 = records
                         .iter()
@@ -23459,12 +27227,12 @@ impl App {
                         .map(|row| row.bytes)
                         .sum();
                     let mut parts = Vec::new();
-                    if active > 0 || queued > 0 {
-                        parts.push(format!(
-                            "下载中 {} 集 {:.0}%",
-                            active + queued,
-                            percent * 100.0
-                        ));
+                    if pending > 0 {
+                        parts.push(if progress_known {
+                            format!("下载中 {pending} 集 {:.0}%", percent * 100.0)
+                        } else {
+                            format!("下载中 {pending} 集")
+                        });
                     }
                     if done > 0 {
                         parts.push(format!("已下载 {done} 集"));
@@ -23485,12 +27253,25 @@ impl App {
                         egui::vec2(ui.available_width(), 92.0),
                         egui::Sense::click(),
                     );
+                    let selected = self.library_selected.contains(series_key);
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            self.library_selecting && selected,
+                            &first.title,
+                        )
+                    });
                     if response.hovered() {
                         ui.painter().add(egui::Shape::rect_filled(
                             rect,
                             egui::CornerRadius::same(6),
                             design::with_alpha(palette.text, 0.035),
                         ));
+                    }
+                    if response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), rect.shrink(2.0), 6.0);
                     }
                     let thumb = egui::Rect::from_min_size(
                         egui::pos2(rect.left() + 10.0, rect.top() + 15.0),
@@ -23540,7 +27321,7 @@ impl App {
                             track.min,
                             egui::vec2(track.width() * percent as f32, 2.0),
                         );
-                        ui.painter().rect_filled(fill, 0.0, design::ACCENT);
+                        ui.painter().rect_filled(fill, 0.0, palette.accent);
                     }
                     ui.painter().line_segment(
                         [rect.left_bottom(), rect.right_bottom()],
@@ -23553,16 +27334,15 @@ impl App {
                         egui::FontId::proportional(16.0),
                         palette.text3,
                     );
-                    let selected = self.library_selected.contains(series_key);
                     if self.library_selecting {
                         let check = egui::pos2(rect.right() - 24.0, rect.top() + 24.0);
                         ui.painter().circle_stroke(
                             check,
                             9.0,
-                            egui::Stroke::new(1.5, design::TEXT2),
+                            egui::Stroke::new(1.5, palette.text2),
                         );
                         if selected {
-                            ui.painter().circle_filled(check, 9.0, design::ACCENT);
+                            ui.painter().circle_filled(check, 9.0, palette.accent);
                         }
                     }
                     if response.clicked() {
@@ -23626,11 +27406,10 @@ impl App {
         );
         let mut close = false;
         child.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(&records[0].title)
-                    .size(14.0)
-                    .color(palette.text),
-            );
+            let title_width = (ui.available_width() - 150.0).max(80.0);
+            let title = design::ellipsize(ui, &records[0].title, 14.0, title_width);
+            ui.label(egui::RichText::new(title).size(14.0).color(palette.text))
+                .on_hover_text(&records[0].title);
             ui.label(
                 egui::RichText::new(format!("共 {} 集", records.len()))
                     .size(10.5)
@@ -23675,8 +27454,10 @@ impl App {
                                     format!("下载中 {}", format_bytes(*done as i64))
                                 }
                             });
+                    let exists = !record.path.is_empty() && Path::new(&record.path).is_file();
                     let status = match record.state.as_str() {
-                        "done" => format!("已下载 · {}", format_bytes(record.bytes)),
+                        "done" if exists => format!("已下载 · {}", format_bytes(record.bytes)),
+                        "done" => "文件已失效 · 可重试".to_string(),
                         "error" => "失败 · 可重试".to_string(),
                         "paused" => "已暂停 · 可继续".to_string(),
                         "queued" => "排队中".to_string(),
@@ -23691,7 +27472,8 @@ impl App {
                         palette.text3,
                     );
                     let labels: &[&str] = match record.state.as_str() {
-                        "done" => &["播放"],
+                        "done" if exists => &["播放"],
+                        "done" => &["重试", "取消"],
                         "downloading" => &["暂停", "取消"],
                         "paused" => &["继续", "取消"],
                         "error" => &["重试", "取消"],
@@ -23745,6 +27527,18 @@ impl App {
                 if let Some(flag) = self.download_cancels.get(asset_id) {
                     flag.store(1, Ordering::Relaxed);
                 } else {
+                    let root = self.download_root();
+                    if let Some(row) = self
+                        .downloads
+                        .iter()
+                        .find(|row| row.asset_id == asset_id)
+                        .cloned()
+                    {
+                        if row.state != "done" {
+                            remove_download_temp(&row, &root);
+                        }
+                    }
+                    self.download_progress.remove(asset_id);
                     self.download_queue.retain(|id| id != asset_id);
                     self.download_jobs.remove(asset_id);
                     self.downloads.retain(|row| row.asset_id != asset_id);
@@ -23795,12 +27589,19 @@ impl App {
                         egui::vec2(ui.available_width(), 96.0),
                         egui::Sense::click(),
                     );
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title)
+                    });
                     if response.hovered() {
                         ui.painter().add(egui::Shape::rect_filled(
                             rect,
                             egui::CornerRadius::same(8),
-                            egui::Color32::from_white_alpha(6),
+                            design::with_alpha(palette.text, 0.04),
                         ));
+                    }
+                    if response.has_focus() {
+                        design::paint_focus_ring(ui.painter(), rect.shrink(2.0), 8.0);
                     }
                     let thumb = egui::Rect::from_min_size(
                         rect.left_top() + egui::vec2(10.0, 6.0),
@@ -23841,10 +27642,10 @@ impl App {
                         ui.painter().circle_stroke(
                             check,
                             9.0,
-                            egui::Stroke::new(1.5, design::TEXT2),
+                            egui::Stroke::new(1.5, palette.text2),
                         );
                         if selected {
-                            ui.painter().circle_filled(check, 9.0, design::ACCENT);
+                            ui.painter().circle_filled(check, 9.0, palette.accent);
                             ui.painter().text(
                                 check,
                                 egui::Align2::CENTER_CENTER,
@@ -23866,7 +27667,11 @@ impl App {
                 }
                 if let Some((kind, label)) = more {
                     if self.library_more_loading.contains(&kind) {
-                        ui.label(egui::RichText::new("正在加载…").size(11.0).color(palette.text3));
+                        ui.label(
+                            egui::RichText::new("正在加载…")
+                                .size(11.0)
+                                .color(palette.text3),
+                        );
                     } else if design::ghost_pill_p(ui, label, palette).clicked() {
                         self.load_library_more(kind);
                     }
@@ -23905,7 +27710,11 @@ impl App {
                 }
                 if let Some((kind, label)) = more {
                     if self.library_more_loading.contains(&kind) {
-                        ui.label(egui::RichText::new("正在加载…").size(11.0).color(palette.text3));
+                        ui.label(
+                            egui::RichText::new("正在加载…")
+                                .size(11.0)
+                                .color(palette.text3),
+                        );
                     } else if design::ghost_pill_p(ui, label, palette).clicked() {
                         self.load_library_more(kind);
                     }
@@ -24045,6 +27854,7 @@ impl App {
                 }
                 12 => {
                     self.detail_ep_page = 0;
+                    self.detail_ep_located = false;
                     self.screen = Screen::Detail;
                 }
                 13 => {
@@ -24114,11 +27924,7 @@ impl App {
                     || self.preview.uploaded();
                 first_feed_cover && preview_ok && self.pending_images.is_empty() && elapsed >= wait
             }
-            1 => {
-                self.detail.is_some()
-                    && self.pending_images.is_empty()
-                    && elapsed >= wait
-            }
+            1 => self.detail.is_some() && self.pending_images.is_empty() && elapsed >= wait,
             2 => {
                 self.search_done
                     && !self.search_loading
@@ -24158,22 +27964,44 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn on_exit(&mut self,_gl:Option<&glow::Context>){self.checkpoint_local();}
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        self.checkpoint_local();
+        self.persist_downloads_for_exit();
+    }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _timer = UiTimer::start("frame");
         let ctx = ui.ctx().clone();
-        if self.settings.theme_mode == "system"
-            && self.theme_watch_at.elapsed() >= Duration::from_secs(1)
-        {
+        if self.theme_watch_at.elapsed() >= Duration::from_secs(1) {
             self.theme_watch_at = std::time::Instant::now();
-            let light = system_uses_light_theme();
-            if light != self.light {
-                self.light = light;
-                design::apply_style(&ctx, self.settings.font_scale as f32, self.light);
+            let mut restyle = false;
+            if self.settings.theme_mode == "system" {
+                let light = system_uses_light_theme();
+                if light != self.light {
+                    self.light = light;
+                    restyle = true;
+                }
+            }
+            let reduce_motion = !design::system_animations_enabled();
+            if reduce_motion != self.reduce_motion {
+                self.reduce_motion = reduce_motion;
+                restyle = true;
+            }
+            if restyle {
+                design::apply_style_with_motion(
+                    &ctx,
+                    self.settings.font_scale as f32,
+                    self.light,
+                    !self.reduce_motion,
+                );
                 ctx.request_repaint();
             }
         }
+        // Keep drawer transitions primed at 0 while closed so the next open
+        // slides in, and let the close animation decay in the background.
+        self.download_anim = design::animate_overlay(&ctx, "download", self.download_open);
+        self.login_anim = design::animate_overlay(&ctx, "login", self.login_open);
+        self.comments_anim = design::animate_overlay(&ctx, "comments", self.comments_open);
         if !self.window_hooked {
             if let Some(window) = frame.winit_window() {
                 use raw_window_handle::HasWindowHandle;
@@ -24205,6 +28033,15 @@ impl eframe::App for App {
                 }
             }
         }
+        if self
+            .network_probe_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.network_probe_at = Some(std::time::Instant::now());
+            if self.sync_network_key() {
+                self.handle_network_change();
+            }
+        }
         self.register_textures(frame);
         self.poll_source();
         self.poll_detail();
@@ -24231,7 +28068,11 @@ impl eframe::App for App {
         self.core_update_tick(&ctx);
         self.app_update_tick(&ctx);
         if self.login_open {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let skeleton = self.login_qr_texture.is_none()
+                && self.login_tab == 0
+                && self.custom_login_flow().is_none()
+                && !self.login_status.contains("不支持");
+            ctx.request_repaint_after(Duration::from_millis(if skeleton { 40 } else { 500 }));
         }
         // egui is event-driven. Background HTTP/decrypt work must keep frames
         // coming until its message is drained, otherwise results can sit in
@@ -24253,7 +28094,10 @@ impl eframe::App for App {
             self.library_revision = self.library_revision.wrapping_add(1);
             self.library_error = Some("同步超时，请点击刷新重试".to_string());
         }
-        if self.player_seek_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(800)) {
+        if self
+            .player_seek_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(800))
+        {
             self.player_seek_at = None;
         }
         if self.detail_loading
@@ -24265,7 +28109,22 @@ impl eframe::App for App {
             || self.feed_loading
             || self.feed_more_loading
             || self.search_loading
+            || self.search_loading_more
+            || self.search_suggest_loading
             || self.hot_search_loading
+            || self.recommended_loading
+            || !self.library_more_loading.is_empty()
+            || self.comments_loading
+            || self.comments_loading_more
+            || !self.comments_replies_loading.is_empty()
+            || self.comments_emoticons_loading
+            || self.comments_sending
+            || self.danmaku_sending
+            || self.login_loading
+            || self.sms_sending
+            || self.login_sms_sending
+            || self.login_poll_inflight
+            || self.sms_poll_inflight
             || self.person_loading
             || self.person_loading_more
             || self.list.loading
@@ -24277,6 +28136,8 @@ impl eframe::App for App {
             || self.preview.pending_frame()
             || self.update_checking
             || self.ffmpeg_downloading
+            || !self.download_active.is_empty()
+            || !self.download_queue.is_empty()
             || self.local_scanning
             || self.account_loading
             || self.login_session.is_some()
@@ -24291,19 +28152,28 @@ impl eframe::App for App {
             }
         }
         self.run_shots(&ctx);
-        if matches!(self.screen, Screen::Home|Screen::List|Screen::Library|Screen::Search|Screen::Person)
-            && !self.login_open && !self.download_open && !self.comments_open && !self.onboarding
-            && !self.source_add_open && !self.source_local_open
-            && ctx.input_mut(|i|i.consume_key(egui::Modifiers::COMMAND,egui::Key::F)) {
+        if matches!(
+            self.screen,
+            Screen::Home | Screen::List | Screen::Library | Screen::Search | Screen::Person
+        ) && !self.login_open
+            && !self.download_open
+            && !self.comments_open
+            && !self.onboarding
+            && !self.source_add_open
+            && !self.source_local_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
             self.go(Screen::Search);
-            self.focus_search=true;
+            self.focus_search = true;
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.dismiss_global_overlay()
         {
             ctx.input_mut(|input| {
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             });
-        } else if !matches!(self.screen,Screen::Home|Screen::Player) && ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
+        } else if !matches!(self.screen, Screen::Home | Screen::Player)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.go_back();
         }
         if self.screen != self.last_screen {
@@ -24313,8 +28183,8 @@ impl eframe::App for App {
         let screen_fade = if self.screen == Screen::Player {
             1.0
         } else {
-            let t = (self.screen_fade_at.elapsed().as_secs_f32() / 0.14).min(1.0);
-            1.0 - 0.28 * (1.0 - t).powi(3)
+            let t = design::eased_progress(&ctx, self.screen_fade_at.elapsed().as_secs_f32(), 0.14);
+            1.0 - 0.28 * (1.0 - t)
         };
         if screen_fade < 0.999 {
             let base = match self.screen {
@@ -24375,6 +28245,314 @@ impl eframe::App for App {
 
 // -------------------------------------------------------------------- helpers
 
+fn download_root(settings_dir: &str) -> PathBuf {
+    let dir = settings_dir.trim();
+    if dir.is_empty() {
+        data_dir().join("downloads")
+    } else {
+        PathBuf::from(dir)
+    }
+}
+
+fn short_hash(value: &str) -> String {
+    let digest = core_update::sha256_hex(value.as_bytes());
+    digest[..8.min(digest.len())].to_string()
+}
+
+/// One folder per series key so two series with the same title, or the same
+/// series from different sources, cannot overwrite each other's files.
+fn download_folder(root: &Path, series_key: &str, title: &str) -> PathBuf {
+    root.join(format!(
+        "{}_{}",
+        sanitize_filename(title),
+        short_hash(series_key)
+    ))
+}
+
+/// Deterministic final output path. Episode identity, index and quality are
+/// part of the name/hash so same-titled episodes and different qualities never
+/// collide, and a quality change resumes from a fresh path.
+#[allow(clippy::too_many_arguments)]
+fn download_output_path(
+    root: &Path,
+    series_key: &str,
+    title: &str,
+    episode_label: &str,
+    episode_index: i64,
+    episode_id: &str,
+    quality: &str,
+    extension: &str,
+) -> PathBuf {
+    let label = if episode_label.is_empty() {
+        format!("第{}集", episode_index)
+    } else {
+        episode_label.to_string()
+    };
+    let token = short_hash(&format!("{episode_id}|{quality}"));
+    download_folder(root, series_key, title).join(format!(
+        "{}_{}_{}.{}",
+        sanitize_filename(&label),
+        episode_index,
+        token,
+        extension
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_partial_path(
+    root: &Path,
+    series_key: &str,
+    title: &str,
+    episode_label: &str,
+    episode_index: i64,
+    episode_id: &str,
+    quality: &str,
+    extension: &str,
+) -> PathBuf {
+    let path = download_output_path(
+        root,
+        series_key,
+        title,
+        episode_label,
+        episode_index,
+        episode_id,
+        quality,
+        extension,
+    );
+    path.with_extension(format!("{extension}.part"))
+}
+
+/// Temp files belonging to a record that has not completed yet. A completed
+/// record's `path` is the final video file and must never be treated as temp.
+fn download_temp_paths(record: &DownloadRecord, root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push = |path: PathBuf| {
+        let segments = path.with_extension("segments");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+        if !paths.contains(&segments) {
+            paths.push(segments);
+        }
+    };
+    if !record.path.is_empty() {
+        let path = Path::new(&record.path);
+        let temp_name = matches!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("part" | "segments")
+        );
+        if temp_name {
+            if let Some(safe) = path_below_root(root, path) {
+                push(safe);
+            }
+        }
+    } else {
+        for extension in ["mp4", "ts"] {
+            push(download_partial_path(
+                root,
+                &record.series_key,
+                &record.title,
+                &record.episode_label,
+                record.episode_index,
+                &record.episode_id,
+                &record.quality,
+                extension,
+            ));
+        }
+    }
+    paths
+}
+
+fn remove_empty_parent(path: &Path, root: &Path) {
+    if let Some(parent) = path.parent() {
+        if path_below_root(root, parent).is_some() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn remove_download_temp(record: &DownloadRecord, root: &Path) {
+    for path in download_temp_paths(record, root) {
+        let _ = std::fs::remove_file(&path);
+        remove_empty_parent(&path, root);
+    }
+}
+
+fn remove_download_file(record: &DownloadRecord, root: &Path) -> bool {
+    if record.path.is_empty() {
+        return false;
+    }
+    let Some(path) = path_below_root(root, Path::new(&record.path)) else {
+        return false;
+    };
+    if std::fs::remove_file(&path).is_ok() {
+        remove_empty_parent(&path, root);
+        true
+    } else {
+        false
+    }
+}
+
+/// Normalizes download rows loaded from SQLite: missing completed files become
+/// retryable errors, and interrupted running/queued rows become paused (never
+/// "error") so they can resume after a crash or forced update exit. Returns the
+/// rows whose stored representation changed.
+fn normalize_downloads(
+    downloads: &mut [DownloadRecord],
+    is_live: &dyn Fn(&str) -> bool,
+) -> Vec<DownloadRecord> {
+    let mut changed = Vec::new();
+    for row in downloads.iter_mut() {
+        let before = (row.state.clone(), row.path.clone(), row.bytes);
+        match row.state.as_str() {
+            "done" => {
+                if row.path.is_empty() || !Path::new(&row.path).is_file() {
+                    row.state = "error".to_string();
+                    row.bytes = 0;
+                    row.path.clear();
+                }
+            }
+            "downloading" | "queued" => {
+                if !is_live(&row.asset_id) {
+                    row.state = "paused".to_string();
+                    if !row.path.is_empty() && !Path::new(&row.path).is_file() {
+                        row.path.clear();
+                    }
+                }
+            }
+            _ => {
+                if !row.path.is_empty() && !Path::new(&row.path).is_file() {
+                    row.path.clear();
+                }
+            }
+        }
+        if (row.state.clone(), row.path.clone(), row.bytes) != before {
+            changed.push(row.clone());
+        }
+    }
+    changed
+}
+
+/// Parses the HLS resume sidecar. New files store `<segments> <bytes>`; old
+/// files only stored the segment count and are treated as fully committed.
+/// A partial file longer than the committed offset is truncated by the caller
+/// to the offset, so a crash mid-batch cannot duplicate segments.
+fn parse_hls_progress(text: &str, partial_len: u64, segment_count: usize) -> (usize, u64) {
+    let mut parts = text.split_whitespace();
+    let count = parts
+        .next()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(segment_count);
+    let bytes = parts.next().and_then(|value| value.parse::<u64>().ok());
+    match (count, bytes) {
+        (0, _) => (0, 0),
+        (_, Some(offset)) if offset > 0 && offset <= partial_len => (count, offset),
+        (_, None) if partial_len > 0 => (count, partial_len),
+        _ => (0, 0),
+    }
+}
+
+fn write_hls_progress(path: &Path, segments: usize, bytes: u64) {
+    let part = path.with_extension("segments.tmp");
+    if std::fs::write(&part, format!("{segments} {bytes}")).is_ok() {
+        let _ = std::fs::rename(&part, path);
+    }
+}
+
+fn content_range_total(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let rest = value.strip_prefix("bytes")?.trim_start();
+    let rest = rest.strip_prefix("*/")?.trim();
+    rest.parse::<u64>().ok()
+}
+
+/// Classifies HLS from the chosen stream's metadata and URL rather than only a
+/// `.m3u8` suffix (signed CDN URLs often carry m3u8 only in a query or mime).
+fn stream_is_hls(stream: &Stream, source_url: &str) -> bool {
+    let mime = stream.mime_type.to_ascii_lowercase();
+    let container = stream.container.to_ascii_lowercase();
+    source_url.to_ascii_lowercase().contains(".m3u8")
+        || mime.contains("mpegurl")
+        || matches!(container.as_str(), "hls" | "m3u8" | "mpegurl")
+}
+
+fn quality_height(quality: &str) -> i64 {
+    let digits: String = quality.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    digits
+        .parse::<i64>()
+        .ok()
+        .filter(|height| *height > 0)
+        .unwrap_or(0)
+}
+
+fn hls_resolution_height(line: &str) -> Option<i64> {
+    let upper = line.to_ascii_uppercase();
+    let pos = upper.find("RESOLUTION=")?;
+    let rest = &line[pos + "RESOLUTION=".len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|ch| *ch != ',' && !ch.is_whitespace())
+        .collect();
+    let (_, height) = token.split_once('x').or_else(|| token.split_once('X'))?;
+    height.parse::<i64>().ok().filter(|height| *height > 0)
+}
+
+/// Picks the master-playlist variant matching the requested stream height
+/// (or the highest variant for `auto`/unknown heights) instead of always using
+/// the first `EXT-X-STREAM-INF` entry.
+fn select_hls_variant(playlist: &str, base: &url::Url, target_height: i64) -> Option<url::Url> {
+    let lines: Vec<&str> = playlist.lines().collect();
+    let mut candidates: Vec<(i64, usize, url::Url)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with("#EXT-X-STREAM-INF") {
+            continue;
+        }
+        let height = hls_resolution_height(line).unwrap_or(0);
+        let Some(uri) = lines
+            .iter()
+            .skip(index + 1)
+            .map(|next| next.trim())
+            .find(|next| !next.is_empty() && !next.starts_with('#'))
+        else {
+            continue;
+        };
+        if let Ok(url) = base.join(uri) {
+            if matches!(url.scheme(), "http" | "https") && url.has_host() {
+                let order = candidates.len();
+                candidates.push((height, order, url));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    if target_height <= 0 {
+        return candidates
+            .iter()
+            .max_by_key(|(height, order, _)| (*height, std::cmp::Reverse(*order)))
+            .map(|(_, _, url)| url.clone());
+    }
+    let mut best: Option<(i64, i64, i64, usize)> = None;
+    let mut best_url: Option<url::Url> = None;
+    for (height, order, url) in &candidates {
+        if *height <= 0 {
+            continue;
+        }
+        let key = (
+            (*height - target_height).abs(),
+            if *height > target_height { 1 } else { 0 },
+            *height,
+            *order,
+        );
+        if best.is_none_or(|current| key < current) {
+            best = Some(key);
+            best_url = Some(url.clone());
+        }
+    }
+    best_url.or_else(|| Some(candidates[0].2.clone()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_episode(
     catalog: Catalog,
@@ -24386,6 +28564,7 @@ async fn download_episode(
     series_key: String,
     cancel: Arc<AtomicU8>,
     segment_concurrency: usize,
+    transcode: bool,
 ) {
     let asset_id = format!("{series_key}|{}", episode.id);
     let mut request = PlayRequest::new(item.id.clone(), episode.id.clone());
@@ -24393,47 +28572,42 @@ async fn download_episode(
         request.quality = quality.clone();
     }
     request.content_type = extra_str(&item, "content_type");
+    request.transcode = transcode;
     let plan = match catalog.play(&request).await {
         Ok(plan) => plan,
         Err(error) => {
-            let _ = tx.send(Msg::DownloadFailed { asset_id, error });
+            let _ = tx.send(Msg::DownloadFailed {
+                asset_id,
+                error,
+                partial: String::new(),
+            });
             return;
         }
     };
-    let (stream, source_url, decrypt_required, key_hex) = match &plan {
-        PlaybackPlan::Legacy(legacy) => {
-            let Some(stream) = legacy.best_stream().cloned() else {
-                let _ = tx.send(Msg::DownloadFailed {
-                    asset_id,
-                    error: "该集没有可下载的流".to_string(),
-                });
-                return;
-            };
-            (
-                stream.clone(),
-                stream.url.clone(),
-                legacy.decryption.required,
-                legacy.decryption.key_hex.clone(),
-            )
-        }
-        PlaybackPlan::Direct { plan, .. } => {
-            let meta = plan.metadata();
-            let Some(stream) = meta.best_stream().cloned() else {
-                let _ = tx.send(Msg::DownloadFailed {
-                    asset_id,
-                    error: "该集没有可下载的流".to_string(),
-                });
-                return;
-            };
-            (
-                stream,
-                plan.media().url().to_string(),
-                meta.decryption.required,
-                meta.decryption.key_hex.clone(),
-            )
-        }
+    let Some((stream, source_url, decrypt_required, key_hex)) =
+        download_plan_stream(&plan, &quality)
+    else {
+        let _ = tx.send(Msg::DownloadFailed {
+            asset_id,
+            error: "该集没有可下载的流".to_string(),
+            partial: String::new(),
+        });
+        return;
     };
-    let is_hls = source_url.contains(".m3u8");
+    if cancel.load(Ordering::Relaxed) != 0 {
+        // The user cancelled or paused while the play plan was resolving.
+        let _ = if cancel.load(Ordering::Relaxed) == 1 {
+            tx.send(Msg::DownloadCancelled(asset_id))
+        } else {
+            tx.send(Msg::DownloadPaused {
+                asset_id,
+                bytes: 0,
+                partial: String::new(),
+            })
+        };
+        return;
+    }
+    let is_hls = stream_is_hls(&stream, &source_url);
     let mut url = source_url.clone();
     let mut decrypt_server = None;
     if decrypt_required && !key_hex.is_empty() {
@@ -24448,6 +28622,7 @@ async fn download_episode(
                     let _ = tx.send(Msg::DownloadFailed {
                         asset_id,
                         error: format!("解密注册失败：{error}"),
+                        partial: String::new(),
                     });
                     return;
                 }
@@ -24456,12 +28631,13 @@ async fn download_episode(
                 let _ = tx.send(Msg::DownloadFailed {
                     asset_id,
                     error: format!("解密服务启动失败：{error}"),
+                    partial: String::new(),
                 });
                 return;
             }
         }
     }
-    let folder = root.join(sanitize_filename(&item.title));
+    let folder = download_folder(&root, &series_key, &item.title);
     if let Err(error) = std::fs::create_dir_all(&folder) {
         if let Some(server) = decrypt_server.take() {
             server.shutdown();
@@ -24469,6 +28645,7 @@ async fn download_episode(
         let _ = tx.send(Msg::DownloadFailed {
             asset_id,
             error: format!("创建下载目录失败：{error}"),
+            partial: String::new(),
         });
         return;
     }
@@ -24478,7 +28655,16 @@ async fn download_episode(
         episode.title.clone()
     };
     let extension = if is_hls { "ts" } else { "mp4" };
-    let path = folder.join(format!("{}.{extension}", sanitize_filename(&label)));
+    let path = download_output_path(
+        &root,
+        &series_key,
+        &item.title,
+        &episode.title,
+        episode.index,
+        &episode.id,
+        &quality,
+        extension,
+    );
     let partial = path.with_extension(format!("{extension}.part"));
     let http = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -24493,11 +28679,17 @@ async fn download_episode(
             let _ = tx.send(Msg::DownloadFailed {
                 asset_id,
                 error: error.to_string(),
+                partial: String::new(),
             });
             return;
         }
     };
     let downloaded = if is_hls {
+        let target_height = if stream.height > 0 {
+            stream.height
+        } else {
+            quality_height(&quality)
+        };
         download_hls(
             &http,
             &url,
@@ -24506,6 +28698,7 @@ async fn download_episode(
             &asset_id,
             &cancel,
             segment_concurrency.max(1),
+            target_height,
         )
         .await
     } else {
@@ -24517,6 +28710,7 @@ async fn download_episode(
     let done = match downloaded {
         Ok(bytes) => bytes,
         Err(error) => {
+            let partial_path = partial.display().to_string();
             match cancel.load(Ordering::Relaxed) {
                 1 => {
                     let _ = std::fs::remove_file(&partial);
@@ -24527,10 +28721,18 @@ async fn download_episode(
                     let bytes = std::fs::metadata(&partial)
                         .map(|meta| meta.len())
                         .unwrap_or(0);
-                    let _ = tx.send(Msg::DownloadPaused { asset_id, bytes });
+                    let _ = tx.send(Msg::DownloadPaused {
+                        asset_id,
+                        bytes,
+                        partial: partial_path,
+                    });
                 }
                 _ => {
-                    let _ = tx.send(Msg::DownloadFailed { asset_id, error });
+                    let _ = tx.send(Msg::DownloadFailed {
+                        asset_id,
+                        error,
+                        partial: partial_path,
+                    });
                 }
             }
             return;
@@ -24540,6 +28742,7 @@ async fn download_episode(
         let _ = tx.send(Msg::DownloadFailed {
             asset_id,
             error: format!("完成文件失败：{error}"),
+            partial: partial.display().to_string(),
         });
         return;
     }
@@ -24566,6 +28769,52 @@ async fn download_episode(
     let _ = tx.send(Msg::DownloadDone(record));
 }
 
+async fn wait_cancelled(cancel: &AtomicU8) {
+    while cancel.load(Ordering::Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn await_or_cancel<T>(
+    future: impl std::future::Future<Output = T>,
+    cancel: &AtomicU8,
+) -> Option<T> {
+    tokio::select! {
+        value = future => Some(value),
+        _ = wait_cancelled(cancel) => None,
+    }
+}
+
+type SegmentFetch = Result<(usize, Vec<u8>), String>;
+
+async fn collect_segment_batch(
+    tasks: &mut tokio::task::JoinSet<SegmentFetch>,
+    cancel: &AtomicU8,
+    capacity: usize,
+) -> Result<Vec<(usize, Vec<u8>)>, String> {
+    let mut batch = Vec::with_capacity(capacity);
+    loop {
+        let joined = tokio::select! {
+            joined = tasks.join_next() => joined,
+            _ = wait_cancelled(cancel) => {
+                tasks.abort_all();
+                return Err("已取消".to_string());
+            }
+        };
+        let Some(joined) = joined else {
+            break;
+        };
+        let (index, bytes) = joined.map_err(|error| error.to_string())??;
+        batch.push((index, bytes));
+    }
+    batch.sort_by_key(|(index, _)| *index);
+    Ok(batch)
+}
+
+const MAX_DOWNLOAD_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DOWNLOAD_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DOWNLOAD_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 async fn download_direct(
     http: &reqwest::Client,
     url: &str,
@@ -24578,16 +28827,44 @@ async fn download_direct(
     let existing = std::fs::metadata(partial)
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let mut request = http.get(url);
+    let mut request = http
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if existing > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
     }
-    let mut response = request.send().await.map_err(|error| error.to_string())?;
+    let mut response = match await_or_cancel(request.send(), cancel).await {
+        Some(Ok(response)) => response,
+        Some(Err(error)) => return Err(error.to_string()),
+        None => return Err("已取消".to_string()),
+    };
+    // A resume whose partial is already complete gets 416 with `bytes */total`.
+    // Treat that as finished instead of failing forever when the final rename
+    // could not replace a locked target.
+    if existing > 0 && response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        let total = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_range_total);
+        if total == Some(existing) {
+            return Ok(existing);
+        }
+        return Err(format!("源返回了 {}", response.status()));
+    }
     if !response.status().is_success() && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
     {
         return Err(format!("源返回了 {}", response.status()));
     }
     let resume = existing > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let content_length = response.content_length();
+    if content_length
+        .unwrap_or(0)
+        .saturating_add(if resume { existing } else { 0 })
+        > MAX_DOWNLOAD_FILE_BYTES
+    {
+        return Err("下载文件过大".to_string());
+    }
     let mut file = if resume {
         std::fs::OpenOptions::new()
             .append(true)
@@ -24597,21 +28874,27 @@ async fn download_direct(
         std::fs::File::create(partial).map_err(|error| format!("创建文件失败：{error}"))?
     };
     let mut done = if resume { existing } else { 0 };
-    let content_length = response.content_length();
-    let total = content_length.unwrap_or(0) + if resume { existing } else { 0 };
+    let total = content_length
+        .unwrap_or(0)
+        .saturating_add(if resume { existing } else { 0 });
     let mut last_report = std::time::Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err("已取消".to_string());
         }
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => return Err(format!("下载中断：{error}")),
+        let chunk = match await_or_cancel(response.chunk(), cancel).await {
+            Some(Ok(Some(chunk))) => chunk,
+            Some(Ok(None)) => break,
+            Some(Err(error)) => return Err(format!("下载中断：{error}")),
+            None => return Err("已取消".to_string()),
         };
+        let next = done.saturating_add(chunk.len() as u64);
+        if next > MAX_DOWNLOAD_FILE_BYTES {
+            return Err("下载文件过大".to_string());
+        }
         file.write_all(&chunk)
             .map_err(|error| format!("写入失败：{error}"))?;
-        done += chunk.len() as u64;
+        done = next;
         if last_report.elapsed() >= Duration::from_millis(500) {
             let _ = tx.send(Msg::DownloadProgress {
                 asset_id: asset_id.to_string(),
@@ -24622,7 +28905,7 @@ async fn download_direct(
         }
     }
     if let Some(expected) = content_length {
-        let expected_total = expected + if resume { existing } else { 0 };
+        let expected_total = expected.saturating_add(if resume { existing } else { 0 });
         if done != expected_total {
             return Err(format!("下载不完整：已接收 {done}/{expected_total} 字节"));
         }
@@ -24630,6 +28913,7 @@ async fn download_direct(
     Ok(done)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_hls(
     http: &reqwest::Client,
     url: &str,
@@ -24638,47 +28922,65 @@ async fn download_hls(
     asset_id: &str,
     cancel: &AtomicU8,
     concurrency: usize,
+    target_height: i64,
 ) -> Result<u64, String> {
-    use std::io::Write;
-    let base = url::Url::parse(url).map_err(|error| error.to_string())?;
-    let playlist_response = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+    use std::io::{Seek, SeekFrom, Write};
+    let mut base = url::Url::parse(url).map_err(|error| error.to_string())?;
+    let playlist_response = match await_or_cancel(http.get(url).send(), cancel).await {
+        Some(Ok(response)) => response,
+        Some(Err(error)) => return Err(error.to_string()),
+        None => return Err("已取消".to_string()),
+    };
     if !playlist_response.status().is_success() {
         return Err(format!("播放列表返回 {}", playlist_response.status()));
     }
-    let mut playlist = playlist_response.text().await.map_err(|error| error.to_string())?;
+    let playlist_bytes = match await_or_cancel(
+        read_limited_response(playlist_response, MAX_DOWNLOAD_PLAYLIST_BYTES),
+        cancel,
+    )
+    .await
+    {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(error)) => return Err(error),
+        None => return Err("已取消".to_string()),
+    };
+    let mut playlist = String::from_utf8_lossy(&playlist_bytes).into_owned();
     if playlist.contains("#EXT-X-STREAM-INF") {
-        let lines: Vec<&str> = playlist.lines().collect();
-        let mut variant = None;
-        for (index, line) in lines.iter().enumerate() {
-            if line.starts_with("#EXT-X-STREAM-INF") {
-                variant = lines[index + 1..]
-                    .iter()
-                    .find(|next| !next.trim().is_empty() && !next.starts_with('#'));
-                if variant.is_some() {
-                    break;
-                }
-            }
+        let Some(variant_url) = select_hls_variant(&playlist, &base, target_height) else {
+            return Err("播放列表没有可用的清晰度".to_string());
+        };
+        let variant_response =
+            match await_or_cancel(http.get(variant_url.clone()).send(), cancel).await {
+                Some(Ok(response)) => response,
+                Some(Err(error)) => return Err(error.to_string()),
+                None => return Err("已取消".to_string()),
+            };
+        if !variant_response.status().is_success() {
+            return Err(format!("播放列表返回 {}", variant_response.status()));
         }
-        if let Some(variant) = variant {
-            let variant_url = base
-                .join(variant.trim())
-                .map_err(|error| error.to_string())?;
-            let variant_response = http
-                .get(variant_url)
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            if !variant_response.status().is_success() {
-                return Err(format!("播放列表返回 {}", variant_response.status()));
-            }
-            playlist = variant_response.text().await.map_err(|error| error.to_string())?;
-        }
+        let variant_bytes = match await_or_cancel(
+            read_limited_response(variant_response, MAX_DOWNLOAD_PLAYLIST_BYTES),
+            cancel,
+        )
+        .await
+        {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(error)) => return Err(error),
+            None => return Err("已取消".to_string()),
+        };
+        playlist = String::from_utf8_lossy(&variant_bytes).into_owned();
+        // Relative segments in a media playlist resolve against that variant's
+        // URL, not the original master playlist URL.
+        base = variant_url;
     }
     for line in playlist.lines() {
+        let line = line.trim();
+        if line.starts_with("#EXT-X-MAP") {
+            return Err("暂不支持 fMP4 (EXT-X-MAP) 形式的 HLS 下载".to_string());
+        }
+        if line.starts_with("#EXT-X-BYTERANGE") {
+            return Err("暂不支持字节范围的 HLS 分片下载".to_string());
+        }
         if line.starts_with("#EXT-X-KEY") && !line.contains("METHOD=NONE") {
             return Err("暂不支持加密的 HLS 下载".to_string());
         }
@@ -24690,7 +28992,9 @@ async fn download_hls(
         if expect_segment {
             if !line.is_empty() && !line.starts_with('#') {
                 if let Ok(segment) = base.join(line) {
-                    segments.push(segment);
+                    if matches!(segment.scheme(), "http" | "https") && segment.has_host() {
+                        segments.push(segment);
+                    }
                 }
                 expect_segment = false;
             }
@@ -24702,29 +29006,34 @@ async fn download_hls(
         return Err("播放列表没有分片".to_string());
     }
     // A paused HLS download leaves whole segments in the .part file. Resume by
-    // appending from the recorded segment count instead of starting over.
+    // appending from the recorded segment count/byte offset instead of starting
+    // over; any bytes past the committed offset are truncated so a crash
+    // mid-batch can never duplicate segments.
     let count_path = partial.with_extension("segments");
     let existing = std::fs::metadata(partial)
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let resumed = if existing > 0 {
+    let (mut next, mut done) = if existing > 0 {
         std::fs::read_to_string(&count_path)
             .ok()
-            .and_then(|text| text.trim().parse::<usize>().ok())
-            .unwrap_or(0)
-            .min(segments.len())
+            .map(|text| parse_hls_progress(&text, existing, segments.len()))
+            .unwrap_or((0, 0))
     } else {
-        0
+        (0, 0)
     };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
-        .append(resumed > 0)
-        .truncate(resumed == 0)
+        .write(true)
+        // The committed offset is applied with set_len below; do not let
+        // OpenOptions truncate before reading the sidecar's offset.
+        .truncate(false)
         .open(partial)
         .map_err(|error| format!("创建文件失败：{error}"))?;
-    let mut done = if resumed > 0 { existing } else { 0 };
+    file.set_len(done)
+        .map_err(|error| format!("准备续传文件失败：{error}"))?;
+    file.seek(SeekFrom::Start(done))
+        .map_err(|error| format!("准备续传文件失败：{error}"))?;
     let mut last_report = std::time::Instant::now();
-    let mut next = resumed;
     while next < segments.len() {
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err("已取消".to_string());
@@ -24737,33 +29046,40 @@ async fn download_hls(
             tasks.spawn(async move {
                 let response = http
                     .get(segment)
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .send()
                     .await
                     .map_err(|error| error.to_string())?;
                 if !response.status().is_success() {
                     return Err(format!("分片返回 {}", response.status()));
                 }
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok::<(usize, Vec<u8>), String>((index, bytes.to_vec()))
+                let bytes = read_limited_response(response, MAX_DOWNLOAD_SEGMENT_BYTES).await?;
+                Ok::<(usize, Vec<u8>), String>((index, bytes))
             });
         }
-        let mut batch = Vec::with_capacity(end - next);
-        while let Some(joined) = tasks.join_next().await {
-            let (index, bytes) = joined.map_err(|error| error.to_string())??;
-            batch.push((index, bytes));
-        }
-        batch.sort_by_key(|(index, _)| *index);
+        let batch = collect_segment_batch(&mut tasks, cancel, end - next).await?;
+        let committed = done;
+        let mut write_error = None;
         for (_, bytes) in batch {
-            file.write_all(&bytes)
-                .map_err(|error| format!("写入失败：{error}"))?;
-            done += bytes.len() as u64;
+            if done.saturating_add(bytes.len() as u64) > MAX_DOWNLOAD_FILE_BYTES {
+                write_error = Some("下载文件过大".to_string());
+                break;
+            }
+            if let Err(error) = file.write_all(&bytes) {
+                write_error = Some(format!("写入失败：{error}"));
+                break;
+            }
+            done = done.saturating_add(bytes.len() as u64);
+        }
+        if let Some(error) = write_error {
+            // Keep the partial consistent with the last committed offset.
+            let _ = file.set_len(committed);
+            return Err(error);
         }
         next = end;
-        // Persist the completed segment count so a pause can resume here.
-        let _ = std::fs::write(&count_path, next.to_string());
+        // Persist the completed segment count and byte offset so a pause can
+        // resume exactly here.
+        write_hls_progress(&count_path, next, done);
         if last_report.elapsed() >= Duration::from_millis(400) {
             let _ = tx.send(Msg::DownloadProgress {
                 asset_id: asset_id.to_string(),
@@ -24773,6 +29089,7 @@ async fn download_hls(
             last_report = std::time::Instant::now();
         }
     }
+    drop(file);
     let _ = std::fs::remove_file(&count_path);
     Ok(done)
 }
@@ -24789,11 +29106,48 @@ fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.chars().count() > 60 {
+        out = out.chars().take(60).collect();
+    }
     out = out.trim_matches([' ', '.']).to_string();
     if out.is_empty() || out == "." || out == ".." {
-        "untitled".to_string()
+        return "untitled".to_string();
+    }
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if reserved {
+        format!("_{out}")
     } else {
-        out.chars().take(60).collect()
+        out
     }
 }
 
@@ -24817,11 +29171,26 @@ fn save_scoped_items(store: &Arc<Mutex<LibraryDb>>, kind: &str, owner: &str, ite
     save_local_items(store, &format!("{kind}|{owner}"), items);
 }
 
+/// Newest first, stable for equal timestamps. Parses each row's timestamp
+/// once instead of once per comparison.
+fn sort_history_newest_first(history: Vec<SeriesRecord>) -> Vec<SeriesRecord> {
+    let mut keyed: Vec<(i64, SeriesRecord)> = history
+        .into_iter()
+        .map(|row| (history_timestamp(&row.updated_at), row))
+        .collect();
+    keyed.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    keyed.into_iter().map(|(_, row)| row).collect()
+}
+
 /// Sort key for both ISO-8601 UTC strings and epoch seconds/milliseconds.
 fn history_timestamp(value: &str) -> i64 {
     let value = value.trim();
     if let Ok(number) = value.parse::<i64>() {
-        return if number > 100_000_000_000 { number / 1000 } else { number };
+        return if number > 100_000_000_000 {
+            number / 1000
+        } else {
+            number
+        };
     }
     let bytes = value.as_bytes();
     if bytes.len() >= 19 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b'T' {
@@ -24829,7 +29198,12 @@ fn history_timestamp(value: &str) -> i64 {
             value.get(range)?.parse::<i64>().ok()
         };
         if let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-            num(0..4), num(5..7), num(8..10), num(11..13), num(14..16), num(17..19),
+            num(0..4),
+            num(5..7),
+            num(8..10),
+            num(11..13),
+            num(14..16),
+            num(17..19),
         ) {
             return days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
         }
@@ -24857,7 +29231,9 @@ fn read_local_items(store: &Arc<Mutex<LibraryDb>>, key: &str) -> Vec<Item> {
 }
 
 fn save_local_items(store: &Arc<Mutex<LibraryDb>>, key: &str, items: &[Item]) {
-    let Ok(text) = serde_json::to_string(items) else { return };
+    let Ok(text) = serde_json::to_string(items) else {
+        return;
+    };
     if let Ok(mut store) = store.lock() {
         let _ = store.set_meta(key, &text);
     }
@@ -24945,6 +29321,99 @@ fn clip_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Sidebar footer action: icon-only in the compact rail, icon + label when
+/// wide. Keeps hover, pressed, active, tooltip, accessibility and focus ring
+/// identical across feedback, account and settings entries.
+#[allow(clippy::too_many_arguments)]
+fn sidebar_action(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    glyph: &str,
+    label: &str,
+    show_label: bool,
+    active: bool,
+    palette: design::Palette,
+) -> egui::Response {
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let response = if show_label {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+            .on_hover_text(label)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
+    });
+    let hover = design::hover_amount(ui, &response);
+    let down = response.is_pointer_button_down_on();
+    let box_rect = if show_label {
+        rect
+    } else {
+        rect.shrink2(egui::vec2(2.0, 1.0))
+    };
+    if active || down || hover > 0.001 {
+        let alpha = if down {
+            0.14
+        } else if active {
+            0.07
+        } else {
+            0.07 * hover
+        };
+        ui.painter().rect_filled(
+            box_rect,
+            egui::CornerRadius::same(8),
+            design::with_alpha(palette.text, alpha),
+        );
+    }
+    let color = if active || response.hovered() {
+        palette.text
+    } else {
+        palette.text2
+    };
+    let icon_x = if show_label {
+        box_rect.left() + 18.0
+    } else {
+        box_rect.center().x
+    };
+    ui.painter().text(
+        egui::pos2(icon_x, box_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        design::icon_font(if show_label { 16.0 } else { 18.0 }),
+        color,
+    );
+    if show_label {
+        ui.painter().text(
+            egui::pos2(box_rect.left() + 40.0, box_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(ui, label, 11.5, (box_rect.width() - 48.0).max(24.0)),
+            egui::FontId::proportional(11.5),
+            color,
+        );
+    }
+    if response.has_focus() {
+        design::paint_focus_ring(ui.painter(), box_rect, 8.0);
+    }
+    response
+}
+
+fn console_edit<'a>(value: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
+    use design::console as c;
+    egui::TextEdit::singleline(value)
+        .hint_text(hint)
+        .desired_width(f32::INFINITY)
+        .font(egui::TextStyle::Monospace)
+        .text_color(c::BONE)
+        .frame(
+            egui::Frame::new()
+                .fill(c::RAISED)
+                .stroke(egui::Stroke::new(1.0, c::LINE))
+                .inner_margin(egui::Margin::symmetric(10, 8)),
+        )
+}
+
 fn console_key(
     ui: &mut egui::Ui,
     label: &str,
@@ -24953,12 +29422,38 @@ fn console_key(
     filled: bool,
 ) -> egui::Response {
     use design::console as c;
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    let hovered = response.hovered();
-    let (fill, border, color) = if filled {
-        (c::SIGNAL, c::SIGNAL, egui::Color32::WHITE)
-    } else if hovered {
-        (c::RAISED, c::SIGNAL, c::BONE)
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let hover = if enabled {
+        design::hover_amount(ui, &response)
+    } else {
+        0.0
+    };
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hovered = hover > 0.01;
+    let (fill, border, color) = if !enabled {
+        (
+            if filled {
+                design::with_alpha(c::SIGNAL, 0.35)
+            } else {
+                egui::Color32::TRANSPARENT
+            },
+            design::with_alpha(c::LINE, 0.6),
+            design::with_alpha(c::BONE, 0.45),
+        )
+    } else if filled {
+        (
+            if pressed {
+                design::mix(c::SIGNAL, egui::Color32::BLACK, 0.14)
+            } else {
+                design::mix(c::SIGNAL, egui::Color32::WHITE, 0.06 * hover)
+            },
+            c::SIGNAL,
+            c::INK,
+        )
+    } else if hovered || pressed {
+        (if pressed { c::INK } else { c::RAISED }, c::SIGNAL, c::BONE)
     } else {
         (egui::Color32::TRANSPARENT, c::LINE, c::BONE)
     };
@@ -24976,7 +29471,19 @@ fn console_key(
         c::mono(if height >= 40.0 { 9.0 } else { 8.5 }),
         color,
     );
-    response
+    if enabled && response.has_focus() {
+        design::paint_focus_ring_colored(
+            ui.painter(),
+            rect,
+            0.0,
+            design::with_alpha(c::SIGNAL, 0.95),
+        );
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 fn console_text_key(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> egui::Response {
@@ -24986,9 +29493,20 @@ fn console_text_key(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> egu
         .layout_no_wrap(label.to_string(), c::mono(8.5), color);
     let size = galley.size() + egui::vec2(4.0, 8.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let paint = if response.hovered() { c::BONE } else { color };
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let hover = design::hover_amount(ui, &response);
+    let paint = design::mix(color, c::BONE, hover);
     ui.painter()
-        .galley(rect.min + egui::vec2(2.0, 4.0), galley, paint);
+        .galley_with_override_text_color(rect.min + egui::vec2(2.0, 4.0), galley, paint);
+    if response.has_focus() {
+        design::paint_focus_ring_colored(
+            ui.painter(),
+            rect,
+            0.0,
+            design::with_alpha(c::SIGNAL, 0.95),
+        );
+    }
     response
 }
 
@@ -25083,6 +29601,8 @@ fn console_channel(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
     );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, name));
     let hovered = response.hovered();
     let painter = ui.painter().with_clip_rect(rect);
     let fg = if active { c::INK } else { c::BONE };
@@ -25192,28 +29712,63 @@ fn console_channel(
         egui::pos2(rect.right() - 16.0, rect.center().y),
         egui::vec2(26.0, 40.0),
     );
-    let menu_response = ui.interact(
-        menu_rect,
-        egui::Id::unique(("console-channel-menu", id)),
-        egui::Sense::click(),
-    );
-    if manage {
+    let menu_response = if manage {
+        let response = ui
+            .interact(
+                menu_rect,
+                egui::Id::unique(("console-channel-menu", id)),
+                egui::Sense::click(),
+            )
+            .on_hover_text("源操作")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "源操作"));
         painter.text(
             menu_rect.center(),
             egui::Align2::CENTER_CENTER,
             "⋯",
             c::mono(15.0),
-            if menu_response.hovered() {
+            if response.hovered() || response.has_focus() {
                 c::BONE
             } else {
                 faint
             },
         );
+        if response.has_focus() {
+            design::paint_focus_ring_colored(
+                ui.painter(),
+                menu_rect,
+                0.0,
+                design::with_alpha(c::SIGNAL, 0.95),
+            );
+        }
+        response
+    } else {
+        let response = ui.interact(
+            menu_rect,
+            egui::Id::unique(("console-channel-menu", id)),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            menu_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "⋯",
+            c::mono(15.0),
+            faint,
+        );
+        response
+    };
+    if response.has_focus() {
+        design::paint_focus_ring_colored(
+            ui.painter(),
+            rect.shrink(2.0),
+            0.0,
+            design::with_alpha(c::SIGNAL, 0.95),
+        );
     }
     ConsoleChannelResult {
-        clicked: response.clicked() && !menu_response.clicked(),
+        clicked: response.clicked() && !(manage && menu_response.clicked()),
         hovered,
-        menu: menu_response.clicked(),
+        menu: manage && menu_response.clicked(),
     }
 }
 
@@ -25374,15 +29929,28 @@ fn console_monitor(
         c::mono(8.0),
         c::FAINT,
     );
-    let response = ui.interact(
-        button,
-        egui::Id::unique(("console-monitor-action", channel, name)),
-        egui::Sense::click(),
-    );
+    let response = ui
+        .interact(
+            button,
+            egui::Id::unique(("console-monitor-action", channel, name)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, action_label));
+    let hover = design::hover_amount(ui, &response);
+    let pressed = response.is_pointer_button_down_on();
     let (fill, border, color) = if previewing {
-        (c::SIGNAL, c::SIGNAL, egui::Color32::WHITE)
-    } else if response.hovered() {
-        (c::RAISED, c::SIGNAL, c::BONE)
+        (
+            if pressed {
+                design::mix(c::SIGNAL, egui::Color32::BLACK, 0.14)
+            } else {
+                c::SIGNAL
+            },
+            c::SIGNAL,
+            c::INK,
+        )
+    } else if hover > 0.01 || pressed {
+        (if pressed { c::INK } else { c::RAISED }, c::SIGNAL, c::BONE)
     } else {
         (egui::Color32::TRANSPARENT, c::LINE, c::BONE)
     };
@@ -25400,6 +29968,14 @@ fn console_monitor(
         c::mono(9.0),
         color,
     );
+    if response.has_focus() {
+        design::paint_focus_ring_colored(
+            ui.painter(),
+            button,
+            0.0,
+            design::with_alpha(c::SIGNAL, 0.95),
+        );
+    }
     response.clicked()
 }
 
@@ -25412,9 +29988,34 @@ fn console_incoming_tile(
     width: f32,
 ) -> egui::Response {
     use design::console as c;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 78.0), egui::Sense::click());
-    let hovered = response.hovered();
     let actionable = !added;
+    let sense = if actionable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 78.0), sense);
+    let response = if actionable {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            actionable,
+            if added { "已安装" } else { name },
+        )
+    });
+    if actionable && response.has_focus() {
+        design::paint_focus_ring_colored(
+            ui.painter(),
+            rect,
+            0.0,
+            design::with_alpha(c::SIGNAL, 0.95),
+        );
+    }
+    let hovered = response.hovered();
     let painter = ui.painter();
     painter.rect_filled(
         rect,
@@ -25506,7 +30107,7 @@ fn console_incoming_tile(
         );
     }
     let label = if added {
-        "已添加"
+        "已安装"
     } else if kind == "local-js" {
         "下载"
     } else {
@@ -25562,22 +30163,29 @@ fn console_no_signal(ui: &mut egui::Ui) -> bool {
         egui::pos2(rect.right() - 104.0, rect.center().y - 18.0),
         egui::vec2(84.0, 36.0),
     );
-    let response = ui.interact(
-        key,
-        egui::Id::unique("console-no-signal-add"),
-        egui::Sense::click(),
-    );
+    let response = ui
+        .interact(
+            key,
+            egui::Id::unique("console-no-signal-add"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "接入"));
+    let hover = design::hover_amount(ui, &response);
+    let pressed = response.is_pointer_button_down_on();
     painter.rect(
         key,
         0.0,
-        if response.hovered() {
+        if pressed {
+            c::INK
+        } else if hover > 0.01 {
             c::RAISED
         } else {
             egui::Color32::TRANSPARENT
         },
         egui::Stroke::new(
             1.0,
-            if response.hovered() {
+            if hover > 0.01 || pressed {
                 c::SIGNAL
             } else {
                 c::LINE
@@ -25592,6 +30200,14 @@ fn console_no_signal(ui: &mut egui::Ui) -> bool {
         c::mono(9.0),
         c::BONE,
     );
+    if response.has_focus() {
+        design::paint_focus_ring_colored(
+            ui.painter(),
+            key,
+            0.0,
+            design::with_alpha(c::SIGNAL, 0.95),
+        );
+    }
     response.clicked()
 }
 
@@ -25639,17 +30255,18 @@ fn empty_state(
         design::icon_font(23.0),
         palette.text2,
     );
+    let max_text = (rect.width() - 64.0).max(80.0);
     ui.painter().text(
         egui::pos2(rect.center().x, center.y + 50.0),
         egui::Align2::CENTER_CENTER,
-        title,
-        egui::FontId::proportional(16.0),
+        design::ellipsize_font(ui, title, design::display_font(16.0), max_text),
+        design::display_font(16.0),
         palette.text,
     );
     ui.painter().text(
         egui::pos2(rect.center().x, center.y + 76.0),
         egui::Align2::CENTER_CENTER,
-        body,
+        design::ellipsize(ui, body, 12.0, max_text),
         egui::FontId::proportional(12.0),
         palette.text3,
     );
@@ -25667,12 +30284,14 @@ fn empty_state(
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let hover = design::hover_amount(ui, &response);
     let fill = if response.is_pointer_button_down_on() {
-        design::mix(palette.accent, egui::Color32::BLACK, 0.12)
-    } else if response.hovered() {
-        design::mix(palette.accent, egui::Color32::WHITE, 0.1)
+        design::mix(palette.accent_fill, egui::Color32::BLACK, 0.12)
+    } else if hover > 0.01 {
+        design::mix(palette.accent_fill, egui::Color32::WHITE, 0.1 * hover)
     } else {
-        palette.accent
+        palette.accent_fill
     };
     ui.painter()
         .rect_filled(button, egui::CornerRadius::same(9), fill);
@@ -25684,11 +30303,7 @@ fn empty_state(
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(13.0),
-        if palette.bg.r() as u32 + palette.bg.g() as u32 + palette.bg.b() as u32 > 400 {
-            egui::Color32::WHITE
-        } else {
-            design::BG
-        },
+        egui::Color32::WHITE,
     );
     response.clicked()
 }
@@ -25730,13 +30345,28 @@ fn detail_header(
                 egui::pos2(x - 6.0, rect.top()),
                 egui::vec2(galley.size().x + 12.0, rect.height()),
             );
-            clicked = ui
+            let response = ui
                 .interact(
                     hit,
                     egui::Id::unique(("detail-header", title)),
                     egui::Sense::click(),
                 )
-                .clicked();
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let hover = design::hover_amount(ui, &response);
+            if hover > 0.01 {
+                ui.painter()
+                    .rect_filled(hit, 6.0, design::with_alpha(palette.text, 0.05 * hover));
+                ui.painter().galley_with_override_text_color(
+                    egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    design::mix(color, palette.text, hover),
+                );
+            }
+            if response.has_focus() {
+                design::paint_focus_ring(ui.painter(), hit, 6.0);
+            }
+            clicked = response.clicked();
         }
     }
     clicked
@@ -25829,8 +30459,46 @@ mod catalog_count_tests {
 }
 
 fn small_page_key(ui: &mut egui::Ui, label: &str, enabled: bool, palette: design::Palette) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), sense);
+    let name = if label == "‹" {
+        "上一页"
+    } else {
+        "下一页"
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let hover = if enabled {
+        design::hover_amount(ui, &response)
+    } else {
+        0.0
+    };
+    if hover > 0.01 || (enabled && response.is_pointer_button_down_on()) {
+        ui.painter().rect_filled(
+            rect,
+            4.0,
+            design::with_alpha(
+                palette.text,
+                if response.is_pointer_button_down_on() {
+                    0.12
+                } else {
+                    0.07 * hover
+                },
+            ),
+        );
+    }
     paint_page_key(ui.painter(), rect, label, enabled, palette);
+    if enabled && response.has_focus() {
+        design::paint_focus_ring(ui.painter(), rect, 4.0);
+    }
     response.clicked() && enabled
 }
 
@@ -25912,9 +30580,130 @@ fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Local interface address used only to detect a network handover (for
+/// example Wi-Fi to a hotspot) so IP-bound media URLs can be re-resolved.
+fn local_network_key() -> String {
+    use std::net::UdpSocket;
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return String::new();
+    };
+    if socket.connect("8.8.8.8:80").is_err() && socket.connect("1.1.1.1:80").is_err() {
+        return String::new();
+    }
+    socket
+        .local_addr()
+        .map(|address| address.ip().to_string())
+        .unwrap_or_default()
+}
+
+/// Joins every selected category group into the comma-separated map sent to
+/// the source/gateway. New selector rows (content_type, update_status,
+/// category_dim_art_style, ...) pass through without a fixed whitelist.
+fn category_selection_filters(
+    selected: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, String> {
+    selected
+        .iter()
+        .filter_map(|(key, values)| {
+            let key = key.trim();
+            let joined = values
+                .iter()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            (!key.is_empty() && !joined.is_empty()).then(|| (key.to_string(), joined))
+        })
+        .collect()
+}
+
+/// Genre and content type determine which metadata rows exist upstream.
+fn category_meta_depends_on(key: &str) -> bool {
+    matches!(key, "genre" | "content_type")
+}
+
+/// Drops selections that are no longer present in newly loaded panel data,
+/// both removed groups and options that are stale for the active genre.
+fn prune_category_selection(
+    selected: &BTreeMap<String, BTreeSet<String>>,
+    groups: &[FilterGroup],
+) -> (BTreeMap<String, BTreeSet<String>>, bool) {
+    let mut next = BTreeMap::new();
+    for (key, values) in selected {
+        let Some(group) = groups.iter().find(|group| &group.key == key) else {
+            continue;
+        };
+        let kept = values
+            .iter()
+            .filter(|value| group.options.iter().any(|option| &option.id == *value))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !kept.is_empty() {
+            next.insert(key.clone(), kept);
+        }
+    }
+    let changed = &next != selected;
+    (next, changed)
+}
+
+/// Whether a playback position is at/within the last 5 seconds of an episode
+/// (and not just an unstarted short clip at zero).
+fn record_reaches_end(position: i64, duration: i64) -> bool {
+    duration > 0 && position > 0 && position >= duration.saturating_sub(5)
+}
+
+fn record_reaches_end_seconds(position: f64, duration: f64) -> bool {
+    duration > 0.0 && position > 0.0 && position >= duration - 5.0
+}
+
+fn history_record_done(record: &SeriesRecord) -> bool {
+    record.finished || record_reaches_end(record.position_sec, record.duration_sec)
+}
+
+/// Monotonic cloud-history merge. Returns `None` when the local row must win.
+///
+/// - Remote timestamp older/equal -> keep local.
+/// - Same episode -> keep the farther position, sticky `finished`, but adopt
+///   newer metadata/timestamp.
+/// - Different episode -> only a remote episode with an equal/later index may
+///   advance the series' latest episode; an older cloud episode never
+///   regresses it.
+fn merge_cloud_history_record(
+    local: &SeriesRecord,
+    remote: SeriesRecord,
+    local_ts: i64,
+    remote_ts: i64,
+) -> Option<SeriesRecord> {
+    if remote_ts <= local_ts {
+        return None;
+    }
+    let local_done = history_record_done(local);
+    let remote_done = history_record_done(&remote);
+    if !local.episode_id.is_empty() && local.episode_id == remote.episode_id {
+        let local_pos = local.position_sec.max(0);
+        let remote_pos = remote.position_sec.max(0);
+        if local_pos > remote_pos {
+            let mut merged = remote;
+            merged.episode_index = local.episode_index.max(merged.episode_index);
+            merged.position_sec = local.position_sec;
+            merged.duration_sec = local.duration_sec.max(merged.duration_sec);
+            merged.finished = local_done || remote_done;
+            Some(merged)
+        } else {
+            let mut merged = remote;
+            merged.episode_index = local.episode_index.max(merged.episode_index);
+            merged.finished = local_done || remote_done;
+            Some(merged)
+        }
+    } else if remote.episode_index < local.episode_index {
+        None
+    } else {
+        Some(remote)
+    }
+}
+
 fn record_finished(row: &SeriesRecord) -> bool {
-    row.finished
-        || (row.duration_sec > 0 && row.position_sec >= row.duration_sec.saturating_sub(2))
+    row.finished || (row.duration_sec > 0 && row.position_sec >= row.duration_sec.saturating_sub(2))
 }
 
 fn plan_fresh(plan: &PlaybackPlan) -> bool {
@@ -25957,11 +30746,16 @@ fn stream_playable(stream: &Stream) -> bool {
 
 fn playback_stream(plan: &PlaybackPlan, preferred_quality: &str) -> Option<Stream> {
     let preferred = preferred_quality.trim();
+    // Direct V2 metadata carries authorized URLs only inside DirectPlayback;
+    // encrypted legacy conversion writes the selected URL into one stream.
+    let usable = |stream: &Stream| {
+        stream_playable(stream) && (plan.direct_input().is_some() || !stream.url.trim().is_empty())
+    };
     if !preferred.is_empty() && !preferred.eq_ignore_ascii_case("auto") {
         if let Some(stream) = plan
             .streams
             .iter()
-            .filter(|stream| stream_playable(stream))
+            .filter(|stream| usable(stream))
             .find(|stream| stream.quality.trim().eq_ignore_ascii_case(preferred))
         {
             return Some(stream.clone());
@@ -25969,8 +30763,186 @@ fn playback_stream(plan: &PlaybackPlan, preferred_quality: &str) -> Option<Strea
     }
     plan.streams
         .iter()
-        .find(|stream| stream_playable(stream))
+        .find(|stream| usable(stream))
         .cloned()
+        .or_else(|| {
+            plan.streams
+                .iter()
+                .find(|stream| stream_playable(stream))
+                .cloned()
+        })
+}
+
+/// Downloads use the same playable/requested-quality stream as playback, but
+/// V2 direct plans take their media URL from the authorized input rather than
+/// the (empty) metadata stream URL.
+fn download_plan_stream(
+    plan: &PlaybackPlan,
+    preferred_quality: &str,
+) -> Option<(Stream, String, bool, String)> {
+    let stream = playback_stream(plan, preferred_quality)?;
+    let source_url = match plan.direct_input() {
+        Some(input) => input.media_url(),
+        None => stream.url.clone(),
+    };
+    Some((
+        stream,
+        source_url,
+        plan.decryption.required,
+        plan.decryption.key_hex.clone(),
+    ))
+}
+
+fn prefetch_window_key(
+    item_id: &str,
+    current: &str,
+    quality: &str,
+    preload: usize,
+    episodes: &[Episode],
+    index: usize,
+) -> String {
+    let upcoming: Vec<&str> = episodes
+        .iter()
+        .skip(index.saturating_add(1))
+        .take(preload)
+        .map(|episode| episode.id.as_str())
+        .collect();
+    format!(
+        "{item_id}|{current}|{quality}|{preload}|{}",
+        upcoming.join(",")
+    )
+}
+
+/// Last prefetch window seen by the player frame loop. The player frame calls
+/// `prefetch_player_plans` at ~30 fps; keeping the window parts avoids building
+/// the key String and HashSet unless the episode, quality or episode list
+/// actually changed.
+#[derive(Default)]
+struct PrefetchWindow {
+    item_id: String,
+    current: String,
+    quality: String,
+    preload: usize,
+    upcoming: Vec<String>,
+}
+
+impl PrefetchWindow {
+    fn matches(
+        &self,
+        item_id: &str,
+        current: &str,
+        quality: &str,
+        preload: usize,
+        episodes: &[Episode],
+        index: usize,
+    ) -> bool {
+        let upcoming = episodes.iter().skip(index.saturating_add(1)).take(preload);
+        self.preload == preload
+            && self.item_id == item_id
+            && self.current == current
+            && self.quality == quality
+            && self.upcoming.len() == upcoming.len()
+            && self
+                .upcoming
+                .iter()
+                .zip(upcoming)
+                .all(|(cached, episode)| cached == &episode.id)
+    }
+
+    fn record(
+        &mut self,
+        item_id: &str,
+        current: &str,
+        quality: &str,
+        preload: usize,
+        episodes: &[Episode],
+        index: usize,
+    ) {
+        self.item_id.clear();
+        self.item_id.push_str(item_id);
+        self.current.clear();
+        self.current.push_str(current);
+        self.quality.clear();
+        self.quality.push_str(quality);
+        self.preload = preload;
+        self.upcoming.clear();
+        self.upcoming.extend(
+            episodes
+                .iter()
+                .skip(index.saturating_add(1))
+                .take(preload)
+                .map(|episode| episode.id.clone()),
+        );
+    }
+
+    fn clear(&mut self) {
+        self.item_id.clear();
+        self.current.clear();
+        self.quality.clear();
+        self.preload = 0;
+        self.upcoming.clear();
+    }
+}
+
+/// Builds the "相关作品 / 相关推荐" groups once when the source reply arrives.
+fn related_work_groups(works: &Value, item_id: &str) -> RelatedGroups {
+    let mut groups: Vec<(String, Vec<Item>)> = Vec::new();
+    let has_novel = works.get("novel").is_some_and(Value::is_object);
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(item_id.to_string());
+    let mut seasons: Vec<Item> = Vec::new();
+    let mut adaptations: Vec<Item> = Vec::new();
+    if let Some(rows) = works.get("adaptations").and_then(Value::as_array) {
+        for row in rows {
+            if row.get("current").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(entry) = row.get("item").map(Item::from_json) else {
+                continue;
+            };
+            if entry.id.is_empty() || entry.id == item_id || !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            if row.get("kind").and_then(Value::as_str) == Some("season") {
+                seasons.push(entry);
+            } else {
+                adaptations.push(entry);
+            }
+        }
+    }
+    if !seasons.is_empty() {
+        groups.push(("作品系列".to_string(), seasons));
+    }
+    if !adaptations.is_empty() {
+        groups.push((
+            if has_novel {
+                "原著 → 改编作品".to_string()
+            } else {
+                "相关作品".to_string()
+            },
+            adaptations,
+        ));
+    }
+    let mut add_group = |key: &str, title: &str, groups: &mut Vec<(String, Vec<Item>)>| {
+        let rows: Vec<Item> = works
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(Item::from_json)
+                    .filter(|entry| {
+                        !entry.id.is_empty() && entry.id != item_id && seen.insert(entry.id.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            groups.push((title.to_string(), rows));
+        }
+    };
+    add_group("comics", "同类型漫剧推荐", &mut groups);
+    add_group("recommends", "相关推荐", &mut groups);
+    groups
 }
 
 struct QualityChoice {
@@ -25987,17 +30959,24 @@ fn quality_choices(streams: &[Stream]) -> Vec<QualityChoice> {
         detail: "由播放器选择".to_string(),
     }];
     let mut seen = HashSet::new();
-    for (index, stream) in streams.iter().enumerate() {
-        let label = if !stream.quality.trim().is_empty() {
+    for (index, stream) in streams
+        .iter()
+        .filter(|stream| stream_playable(stream))
+        .enumerate()
+    {
+        let base = if !stream.quality.trim().is_empty() {
             stream.quality.trim().to_string()
         } else if stream.height > 0 {
             format!("{}P", stream.height)
         } else {
             format!("线路 {}", index + 1)
         };
-        if !seen.insert(label.to_ascii_lowercase()) {
+        // Selection travels as the quality string, so expose only the first
+        // playable stream per quality (the same one playback_stream picks).
+        if !seen.insert(base.to_ascii_lowercase()) {
             continue;
         }
+        let label = base.clone();
         let mut details = Vec::new();
         if stream.height > 0 {
             details.push(format!("{}P", stream.height));
@@ -26009,7 +30988,7 @@ fn quality_choices(streams: &[Stream]) -> Vec<QualityChoice> {
             details.push(format!("{} kb/s", stream.bandwidth / 1000));
         }
         choices.push(QualityChoice {
-            value: label.clone(),
+            value: base,
             label,
             detail: details.join(" · "),
         });
@@ -26191,10 +31170,16 @@ fn convert_heic(bytes: Vec<u8>) -> Option<(Vec<u8>, u32, u32)> {
             .ok()?;
         let (mut width, mut height) = (0u32, 0u32);
         converter.GetSize(&mut width, &mut height).ok()?;
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return None;
         }
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let pixel_bytes = (width as u64)
+            .checked_mul(height as u64)
+            .and_then(|pixels| pixels.checked_mul(4))?;
+        if pixel_bytes > 128 * 1024 * 1024 {
+            return None;
+        }
+        let mut pixels = vec![0u8; pixel_bytes as usize];
         converter
             .CopyPixels(std::ptr::null(), width * 4, &mut pixels)
             .ok()?;
@@ -26252,9 +31237,18 @@ fn calendar_weekday(date: &str) -> String {
     if bytes.len() < 8 || !bytes[..8].iter().all(|b| b.is_ascii_digit()) {
         return String::new();
     }
-    let year = std::str::from_utf8(&bytes[0..4]).ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1970);
-    let month = std::str::from_utf8(&bytes[4..6]).ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
-    let day = std::str::from_utf8(&bytes[6..8]).ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+    let year = std::str::from_utf8(&bytes[0..4])
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1970);
+    let month = std::str::from_utf8(&bytes[4..6])
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1);
+    let day = std::str::from_utf8(&bytes[6..8])
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1);
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -26268,6 +31262,11 @@ fn calendar_weekday(date: &str) -> String {
 
 fn history_day_label(value: &str) -> String {
     let date = if let Ok(epoch) = value.parse::<i64>() {
+        let epoch = if epoch > 100_000_000_000 {
+            epoch / 1000
+        } else {
+            epoch
+        };
         if epoch > 1_000_000_000 {
             let (year, month, day) = civil_from_days((epoch + 8 * 3600).div_euclid(86_400));
             format!("{year:04}-{month:02}-{day:02}")
@@ -26364,10 +31363,7 @@ fn convert_heic_via_ffmpeg(ffmpeg: &Path, bytes: &[u8], cache_hint: &Path) -> Op
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let success = command
-        .status()
-        .ok()
-        .is_some_and(|status| status.success());
+    let success = command.status().ok().is_some_and(|status| status.success());
     let result = if success {
         std::fs::read(&output).ok().filter(|data| !data.is_empty())
     } else {
@@ -26521,9 +31517,7 @@ fn jpeg_image_url(raw: &str, width: u32) -> String {
     // Public p3-novel renditions honor the shrink width. Using the requested
     // width gives small thumbnails (10-40 KiB) instead of downloading and
     // decoding a 640px image for every 46px list row.
-    if lower_base.contains("p3-novel.byteimg.com")
-        && lower_base.contains("/novel-pic/")
-    {
+    if lower_base.contains("p3-novel.byteimg.com") && lower_base.contains("/novel-pic/") {
         let mut stem_end = lower_base.find("~tplv-").unwrap_or(base.len());
         if stem_end == base.len() {
             for ext in [".heic", ".heif", ".image", ".jpeg", ".jpg", ".webp", ".png"] {
@@ -26553,8 +31547,8 @@ fn jpeg_image_url(raw: &str, width: u32) -> String {
         }
     });
     let stem = &base[..stem_end];
-    let byte_novel_host = lower_base.contains(".fqnovelpic.com/")
-        || lower_base.contains(".byteimg.com/");
+    let byte_novel_host =
+        lower_base.contains(".fqnovelpic.com/") || lower_base.contains(".byteimg.com/");
     if byte_novel_host {
         if let Some(marker) = lower_base.find("/novel-pic/") {
             let start = marker.min(stem.len());
@@ -26576,9 +31570,7 @@ fn jpeg_image_url(raw: &str, width: u32) -> String {
     if signed {
         return raw.to_string();
     }
-    let query = query
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
+    let query = query.map(|query| format!("?{query}")).unwrap_or_default();
     format!("{stem}~tplv-shrink:{width}:0.image{query}")
 }
 
@@ -26595,6 +31587,65 @@ fn cover_cache_path(url: &str) -> PathBuf {
 enum RichSegment {
     Text(String),
     Emoji { token: String, url: String },
+}
+
+fn parse_danmaku_block_words(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；', ' ', '\n', '\r', '\t'])
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn measure_danmaku_width(
+    painter: &egui::Painter,
+    text: &str,
+    font_size: f32,
+    map: &HashMap<String, String>,
+) -> f32 {
+    let font = egui::FontId::proportional(font_size);
+    if map.is_empty() || !text.contains('[') {
+        return painter
+            .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE)
+            .size()
+            .x
+            .max(1.0);
+    }
+    let emoji_width = font_size * 1.12 + 1.0;
+    let mut width = 0.0f32;
+    for part in rich_segments(text, map) {
+        match part {
+            RichSegment::Text(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                width += painter
+                    .layout_no_wrap(chunk, font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x;
+            }
+            RichSegment::Emoji { .. } => width += emoji_width,
+        }
+    }
+    width.max(1.0)
+}
+
+fn danmaku_color(raw: &str, alpha: u8) -> egui::Color32 {
+    let text = raw.trim();
+    let mut rgb: u32 = 0xFFFFFF;
+    if let Some(hex) = text.strip_prefix('#') {
+        if let Ok(value) = u32::from_str_radix(hex, 16) {
+            rgb = value & 0xFFFFFF;
+        }
+    } else if let Ok(value) = text.parse::<u32>() {
+        rgb = value & 0xFFFFFF;
+    }
+    egui::Color32::from_rgba_unmultiplied(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+        alpha,
+    )
 }
 
 fn rich_segments(text: &str, map: &HashMap<String, String>) -> Vec<RichSegment> {
@@ -26660,8 +31711,17 @@ fn measure_rich_text(
     font: egui::FontId,
     map: &HashMap<String, String>,
 ) -> f32 {
-    let parts = rich_segments(text, map);
-    if !parts.iter().any(|part| matches!(part, RichSegment::Emoji { .. })) {
+    let has_markup = !map.is_empty() && text.contains('[');
+    let parts = if has_markup {
+        rich_segments(text, map)
+    } else {
+        Vec::new()
+    };
+    if !has_markup
+        || !parts
+            .iter()
+            .any(|part| matches!(part, RichSegment::Emoji { .. }))
+    {
         let galley = if max_width.is_finite() {
             painter.layout(text.to_string(), font, egui::Color32::WHITE, max_width)
         } else {
@@ -26728,15 +31788,28 @@ fn paint_rich_text(
     tint: egui::Color32,
     center_y: bool,
 ) -> egui::Vec2 {
-    let parts = rich_segments(text, map);
-    if !parts.iter().any(|part| matches!(part, RichSegment::Emoji { .. })) {
+    let has_markup = !map.is_empty() && text.contains('[');
+    let parts = if has_markup {
+        rich_segments(text, map)
+    } else {
+        Vec::new()
+    };
+    if !has_markup
+        || !parts
+            .iter()
+            .any(|part| matches!(part, RichSegment::Emoji { .. }))
+    {
         let galley = if max_width.is_finite() {
             painter.layout(text.to_string(), font, color, max_width)
         } else {
             painter.layout_no_wrap(text.to_string(), font.clone(), color)
         };
         let size = galley.size();
-        let y = if center_y { pos.y - size.y * 0.5 } else { pos.y };
+        let y = if center_y {
+            pos.y - size.y * 0.5
+        } else {
+            pos.y
+        };
         painter.galley(egui::pos2(pos.x, y), galley, color);
         return size;
     }
@@ -26836,10 +31909,7 @@ fn paint_rich_text(
                         painter.image(
                             *id,
                             rect,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             tint,
                         );
                         x += emoji_size + 1.0;
@@ -26893,8 +31963,6 @@ impl App {
             }
         }
     }
-
-
 }
 
 #[cfg(windows)]
@@ -27021,9 +32089,15 @@ unsafe extern "system" fn aspect_wndproc(
         if msg == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN
             && local_open::take_pointer_resync(hwnd.0 as isize)
         {
-            use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
             use windows::Win32::Foundation::{LPARAM, WPARAM};
-            CallWindowProcW(Some(previous), hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(lparam.0 ^ 1));
+            use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+            CallWindowProcW(
+                Some(previous),
+                hwnd,
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                LPARAM(lparam.0 ^ 1),
+            );
             CallWindowProcW(Some(previous), hwnd, WM_MOUSEMOVE, WPARAM(0), lparam);
         }
         return CallWindowProcW(Some(previous), hwnd, msg, wparam, lparam);
@@ -27055,6 +32129,27 @@ fn prune_cover_cache(max_files: usize, keep: usize) {
     for (_, path) in files.into_iter().take(remove) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Episode cache entries are keyed by episode and quality so a 720p feed
+/// preview can never be mistaken for the 1080p copy selected in the player.
+fn media_cache_key(episode_id: &str, quality: &str) -> String {
+    let quality = quality.trim();
+    let quality = if quality.is_empty() { "auto" } else { quality };
+    format!("{episode_id}|{}", quality.to_ascii_lowercase())
+}
+
+fn cache_stem(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn prune_episode_cache(keep: usize) {
@@ -27178,14 +32273,24 @@ fn detect_device_model() -> String {
 fn switch_log(line: &str) {
     static LOG: std::sync::OnceLock<mpsc::SyncSender<String>> = std::sync::OnceLock::new();
     let tx = LOG.get_or_init(|| {
-        let (tx,rx) = mpsc::sync_channel::<String>(256);
-        let _ = std::thread::Builder::new().name("ui-log".into()).spawn(move || {
-            use std::io::Write;
-            let dir = data_dir().join("logs");
-            let _ = std::fs::create_dir_all(&dir);
-            let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("switch.log")) else { return; };
-            for line in rx { let _ = writeln!(file, "{line}"); }
-        });
+        let (tx, rx) = mpsc::sync_channel::<String>(256);
+        let _ = std::thread::Builder::new()
+            .name("ui-log".into())
+            .spawn(move || {
+                use std::io::Write;
+                let dir = data_dir().join("logs");
+                let _ = std::fs::create_dir_all(&dir);
+                let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("switch.log"))
+                else {
+                    return;
+                };
+                for line in rx {
+                    let _ = writeln!(file, "{line}");
+                }
+            });
         tx
     });
     let _ = tx.try_send(format!("[{}] {}", now_iso(), line));
@@ -27193,12 +32298,16 @@ fn switch_log(line: &str) {
 
 struct UiTimer(&'static str, std::time::Instant);
 impl UiTimer {
-    fn start(label: &'static str) -> Self { Self(label, std::time::Instant::now()) }
+    fn start(label: &'static str) -> Self {
+        Self(label, std::time::Instant::now())
+    }
 }
 impl Drop for UiTimer {
     fn drop(&mut self) {
         let elapsed = self.1.elapsed().as_millis();
-        if elapsed >= 100 { switch_log(&format!("slow_ui stage={} elapsed_ms={elapsed}", self.0)); }
+        if elapsed >= 100 {
+            switch_log(&format!("slow_ui stage={} elapsed_ms={elapsed}", self.0));
+        }
     }
 }
 
@@ -27226,7 +32335,15 @@ fn parse_login_return(text: &str) -> Option<(String, String)> {
 }
 
 fn open_login_url(url: &str) {
-    if url.is_empty() {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return;
     }
     #[cfg(windows)]
@@ -27251,7 +32368,9 @@ fn scan_video_folder(dir: &Path, depth: usize, out: &mut Vec<LocalEntry>) {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= 4000 {break;}
+        if out.len() >= 4000 {
+            break;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -27269,7 +32388,9 @@ fn scan_video_folder(dir: &Path, depth: usize, out: &mut Vec<LocalEntry>) {
         if !file_type.is_file() {
             continue;
         }
-        if !local_open::is_video(&path) {continue;}
+        if !local_open::is_video(&path) {
+            continue;
+        }
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -27360,11 +32481,20 @@ fn setting_toggle(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut bool) 
     let palette = design::DARK;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
-    if response.hovered() {
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *value, label));
+    let on = design::animate_bool(ui.ctx(), response.id.with("switch"), *value, 0.16);
+    let hover = design::hover_amount(ui, &response);
+    let hover_bg = if response.is_pointer_button_down_on() {
+        0.08
+    } else {
+        0.04 * hover
+    };
+    if hover_bg > 0.001 {
         ui.painter().rect_filled(
             rect,
             egui::CornerRadius::same(9),
-            design::with_alpha(palette.text, 0.04),
+            design::with_alpha(palette.text, hover_bg),
         );
     }
     let painter = ui.painter().with_clip_rect(rect);
@@ -27386,22 +32516,17 @@ fn setting_toggle(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut bool) 
         egui::pos2(rect.right() - 30.0, rect.center().y),
         egui::vec2(34.0, 20.0),
     );
-    let fill = if *value {
-        palette.accent
-    } else {
-        palette.border
-    };
+    let fill = design::mix(palette.border, palette.accent_fill, on);
     painter.rect_filled(switch, 10.0, fill);
-    let knob_x = if *value {
-        switch.right() - 10.0
-    } else {
-        switch.left() + 10.0
-    };
+    let knob_x = switch.left() + 10.0 + (switch.width() - 20.0) * on;
     painter.circle_filled(
         egui::pos2(knob_x, switch.center().y),
         7.0,
         egui::Color32::WHITE,
     );
+    if response.has_focus() {
+        design::paint_focus_ring(ui.painter(), rect.shrink(2.0), 7.0);
+    }
     if response.clicked() {
         *value = !*value;
         return true;
@@ -27409,11 +32534,81 @@ fn setting_toggle(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut bool) 
     false
 }
 
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPDATE_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+async fn read_limited_response(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("响应过大".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("响应过大".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn read_limited_file(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+/// Resolves `path` to a safe location strictly below `root`: no `..`, no
+/// alternate data streams and no absolute-path escape. Download rows come from
+/// SQLite and legacy JSON, so deletion and temp cleanup must never trust them.
+fn path_below_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut path_components = path.components().peekable();
+    for component in root.components() {
+        if path_components.next().as_ref() != Some(&component) {
+            return None;
+        }
+    }
+    let mut relative = PathBuf::new();
+    for component in path_components {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part.to_string_lossy().contains(':') {
+                    return None;
+                }
+                relative.push(part);
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(root.join(relative))
+}
+
 fn data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         return PathBuf::from(appdata).join("FreePlayer2");
     }
     PathBuf::from("data")
+}
+
+fn app_update_dir() -> PathBuf {
+    std::env::temp_dir().join("FreePlayer2").join("update")
 }
 
 fn now_iso() -> String {
@@ -27759,12 +32954,17 @@ mod v2_catalog_tests {
 
     #[tokio::test]
     async fn local_v2_script_loads_without_legacy_fp_source() {
-        let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("fp-local-v2-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let _cleanup = Cleanup(dir.clone());
         let path = dir.join("hongguo-v2.js");
@@ -27784,7 +32984,8 @@ mod v2_catalog_tests {
             std::ffi::OsStr::new("fp-app"),
             std::ffi::OsStr::new("--local"),
             path.as_os_str(),
-        ]).unwrap();
+        ])
+        .unwrap();
         let catalog = build_catalog(&args).await.unwrap();
         assert!(catalog.is_live_v2());
         assert!(catalog.manifest().supports("feed"));
@@ -27803,8 +33004,14 @@ mod v2_catalog_tests {
     #[test]
     fn rich_emoji_segments_resolve_current_and_alias_tokens() {
         let mut map = HashMap::new();
-        map.insert("[吃瓜群众]".to_string(), "https://example.test/guache".to_string());
-        map.insert("[吃瓜]".to_string(), "https://example.test/guache".to_string());
+        map.insert(
+            "[吃瓜群众]".to_string(),
+            "https://example.test/guache".to_string(),
+        );
+        map.insert(
+            "[吃瓜]".to_string(),
+            "https://example.test/guache".to_string(),
+        );
         let parts = rich_segments("前排[吃瓜]围观[不存在]!", &map);
         assert_eq!(parts.len(), 3);
         assert!(matches!(&parts[0], RichSegment::Text(text) if text == "前排"));
@@ -27819,9 +33026,18 @@ mod v2_catalog_tests {
     fn calendar_and_accent_inputs_are_utf8_safe() {
         assert_eq!(calendar_weekday("2026年12月"), "");
         assert_eq!(calendar_weekday(""), "");
-        assert_eq!(parse_accent(Some("主题色")), egui::Color32::from_rgb(232, 89, 12));
-        assert_eq!(parse_accent(Some("#12")), egui::Color32::from_rgb(232, 89, 12));
-        assert_eq!(parse_accent(Some("#ff8800")), egui::Color32::from_rgb(255, 136, 0));
+        assert_eq!(
+            parse_accent(Some("主题色")),
+            egui::Color32::from_rgb(232, 89, 12)
+        );
+        assert_eq!(
+            parse_accent(Some("#12")),
+            egui::Color32::from_rgb(232, 89, 12)
+        );
+        assert_eq!(
+            parse_accent(Some("#ff8800")),
+            egui::Color32::from_rgb(255, 136, 0)
+        );
     }
 
     #[test]
@@ -27831,7 +33047,13 @@ mod v2_catalog_tests {
         assert!(args.local_v2_fixtures.is_none());
         assert!(Args::try_parse_from(["fp-app", "--local-v2", "source.js"]).is_err());
         assert!(Args::try_parse_from(["fp-app", "--local-v2-fixtures", "catalog.json"]).is_err());
-        let v2 = ["fp-app", "--local-v2", "source.js", "--local-v2-fixtures", "catalog.json"];
+        let v2 = [
+            "fp-app",
+            "--local-v2",
+            "source.js",
+            "--local-v2-fixtures",
+            "catalog.json",
+        ];
         for extra in [
             &["--base", "http://127.0.0.1"][..],
             &["--local", "v1.js"],
@@ -27852,7 +33074,12 @@ mod v2_catalog_tests {
         let live = ["fp-app", "--local-v2-config", "source.json"];
         assert!(Args::try_parse_from(live).unwrap().selects_v2());
         for extra in [
-            &["--local-v2", "source.js", "--local-v2-fixtures", "fixtures.json"][..],
+            &[
+                "--local-v2",
+                "source.js",
+                "--local-v2-fixtures",
+                "fixtures.json",
+            ][..],
             &["--local-v2-fixtures", "fixtures.json"],
             &["--base", "http://127.0.0.1"],
             &["--local", "v1.js"],
@@ -27864,28 +33091,47 @@ mod v2_catalog_tests {
             &["--switch-bench", "1"],
             &["--download-first"],
         ] {
-            assert!(Args::try_parse_from(live.into_iter().chain(extra.iter().copied())).is_err(), "{extra:?}");
+            assert!(
+                Args::try_parse_from(live.into_iter().chain(extra.iter().copied())).is_err(),
+                "{extra:?}"
+            );
         }
     }
 
     #[tokio::test]
     async fn live_v2_catalog_is_isolated_resolves_direct_plans_and_pages_episodes() {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("fp-live-v2-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let _cleanup = Cleanup(dir.clone());
         let config = dir.join("source.json");
         let args = Args::try_parse_from([
-            std::ffi::OsStr::new("fp-app"), std::ffi::OsStr::new("--local-v2-config"), config.as_os_str()
-        ]).unwrap();
-        assert!(build_catalog(&args).await.err().unwrap().contains("could not read V2 config"));
-        std::fs::write(&config, r#"{"script":"source.js","plugin_id":"test-live",
+            std::ffi::OsStr::new("fp-app"),
+            std::ffi::OsStr::new("--local-v2-config"),
+            config.as_os_str(),
+        ])
+        .unwrap();
+        assert!(build_catalog(&args)
+            .await
+            .err()
+            .unwrap()
+            .contains("could not read V2 config"));
+        std::fs::write(
+            &config,
+            r#"{"script":"source.js","plugin_id":"test-live",
             "metadata_origins":["https://api.freeplayer-test.dev"],
-            "media_origins":["https://media.freeplayer-test.dev"]}"#).unwrap();
+            "media_origins":["https://media.freeplayer-test.dev"]}"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("source.js"), r#"var __FP_SOURCE_V2 = {
             manifest:{id:'test-live',name:'Test Live',protocol:'2',capabilities:['search','detail','episodes','play']},
             start:function(op, args) {
@@ -27912,16 +33158,39 @@ mod v2_catalog_tests {
         assert!(catalog.is_v2() && catalog.is_live_v2());
         assert!(catalog.feed("", "", 30).await.unwrap().items.is_empty());
         assert!(catalog.login_qr().await.is_err());
-        assert_eq!(catalog.search("query", "").await.unwrap().items[0].title, "30");
+        assert_eq!(
+            catalog.search("query", "").await.unwrap().items[0].title,
+            "30"
+        );
         assert_eq!(catalog.detail("item").await.unwrap().id, "item");
         let episodes = catalog.episodes("item").await.unwrap();
-        assert_eq!(episodes.iter().map(|ep| ep.id.as_str()).collect::<Vec<_>>(), ["ep1", "ep2"]);
-        assert!(catalog.episodes("cycle").await.unwrap_err().contains("repeated cursor"));
-        let plan = catalog.play(&PlayRequest::new("item", "ep1")).await.unwrap();
+        assert_eq!(
+            episodes.iter().map(|ep| ep.id.as_str()).collect::<Vec<_>>(),
+            ["ep1", "ep2"]
+        );
+        assert!(catalog
+            .episodes("cycle")
+            .await
+            .unwrap_err()
+            .contains("repeated cursor"));
+        let plan = catalog
+            .play(&PlayRequest::new("item", "ep1"))
+            .await
+            .unwrap();
         assert!(plan.best_stream().unwrap().url.is_empty());
-        let PlaybackPlan::Direct { plan, .. } = plan else { panic!("expected a direct HTTPS plan") };
-        assert_eq!(plan.media().url().as_str(), "https://media.freeplayer-test.dev/clip.mp4");
-        assert!(catalog.play(&PlayRequest::new("item", "wrong-origin")).await.err().unwrap().contains("not allowlisted"));
+        let PlaybackPlan::Direct { plan, .. } = plan else {
+            panic!("expected a direct HTTPS plan")
+        };
+        assert_eq!(
+            plan.media().url().as_str(),
+            "https://media.freeplayer-test.dev/clip.mp4"
+        );
+        assert!(catalog
+            .play(&PlayRequest::new("item", "wrong-origin"))
+            .await
+            .err()
+            .unwrap()
+            .contains("not allowlisted"));
     }
 
     #[tokio::test]
@@ -27938,7 +33207,8 @@ mod v2_catalog_tests {
             script.as_os_str(),
             std::ffi::OsStr::new("--local-v2-fixtures"),
             fixtures.as_os_str(),
-        ]).unwrap();
+        ])
+        .unwrap();
         let catalog = build_catalog(&args).await.unwrap();
         assert!(catalog.is_v2());
         assert_eq!(catalog.manifest().id, fp_local_js::HONGGUO_FIXTURE_PLUGIN);
@@ -27946,12 +33216,20 @@ mod v2_catalog_tests {
         let first = catalog.search("短剧", "").await.unwrap();
         assert_eq!(first.next, "3");
         assert_eq!(first.items.len(), 2);
-        assert!(catalog.search("短剧", &first.next).await.unwrap().items.is_empty());
+        assert!(catalog
+            .search("短剧", &first.next)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
         let item = catalog.detail(&first.items[0].id).await.unwrap();
         assert_eq!(item.description, "脱敏测试简介");
         let episodes = catalog.episodes(&item.id).await.unwrap();
         assert_eq!(episodes.len(), 2);
-        assert!(catalog.play(&PlayRequest::new(&item.id, &episodes[0].id)).await.is_err());
+        assert!(catalog
+            .play(&PlayRequest::new(&item.id, &episodes[0].id))
+            .await
+            .is_err());
         assert!(catalog.login_qr().await.is_err());
     }
 
@@ -27965,19 +33243,28 @@ mod v2_catalog_tests {
         let fixtures = dir.join("direct-fixtures.json");
         let args = Args::try_parse_from([
             std::ffi::OsStr::new("fp-app"),
-            std::ffi::OsStr::new("--local-v2"), script.as_os_str(),
-            std::ffi::OsStr::new("--local-v2-fixtures"), fixtures.as_os_str(),
-        ]).unwrap();
+            std::ffi::OsStr::new("--local-v2"),
+            script.as_os_str(),
+            std::ffi::OsStr::new("--local-v2-fixtures"),
+            fixtures.as_os_str(),
+        ])
+        .unwrap();
         let catalog = build_catalog(&args).await.unwrap();
         assert!(catalog.is_v2());
         assert_eq!(catalog.manifest().id, fp_local_js::DIRECT_FIXTURE_PLUGIN);
         for (episode, expected) in [("protected", "unsupported:"), ("missing", "not_found:")] {
-            let Err(error) = catalog.play(&PlayRequest::new("demo-series", episode)).await else {
+            let Err(error) = catalog
+                .play(&PlayRequest::new("demo-series", episode))
+                .await
+            else {
                 panic!("invalid fixture unexpectedly produced a plan");
             };
             assert!(error.starts_with(expected), "{error}");
         }
-        let plan = catalog.play(&PlayRequest::new("demo-series", "demo-1")).await.unwrap();
+        let plan = catalog
+            .play(&PlayRequest::new("demo-series", "demo-1"))
+            .await
+            .unwrap();
         assert!(plan_fresh(&plan));
         assert_eq!(plan.best_stream().unwrap().quality, "720p");
         assert!(plan.best_stream().unwrap().url.is_empty());
@@ -27986,17 +33273,36 @@ mod v2_catalog_tests {
             panic!("typed direct handoff was lost in the next-track plan cache");
         };
         assert_eq!(plan.media().expires_at(), 4_102_444_800);
-        assert_eq!(plan.media().url().as_str(), "https://direct-fixture.invalid/media/fixture.mp4");
+        assert_eq!(
+            plan.media().url().as_str(),
+            "https://direct-fixture.invalid/media/fixture.mp4"
+        );
         let (width, height) = input.offline_first_frame(Duration::from_secs(10)).unwrap();
         assert!(width > 0 && height > 0);
         eprintln!("V2 offline fixture decoded native frame: {width}x{height}");
     }
-
 }
 
 #[cfg(test)]
 mod library_cursor_tests {
     use super::*;
+
+    #[test]
+    fn history_sorts_newest_first_and_is_stable_for_equal_times() {
+        let row = |title: &str, updated_at: &str| SeriesRecord {
+            title: title.to_string(),
+            updated_at: updated_at.to_string(),
+            ..SeriesRecord::default()
+        };
+        let sorted = sort_history_newest_first(vec![
+            row("older", "2024-01-01T00:00:00"),
+            row("newer", "2024-06-01T12:30:00"),
+            row("newer-tie", "2024-06-01T12:30:00"),
+            row("epoch", "1700000000"),
+        ]);
+        let titles: Vec<&str> = sorted.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles, ["newer", "newer-tie", "older", "epoch"]);
+    }
 
     #[test]
     fn cursor_stops_on_no_progress_or_cycles() {
@@ -28008,6 +33314,139 @@ mod library_cursor_tests {
         // A cursor that was already requested must never be followed again.
         seen.insert("20".to_string());
         assert_eq!(next_library_cursor(&seen, "20", "10", 5), "");
+    }
+}
+
+#[cfg(test)]
+mod functional_edge_tests {
+    use super::*;
+
+    #[test]
+    fn search_history_is_scoped_and_migrates_legacy_once() {
+        let mut db = LibraryDb::open_in_memory().unwrap();
+        db.set_meta("search_history", r#"["old","old"," dup ",""]"#)
+            .unwrap();
+        assert_eq!(load_search_history(&mut db, "source-a"), ["old", "dup"]);
+        assert_eq!(db.meta("search_history").unwrap().as_deref(), Some("[]"));
+        assert!(load_search_history(&mut db, "source-b").is_empty());
+        db.set_meta(&search_history_meta_key("source-b"), r#"["b-query"]"#)
+            .unwrap();
+        assert_eq!(load_search_history(&mut db, "source-a"), ["old", "dup"]);
+        assert_eq!(load_search_history(&mut db, "source-b"), ["b-query"]);
+    }
+
+    #[test]
+    fn hot_search_parses_numeric_scores_and_row_aliases() {
+        let value = json!({
+            "guesses": [
+                {"word": " 第一 ", "score": 123},
+                {"keyword": "第二"},
+                "第三",
+                {"word": "第一", "score": "dup"},
+                {"word": ""}
+            ],
+            "boards": [
+                {"name": "热榜", "items": [
+                    {"title": "剧一", "score": "99"},
+                    {"word": "剧二", "score": 88}
+                ]},
+                {"title": "空榜", "items": [{"word": ""}]},
+                {"words": ["词三"]}
+            ]
+        });
+        let parsed = parse_hot_search(&value);
+        assert_eq!(
+            parsed
+                .guesses
+                .iter()
+                .map(|row| (row.word.as_str(), row.score.as_str()))
+                .collect::<Vec<_>>(),
+            [("第一", "123"), ("第二", ""), ("第三", "")]
+        );
+        assert_eq!(parsed.boards.len(), 2);
+        assert_eq!(parsed.boards[0].name, "热榜");
+        assert_eq!(
+            parsed.boards[0]
+                .rows
+                .iter()
+                .map(|row| (row.word.as_str(), row.score.as_str()))
+                .collect::<Vec<_>>(),
+            [("剧一", "99"), ("剧二", "88")]
+        );
+        assert_eq!(parsed.boards[1].name, "热搜榜");
+        assert_eq!(parsed.boards[1].rows[0].word, "词三");
+    }
+
+    #[test]
+    fn episodes_sort_stably_by_index_and_keep_zero_order() {
+        let episode = |id: &str, index: i64| Episode {
+            id: id.to_string(),
+            index,
+            ..Episode::default()
+        };
+        let mut episodes = vec![
+            episode("e2", 2),
+            episode("e1", 1),
+            episode("e0", 0),
+            episode("e3", 3),
+        ];
+        sort_episodes_by_index(&mut episodes);
+        assert_eq!(
+            episodes.iter().map(|ep| ep.id.as_str()).collect::<Vec<_>>(),
+            ["e1", "e2", "e0", "e3"]
+        );
+        let mut unindexed = vec![episode("a", 0), episode("b", 0)];
+        sort_episodes_by_index(&mut unindexed);
+        assert_eq!(
+            unindexed
+                .iter()
+                .map(|ep| ep.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        assert_eq!(
+            extend_unique_episodes(
+                &mut unique,
+                &mut seen,
+                [episode("x", 1), episode("x", 1), episode("y", 2)]
+            ),
+            2
+        );
+        assert_eq!(
+            unique.iter().map(|ep| ep.id.as_str()).collect::<Vec<_>>(),
+            ["x", "y"]
+        );
+    }
+
+    #[test]
+    fn login_required_errors_are_recognized() {
+        assert!(is_login_required_error("SpException(40100): 请先登录"));
+        assert!(is_login_required_error("需要登录后操作"));
+        assert!(is_login_required_error("HTTP 401 unauthorized"));
+        assert!(!is_login_required_error("内容加载失败"));
+        assert!(!is_login_required_error("登录成功"));
+    }
+
+    #[test]
+    fn history_day_label_treats_millisecond_epochs_like_seconds() {
+        assert_eq!(
+            history_day_label("1700000000000"),
+            history_day_label("1700000000")
+        );
+        assert_eq!(history_day_label("2024-06-01T12:30:00"), "06-01");
+    }
+
+    #[test]
+    fn search_history_sanitizes_and_caps_entries() {
+        let mut input: Vec<String> = (0..15).map(|index| format!("q{index}")).collect();
+        input.insert(0, "  ".to_string());
+        input.insert(1, "q0".to_string());
+        let sanitized = sanitize_search_history(input);
+        assert_eq!(sanitized.len(), 12);
+        assert_eq!(sanitized[0], "q0");
+        assert_eq!(sanitized[11], "q11");
     }
 }
 
@@ -28159,7 +33598,11 @@ mod stream_quality_tests {
     #[test]
     fn selects_requested_source_quality_regardless_of_source_flags() {
         let plan = PlaybackPlan::Legacy(MediaPlan {
-            streams: vec![stream("1080P", 1080), stream("720P", 720), stream("480P", 480)],
+            streams: vec![
+                stream("1080P", 1080),
+                stream("720P", 720),
+                stream("480P", 480),
+            ],
             ..MediaPlan::default()
         });
         assert_eq!(playback_stream(&plan, "auto").unwrap().height, 1080);
@@ -28180,6 +33623,157 @@ mod stream_quality_tests {
         assert_eq!(labels, ["自动", "蓝光", "高清"]);
         assert_eq!(choices[1].detail, "1080P · HEVC");
         assert_eq!(choices[2].detail, "720P · HEVC");
+    }
+
+    #[test]
+    fn sha256_sidecar_accepts_bare_and_sha256sum_forms() {
+        let digest = "388ee80729214a993a923918e821055c2d8342ca3de141b745498038310111ed";
+        assert_eq!(parse_sha256_sidecar(digest), Some(digest.to_string()));
+        assert_eq!(
+            parse_sha256_sidecar(&format!("{}\n", digest.to_uppercase())),
+            Some(digest.to_string())
+        );
+        assert_eq!(
+            parse_sha256_sidecar(&format!("{}  hongguo-v2.js\n", digest)),
+            Some(digest.to_string())
+        );
+        assert_eq!(parse_sha256_sidecar(&format!("{digest}0")), None);
+        assert_eq!(parse_sha256_sidecar("not a checksum"), None);
+        assert_eq!(
+            sha256_sidecar_url("https://example.test/sources/hongguo-v2.js?x=1").as_deref(),
+            Some("https://example.test/sources/hongguo-v2.js.sha256?x=1")
+        );
+    }
+
+    #[test]
+    fn quality_choices_do_not_render_duplicate_values_for_codec_variants() {
+        let h264 = Stream::from_json(&serde_json::json!({
+            "quality": "1080P", "height": 1080, "codec": "h264", "url": "https://cdn.test/h264.mp4"
+        }));
+        let hevc = Stream::from_json(&serde_json::json!({
+            "quality": "1080P", "height": 1080, "codec": "hevc", "url": "https://cdn.test/hevc.mp4"
+        }));
+        let choices = quality_choices(&[h264, hevc]);
+        let selectable: Vec<_> = choices
+            .iter()
+            .filter(|choice| choice.value != "auto")
+            .collect();
+        assert_eq!(selectable.len(), 1);
+        assert_eq!(selectable[0].value, "1080P");
+    }
+
+    #[test]
+    fn quality_choices_hide_vvc_when_other_streams_play() {
+        let vvc = Stream::from_json(&serde_json::json!({
+            "quality": "1080P", "height": 1080, "codec": "bytevc2", "url": "https://cdn.test/vvc.mp4"
+        }));
+        let hevc = stream("720P", 720);
+        let choices = quality_choices(&[vvc, hevc]);
+        let labels: Vec<_> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["自动", "720P"]);
+    }
+
+    #[test]
+    fn duplicate_quality_labels_collapse_to_one_selectable_row() {
+        let choices = quality_choices(&[
+            Stream::from_json(&serde_json::json!({
+                "quality": "1080P", "height": 1080, "codec": "hevc", "url": "https://cdn.test/hevc.mp4"
+            })),
+            Stream::from_json(&serde_json::json!({
+                "quality": "1080P", "height": 1080, "codec": "h264", "url": "https://cdn.test/h264.mp4"
+            })),
+        ]);
+        let labels: Vec<_> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["自动", "1080P"]);
+        assert_eq!(choices[1].detail, "1080P · HEVC");
+        assert!(choices
+            .iter()
+            .all(|choice| choice.value == "auto" || choice.value == "1080P"));
+    }
+
+    #[test]
+    fn download_selects_requested_quality_and_skips_unplayable_streams() {
+        let vvc = Stream::from_json(&serde_json::json!({
+            "quality": "1080P",
+            "height": 1080,
+            "codec": "h266",
+            "url": "https://cdn.test/vvc.mp4"
+        }));
+        let plan = PlaybackPlan::Legacy(MediaPlan {
+            streams: vec![vvc.clone(), stream("720P", 720), stream("480P", 480)],
+            decryption: fp_protocol::DecryptionSpec {
+                required: true,
+                key_hex: "abcd".to_string(),
+                ..Default::default()
+            },
+            ..MediaPlan::default()
+        });
+        let (chosen, url, required, key) = download_plan_stream(&plan, "480P").unwrap();
+        assert_eq!(chosen.height, 480);
+        assert_eq!(url, "https://cdn.test/480.m3u8");
+        assert!(required);
+        assert_eq!(key, "abcd");
+
+        let (chosen, _, _, _) = download_plan_stream(&plan, "auto").unwrap();
+        assert_eq!(chosen.height, 720, "VVC entry must not win auto");
+
+        let only_vvc = PlaybackPlan::Legacy(MediaPlan {
+            streams: vec![vvc],
+            ..MediaPlan::default()
+        });
+        assert!(download_plan_stream(&only_vvc, "auto").is_none());
+    }
+
+    #[test]
+    fn prefetch_window_key_tracks_growing_episode_lists() {
+        let episodes = |count: usize| -> Vec<Episode> {
+            (1..=count)
+                .map(|index| Episode {
+                    id: format!("e{index}"),
+                    index: index as i64,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let single = episodes(1);
+        let full = episodes(5);
+        let before = prefetch_window_key("item", "e1", "auto", 4, &single, 0);
+        let after = prefetch_window_key("item", "e1", "auto", 4, &full, 0);
+        assert_ne!(before, after);
+        assert_eq!(
+            after,
+            prefetch_window_key("item", "e1", "auto", 4, &full, 0)
+        );
+        assert_ne!(
+            after,
+            prefetch_window_key("item", "e2", "auto", 4, &full, 1)
+        );
+    }
+
+    #[test]
+    fn prefetch_window_matches_in_place_and_tracks_growing_episode_lists() {
+        let episodes = |count: usize| -> Vec<Episode> {
+            (1..=count)
+                .map(|index| Episode {
+                    id: format!("e{index}"),
+                    index: index as i64,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let single = episodes(1);
+        let full = episodes(5);
+        let mut window = PrefetchWindow::default();
+        assert!(!window.matches("item", "e1", "auto", 4, &single, 0));
+        window.record("item", "e1", "auto", 4, &single, 0);
+        assert!(window.matches("item", "e1", "auto", 4, &single, 0));
+        assert!(!window.matches("item", "e1", "auto", 4, &full, 0));
+        window.record("item", "e1", "auto", 4, &full, 0);
+        assert!(window.matches("item", "e1", "auto", 4, &full, 0));
+        assert!(!window.matches("item", "e2", "auto", 4, &full, 1));
+        assert!(!window.matches("item", "e1", "1080p", 4, &full, 0));
+        window.clear();
+        assert!(!window.matches("item", "e1", "auto", 4, &full, 0));
     }
 }
 
@@ -28210,5 +33804,461 @@ mod artwork_checks {
             assert_eq!(direct.resolution(), reference.resolution());
             assert!(direct.pixels() == reference.pixels());
         }
+    }
+}
+
+#[cfg(test)]
+mod download_cancel_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_stalled_batch_and_read() {
+        let cancel = Arc::new(AtomicU8::new(0));
+        let setter = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.store(2, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        assert!(await_or_cancel(std::future::pending::<()>(), &cancel)
+            .await
+            .is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let cancel = Arc::new(AtomicU8::new(0));
+        let mut tasks = tokio::task::JoinSet::<SegmentFetch>::new();
+        tasks.spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok((0usize, Vec::new()))
+        });
+        let setter = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.store(2, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let error = collect_segment_batch(&mut tasks, &cancel, 1)
+            .await
+            .unwrap_err();
+        assert!(error.contains("取消"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_finished_batch_is_sorted_by_segment_index() {
+        let cancel = AtomicU8::new(0);
+        let mut tasks = tokio::task::JoinSet::<SegmentFetch>::new();
+        tasks.spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok((1usize, vec![1]))
+        });
+        tasks.spawn(async { Ok((0usize, vec![0])) });
+        let batch = collect_segment_batch(&mut tasks, &cancel, 2).await.unwrap();
+        assert_eq!(batch, vec![(0, vec![0]), (1, vec![1])]);
+    }
+}
+
+#[cfg(test)]
+mod download_lifecycle_tests {
+    use super::*;
+
+    fn record(series: &str, episode: &str, quality: &str) -> DownloadRecord {
+        DownloadRecord {
+            asset_id: format!("{series}|{episode}"),
+            series_key: series.to_string(),
+            title: "同名短剧".to_string(),
+            episode_id: episode.to_string(),
+            episode_label: "第1集".to_string(),
+            episode_index: 1,
+            quality: quality.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn download_paths_include_series_episode_and_quality_identity() {
+        let root = Path::new("D:/downloads");
+        let base =
+            download_output_path(root, "src:a", "同名短剧", "第1集", 1, "ep-1", "auto", "mp4");
+        let other_series =
+            download_output_path(root, "src:b", "同名短剧", "第1集", 1, "ep-1", "auto", "mp4");
+        let other_episode =
+            download_output_path(root, "src:a", "同名短剧", "第1集", 1, "ep-2", "auto", "mp4");
+        let other_quality =
+            download_output_path(root, "src:a", "同名短剧", "第1集", 1, "ep-1", "720p", "mp4");
+        assert_ne!(base, other_series);
+        assert_ne!(base, other_episode);
+        assert_ne!(base, other_quality);
+        assert_eq!(base.extension().and_then(|ext| ext.to_str()), Some("mp4"));
+        let partial =
+            download_partial_path(root, "src:a", "同名短剧", "第1集", 1, "ep-1", "auto", "mp4");
+        let expected_partial = format!(
+            "{}.part",
+            base.file_name().and_then(|name| name.to_str()).unwrap()
+        );
+        assert_eq!(
+            partial.file_name().and_then(|name| name.to_str()),
+            Some(expected_partial.as_str())
+        );
+        assert_eq!(
+            partial.with_extension("segments"),
+            base.with_extension("mp4.segments")
+        );
+    }
+
+    #[test]
+    fn temp_paths_follow_record_identity() {
+        let root = std::env::temp_dir().join("fp-test-root-not-created");
+        assert!(path_below_root(&root, &root.join("series").join("a.mp4.part")).is_some());
+        assert!(path_below_root(&root, &root.join("..").join("outside.mp4.part")).is_none());
+        assert!(path_below_root(&root, &std::env::temp_dir().join("outside.mp4.part")).is_none());
+        assert!(path_below_root(&root, &root.join("a.mp4:stream")).is_none());
+        let row = record("local-v2:hongguo-v2:item:1", "ep:1", "auto");
+        let paths = download_temp_paths(&row, &root);
+        assert!(paths
+            .iter()
+            .any(|path| path.to_string_lossy().ends_with(".mp4.part")));
+        assert!(paths
+            .iter()
+            .any(|path| path.to_string_lossy().ends_with(".ts.part")));
+        assert!(paths
+            .iter()
+            .any(|path| path.to_string_lossy().ends_with(".mp4.segments")));
+        let folder = download_folder(&root, &row.series_key, &row.title);
+        assert!(paths
+            .iter()
+            .all(|path| path.parent() == Some(folder.as_path())));
+        let other = record("local-v2:hongguo-v2:item:1", "ep:1", "720p");
+        assert_ne!(
+            download_temp_paths(&row, &root),
+            download_temp_paths(&other, &root)
+        );
+    }
+
+    #[test]
+    fn hls_progress_round_trips_and_recovers() {
+        assert_eq!(parse_hls_progress("3 300", 300, 10), (3, 300));
+        // Uncommitted trailing bytes from a crash are discarded, not duplicated.
+        assert_eq!(parse_hls_progress("3 300", 450, 10), (3, 300));
+        assert_eq!(parse_hls_progress("3 300", 200, 10), (0, 0));
+        // Legacy sidecar without a byte offset.
+        assert_eq!(parse_hls_progress("3", 300, 10), (3, 300));
+        assert_eq!(parse_hls_progress("0 0", 300, 10), (0, 0));
+        assert_eq!(parse_hls_progress("garbage", 300, 10), (0, 0));
+        assert_eq!(parse_hls_progress("12 300", 300, 10), (10, 300));
+    }
+
+    #[test]
+    fn master_playlist_picks_requested_quality_and_auto_picks_highest() {
+        let base = url::Url::parse("https://cdn.test/master.m3u8").unwrap();
+        let playlist = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n720.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=1920x1080\n1080.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=0,RESOLUTION=854x480\n480.m3u8\n";
+        assert_eq!(
+            select_hls_variant(playlist, &base, 720).unwrap().as_str(),
+            "https://cdn.test/720.m3u8"
+        );
+        assert_eq!(
+            select_hls_variant(playlist, &base, 1080).unwrap().as_str(),
+            "https://cdn.test/1080.m3u8"
+        );
+        assert_eq!(
+            select_hls_variant(playlist, &base, 480).unwrap().as_str(),
+            "https://cdn.test/480.m3u8"
+        );
+        assert_eq!(
+            select_hls_variant(playlist, &base, 0).unwrap().as_str(),
+            "https://cdn.test/1080.m3u8"
+        );
+        assert!(select_hls_variant("#EXTM3U\n#EXTINF:1,\nseg.ts\n", &base, 0).is_none());
+    }
+
+    #[test]
+    fn hls_stream_classification_uses_mime_and_container() {
+        let hls = Stream::from_json(&serde_json::json!({
+            "url": "https://cdn.test/play",
+            "mime_type": "application/vnd.apple.mpegurl"
+        }));
+        assert!(stream_is_hls(&hls, "https://cdn.test/play"));
+        let container = Stream::from_json(&serde_json::json!({
+            "url": "https://cdn.test/play",
+            "container": "hls"
+        }));
+        assert!(stream_is_hls(&container, "https://cdn.test/play"));
+        let mp4 = Stream::from_json(&serde_json::json!({
+            "url": "https://cdn.test/file?sig=1",
+            "mime_type": "video/mp4",
+            "container": "mp4"
+        }));
+        assert!(!stream_is_hls(&mp4, "https://cdn.test/file?sig=1"));
+        assert!(stream_is_hls(&mp4, "https://cdn.test/list.M3U8?token=1"));
+    }
+
+    #[test]
+    fn content_range_total_only_accepts_star_form() {
+        assert_eq!(content_range_total("bytes */1024"), Some(1024));
+        assert_eq!(content_range_total("bytes 0-9/1024"), None);
+        assert_eq!(content_range_total("items */1"), None);
+    }
+
+    #[test]
+    fn normalize_downloads_restores_incomplete_jobs_as_paused() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fp-normalize-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("done.mp4");
+        std::fs::write(&existing, b"video").unwrap();
+        let partial = dir.join("queued.mp4.part");
+        std::fs::write(&partial, b"part").unwrap();
+        let missing = dir.join("missing.mp4");
+        let row = |id: &str, state: &str, path: &Path| DownloadRecord {
+            asset_id: id.to_string(),
+            state: state.to_string(),
+            path: path.display().to_string(),
+            bytes: 10,
+            ..Default::default()
+        };
+        let mut rows = vec![
+            row("done-ok", "done", &existing),
+            row("done-missing", "done", &missing),
+            row("run-stale", "downloading", &missing),
+            row("queued-stale", "queued", &partial),
+            row("live", "downloading", &missing),
+            row("paused-missing", "paused", &missing),
+        ];
+        let changed = normalize_downloads(&mut rows, &|id| id == "live");
+        assert_eq!(rows[0].state, "done");
+        assert_eq!(rows[1].state, "error");
+        assert_eq!(rows[1].bytes, 0);
+        assert!(rows[1].path.is_empty());
+        assert_eq!(rows[2].state, "paused");
+        assert!(rows[2].path.is_empty());
+        assert_eq!(rows[3].state, "paused");
+        assert_eq!(rows[3].path, partial.display().to_string());
+        assert_eq!(rows[4].state, "downloading");
+        assert_eq!(rows[4].path, missing.display().to_string());
+        assert_eq!(rows[5].state, "paused");
+        assert!(rows[5].path.is_empty());
+        assert_eq!(changed.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod round11_category_tests {
+    use super::*;
+
+    #[test]
+    fn selection_map_joins_all_groups_including_new_rows() {
+        let selected = BTreeMap::from([
+            (
+                "content_type".to_string(),
+                BTreeSet::from(["comic_series".to_string()]),
+            ),
+            (
+                "update_status".to_string(),
+                BTreeSet::from(["finished".to_string()]),
+            ),
+            (
+                "category_dim_art_style".to_string(),
+                BTreeSet::from(["guofeng".to_string(), "shouhui".to_string()]),
+            ),
+            ("genre".to_string(), BTreeSet::new()),
+        ]);
+        let filters = category_selection_filters(&selected);
+        assert_eq!(
+            filters.get("content_type").map(String::as_str),
+            Some("comic_series")
+        );
+        assert_eq!(
+            filters.get("update_status").map(String::as_str),
+            Some("finished")
+        );
+        assert_eq!(
+            filters.get("category_dim_art_style").map(String::as_str),
+            Some("guofeng,shouhui")
+        );
+        assert!(!filters.contains_key("genre"));
+    }
+
+    #[test]
+    fn genre_and_content_type_trigger_meta_refresh() {
+        assert!(category_meta_depends_on("genre"));
+        assert!(category_meta_depends_on("content_type"));
+        for key in ["update_status", "category_dim_art_style", "sort", "gender"] {
+            assert!(!category_meta_depends_on(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn meta_refresh_prunes_removed_groups_and_stale_options() {
+        let selected = BTreeMap::from([
+            (
+                "content_type".to_string(),
+                BTreeSet::from(["comic_series".to_string()]),
+            ),
+            (
+                "category_dim_theme".to_string(),
+                BTreeSet::from(["old_theme".to_string()]),
+            ),
+            (
+                "category_dim_art_style".to_string(),
+                BTreeSet::from(["old_style".to_string()]),
+            ),
+        ]);
+        let groups = vec![
+            FilterGroup {
+                key: "content_type".to_string(),
+                title: "类型".to_string(),
+                multi: false,
+                depends_on: String::new(),
+                options: vec![fp_protocol::FilterOption {
+                    id: "ai_series".to_string(),
+                    label: "AI剧".to_string(),
+                    parent: String::new(),
+                }],
+            },
+            FilterGroup {
+                key: "category_dim_art_style".to_string(),
+                title: "画风".to_string(),
+                multi: false,
+                depends_on: String::new(),
+                options: vec![fp_protocol::FilterOption {
+                    id: "guofeng".to_string(),
+                    label: "国风".to_string(),
+                    parent: String::new(),
+                }],
+            },
+        ];
+        let (pruned, changed) = prune_category_selection(&selected, &groups);
+        assert!(changed);
+        assert!(pruned.is_empty());
+        let (again, changed_again) = prune_category_selection(&pruned, &groups);
+        assert!(!changed_again);
+        assert_eq!(again, pruned);
+    }
+}
+
+#[cfg(test)]
+mod round11_history_tests {
+    use super::*;
+
+    fn row(
+        episode: &str,
+        index: i64,
+        pos: i64,
+        dur: i64,
+        updated: &str,
+        finished: bool,
+    ) -> SeriesRecord {
+        SeriesRecord {
+            series_key: "hg|item".to_string(),
+            title: "剧".to_string(),
+            source_id: "hg".to_string(),
+            item_id: "item".to_string(),
+            episode_id: episode.to_string(),
+            episode_index: index,
+            position_sec: pos,
+            duration_sec: dur,
+            updated_at: updated.to_string(),
+            episode_count: 10,
+            finished,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remote_older_or_equal_timestamp_keeps_local() {
+        let local = row("e2", 1, 30, 100, "200", false);
+        let equal = row("e2", 1, 90, 100, "200", false);
+        assert!(merge_cloud_history_record(&local, equal, 200, 200).is_none());
+        let older = row("e2", 1, 90, 100, "199", true);
+        assert!(merge_cloud_history_record(&local, older, 200, 199).is_none());
+    }
+
+    #[test]
+    fn same_episode_keeps_farther_position_and_sticky_done() {
+        let local = row("e2", 1, 80, 100, "100", false);
+        let remote = row("e2", 1, 10, 100, "200", false);
+        let merged = merge_cloud_history_record(&local, remote, 100, 200).unwrap();
+        assert_eq!(merged.position_sec, 80);
+        assert_eq!(merged.updated_at, "200");
+        assert!(!merged.finished);
+
+        let done = row("e2", 1, 50, 100, "100", true);
+        let newer = row("e2", 1, 90, 100, "200", false);
+        let merged = merge_cloud_history_record(&done, newer, 100, 200).unwrap();
+        assert_eq!(merged.position_sec, 90);
+        assert!(merged.finished);
+    }
+
+    #[test]
+    fn remote_finished_does_not_overwrite_newer_local_rewatch() {
+        let local = row("e2", 1, 30, 100, "300", false);
+        assert!(!history_record_done(&local));
+        let remote = row("e2", 1, 98, 100, "200", true);
+        assert!(merge_cloud_history_record(&local, remote, 300, 200).is_none());
+    }
+
+    #[test]
+    fn remote_never_regresses_series_episode_index() {
+        let local = row("e5", 4, 40, 100, "100", false);
+        let older_episode = row("e2", 1, 99, 100, "200", true);
+        assert!(merge_cloud_history_record(&local, older_episode, 100, 200).is_none());
+
+        let later = row("e6", 5, 20, 100, "200", false);
+        let merged = merge_cloud_history_record(&local, later, 100, 200).unwrap();
+        assert_eq!(merged.episode_id, "e6");
+        assert_eq!(merged.episode_index, 5);
+
+        assert!(record_reaches_end_seconds(95.0, 100.0));
+        assert!(!record_reaches_end_seconds(3.0, 100.0));
+    }
+}
+
+#[cfg(test)]
+mod round11_settings_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_preserve_previous_startup_volume_behavior() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.startup_volume_mode, "remember");
+        assert_eq!(settings.startup_volume, 0.5);
+        assert!(!settings.startup_mute);
+        assert_eq!(settings.startup_playback_volume(), (1.0, false));
+        assert_eq!(settings.startup_volume_percent(), 100.0);
+    }
+
+    #[test]
+    fn startup_volume_round_trips_and_handles_legacy_json() {
+        let legacy = AppSettings::from_json(&json!({"volume": 0.7}));
+        assert_eq!(legacy.startup_volume_mode, "remember");
+        assert_eq!(legacy.startup_volume_percent(), 70.0);
+        assert!(!legacy.startup_mute);
+
+        let fixed = AppSettings::from_json(&json!({
+            "volume": 0.7,
+            "startup_volume_mode": "fixed",
+            "startup_volume": 0.4,
+            "startup_mute": true
+        }));
+        assert_eq!(fixed.startup_playback_volume(), (0.4, true));
+        assert_eq!(fixed.startup_volume_percent(), 40.0);
+        let encoded = fixed.to_json();
+        assert_eq!(encoded["startup_volume_mode"], "fixed");
+        assert_eq!(encoded["startup_mute"], true);
+        let decoded = AppSettings::from_json(&encoded);
+        assert_eq!(decoded.startup_playback_volume(), (0.4, true));
+
+        let clamped = AppSettings::from_json(&json!({
+            "startup_volume_mode": "fixed",
+            "startup_volume": 0.0
+        }));
+        assert_eq!(clamped.startup_playback_volume(), (0.01, false));
     }
 }

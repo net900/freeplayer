@@ -26,6 +26,7 @@ import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Router
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvFocus
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.FpCover
@@ -51,6 +52,7 @@ class DownloadsActivity : BaseActivity() {
     private lateinit var pauseButton: FpIconButton
     private lateinit var clearButton: FpIconButton
     private lateinit var adapter: DownloadAdapter
+    private var contentFocusedOnce = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -125,14 +127,16 @@ class DownloadsActivity : BaseActivity() {
         content.addView(stateView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         column.addView(content, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val bottom = WindowInsetsCompat.toWindowInsetsCompat(insets)
-                .getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, 0)
             recycler.setPadding(
                 edge,
                 0,
                 edge,
-                Ui.dp(this@DownloadsActivity, 20) + bottom,
+                Ui.dp(this@DownloadsActivity, 20) + maxOf(nav.bottom, ime),
             )
             insets
         }
@@ -164,11 +168,23 @@ class DownloadsActivity : BaseActivity() {
             } else {
                 View.GONE
             }
-            adapter.submitList(state.items)
+            val firstContent = isTv && !contentFocusedOnce
+            adapter.submitList(state.items) {
+                if (!isTv) return@submitList
+                val focus = currentFocus
+                val lost = focus == null || !focus.isAttachedToWindow || !focus.isShown
+                if (firstContent || lost) {
+                    contentFocusedOnce = true
+                    recycler.post { focusDownloadRow(force = firstContent) }
+                }
+            }
         } else {
             tools.visibility = View.GONE
             recycler.visibility = View.GONE
             adapter.submitList(emptyList())
+            if (isTv && contentFocusedOnce) {
+                stateView.post { if (currentFocus == null) TvFocus.findFirst(stateView)?.requestFocus() }
+            }
             if (state.ready) {
                 stateView.showEmpty(
                     getString(R.string.download_empty_title),
@@ -178,6 +194,20 @@ class DownloadsActivity : BaseActivity() {
                 stateView.showLoading()
             }
         }
+    }
+
+    private fun focusDownloadRow(force: Boolean) {
+        if (!isTv || isFinishing || isDestroyed) return
+        if (!force) {
+            val focus = currentFocus
+            if (focus != null && focus.isAttachedToWindow && focus.isShown) return
+        }
+        for (i in 0 until recycler.childCount) {
+            val child = recycler.getChildAt(i)
+            if (child.isShown && child.isFocusable && child.requestFocus()) return
+        }
+        if (pauseButton.isShown && pauseButton.requestFocus()) return
+        if (clearButton.isShown) clearButton.requestFocus()
     }
 
     private fun confirmDelete(item: OfflineItem) {
@@ -264,7 +294,7 @@ class DownloadsActivity : BaseActivity() {
             holder.status.setTextColor(
                 when {
                     item.isCompleted -> palette.textDim
-                    item.isFailed -> palette.danger
+                    item.isFailed -> palette.dangerText
                     item.isStopped -> palette.textDim
                     else -> palette.accent
                 },

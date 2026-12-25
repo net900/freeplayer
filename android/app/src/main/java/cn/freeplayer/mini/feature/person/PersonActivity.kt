@@ -34,6 +34,7 @@ import cn.freeplayer.mini.core.ui.widget.AutoGrid
 import cn.freeplayer.mini.core.ui.widget.PageTopBar
 import cn.freeplayer.mini.core.ui.widget.PosterAdapter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -137,18 +138,27 @@ class PersonActivity : BaseActivity() {
         root.addView(column, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
         ))
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, maxOf(nav.bottom, ime))
+            insets
+        }
         return root
     }
 
     private fun observeSources() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                container.sources.active.collect { bind(it) }
+                combine(container.sources.active, container.sources.status) { adapter, status ->
+                    adapter to status
+                }.collect { (adapter, status) -> bind(adapter, status) }
             }
         }
     }
 
-    private fun bind(adapter: SourceAdapter?) {
+    private fun bind(adapter: SourceAdapter?, status: SourceStatus = SourceStatus.Idle) {
         if (adapter != null && adapter === boundAdapter && adapter.record.id == boundSourceId) return
         boundAdapter = adapter
         boundSourceId = adapter?.record?.id.orEmpty()
@@ -164,9 +174,20 @@ class PersonActivity : BaseActivity() {
         header.visibility = View.GONE
         profile = null
         topBar.setTitle(displayName.ifBlank { getString(R.string.person_title) })
-        adapter?.let { topBar.setSource(it.record.name) {} }
+        topBar.setSource(adapter?.record?.name.orEmpty()) { Router.openSources(this) }
         if (adapter == null) {
-            stateView.showLoading()
+            if (status is SourceStatus.Error) {
+                val noRecord = container.sources.activeRecord.value == null
+                stateView.showError(
+                    messageText = status.message,
+                    actionText = getString(if (noRecord) R.string.nav_settings else R.string.action_retry),
+                ) {
+                    if (noRecord) Router.openSettings(this)
+                    else lifecycleScope.launch { container.sources.reloadActive() }
+                }
+            } else {
+                stateView.showLoading()
+            }
             return
         }
         val canWorks = (userId.isNotBlank() && adapter.supports(Cap.PERSON_WORKS)) ||
@@ -308,8 +329,8 @@ class PersonActivity : BaseActivity() {
     }
 
     private fun compact(value: Long): String = when {
-        value >= 100_000_000 -> String.format(java.util.Locale.US, "%.1f亿", value / 100_000_000.0)
-        value >= 10_000 -> String.format(java.util.Locale.US, "%.1f万", value / 10_000.0)
+        value >= 100_000_000 -> getString(R.string.gallery_count_large, value / 100_000_000.0)
+        value >= 10_000 -> getString(R.string.gallery_count_medium, value / 10_000.0)
         else -> value.toString()
     }
 }

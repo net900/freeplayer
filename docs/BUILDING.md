@@ -4,6 +4,7 @@
 
 - `desktop/`：Windows 客户端（Rust）
 - `android/`：Android 客户端（Kotlin / Gradle）
+- `ios/`：iOS 客户端（SwiftUI / AVFoundation）
 - `gateway/`：SourceProtocol V2 红果脚本与协议说明
 - `assets/`：应用图标（PNG/ICO）
 - `screenshots/`：README 截图
@@ -85,6 +86,28 @@ keyPassword=...
 - 下载完成后调用系统安装器并退出界面；
 - 新包替换后由 `PackageReplacedReceiver` 自动拉起主界面。
 
+## iOS
+
+### 环境
+
+- macOS + Xcode 16+
+- 工程：`ios/FreePlayerMini.xcodeproj`（由 `ios/project.yml` 生成）
+
+### 本地构建未签名 IPA
+
+```bash
+xcodebuild   -project ios/FreePlayerMini.xcodeproj   -scheme FreePlayerMini   -configuration Release   -sdk iphoneos   -derivedDataPath build/ios   CODE_SIGNING_ALLOWED=NO   CODE_SIGNING_REQUIRED=NO   CODE_SIGN_IDENTITY=""   build
+mkdir -p Payload
+cp -R build/ios/Build/Products/Release-iphoneos/FreePlayerMini.app Payload/
+zip -qry FreePlayer-iOS-unsigned.ipa Payload
+```
+
+### GitHub Actions 自动打包
+
+`.github/workflows/ios.yml` 支持手动 `workflow_dispatch` 和 `v*` 标签触发：在 `macos-15` runner 上执行上述构建，上传 `FreePlayer-iOS-unsigned.ipa`、`ios-sha256.txt` 与构建日志；标签触发时自动附加到对应 GitHub Release。
+
+未签名 IPA 需要自行使用证书签名或通过侧载工具重签后安装。
+
 ## Gateway 脚本部署
 
 客户端不再内置 `hongguo-v2.js`。请将 `gateway/hongguo-v2.js` 部署到：
@@ -103,8 +126,10 @@ https://freeplayer.8a5.cn/sources/hongguo-v2.js
 | --- | --- |
 | `FreePlayer-Setup.exe` | Windows 安装包 |
 | `FreePlayer-Android.apk` | Android 安装包 |
-| `version.txt` | 例如 `0.1.7` |
+| `FreePlayer-iOS-unsigned.ipa` | iOS 未签名 IPA（需自签） |
+| `version.txt` | 例如 `0.2.4` |
 | `sha256.txt` | Windows 安装包 SHA-256（小写十六进制） |
 | `apk-sha256.txt` | Android APK SHA-256（小写十六进制） |
+| `ios-sha256.txt` | iOS IPA SHA-256（小写十六进制） |
 
-Tag 示例：`v0.1.7`。`releases/latest/download/<文件名>` 始终指向最新正式版。
+Tag 示例：`v0.2.4`。`releases/latest/download/<文件名>` 始终指向最新正式版。

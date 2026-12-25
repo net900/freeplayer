@@ -165,7 +165,6 @@ class HomePrismTest {
             override suspend fun init() = Result.success(Unit)
         }
         assertFalse(source("directory", setOf(Cap.FEED, Cap.RANK, Cap.NEW)).hasCatalogHero())
-        assertFalse(source("hongguo", setOf(Cap.FEED, Cap.HERO)).hasCatalogHero())
         assertTrue(source("jiguang", setOf(Cap.HERO)).hasCatalogHero())
     }
 

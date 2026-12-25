@@ -1,6 +1,8 @@
 package cn.freeplayer.mini.core.ui.widget
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.view.MotionEvent
 import android.view.Gravity
 import android.view.View
@@ -8,7 +10,10 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.ui.FpType
+import cn.freeplayer.mini.core.ui.Palette
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 
@@ -24,7 +29,7 @@ class FpButton @JvmOverloads constructor(
     iconCode: String? = null,
 ) : FrameLayout(context) {
 
-    private val palette = Tokens.palette(context)
+    private var palette = Tokens.palette(context)
     private var currentStyle: ButtonStyle = style
     private val row = LinearLayout(context)
     private val icon = FpIconView(context)
@@ -35,6 +40,7 @@ class FpButton @JvmOverloads constructor(
         }
     }
     private var loading = false
+    private var loadingDescription: CharSequence? = null
 
     init {
         isFocusable = true
@@ -69,12 +75,30 @@ class FpButton @JvmOverloads constructor(
     fun setLoading(value: Boolean) {
         if (value == loading) return
         loading = value
-        progress.indeterminateTintList = android.content.res.ColorStateList.valueOf(textColor())
+        progress.indeterminateTintList = ColorStateList.valueOf(textColor())
         progress.visibility = if (value) VISIBLE else GONE
         row.visibility = if (value) INVISIBLE else VISIBLE
         isClickable = !value
         isEnabled = !value
         alpha = if (value) 0.8f else 1f
+        if (value) {
+            loadingDescription = contentDescription
+            contentDescription = text.text
+            ViewCompat.setStateDescription(this, context.getString(R.string.state_loading))
+        } else {
+            loadingDescription?.let { contentDescription = it }
+            loadingDescription = null
+            ViewCompat.setStateDescription(this, null)
+        }
+    }
+
+    /** Cinema stages can force the dark palette without rebuilding the button tree. */
+    fun applyPalette(newPalette: Palette) {
+        palette = newPalette
+        text.setTextColor(textColor())
+        icon.setTextColor(textColor())
+        applyStyle()
+        if (loading) progress.indeterminateTintList = ColorStateList.valueOf(textColor())
     }
 
     fun setLabel(value: String) {
@@ -88,7 +112,7 @@ class FpButton @JvmOverloads constructor(
 
     private fun textColor(): Int = when (currentStyle) {
         ButtonStyle.PRIMARY -> palette.onAccent
-        ButtonStyle.DANGER -> if (palette.isLight) palette.danger else 0xFFFF787D.toInt()
+        ButtonStyle.DANGER -> palette.dangerText
         ButtonStyle.SECONDARY -> palette.text
         ButtonStyle.OUTLINE -> palette.text
         ButtonStyle.GHOST -> palette.textDim
@@ -106,13 +130,60 @@ class FpButton @JvmOverloads constructor(
         background = when (currentStyle) {
             ButtonStyle.PRIMARY -> Ui.controlSurface(context, colors = palette, primary = true)
             ButtonStyle.SECONDARY -> Ui.controlSurface(context, palette.surface2, colors = palette)
-            ButtonStyle.OUTLINE -> Ui.rounded(context, 0, 10f).apply { setStroke(dp(1), palette.line) }
+            ButtonStyle.OUTLINE -> actionSurface(
+                defaultFill = Color.TRANSPARENT,
+                pressedFill = palette.surface3,
+                focusFill = palette.surface2,
+                defaultStroke = palette.line,
+            )
+            else -> null
+        }
+        // Text-only styles keep a null background (the only filled action in a
+        // dialog stays the primary one) while still exposing press/focus feedback.
+        foreground = when (currentStyle) {
+            ButtonStyle.DANGER -> actionSurface(
+                defaultFill = Color.TRANSPARENT,
+                pressedFill = Ui.withAlpha(palette.dangerText, 0x26),
+                focusFill = Ui.withAlpha(palette.dangerText, 0x16),
+            )
+            ButtonStyle.GHOST -> actionSurface(
+                defaultFill = Color.TRANSPARENT,
+                pressedFill = Ui.withAlpha(palette.text, 0x1C),
+                focusFill = Ui.withAlpha(palette.accent, 0x16),
+            )
             else -> null
         }
         text.typeface = when (currentStyle) {
             ButtonStyle.PRIMARY, ButtonStyle.DANGER -> FpType.display(context)
             else -> FpType.body(context, medium = currentStyle != ButtonStyle.GHOST)
         }
+    }
+
+    private fun actionSurface(
+        defaultFill: Int,
+        pressedFill: Int,
+        focusFill: Int,
+        defaultStroke: Int? = null,
+    ): android.graphics.drawable.StateListDrawable {
+        fun shape(fill: Int, stroke: Int?) = Ui.rounded(context, fill, 10f).apply {
+            if (stroke != null) setStroke(dp(2), stroke)
+        }
+        return android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), shape(pressedFill, defaultStroke))
+            addState(intArrayOf(android.R.attr.state_focused), shape(focusFill, palette.accent))
+            addState(intArrayOf(), shape(defaultFill, defaultStroke))
+        }
+    }
+
+    override fun setMinimumHeight(minHeight: Int) {
+        // Accessibility: never shrink a button hit area below 48dp.
+        super.setMinimumHeight(maxOf(minHeight, dp(48)))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val minHeight = dp(48)
+        if (measuredHeight < minHeight) setMeasuredDimension(measuredWidth, minHeight)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -133,6 +204,13 @@ class FpIconButton @JvmOverloads constructor(
         isClickable = true
         val size = dp(maxOf(sizeDp, 48))
         layoutParams = LayoutParams(size, size)
+        // Keep the resting hit area transparent (tests and the cinematic chrome
+        // rely on that) while pressed/focused states remain visible.
+        foreground = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), Ui.rounded(context, Ui.withAlpha(palette.text, 0x24), 12f))
+            addState(intArrayOf(android.R.attr.state_focused), Ui.rounded(context, Ui.withAlpha(palette.accent, 0x24), 12f))
+            addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        }
         icon.setIcon(iconCode, if (Tokens.isTv(context)) 27 else 24, tintColor)
         addView(icon, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         icon.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -146,11 +224,20 @@ class FpIconButton @JvmOverloads constructor(
         icon.setTextColor(color)
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val min = dp(48)
+        if (measuredWidth < min || measuredHeight < min) {
+            setMeasuredDimension(maxOf(measuredWidth, min), maxOf(measuredHeight, min))
+        }
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
 
 /** No plate or focus frame: a focused TV target comes forward, not its background. */
 object FocusHelper {
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     fun attach(view: View, scale: Float = 1.06f) {
         if (!Tokens.isTv(view.context)) {
             val pressedScale = if (view is FpIconButton) .90f else .97f

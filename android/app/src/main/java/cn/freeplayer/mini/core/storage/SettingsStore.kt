@@ -60,6 +60,7 @@ class SettingsStore(context: Context) {
         context.applicationContext.getSharedPreferences("fp_settings", Context.MODE_PRIVATE)
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<AppSettings> = _settings
+    private val writeLock = Any()
 
     private fun load(): AppSettings {
         var clientId = prefs.getString(KEY_CLIENT_ID, "").orEmpty()
@@ -104,8 +105,12 @@ class SettingsStore(context: Context) {
         )
     }
 
-    fun update(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_settings.value).let { it.copy(defaultSpeed = it.defaultSpeed.coerceIn(0.25f, 5f)) }
+    fun update(transform: (AppSettings) -> AppSettings) = synchronized(writeLock) {
+        val current = _settings.value
+        val next = transform(current).let { it.copy(defaultSpeed = it.defaultSpeed.coerceIn(0.25f, 5f)) }
+        // Cold start re-selects the persisted source; skipping an identical
+        // value avoids rewriting all ~30 keys and waking every collector.
+        if (next == current) return@synchronized
         val editor = prefs.edit()
         editor.putString("theme_mode", next.themeMode)
         editor.putInt("font_scale", next.fontScale)
@@ -169,7 +174,7 @@ class SettingsStore(context: Context) {
     fun needsMobileDownloadNotice(): Boolean =
         !_settings.value.mobileDownloadNoticeSeen && !NetworkState.isUnmetered(appContext)
 
-    fun markMobileDownloadNoticeSeen() {
+    fun markMobileDownloadNoticeSeen() = synchronized(writeLock) {
         // Commit synchronously: if the process dies right after the user
         // confirms, the next mobile download must not warn again.
         prefs.edit().putBoolean("mobile_download_notice_seen", true).commit()
@@ -181,12 +186,21 @@ class SettingsStore(context: Context) {
      * must see the pick even if the process is killed right after the tap
      * (the async `apply()` in [update] is not guaranteed to reach disk).
      */
-    fun setChosenSource(id: String) {
+    fun setChosenSource(id: String) = synchronized(writeLock) {
         prefs.edit()
             .putString("active_source_id", id)
             .putBoolean("source_chosen", true)
             .commit()
         _settings.value = _settings.value.copy(activeSourceId = id, sourceChosen = true)
+    }
+
+    /** Clear a removed legacy source so the next startup asks the user to choose again. */
+    fun clearChosenSource() = synchronized(writeLock) {
+        prefs.edit()
+            .putString("active_source_id", "")
+            .putBoolean("source_chosen", false)
+            .commit()
+        _settings.value = _settings.value.copy(activeSourceId = "", sourceChosen = false)
     }
 
     companion object {

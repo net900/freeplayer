@@ -996,7 +996,10 @@ impl PlayRequest {
             );
         }
         if !self.content_type.is_empty() {
-            map.insert("content_type".into(), Value::String(self.content_type.clone()));
+            map.insert(
+                "content_type".into(),
+                Value::String(self.content_type.clone()),
+            );
         }
         for (on, key) in [
             (self.prewarm, "prewarm"),
@@ -1031,7 +1034,9 @@ impl DirectMediaUrl {
         allowed: &std::collections::HashSet<url::Origin>,
         expires_at: u64,
     ) -> Option<Self> {
-        Self::authorize_with(url, expires_at, |candidate| allowed.contains(&candidate.origin()))
+        Self::authorize_with(url, expires_at, |candidate| {
+            allowed.contains(&candidate.origin())
+        })
     }
 
     /// Builds a direct URL after the caller's origin/suffix policy accepted it.
@@ -1042,7 +1047,9 @@ impl DirectMediaUrl {
         expires_at: u64,
         allowed: impl FnOnce(&url::Url) -> bool,
     ) -> Option<Self> {
-        let url::Host::Domain(host) = url.host()? else { return None; };
+        let url::Host::Domain(host) = url.host()? else {
+            return None;
+        };
         if url.scheme() != "https"
             || !url.username().is_empty()
             || url.password().is_some()

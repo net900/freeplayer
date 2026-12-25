@@ -62,7 +62,11 @@ class PlaybackEnvironment(private val context: Context) {
         }
     }
 
-    fun newPlayer(feedPreview: Boolean = false, softwareDecoder: Boolean = false): ExoPlayer {
+    fun newPlayer(
+        feedPreview: Boolean = false,
+        softwareDecoder: Boolean = false,
+        handleAudioFocus: Boolean = true,
+    ): ExoPlayer {
         // HLS and progressive MP4 are both detected from the URL by Media3.
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory())
         val loadControl = if (feedPreview) {
@@ -98,7 +102,7 @@ class PlaybackEnvironment(private val context: Context) {
                     .setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                     .build(),
-                true,
+                handleAudioFocus,
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -130,8 +134,15 @@ class PlaybackEnvironment(private val context: Context) {
     }
 
     /** Highest decodable stream, preferring the quality budget; VVC previews fall back to HEVC. */
-    fun chooseStream(plan: MediaPlan, maxHeight: Int): Stream? {
-        val usable = plan.streams.filter { it.url.isNotEmpty() }
+    fun chooseStream(
+        plan: MediaPlan,
+        maxHeight: Int,
+        excludedHeights: Set<Int> = emptySet(),
+        excludedUrls: Set<String> = emptySet(),
+    ): Stream? {
+        val usable = plan.streams.filter {
+            it.url.isNotEmpty() && it.height !in excludedHeights && it.url !in excludedUrls
+        }
         if (usable.isEmpty()) return null
         val within = if (maxHeight > 0) usable.filter { it.height == 0 || it.height <= maxHeight } else usable
         val heightKey = { stream: Stream -> if (stream.height == 0) Int.MAX_VALUE else stream.height }
@@ -242,10 +253,13 @@ internal class PlaybackRefreshBudget {
         return true
     }
 
-    /** A watchdog passes no error; signed media URLs may refresh once after expiry. */
-    fun tryAcquireForMedia(stream: Stream?, error: PlaybackException? = null): Boolean {
-        if (stream == null) return false
-        if (error != null && !error.isRetryablePlaybackFailure() &&
+    /**
+     * A watchdog passes no error; signed media URLs may refresh once after
+     * expiry or after the default network changed (IP-bound URLs).
+     */
+    fun tryAcquireForMedia(stream: Stream?, error: PlaybackException? = null, force: Boolean = false): Boolean {
+        if (stream == null && !force) return false
+        if (!force && error != null && !error.isRetryablePlaybackFailure() &&
             !error.hasExpiredMediaSignature()) return false
         return tryAcquire()
     }

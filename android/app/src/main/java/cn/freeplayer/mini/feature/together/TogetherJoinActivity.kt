@@ -25,6 +25,7 @@ import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FpButton
 import cn.freeplayer.mini.core.ui.widget.PageTopBar
 import cn.freeplayer.mini.feature.player.PlayerActivity
+import cn.freeplayer.mini.feature.settings.styleBrowseInput
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -47,7 +48,7 @@ class TogetherJoinActivity : BaseActivity() {
         root.addView(PageTopBar(this, getString(R.string.together_title)), Ui.lp(MATCH_PARENT))
         val form = Ui.column(this).apply { setPadding(inset, Ui.dp(context, 12), inset, inset) }
         form.addView(Ui.text(this, getString(R.string.together_join_from_discover), if (isTv) 18f else 15f, palette.textDim))
-        input = EditText(this).apply {
+        input = EditText(Ui.editorContext(this)).apply {
             hint = getString(R.string.together_code_hint)
             contentDescription = hint
             inputType = InputType.TYPE_CLASS_NUMBER
@@ -57,7 +58,7 @@ class TogetherJoinActivity : BaseActivity() {
             setTextColor(palette.text)
             setHintTextColor(palette.textFaint)
             setPadding(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
-            background = Ui.rounded(context, palette.surface, 8f)
+            styleBrowseInput()
             minimumHeight = Ui.dp(context, 54)
             setText(savedInstanceState?.getString(STATE_CODE).orEmpty())
             setOnEditorActionListener { _, action, _ ->
@@ -70,7 +71,6 @@ class TogetherJoinActivity : BaseActivity() {
         join = FpButton(this, getString(R.string.together_join), ButtonStyle.PRIMARY).apply {
             minimumHeight = Ui.dp(context, 48)
             setOnClickListener { submit() }
-            FocusHelper.attach(this)
         }
         form.addView(join, Ui.lp(MATCH_PARENT).apply { topMargin = Ui.dp(this@TogetherJoinActivity, 10) })
         status = Ui.text(this, "", if (isTv) 17f else 14f, palette.textDim).apply {
@@ -83,6 +83,14 @@ class TogetherJoinActivity : BaseActivity() {
         input.doAfterTextChanged { if (attempt == null) status.text = "" }
         root.addView(ScrollView(this).apply { addView(form) }, Ui.lp(MATCH_PARENT, 0).apply { weight = 1f })
         setContentView(root)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, maxOf(nav.bottom, ime))
+            insets
+        }
+        root.requestApplyInsets()
     }
 
     private fun submit() {

@@ -231,7 +231,8 @@ class DiscoverDateStrip(context: Context) : HorizontalScrollView(context) {
             if (index < 0) return@post
             val chip = chips[index].second
             val target = (chip.left - row.paddingLeft).coerceAtLeast(0)
-            smoothScrollTo(target, 0)
+            if (cn.freeplayer.mini.core.ui.Ui.motionEnabled(context)) smoothScrollTo(target, 0)
+            else scrollTo(target, 0)
         }
     }
 }

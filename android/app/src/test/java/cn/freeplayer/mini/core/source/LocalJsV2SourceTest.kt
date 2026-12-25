@@ -9,12 +9,16 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocalJsV2SourceTest {
     @Test
@@ -33,6 +37,61 @@ class LocalJsV2SourceTest {
         }
         fails(SourceException.Kind.JS) {
             createLocalJsAdapter(record, null, OkHttpClient(), { script(GET) }, {})
+        }
+    }
+
+    @Test
+    fun emptyScriptIsRejectedBeforeCompilation() = runBlocking {
+        fails(SourceException.Kind.PARSE, "empty") { ready("") }
+    }
+
+    @Test
+    fun cachedManifestInitDefersScriptFileReadUntilOperation() = runBlocking {
+        val file = File.createTempFile("fp-v2-", ".js")
+        file.writeText("// stored script placeholder")
+        try {
+            val sha = "a".repeat(64)
+            val cache = JSONObject()
+                .put("v2_cache", 1)
+                .put("script_sha", sha)
+                .put("manifest", JSONObject()
+                    .put("id", "unit")
+                    .put("name", "Unit")
+                    .put("version", "1")
+                    .put("protocol", "2")
+                    .put("capabilities", JSONArray(listOf("feed"))))
+                .put("tabs", JSONArray())
+                .toString()
+            val cachedRecord = record.copy(
+                id = "unit",
+                packageSha256 = sha,
+                jsPath = file.absolutePath,
+                manifestJson = cache,
+            )
+            val plugin = LocalJsV2Plugin(
+                "unused",
+                setOf(ORIGIN),
+                LocalJsV2Transport { _, _, _ -> error("no network") },
+            )
+            val adapter = LocalJsV2Source(
+                cachedRecord,
+                plugin,
+                loadScript = { error("script file must not be read during cached init") },
+            )
+            adapter.init().getOrThrow()
+            assertEquals("unit", adapter.manifest?.id)
+            assertEquals("1", adapter.manifest?.version)
+            assertTrue(adapter.capabilities.contains("feed"))
+
+            file.delete()
+            val missing = LocalJsV2Source(
+                cachedRecord,
+                plugin,
+                loadScript = { error("missing script") },
+            )
+            assertTrue(missing.init().isFailure)
+        } finally {
+            file.delete()
         }
     }
 
@@ -134,6 +193,27 @@ class LocalJsV2SourceTest {
         assertEquals(1, calls)
         val real = ready(script(GET), transport = OkHttpLocalJsV2Transport(OkHttpClient()))
         fails(SourceException.Kind.HTTP) { real.detail("x") }
+    }
+
+    @Test
+    fun categoryPassesAllFiltersAndMetaSceneParams() = runBlocking {
+        val js = script(
+            """if (op === 'category_meta') return {type:'result',data:{groups:[{key:'info',title:JSON.stringify({tag:args.tag,params:args.params}),multi:false,depends_on:'genre',options:[]}] }};
+               return {type:'result',data:{items:[{id:'x',title:JSON.stringify(args.params),type:'series'}],next:'',has_more:false}};""",
+            capabilities = "'category','category_meta'",
+        )
+        val adapter = ready(js)
+        val filters = mapOf("content_type" to "1", "update_status" to "10,11", "category_dim_art_style" to "20")
+        val page = adapter.category(filters, "", 20)
+        val sent = JSONObject(page.items.single().title)
+        assertEquals("1", sent.getString("content_type"))
+        assertEquals("10,11", sent.getString("update_status"))
+        assertEquals("20", sent.getString("category_dim_art_style"))
+        val meta = adapter.categoryMeta("comic_series", filters)
+        val info = JSONObject(meta.single().title)
+        assertEquals("comic_series", info.getString("tag"))
+        assertEquals("1", info.getJSONObject("params").getString("content_type"))
+        assertEquals("genre", meta.single().dependsOn)
     }
 
     @Test
@@ -342,6 +422,160 @@ class LocalJsV2SourceTest {
         val page = adapter.history("", 500)
         assertEquals(500, page.items.size)
         assertEquals("500", page.items.last().id)
+    }
+
+    @Test
+    fun prefetchCachesNextCursorAndConcurrentLoadMoreSharesOneRequest() = runBlocking {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val gate = CompletableDeferred<Unit>()
+        val js = """
+            var __FP_SOURCE_V2 = {
+              manifest:{id:'hongguo-v2',name:'Hongguo',protocol:'2',capabilities:['feed']},
+              start:function(op,args){
+                if (op !== 'feed') throw new Error('unexpected '+op);
+                return {type:'http',request:{method:'GET',url:'$ORIGIN/feed?cursor='+(args.cursor||'')},state:{}};
+              },
+              resume:function(state,response){
+                return {type:'result',data:JSON.parse(response.body)};
+              }
+            };
+        """.trimIndent()
+        val adapter = LocalJsV2Source(
+            SourceRecord("hongguo-v2", "Hongguo", SourceKind.LOCAL_JS, credentialJson = ""),
+            LocalJsV2Plugin(js, setOf(ORIGIN), LocalJsV2Transport { request, _, _ ->
+                calls.incrementAndGet()
+                val cursor = request.url.queryParameter("cursor").orEmpty()
+                if (cursor == "slow") gate.await()
+                val body = when (cursor) {
+                    "" -> """{"items":[{"item_id":"a","title":"A"},{"item_id":"b","title":"B"}],"has_more":true,"next_cursor":"c1","total":5}"""
+                    "c1" -> """{"items":[{"item_id":"c","title":"C"}],"has_more":true,"next_cursor":"slow","total":5}"""
+                    else -> """{"items":[{"item_id":"d","title":"D"}],"has_more":false,"next_cursor":"","total":5}"""
+                }
+                LocalJsV2Response(200, body)
+            }),
+        ).also { it.init().getOrThrow() }
+        val first = adapter.feed("", "", 2, false)
+        assertEquals(listOf("a", "b"), first.items.map { it.id })
+        assertEquals("c1", first.next)
+        assertEquals(1, calls.get())
+
+        adapter.prefetchFeed("", "c1", 2)
+        assertEquals(2, calls.get())
+        val cached = adapter.feed("", "c1", 2, false)
+        assertEquals(listOf("c"), cached.items.map { it.id })
+        assertEquals("slow", cached.next)
+        assertEquals(2, calls.get())
+
+        val prefetch = async(kotlinx.coroutines.Dispatchers.Default) { adapter.prefetchFeed("", "slow", 2) }
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (calls.get() < 3 && System.nanoTime() < deadline) Thread.sleep(5)
+        assertEquals(3, calls.get())
+        val waiting = async(kotlinx.coroutines.Dispatchers.Default) { adapter.feed("", "slow", 2, false) }
+        Thread.sleep(30)
+        assertEquals(3, calls.get()) // load-more joins the in-flight prefetch instead of running JS twice.
+        gate.complete(Unit)
+        prefetch.await()
+        val joined = waiting.await()
+        assertEquals(listOf("d"), joined.items.map { it.id })
+        assertEquals(3, calls.get())
+
+        val refreshed = adapter.feed("", "slow", 2, true)
+        assertEquals(listOf("d"), refreshed.items.map { it.id })
+        assertEquals(4, calls.get())
+    }
+
+    @Test
+    fun heroAndFirstFeedShareCanonicalRecommendationRequest() = runBlocking {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val limits = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val rows = (1..12).joinToString(",") { """{"item_id":"i$it","title":"T$it"}""" }
+        val body = """{"items":[$rows],"has_more":true,"next_cursor":"next","total":30}"""
+        val js = """
+            var __FP_SOURCE_V2 = {
+              manifest:{id:'hongguo-v2',name:'Hongguo',protocol:'2',capabilities:['feed','hero']},
+              start:function(op,args){
+                if (op !== 'feed') throw new Error('unexpected '+op);
+                return {type:'http',request:{method:'GET',url:'$ORIGIN/feed?limit='+args.limit},state:{}};
+              },
+              resume:function(state,response){
+                return {type:'result',data:JSON.parse(response.body)};
+              }
+            };
+        """.trimIndent()
+        val adapter = LocalJsV2Source(
+            SourceRecord("hongguo-v2", "Hongguo", SourceKind.LOCAL_JS, credentialJson = ""),
+            LocalJsV2Plugin(js, setOf(ORIGIN), LocalJsV2Transport { request, _, _ ->
+                calls.incrementAndGet()
+                limits += request.url.queryParameter("limit").orEmpty()
+                LocalJsV2Response(200, body)
+            }),
+        ).also { it.init().getOrThrow() }
+        val hero = adapter.hero()
+        assertEquals(10, hero.size)
+        assertEquals(listOf("12"), limits)
+        assertEquals(1, calls.get())
+        val page = adapter.feed("", "", 12, false)
+        assertEquals(12, page.items.size)
+        assertEquals("next", page.next)
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun parallelStepRunsRequestsConcurrentlyKeepsOrderAndAdvertisesCapability() = runBlocking {
+        val started = AtomicInteger()
+        val allStarted = CompletableDeferred<Unit>()
+        val adapter = ready(script(
+            """if (args.__parallel !== true) throw new Error('missing parallel capability');
+               return {type:'parallel',requests:[
+                 {method:'GET',url:'$ORIGIN/a'},{method:'GET',url:'$ORIGIN/b'},{method:'GET',url:'$ORIGIN/c'}
+               ],state:{id:'parallel'}};""",
+            """if (!response.responses || response.responses.length !== 3) throw new Error('bad responses');
+               return {type:'result',data:{id:state.id,title:response.responses.map(function(r){return r.status+':'+r.body;}).join(',')}};""",
+        ), transport = LocalJsV2Transport { request, _, _ ->
+            if (started.incrementAndGet() == 3) allStarted.complete(Unit)
+            allStarted.await()
+            when (request.url.encodedPath) {
+                "/a" -> LocalJsV2Response(200, "A")
+                "/b" -> LocalJsV2Response(201, "B")
+                else -> LocalJsV2Response(200, "C")
+            }
+        })
+        val item = withTimeout(5_000) { adapter.detail("parallel") }
+        assertEquals("parallel", item.id)
+        assertEquals("200:A,201:B,200:C", item.title)
+        assertEquals(3, started.get())
+    }
+
+    @Test
+    fun parallelStepDegradesSingleTransportFailureWithoutDroppingOtherResponses() = runBlocking {
+        val adapter = ready(script(
+            """return {type:'parallel',requests:[
+                 {method:'GET',url:'$ORIGIN/ok'},{method:'GET',url:'$ORIGIN/fail'}
+               ],state:{id:'degraded'}};""",
+            """if (response.responses[0].status !== 200 || response.responses[0].body !== 'ok' ||
+                   response.responses[1].status !== 0 || response.responses[1].body !== '') throw new Error('bad degradation');
+               return {type:'result',data:{id:state.id,title:'ok'}};""",
+        ), transport = LocalJsV2Transport { request, _, _ ->
+            if (request.url.encodedPath == "/fail") throw SourceException("boom", kind = SourceException.Kind.NETWORK)
+            LocalJsV2Response(200, "ok")
+        })
+        assertEquals("degraded", adapter.detail("parallel").id)
+    }
+
+    @Test
+    fun parallelStepEnforcesBatchAndRequestCountBudgets() = runBlocking {
+        val nine = (1..9).joinToString(",") { "{method:'GET',url:'$ORIGIN/$it'}" }
+        val nineAdapter = ready(script(
+            "return {type:'parallel',requests:[$nine],state:{}};",
+        ))
+        fails(SourceException.Kind.PARSE, "out of range") { nineAdapter.detail("x") }
+        val two = (1..2).joinToString(",") { "{method:'GET',url:'$ORIGIN/$it'}" }
+        val budget = ready(script(
+            "return {type:'parallel',requests:[$two],state:{}};",
+            "return {type:'parallel',requests:[$two],state:state};",
+            capabilities = "'detail'",
+        ), limits = LocalJsV2Limits(maxRequests = 2), transport = LocalJsV2Transport { _, _, _ -> LocalJsV2Response(200, "ok") })
+        fails(SourceException.Kind.PARSE, "request count budget") { budget.detail("x") }
     }
 
     private fun directResult() = JSONObject("""

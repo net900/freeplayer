@@ -109,7 +109,7 @@ internal class ShowcaseShelf(
         } else release ?: homeMetadata(context, item)
         holder.subtitle.visibility = if (holder.subtitle.text.isBlank()) View.INVISIBLE else View.VISIBLE
         holder.rank?.apply {
-            text = (position + 1).toString()
+            text = String.format(java.util.Locale.getDefault(), "%d", position + 1)
             val size = if (Tokens.isTv(context)) 84f else 68f
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, if (position < 9) size else size * .76f)
         }

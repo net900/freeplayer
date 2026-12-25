@@ -39,6 +39,19 @@ data class LibraryEntry(
     val progress: Float get() = if (durationMs <= 0) 0f else (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
 }
 
+data class EpisodeProgress(
+    val sourceId: String,
+    val itemId: String,
+    val episodeId: String,
+    val episodeIndex: Int = 0,
+    val positionMs: Long = 0,
+    val durationMs: Long = 0,
+    val done: Boolean = false,
+    val updatedAt: Long = 0,
+) {
+    val progress: Float get() = if (durationMs <= 0) 0f else (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+}
+
 class LibraryStore(private val db: Db) {
 
     suspend fun upsertHistory(entry: LibraryEntry) = withContext(Dispatchers.IO) {
@@ -57,21 +70,90 @@ class LibraryStore(private val db: Db) {
     }
 
     /**
- * Merge a cloud history row without clobbering a newer local position. Remote
- * rows without a timestamp fill gaps only; they never move the local cursor
- * backwards.
- */
-suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers.IO) {
+     * Merge a cloud history row monotonically:
+     *  - older/equal remote rows never overwrite local progress;
+     *  - a remote "finished" row never wipes a newer local partial rewatch of the same episode;
+     *  - timestamps never move the latest episode index backwards;
+     *  - only a farther episode (or farther position in the same episode) advances the cursor.
+     */
+    suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers.IO) {
         val existing = db.readableDatabase.query(
             "history", null, "source_id = ? AND item_id = ?",
             arrayOf(entry.sourceId, entry.itemId), null, null, null,
         ).use { cursor -> if (cursor.moveToFirst()) readEntry(cursor) else null }
-        if (existing != null && (entry.updatedAt <= 0L || entry.updatedAt < existing.updatedAt)) {
-            return@withContext false
+        if (existing == null) {
+            upsertHistory(entry)
+            return@withContext true
         }
-        upsertHistory(entry)
+        if (entry.updatedAt <= 0L || entry.updatedAt <= existing.updatedAt) return@withContext false
+        val remoteDone = isFinished(entry)
+        val localDone = isFinished(existing)
+        val remoteProgress = entry.progress
+        val localProgress = existing.progress
+        val sameEpisode = entry.episodeId.isNotEmpty() && entry.episodeId == existing.episodeId
+        if (sameEpisode) {
+            if (entry.episodeIndex in 1 until existing.episodeIndex) return@withContext false
+            if (remoteDone && !localDone && localProgress > 0f && localProgress < 0.98f) {
+                // Cloud may still carry an old finished row with a newer clock; keep local rewatch.
+                return@withContext false
+            }
+            if (!remoteDone && remoteProgress + 0.001f < localProgress) return@withContext false
+            upsertHistory(entry.copy(episodeIndex = maxOf(entry.episodeIndex, existing.episodeIndex)))
+            return@withContext true
+        }
+        // Different (or previously unknown) episode: advance only, never regress the series cursor.
+        val localIndex = existing.episodeIndex
+        val remoteIndex = entry.episodeIndex
+        if (localIndex > 0 && remoteIndex <= localIndex) return@withContext false
+        if (entry.episodeId.isEmpty() && existing.episodeId.isNotEmpty()) return@withContext false
+        upsertHistory(entry.copy(episodeIndex = if (remoteIndex > 0) remoteIndex else localIndex))
         true
     }
+
+    private fun isFinished(entry: LibraryEntry): Boolean =
+        entry.durationMs > 0 && entry.positionMs > 0 &&
+            entry.positionMs >= (entry.durationMs - 5_000L).coerceAtLeast(1L)
+
+    suspend fun upsertEpisodeProgress(entry: EpisodeProgress): Unit = withContext(Dispatchers.IO) {
+        if (entry.sourceId.isBlank() || entry.itemId.isBlank() || entry.episodeId.isBlank()) return@withContext
+        val existing = episodeProgressFor(entry.sourceId, entry.itemId, entry.episodeId)
+        val now = if (entry.updatedAt > 0) entry.updatedAt else System.currentTimeMillis()
+        val values = ContentValues().apply {
+            put("source_id", entry.sourceId)
+            put("item_id", entry.itemId)
+            put("episode_id", entry.episodeId)
+            put("episode_index", maxOf(entry.episodeIndex, existing?.episodeIndex ?: 0))
+            put("position_ms", entry.positionMs.coerceAtLeast(0L))
+            put("duration_ms", entry.durationMs.coerceAtLeast(0L))
+            // Finished stays finished when replaying; partial playback never clears it.
+            put("done", if (entry.done || existing?.done == true) 1 else 0)
+            put("updated_at", maxOf(now, existing?.updatedAt ?: 0L))
+        }
+        db.writableDatabase.insertWithOnConflict("episode_progress", null, values, 5)
+    }
+
+    suspend fun episodeProgressFor(sourceId: String, itemId: String, episodeId: String): EpisodeProgress? =
+        withContext(Dispatchers.IO) {
+            db.readableDatabase.query(
+                "episode_progress", null, "source_id = ? AND item_id = ? AND episode_id = ?",
+                arrayOf(sourceId, itemId, episodeId), null, null, null,
+            ).use { cursor -> if (cursor.moveToFirst()) readEpisodeProgress(cursor) else null }
+        }
+
+    suspend fun episodeProgressFor(sourceId: String, itemId: String): Map<String, EpisodeProgress> =
+        withContext(Dispatchers.IO) {
+            db.readableDatabase.query(
+                "episode_progress", null, "source_id = ? AND item_id = ?",
+                arrayOf(sourceId, itemId), null, null, "episode_index ASC, updated_at ASC",
+            ).use { cursor ->
+                val out = LinkedHashMap<String, EpisodeProgress>()
+                while (cursor.moveToNext()) {
+                    val row = readEpisodeProgress(cursor)
+                    out[row.episodeId] = row
+                }
+                out
+            }
+        }
 
     suspend fun history(limit: Int = 100): List<LibraryEntry> = withContext(Dispatchers.IO) {
         db.readableDatabase.query(
@@ -85,11 +167,18 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
         ).use { cursor -> if (cursor.moveToFirst()) readEntry(cursor) else null }
     }
 
-    suspend fun clearHistory() = withContext(Dispatchers.IO) {
-        db.writableDatabase.delete("history", null, null)
+    suspend fun clearHistory(sourceId: String? = null) = withContext(Dispatchers.IO) {
+        if (sourceId == null) {
+            db.writableDatabase.delete("history", null, null)
+            db.writableDatabase.delete("episode_progress", null, null)
+        } else {
+            db.writableDatabase.delete("history", "source_id = ?", arrayOf(sourceId))
+            db.writableDatabase.delete("episode_progress", "source_id = ?", arrayOf(sourceId))
+        }
     }
 
     suspend fun setFavorite(sourceId: String, item: Item, favorite: Boolean) = withContext(Dispatchers.IO) {
+        if (sourceId.isBlank() || item.id.isBlank()) return@withContext
         if (!favorite) {
             db.writableDatabase.delete("favorites", "source_id = ? AND item_id = ?", arrayOf(sourceId, item.id))
         } else {
@@ -149,6 +238,7 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
     }
 
     suspend fun setLike(sourceId: String, item: Item, liked: Boolean) = withContext(Dispatchers.IO) {
+        if (sourceId.isBlank() || item.id.isBlank()) return@withContext
         if (!liked) {
             db.writableDatabase.delete("likes", "source_id = ? AND item_id = ?", arrayOf(sourceId, item.id))
         } else {
@@ -181,6 +271,7 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
 
     suspend fun setFollow(sourceId: String, item: Item, followed: Boolean, lastEpisode: Int = 0) =
         withContext(Dispatchers.IO) {
+            if (sourceId.isBlank() || item.id.isBlank()) return@withContext
             if (!followed) {
                 db.writableDatabase.delete("follows", "source_id = ? AND item_id = ?", arrayOf(sourceId, item.id))
             } else {
@@ -209,6 +300,7 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
 
     suspend fun setReservation(sourceId: String, item: Item, reserve: Boolean, date: String = "") =
         withContext(Dispatchers.IO) {
+            if (sourceId.isBlank() || item.id.isBlank()) return@withContext
             if (!reserve) {
                 db.writableDatabase.delete("reservations", "source_id = ? AND item_id = ?", arrayOf(sourceId, item.id))
             } else {
@@ -236,7 +328,7 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
     }
 
     suspend fun removeFrom(sourceId: String, itemId: String, table: String) = withContext(Dispatchers.IO) {
-        if (table !in ALLOWED_TABLES) return@withContext
+        if (table !in ALLOWED_TABLES || sourceId.isBlank() || itemId.isBlank()) return@withContext
         db.writableDatabase.delete(table, "source_id = ? AND item_id = ?", arrayOf(sourceId, itemId))
     }
 
@@ -251,7 +343,9 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
             put("created_at", System.currentTimeMillis())
         })
         wdb.execSQL(
-            "DELETE FROM search_history WHERE id NOT IN (SELECT id FROM search_history ORDER BY created_at DESC LIMIT 30)"
+            "DELETE FROM search_history WHERE source_id = ? AND id NOT IN " +
+                "(SELECT id FROM search_history WHERE source_id = ? ORDER BY created_at DESC, id DESC LIMIT 30)",
+            arrayOf(sourceId, sourceId),
         )
     }
 
@@ -271,16 +365,23 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
     }
 
     suspend fun cacheDanmaku(sourceId: String, episodeId: String, payload: String) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         db.writableDatabase.insertWithOnConflict(
             "danmaku_cache", null,
             ContentValues().apply {
                 put("source_id", sourceId)
                 put("episode_id", episodeId)
                 put("payload", payload)
-                put("updated_at", System.currentTimeMillis())
+                put("updated_at", now)
             },
             5,
         )
+        // The cache is only useful for a few hours; trim week-old rows so
+        // long-running installs do not accumulate megabytes of stale JSON.
+        runCatching {
+            db.writableDatabase.delete("danmaku_cache", "updated_at < ?",
+                arrayOf((now - 7L * 24 * 60 * 60 * 1000L).toString()))
+        }
     }
 
     suspend fun cachedDanmaku(sourceId: String, episodeId: String, ttlMs: Long = 6 * 60 * 60 * 1000L): String? =
@@ -297,7 +398,7 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
 
     suspend fun clearAll() = withContext(Dispatchers.IO) {
         val wdb = db.writableDatabase
-        for (table in listOf("history", "favorites", "likes", "follows", "reservations", "search_history", "danmaku_cache", "episode_bookmarks")) {
+        for (table in listOf("history", "episode_progress", "favorites", "likes", "follows", "reservations", "search_history", "danmaku_cache", "episode_bookmarks")) {
             wdb.delete(table, null, null)
         }
     }
@@ -327,6 +428,17 @@ suspend fun mergeHistory(entry: LibraryEntry): Boolean = withContext(Dispatchers
             episodeTitle = str("episode_title"),
         )
     }
+
+    private fun readEpisodeProgress(cursor: Cursor): EpisodeProgress = EpisodeProgress(
+        sourceId = cursor.getString(cursor.getColumnIndexOrThrow("source_id")),
+        itemId = cursor.getString(cursor.getColumnIndexOrThrow("item_id")),
+        episodeId = cursor.getString(cursor.getColumnIndexOrThrow("episode_id")),
+        episodeIndex = cursor.getInt(cursor.getColumnIndexOrThrow("episode_index")),
+        positionMs = cursor.getLong(cursor.getColumnIndexOrThrow("position_ms")),
+        durationMs = cursor.getLong(cursor.getColumnIndexOrThrow("duration_ms")),
+        done = cursor.getInt(cursor.getColumnIndexOrThrow("done")) != 0,
+        updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
+    )
 
     private fun readReservations(cursor: Cursor): List<LibraryEntry> =
         buildList {

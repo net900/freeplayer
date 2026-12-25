@@ -19,12 +19,17 @@ internal fun selectablePlayerStreams(
         (candidate.url == current?.url || supportsCodec(candidate.codec))
 }.distinctBy { it.url } // Two different URLs can be independently playable at the same resolution.
 
-/** Quality sheet lists every returned rendition in the source-provided plan. */
+/**
+ * Quality sheet lists every returned rendition in the source-provided plan;
+ * codec support is a playback fallback concern, not a reason to hide a
+ * quality the source actually offers.
+ */
+@Suppress("UNUSED_PARAMETER")
 internal fun qualityPlayerStreams(
     streams: List<Stream>,
     current: Stream?,
     supportsCodec: (String) -> Boolean,
-): List<Stream> = selectablePlayerStreams(streams, current, supportsCodec).sortedByDescending { it.height }
+): List<Stream> = streams.filter { it.url.isNotBlank() }.distinctBy { it.url }.sortedByDescending { it.height }
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 internal data class PlayerVideoTrack(val group: TrackGroup, val index: Int) {

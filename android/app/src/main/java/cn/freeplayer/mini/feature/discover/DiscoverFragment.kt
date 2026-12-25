@@ -485,10 +485,13 @@ class DiscoverFragment : Fragment() {
         gallery.doOnLayout {
             if (catalogSection !== section || !isCurrentSource(source)) return@doOnLayout
             val query = rankSelection.query()
-            if (route.kind != Cap.RANK || !source.hasRankMeta || (rankMetaLoaded && !refreshRankMeta)) {
-                catalogPager?.select(source, route, gallery.columnCount, query)
-            } else {
+            // Fetch the first page immediately; the filter panel arrives in
+            // parallel and only triggers a reload if its defaults differ.
+            catalogPager?.select(source, route, gallery.columnCount, query)
+            if (route.kind == Cap.RANK && source.hasRankMeta && (!rankMetaLoaded || refreshRankMeta)) {
+                val before = query
                 rankMetaJob = viewLifecycleOwner.lifecycleScope.launch {
+                    var changed = false
                     try {
                         val meta = withContext(Dispatchers.IO) { source.rankMeta(query.type, query.sub) }
                         ensureActive()
@@ -496,6 +499,7 @@ class DiscoverFragment : Fragment() {
                         rankSelection.apply(meta)
                         rankMetaLoaded = true
                         rankMetaFailed = false
+                        changed = rankSelection.query() != before
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -504,7 +508,9 @@ class DiscoverFragment : Fragment() {
                         rankMetaFailed = true
                     }
                     renderRankControls(source, route, colors)
-                    catalogPager?.select(source, route, gallery.columnCount, rankSelection.query())
+                    if (changed && catalogSection === section && isCurrentSource(source)) {
+                        catalogPager?.select(source, route, gallery.columnCount, rankSelection.query())
+                    }
                 }
             }
         }

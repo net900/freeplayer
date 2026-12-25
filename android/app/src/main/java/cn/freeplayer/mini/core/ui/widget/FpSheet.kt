@@ -135,9 +135,12 @@ class FpSheet(
         super.onCreate(savedInstanceState)
         configureWindow(context.resources.configuration)
         root.setOnApplyWindowInsetsListener { v, insets ->
-            val safe = WindowInsetsCompat.toWindowInsetsCompat(insets)
-                .getInsets(WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout())
-            v.setPadding(0, 0, 0, if (tv) 0 else safe.bottom)
+            val compat = WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val bars = compat.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            val ime = compat.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(bars.left, bars.top, bars.right, if (tv) 0 else maxOf(bars.bottom, ime))
             insets
         }
         window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)

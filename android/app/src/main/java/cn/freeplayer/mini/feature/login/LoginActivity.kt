@@ -269,9 +269,12 @@ class LoginActivity : BaseActivity() {
             topMargin = Ui.dp(this@LoginActivity, 12)
         })
 
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val nav = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets).getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            content.setPadding(0, 0, 0, Ui.dp(this@LoginActivity, 28) + nav)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, 0)
+            content.setPadding(0, 0, 0, Ui.dp(this@LoginActivity, 28) + maxOf(nav.bottom, ime))
             insets
         }
         root.requestApplyInsets()
@@ -287,9 +290,13 @@ class LoginActivity : BaseActivity() {
         column.addView(state, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val nav = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets).getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            state.setPadding(state.paddingLeft, state.paddingTop, state.paddingRight, Ui.dp(this@LoginActivity, 24) + nav)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+            val nav = compat.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val ime = compat.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(nav.left, 0, nav.right, 0)
+            state.setPadding(state.paddingLeft, state.paddingTop, state.paddingRight,
+                Ui.dp(this@LoginActivity, 24) + maxOf(nav.bottom, ime))
             insets
         }
         root.requestApplyInsets()
@@ -455,7 +462,7 @@ class LoginActivity : BaseActivity() {
                 if (!isCurrentLogin()) return@launch
                 clearQr()
                 image.setImageDrawable(null)
-                status.setTextColor(palette.danger)
+                status.setTextColor(palette.dangerText)
                 status.text = getString(R.string.lg_qr_failed, getString(R.string.lg_qr_invalid))
                 action.setLabel(getString(R.string.lg_qr_retry))
                 action.visibility = View.VISIBLE
@@ -962,7 +969,7 @@ class LoginActivity : BaseActivity() {
 
     private fun loginInput(hint: String, inputType: Int, multiline: Boolean = false): EditText {
         val palette = Tokens.palette(this)
-        return EditText(this).apply {
+        return EditText(Ui.editorContext(this)).apply {
             this.hint = hint
             setTextColor(palette.text)
             setHintTextColor(palette.textFaint)

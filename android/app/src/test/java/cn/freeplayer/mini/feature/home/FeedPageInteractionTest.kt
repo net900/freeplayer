@@ -115,6 +115,19 @@ class FeedPageInteractionTest : FeedPageView.Actions {
         assertEquals(View.GONE, like.visibility)
     }
 
+    @Test fun updateItemRefreshesSameCardMetadataWithoutResettingThePage() = withPage { page ->
+        val old = Item("card", "原标题", "", "旧简介", "series", "", 0, emptyList(), emptyList(), null)
+        page.bind(old, 0, this, setOf(Cap.FEED, Cap.PLAY), liked = false, favorited = false, current = true)
+        val updated = Item("card", "新标题", "", "新简介", "series", "", 0, emptyList(), emptyList(), null)
+        page.updateItem(updated)
+        val texts = page.descendants.filterIsInstance<android.widget.TextView>()
+        assertTrue(texts.any {
+            it.text == "新标题" && it.contentDescription?.toString()?.contains("新标题") == true
+        })
+        assertTrue(texts.any { it.text == "新简介" })
+        assertEquals("card", page.itemId)
+    }
+
     private fun withPage(test: (FeedPageView) -> Unit) {
         Robolectric.buildActivity(Activity::class.java).use { controller ->
             val activity = controller.setup().get()

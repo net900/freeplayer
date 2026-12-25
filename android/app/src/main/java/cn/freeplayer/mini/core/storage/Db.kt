@@ -122,10 +122,12 @@ class Db(context: Context, name: String = NAME) : SQLiteOpenHelper(context.appli
             """.trimIndent()
         )
         createEpisodeBookmarks(db)
+        createEpisodeProgress(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createEpisodeBookmarks(db)
+        if (oldVersion < 3) createEpisodeProgress(db)
     }
 
     private fun createEpisodeBookmarks(db: SQLiteDatabase) {
@@ -146,8 +148,27 @@ class Db(context: Context, name: String = NAME) : SQLiteOpenHelper(context.appli
         )
     }
 
+    private fun createEpisodeProgress(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS episode_progress (
+                source_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                episode_id TEXT NOT NULL,
+                episode_index INTEGER NOT NULL DEFAULT 0,
+                position_ms INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                done INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (source_id, item_id, episode_id)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_episode_progress_item ON episode_progress(source_id, item_id, updated_at DESC)")
+    }
+
     companion object {
         private const val NAME = "freeplayer_mini.db"
-        private const val VERSION = 2
+        private const val VERSION = 3
     }
 }

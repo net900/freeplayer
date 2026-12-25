@@ -98,6 +98,48 @@ class LibraryStoreTest {
     }
 
     @Test
+    fun episodeProgressPersistsPerEpisodeAndDoneStaysMonotonic() = runBlocking {
+        library.upsertEpisodeProgress(EpisodeProgress("sg", "item", "ep1", 1, 30_000, 100_000, false, 100))
+        library.upsertEpisodeProgress(EpisodeProgress("sg", "item", "ep2", 2, 95_000, 100_000, true, 200))
+        val map = library.episodeProgressFor("sg", "item")
+        assertEquals(setOf("ep1", "ep2"), map.keys)
+        assertTrue(map.getValue("ep2").done)
+        assertFalse(map.getValue("ep1").done)
+        // Rewatching a finished episode from the start must not clear the watched flag.
+        library.upsertEpisodeProgress(EpisodeProgress("sg", "item", "ep2", 2, 0, 100_000, false, 300))
+        val rewatched = library.episodeProgressFor("sg", "item", "ep2")!!
+        assertTrue(rewatched.done)
+        assertEquals(0L, rewatched.positionMs)
+        library.clearHistory("sg")
+        assertTrue(library.episodeProgressFor("sg", "item").isEmpty())
+    }
+
+    @Test
+    fun mergeHistoryProtectsLocalRewatchAndNeverRegressesEpisode() = runBlocking {
+        library.upsertHistory(LibraryEntry("sg", "item", "T", "", episodeId = "ep5", episodeIndex = 5,
+            positionMs = 50_000, durationMs = 100_000, updatedAt = 1_000))
+        // Remote old "finished" row with a newer clock must not wipe a partial local rewatch.
+        assertFalse(library.mergeHistory(LibraryEntry("sg", "item", "T", "", episodeId = "ep5", episodeIndex = 5,
+            positionMs = 99_000, durationMs = 100_000, updatedAt = 2_000)))
+        assertEquals(50_000, library.historyFor("sg", "item")!!.positionMs)
+        // Remote same-episode farther progress advances.
+        assertTrue(library.mergeHistory(LibraryEntry("sg", "item", "T", "", episodeId = "ep5", episodeIndex = 5,
+            positionMs = 70_000, durationMs = 100_000, updatedAt = 3_000)))
+        assertEquals(70_000, library.historyFor("sg", "item")!!.positionMs)
+        // Remote same-episode earlier progress never moves backwards.
+        assertFalse(library.mergeHistory(LibraryEntry("sg", "item", "T", "", episodeId = "ep5", episodeIndex = 5,
+            positionMs = 60_000, durationMs = 100_000, updatedAt = 4_000)))
+        // A lower episode never regresses the series cursor, even with a newer timestamp.
+        assertFalse(library.mergeHistory(LibraryEntry("sg", "item", "T", "", episodeId = "ep4", episodeIndex = 4,
+            positionMs = 20_000, durationMs = 100_000, updatedAt = 5_000)))
+        assertEquals(5, library.historyFor("sg", "item")!!.episodeIndex)
+        // A farther episode advances.
+        assertTrue(library.mergeHistory(LibraryEntry("sg", "item", "T", "", episodeId = "ep6", episodeIndex = 6,
+            positionMs = 10_000, durationMs = 100_000, updatedAt = 6_000)))
+        assertEquals(6, library.historyFor("sg", "item")!!.episodeIndex)
+    }
+
+    @Test
     fun favoritesLikesFollowsReservationsAreIndependent() = runBlocking {
         val item = Item.minimal("7", "剧", "")
         library.setFavorite("sg", item, true)
@@ -119,6 +161,34 @@ class LibraryStoreTest {
         assertEquals(1, library.reservations().size)
         library.setFavorite("sg", item, false)
         assertFalse(library.isFavorite("sg", "7"))
+    }
+
+    @Test
+    fun clearingHistoryForOneSourceKeepsOtherSources() = runBlocking {
+        library.upsertHistory(LibraryEntry("sg", "a", "A", "", episodeId = "1", updatedAt = 1))
+        library.upsertHistory(LibraryEntry("other", "b", "B", "", episodeId = "2", updatedAt = 2))
+        library.clearHistory("sg")
+        assertTrue(library.history().map { it.sourceId } == listOf("other"))
+        library.clearHistory()
+        assertTrue(library.history().isEmpty())
+    }
+
+    @Test
+    fun blankItemOrSourceIdsNeverCreateOrDeleteShelfRows() = runBlocking {
+        val valid = Item.minimal("7", "剧", "")
+        val blankItem = Item.minimal("", "空", "")
+        library.setFavorite("sg", valid, true)
+        library.setLike("sg", valid, true)
+        library.setFavorite("sg", blankItem, true)
+        library.setLike("", valid, false)
+        library.setFollow("sg", blankItem, true)
+        library.setReservation("sg", blankItem, true)
+        library.removeFrom("", "7", "favorites")
+        library.removeFrom("sg", "", "likes")
+        assertEquals(1, library.favorites().size)
+        assertEquals(1, library.likes().size)
+        assertTrue(library.follows().isEmpty())
+        assertTrue(library.reservations().isEmpty())
     }
 
     @Test
@@ -171,6 +241,16 @@ class LibraryStoreTest {
         assertEquals("query39", history.first())
         library.clearSearchHistory("src")
         assertTrue(library.searchHistory("src").isEmpty())
+    }
+
+    @Test
+    fun searchHistoryCapDoesNotDeleteOtherSources() = runBlocking {
+        repeat(35) { library.addSearchQuery("a", "a$it") }
+        library.addSearchQuery("b", "keep-b")
+        library.addSearchQuery("c", "keep-c")
+        assertEquals(listOf("keep-b"), library.searchHistory("b"))
+        assertEquals(listOf("keep-c"), library.searchHistory("c"))
+        assertEquals(15, library.searchHistory("a").size)
     }
 
     @Test

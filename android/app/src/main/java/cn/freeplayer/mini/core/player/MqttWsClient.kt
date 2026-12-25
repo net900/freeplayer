@@ -170,10 +170,18 @@ internal class MqttWsClient(
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            if (bytes.size > MAX_WS_MESSAGE_BYTES) {
+                webSocket.close(1009, "message too large")
+                return
+            }
             handleAll(bytes.toByteArray())
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (text.length > MAX_WS_MESSAGE_BYTES) {
+                webSocket.close(1009, "message too large")
+                return
+            }
             handleAll(text.toByteArray())
         }
 
@@ -264,12 +272,24 @@ internal class MqttReader {
     }
 
     fun feed(data: ByteArray): List<MqttMessage> {
+        if (data.size > MAX_PACKET_BYTES) {
+            reset()
+            return emptyList()
+        }
         buffer = if (buffer.isEmpty()) data else buffer + data
+        if (buffer.size > MAX_PACKET_BYTES + 8) {
+            reset()
+            return emptyList()
+        }
         val messages = ArrayList<MqttMessage>(2)
         var offset = 0
         while (true) {
-            val header = headerLength(buffer, offset) ?: break
             val remaining = remainingLength(buffer, offset + 1) ?: break
+            if (remaining > MAX_PACKET_BYTES) {
+                reset()
+                return emptyList()
+            }
+            val header = headerLength(buffer, offset) ?: break
             val total = header + remaining
             if (buffer.size - offset < total) break
             val packet = buffer.copyOfRange(offset, offset + total)
@@ -353,7 +373,13 @@ internal class MqttReader {
 
     private fun u16(data: ByteArray, offset: Int): Int =
         ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+
+    private companion object {
+        const val MAX_PACKET_BYTES = 64 * 1024
+    }
 }
+
+private const val MAX_WS_MESSAGE_BYTES = 256 * 1024
 
 private fun ByteArrayOutputStream.writeUtf8(value: String) {
     val bytes = value.toByteArray(Charsets.UTF_8)

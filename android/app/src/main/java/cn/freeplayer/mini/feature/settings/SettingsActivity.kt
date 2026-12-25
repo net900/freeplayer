@@ -468,7 +468,14 @@ class SettingsActivity : BaseActivity() {
                 container.sources.onLoggedOut()
                 runCatching { container.sources.refreshList() }
                 container.settings.update {
-                    AppSettings(clientId = it.clientId, activeSourceId = it.activeSourceId)
+                    // Installed sources + activeSourceId are kept; keep the
+                    // explicit-choice flag consistent so the next launch does
+                    // not unexpectedly fall back to the source picker.
+                    AppSettings(
+                        clientId = it.clientId,
+                        activeSourceId = it.activeSourceId,
+                        sourceChosen = it.sourceChosen && it.activeSourceId.isNotBlank(),
+                    )
                 }
                 FpToast.show(this@SettingsActivity, getString(R.string.st_data_cleared))
                 recreate()

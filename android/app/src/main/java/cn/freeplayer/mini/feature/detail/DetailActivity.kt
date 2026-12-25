@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.feature.detail
 
+import cn.freeplayer.mini.core.source.isHongguoV2Package
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -31,6 +32,7 @@ import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.ItemPage
 import cn.freeplayer.mini.core.model.ItemStats
 import cn.freeplayer.mini.core.model.SourceException
+import cn.freeplayer.mini.core.model.normalizeEpochMs
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.hongguoShowFavorite
 import cn.freeplayer.mini.core.source.isFavoriteAuthError
@@ -46,6 +48,7 @@ import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FpButton
+import cn.freeplayer.mini.core.ui.widget.FpChip
 import cn.freeplayer.mini.core.ui.widget.FpDialog
 import cn.freeplayer.mini.core.ui.widget.FpIconButton
 import cn.freeplayer.mini.core.ui.widget.FpIconView
@@ -65,7 +68,19 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
 import org.json.JSONObject
+
+/** Playable episodes only: drop blank ids and duplicate ids in wire order. */
+internal fun validEpisodeList(episodes: List<Episode>): MutableList<Episode> =
+    episodes.filter { it.id.isNotBlank() }.distinctBy { it.id }.toMutableList()
+
+/** Reject blank/repeated/cyclic episode cursors while allowing pages with new cursors. */
+internal fun advanceEpisodeCursor(current: String, next: String, visited: MutableSet<String>): String {
+    val cursor = next.trim()
+    if (cursor.isEmpty() || cursor == current) return ""
+    return if (visited.add(cursor)) cursor else ""
+}
 
 /**
  * Series detail with capability-gated actions. Social writes are optimistic,
@@ -81,8 +96,10 @@ class DetailActivity : BaseActivity() {
     private var source: SourceAdapter? = null
     private var stats: ItemStats? = null
     private var history: LibraryEntry? = null
+    private var episodeProgress: Map<String, cn.freeplayer.mini.core.storage.EpisodeProgress> = emptyMap()
     private var episodes = mutableListOf<Episode>()
     private var nextCursor = ""
+    private val visitedEpisodeCursors = HashSet<String>()
     private var episodesFailed = false
     private var sortedDesc = false
     private var liked = false
@@ -92,6 +109,8 @@ class DetailActivity : BaseActivity() {
     private var likeCount = 0L
     private var favoriteCount = 0L
     private var commentCount = 0L
+    private var commentCountAuthoritative = false
+    private var progressRefreshJob: Job? = null
     private var descriptionExpanded = false
     private var loaded = false
     private var pendingLoginAction: (() -> Unit)? = null
@@ -126,7 +145,7 @@ class DetailActivity : BaseActivity() {
     private lateinit var episodeSlot: LinearLayout
     private lateinit var episodeSection: LinearLayout
     private lateinit var episodeCount: TextView
-    private lateinit var socialRow: LinearLayout
+    private lateinit var socialRow: DetailActionGrid
     private lateinit var episodeSort: TextView
     private lateinit var episodePages: EpisodePages
     private lateinit var episodeMore: FpButton
@@ -135,7 +154,9 @@ class DetailActivity : BaseActivity() {
     private var novelSection: View? = null
     private var peopleSection: View? = null
     private var detailJob: Job? = null
+    private var moreEpisodesJob: Job? = null
     private var cloudSocialJob: Job? = null
+    private var commentCountJob: Job? = null
     private var cloudHistoryJob: Job? = null
     private var likeEdits = 0
     private var favoriteEdits = 0
@@ -197,7 +218,7 @@ class DetailActivity : BaseActivity() {
                     if (cloudFavoriteOwner != cloudFavoriteAccount(adapter) || !adapter.account.loggedIn) renderFavorite()
                     refreshCloudFavorite(adapter)
                     val current = item
-                    if (adapter.record.id == "hongguo-v2") {
+                    if (adapter.record.isHongguoV2Package()) {
                         val owner = cloudFavoriteAccount(adapter)
                         val ownerChanged = socialOwner != owner
                         if (ownerChanged) {
@@ -239,13 +260,21 @@ class DetailActivity : BaseActivity() {
         val titleSlot = root.findViewById<FrameLayout>(R.id.detail_title_slot)
         titleSlot.addView(spread, Ui.frameLp(ViewGroup.LayoutParams.MATCH_PARENT))
         bindDescription(root.findViewById(R.id.detail_synopsis_slot))
-        root.findViewById<FrameLayout>(R.id.detail_actions_slot).addView(buildSocialRow(), Ui.frameLp(ViewGroup.LayoutParams.MATCH_PARENT))
+        root.findViewById<FrameLayout>(R.id.detail_actions_slot).addView(buildSocialPanel(), Ui.frameLp(ViewGroup.LayoutParams.MATCH_PARENT))
         episodeSlot = root.findViewById(R.id.detail_episode_slot)
         episodeSlot.visibility = View.GONE
-        // Keep the shared resource intact; recompose just the opening on this screen.
-        content.removeView(titleSlot)
-        content.removeView(episodeSlot)
-        content.addView(ProgrammeOpening(this, isTv, titleSlot, episodeSlot), 0, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+        // Wide windows can keep the side-by-side title/programme opening; all
+        // other sizes use reading order: hero -> actions -> episodes -> synopsis.
+        val splitOpening = resources.configuration.screenWidthDp >=
+            (1000f * resources.configuration.fontScale.coerceAtLeast(1f))
+        if (splitOpening) {
+            // Keep the shared resource intact; recompose just the opening on this screen.
+            content.removeView(titleSlot)
+            content.removeView(episodeSlot)
+            content.addView(ProgrammeOpening(this, isTv, titleSlot, episodeSlot), 0, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+        } else {
+            episodeSlot.setPaddingRelative(dp(hpad()), 0, dp(hpad()), 0)
+        }
         extraSections = root.findViewById(R.id.detail_shelf_slot)
         stateView = FpStateView(this).apply {
             descendants.forEach { view ->
@@ -272,6 +301,17 @@ class DetailActivity : BaseActivity() {
             insets
         }
         setContentView(root)
+        supportFragmentManager.setFragmentResultListener(CommentsSheet.RESULT_TOTAL, this) { _, bundle ->
+            if (bundle.getString(CommentsSheet.RESULT_ITEM_ID) != itemId) return@setFragmentResultListener
+            val expectedKind = if (source?.isHongguoSource == true) "review" else "comment"
+            if (bundle.getString(CommentsSheet.RESULT_KIND) != expectedKind) return@setFragmentResultListener
+            val total = bundle.getLong(CommentsSheet.RESULT_COUNT, -1L)
+            if (total >= 0L) {
+                commentCount = total
+                commentCountAuthoritative = true
+                reviewAction?.setCount(total)
+            }
+        }
         root.requestApplyInsets()
         load()
     }
@@ -301,22 +341,25 @@ class DetailActivity : BaseActivity() {
 
     private fun hpad(): Int = programmeInsetDp(isTv, resources.configuration.screenWidthDp >= 600)
 
-    private fun buildSocialRow(): View {
-        socialRow = Ui.row(this).apply {
-            setPaddingRelative(dp(hpad()), dp(4), dp(hpad()), dp(4))
+    private fun buildSocialPanel(): View {
+        val wrapper = FrameLayout(this).apply {
+            setPaddingRelative(dp(hpad()), dp(6), dp(hpad()), dp(4))
         }
-        return android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isFocusable = false
-            isFillViewport = false
-            addView(socialRow)
+        socialRow = DetailActionGrid(this).apply {
+            background = Ui.rounded(this@DetailActivity, ink.surface, 16f).apply {
+                setStroke(dp(1), ink.line)
+            }
+            setPaddingRelative(dp(4), dp(4), dp(4), dp(4))
         }
+        wrapper.addView(socialRow, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        return wrapper
     }
 
     private fun addAction(action: DetailAction, at: Int = -1) {
-        socialRow.addView(action, at.coerceAtMost(socialRow.childCount), Ui.lp().apply {
-            marginEnd = dp(4)
-        })
+        socialRow.addAction(action, if (at < 0) socialRow.actionCount else at)
     }
 
     private fun sectionTitle(text: Int) = Ui.display(this, getString(text), if (isTv) 25f else 20f,
@@ -645,11 +688,15 @@ class DetailActivity : BaseActivity() {
         if (existing != null && existing.updatedAt > 0 && (remoteAt <= 0 || remoteAt < existing.updatedAt)) return
         val entry = cloudHistoryEntry(adapter.record.id, cloudRow)
         if (entry.episodeId.isBlank() && entry.episodeIndex <= 0) return
+        val merged = runCatching { container.library.mergeHistory(entry) }.getOrDefault(false)
         if (isCurrentDetail(adapter) && this@DetailActivity.item?.id == itemId) {
-            history = entry
+            history = if (merged) {
+                container.library.historyFor(adapter.record.id, itemId) ?: entry
+            } else {
+                this@DetailActivity.history ?: entry
+            }
             renderEpisodes()
         }
-        runCatching { container.library.mergeHistory(entry) }
     }
 
     private fun cloudHistoryEntry(sourceId: String, item: Item): LibraryEntry {
@@ -669,7 +716,7 @@ class DetailActivity : BaseActivity() {
 
     private fun cloudUpdatedAt(item: Item): Long {
         val raw = item.extraLong("updated_at").takeIf { it > 0 } ?: item.extraLong("read_timestamp_ms")
-        return if (raw in 1_000_000_000L..99_999_999_999L) raw * 1000L else raw
+        return normalizeEpochMs(raw)
     }
 
     private suspend fun loadCloudSocial(adapter: SourceAdapter, detail: Item) = coroutineScope {
@@ -677,17 +724,17 @@ class DetailActivity : BaseActivity() {
         val vid = reviewEpisodeId
         // Never query "liked on any episode" while the episode list is still
         // loading; that produced a false positive for a different episode.
-        if (adapter.record.id == "hongguo-v2" && vid.isBlank()) return@coroutineScope
+        if (adapter.record.isHongguoV2Package() && vid.isBlank()) return@coroutineScope
         val owner = cloudFavoriteAccount(adapter)
         val version = socialVersion
         val likedJob = if (adapter.supports(Cap.LIKE)) async {
-            runCatching { adapter.likedAcrossPages(id, vid) }.getOrNull()
+            try { adapter.likedAcrossPages(id, vid) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         } else null
         val followedJob = if (adapter.supports(Cap.FOLLOW)) async {
-            runCatching { adapter.followedAcrossPages(id) }.getOrNull()
+            try { adapter.followedAcrossPages(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         } else null
         val reservedJob = if (adapter.supports(Cap.RESERVE)) async {
-            runCatching { adapter.reservedAcrossPages(id) }.getOrNull()
+            try { adapter.reservedAcrossPages(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         } else null
         val cloudLiked = likedJob?.await()
         val cloudFollowed = followedJob?.await()
@@ -712,9 +759,11 @@ class DetailActivity : BaseActivity() {
 
     private fun load() {
         detailJob?.cancel()
+        moreEpisodesJob?.cancel()
         loaded = false
         stats = null
         reviewEpisodeId = ""
+        visitedEpisodeCursors.clear()
         likeEdits = 0
         favoriteEdits = 0
         followEdits = 0
@@ -746,13 +795,18 @@ class DetailActivity : BaseActivity() {
             source = adapter
             // Some gateway manifests omit `detail` although /detail exists.
             // Always try the endpoint; the failure path falls back to feed data.
-            val detailDeferred = async { runCatching { adapter.detail(itemId) } }
+            val detailDeferred = async { capture { adapter.detail(itemId) } }
             val episodesDeferred = async {
-                if (adapter.supports(Cap.EPISODES)) runCatching { adapter.episodes(itemId) }
+                if (adapter.supports(Cap.EPISODES)) capture { adapter.episodes(itemId) }
                 else Result.success(EpisodePage(emptyList(), ""))
             }
-            val statsDeferred = async { if (adapter.supports(Cap.STATS)) runCatching { adapter.stats(listOf(itemId)) }.getOrNull()?.get(itemId) else null }
+            val statsDeferred = async {
+                if (adapter.supports(Cap.STATS)) capture { adapter.stats(listOf(itemId)) }.getOrNull()?.get(itemId) else null
+            }
             val localHistory = async { container.library.historyFor(adapter.record.id, itemId) }
+            val localEpisodeProgress = async {
+                container.library.episodeProgressFor(adapter.record.id, itemId)
+            }
             val localFav = async {
                 !adapter.usesHongguoCloudFavorites() && container.library.isFavorite(adapter.record.id, itemId)
             }
@@ -768,6 +822,7 @@ class DetailActivity : BaseActivity() {
             }
             item = detail
             history = localHistory.await()
+            episodeProgress = localEpisodeProgress.await()
             favorited = localFav.await()
             liked = localLike.await()
             followed = localFollow.await()
@@ -775,6 +830,7 @@ class DetailActivity : BaseActivity() {
             likeCount = detail.extra?.optLong("like_count", 0) ?: 0
             favoriteCount = detail.extra?.optLong("favorite_count", 0) ?: 0
             commentCount = detail.extra?.optLong("comment_count", 0) ?: 0
+            commentCountAuthoritative = false
             if (!isCurrentDetail(adapter)) return@launch
             loaded = true
             episodesLoading = true
@@ -786,7 +842,7 @@ class DetailActivity : BaseActivity() {
             render(detail)
             Ui.reveal(scroll)
             refreshCloudFavorite(adapter)
-            if (adapter.record.id == "hongguo-v2" && adapter.account.loggedIn && adapter.supports(Cap.HISTORY)) {
+            if (adapter.record.isHongguoV2Package() && adapter.account.loggedIn && adapter.supports(Cap.HISTORY)) {
                 cloudHistoryJob?.cancel()
                 cloudHistoryJob = lifecycleScope.launch {
                     loadCloudHistory(adapter, itemId)
@@ -812,9 +868,13 @@ class DetailActivity : BaseActivity() {
             bindEpisodePage(detail, episodeResult)
             bindTitle(detail)
             render(detail)
+            if (Cap.COMMENTS in adapter.capabilities) {
+                commentCountJob?.cancel()
+                commentCountJob = lifecycleScope.launch { loadCommentCount(adapter) }
+            }
             // Social liking is per review episode; only read it after the
             // first episode id is known so it matches what toggleLike writes.
-            if (adapter.record.id == "hongguo-v2" && adapter.account.loggedIn &&
+            if (adapter.record.isHongguoV2Package() && adapter.account.loggedIn &&
                 (adapter.supports(Cap.LIKE) || adapter.supports(Cap.FOLLOW) || adapter.supports(Cap.RESERVE))) {
                 socialOwner = cloudFavoriteAccount(adapter)
                 cloudSocialJob?.cancel()
@@ -828,7 +888,7 @@ class DetailActivity : BaseActivity() {
                 if (likeEdits == 0) {
                     online.likeCountOrNull?.let { likeCount = it }
                     online.likedOrNull?.takeIf {
-                        adapter.account.loggedIn && adapter.record.id != "hongguo-v2"
+                        adapter.account.loggedIn && !adapter.record.isHongguoV2Package()
                     }?.let { liked = it }
                     likeAction?.setActive(liked)
                     likeAction?.setCount(likeCount)
@@ -837,9 +897,40 @@ class DetailActivity : BaseActivity() {
                     online.favoriteCountOrNull?.let { favoriteCount = it }
                     renderFavorite()
                 }
-                online.commentCountOrNull?.let { commentCount = it; reviewAction?.setCount(it) }
+                if (!commentCountAuthoritative) {
+                    online.commentCountOrNull?.let { commentCount = it; reviewAction?.setCount(it) }
+                }
                 bindTitle(detail)
             }
+        }
+    }
+
+    /**
+     * The detail payload's comment_count is the episode/all-comments metric and
+     * is often absent (0) or different from the review total the comment icon
+     * opens. Read the review page's authoritative total with count=1 so the
+     * action tile never says 0 while comments exist.
+     */
+    private suspend fun loadCommentCount(adapter: SourceAdapter) {
+        val id = itemId
+        if (!isCurrentDetail(adapter)) return
+        val hongguo = adapter.isHongguoSource
+        val kind = if (hongguo) "review" else "comment"
+        val episode = reviewEpisodeId
+        if (hongguo && episode.isBlank()) return
+        val page = try {
+            adapter.comments(id, episode, kind, "", 1)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+        if (!isCurrentDetail(adapter) || itemId != id) return
+        val total = maxOf(page.total.toLong(), page.items.size.toLong())
+        commentCountAuthoritative = true
+        if (total > 0L || commentCount == 0L) {
+            commentCount = total
+            reviewAction?.setCount(total)
         }
     }
 
@@ -860,10 +951,12 @@ class DetailActivity : BaseActivity() {
      */
     private fun bindEpisodePage(item: Item, result: Result<EpisodePage>) {
         val page = result.getOrNull()
-        episodes = page?.episodes?.takeIf { it.isNotEmpty() }?.toMutableList() ?: fallbackEpisodes(item)
+        val validEpisodes = validEpisodeList(page?.episodes.orEmpty())
+        episodes = validEpisodes.takeIf { it.isNotEmpty() } ?: fallbackEpisodes(item)
         reviewEpisodeId = episodes.filter { it.id.isNotBlank() }
             .minByOrNull { if (it.index > 0) it.index else Int.MAX_VALUE }?.id.orEmpty()
-        nextCursor = page?.next.orEmpty()
+        visitedEpisodeCursors.clear()
+        nextCursor = page?.next?.trim().orEmpty().also { if (it.isNotBlank()) visitedEpisodeCursors.add(it) }
         episodesFailed = result.isFailure && source?.supports(Cap.EPISODES) == true
     }
 
@@ -886,7 +979,7 @@ class DetailActivity : BaseActivity() {
         renderRelatedNovel(item)
         descView.text = item.description.ifBlank { initialItem?.description.orEmpty() }.trim()
         synopsis.visibility = if (descView.text.isBlank()) View.GONE else View.VISIBLE
-        socialRow.removeAllViews()
+        socialRow.clearActions()
         downloadButton = null
         val adapter = source
         favoriteButton = if (adapter == null || adapter.usesHongguoCloudFavorites() &&
@@ -911,7 +1004,7 @@ class DetailActivity : BaseActivity() {
             addAction(action)
             reviewAction = action
         }
-        if (caps.contains(Cap.LIKE)) {
+        if (caps.contains(Cap.LIKE) && (!hongguo || reviewEpisodeId.isNotBlank())) {
             val action = DetailAction(this, FpIcons.favorite_border, getString(R.string.detail_like), likeCount)
             action.setActive(liked)
             action.setOnClickListener { toggleLike() }
@@ -943,7 +1036,7 @@ class DetailActivity : BaseActivity() {
             if (spread.playButton.visibility == View.VISIBLE && spread.playButton.requestFocus()) return@post
             if (::episodePages.isInitialized && episodePages.isShown && episodePages.focusEpisode()) return@post
             if (::episodeMore.isInitialized && episodeMore.isShown && episodeMore.requestFocus()) return@post
-            socialRow.getChildAt(0)?.requestFocus() ?: expandButton.requestFocus()
+            socialRow.firstAction()?.requestFocus() ?: expandButton.requestFocus()
         }
     }
 
@@ -966,10 +1059,10 @@ class DetailActivity : BaseActivity() {
             downloadButton = action
             addAction(action, at = 1)
         } else if (!canDownload) {
-            downloadButton?.let(socialRow::removeView)
+            downloadButton?.let(socialRow::removeAction)
             downloadButton = null
         }
-        (socialRow.parent as View).visibility = if (socialRow.childCount == 0) View.GONE else View.VISIBLE
+        (socialRow.parent as View).visibility = if (socialRow.actionCount == 0) View.GONE else View.VISIBLE
         val canBrowseEpisodes = Cap.EPISODES in caps && (canPlay || Cap.DOWNLOAD in caps)
         val showEpisodes = showGrid || canBrowseEpisodes && (retry || loadingEpisodes || nextCursor.isNotBlank())
         episodeSlot.visibility = if (showEpisodes) View.VISIBLE else View.GONE
@@ -994,8 +1087,14 @@ class DetailActivity : BaseActivity() {
         episodeSort.visibility = if (showGrid) View.VISIBLE else View.GONE
         episodePages.visibility = if (showGrid) View.VISIBLE else View.GONE
         episodeMore.visibility = if (!loadingEpisodes && (retry || nextCursor.isNotEmpty())) View.VISIBLE else View.GONE
-        episodePages.bind(ordered, history?.episodeId.orEmpty(), history?.episodeIndex ?: 0,
-            history?.let { if (it.durationMs > 0) it.positionMs.toFloat() / it.durationMs else 0f } ?: 0f)
+        val currentEpisode = history?.episodeId.orEmpty()
+        val currentSaved = episodeProgress[currentEpisode]
+        val fraction = when {
+            currentSaved != null && currentSaved.durationMs > 0 -> currentSaved.progress
+            history?.let { it.durationMs > 0 } == true -> history!!.positionMs.toFloat() / history!!.durationMs
+            else -> 0f
+        }
+        episodePages.bind(ordered, currentEpisode, history?.episodeIndex ?: 0, fraction, episodeProgress)
     }
 
     private fun playPrimary() {
@@ -1027,21 +1126,85 @@ class DetailActivity : BaseActivity() {
     private fun downloadSeries() {
         val adapter = source ?: return
         val current = item ?: return
-        if (!adapter.supports(Cap.DOWNLOAD) || episodes.isEmpty()) return
+        val playable = validEpisodeList(episodes)
+        if (!adapter.supports(Cap.DOWNLOAD) || playable.isEmpty()) return
         MobileDownloadNotice.run(this, container.settings) {
-            FpDialog.confirm(
-                this,
-                getString(R.string.download_whole_series),
-                getString(R.string.download_series_confirm, maxOf(current.episodeCount, episodes.size)),
-                getString(R.string.action_download),
-            ) {
-                showSeriesQuality(adapter, current)
-            }
+            showSeriesEpisodePicker(adapter, current, playable)
         }
     }
 
+    /** Pick any subset of episodes (all by default) before choosing a resolution cap. */
+    private fun showSeriesEpisodePicker(adapter: SourceAdapter, current: Item, playable: List<Episode>) {
+        if (playable.size <= 1) {
+            showSeriesQuality(adapter, current, playable.map { it.id }.toSet())
+            return
+        }
+        val palette = Tokens.palette(this)
+        val selected = LinkedHashSet(playable.map { it.id })
+        val sheet = FpSheet(this, getString(R.string.download_select_episodes))
+        val column = Ui.column(this)
+        column.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 16))
+        val count = Ui.text(this, "", 13f, palette.textDim).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        fun updateCount() {
+            count.text = getString(R.string.download_selected_count, selected.size, playable.size)
+        }
+        updateCount()
+        column.addView(count, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+        val flow = cn.freeplayer.mini.feature.sources.ChipFlowLayout(this)
+        val chips = ArrayList<Pair<String, FpChip>>()
+        playable.forEach { ep ->
+            val chip = FpChip(this, ep.displayTitle).apply {
+                minimumHeight = Ui.dp(this@DetailActivity, 48)
+                setSelectedChip(ep.id in selected)
+                setOnClickListener {
+                    if (selected.remove(ep.id)) setSelectedChip(false)
+                    else if (selected.add(ep.id)) setSelectedChip(true)
+                    updateCount()
+                }
+            }
+            chips += ep.id to chip
+            flow.addView(chip)
+        }
+        column.addView(flow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Ui.dp(this@DetailActivity, 8)
+        })
+        val actions = Ui.row(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, Ui.dp(this@DetailActivity, 12), 0, 0)
+        }
+        val toggleAll = FpButton(this, getString(R.string.filter_reset), ButtonStyle.GHOST).apply {
+            setOnClickListener {
+                val selectAll = selected.size < playable.size
+                selected.clear()
+                if (selectAll) selected.addAll(playable.map { it.id })
+                chips.forEach { (id, chip) -> chip.setSelectedChip(id in selected) }
+                updateCount()
+            }
+        }
+        val next = FpButton(this, getString(R.string.action_next), ButtonStyle.PRIMARY).apply {
+            setOnClickListener {
+                if (selected.isEmpty()) {
+                    FpToast.show(this@DetailActivity, getString(R.string.download_select_episodes_empty))
+                } else {
+                    val picked = selected.toSet()
+                    sheet.dismiss()
+                    showSeriesQuality(adapter, current, picked)
+                }
+            }
+        }
+        actions.addView(toggleAll, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = Ui.dp(this@DetailActivity, 8)
+        })
+        actions.addView(next, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        column.addView(actions, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        sheet.setBodyScrollable(column)
+        sheet.show()
+    }
+
     /** Choose the resolution once; every episode uses the same cap. */
-    private fun showSeriesQuality(adapter: SourceAdapter, current: Item) {
+    private fun showSeriesQuality(adapter: SourceAdapter, current: Item, onlyEpisodeIds: Set<String>? = null) {
         val heights = listOf(0, 1080, 720, 480)
         val labels = listOf(
             getString(R.string.st_quality_auto),
@@ -1072,6 +1235,7 @@ class DetailActivity : BaseActivity() {
                     initialEpisodes = episodes,
                     nextCursor = nextCursor,
                     maxHeight = heights[index],
+                    onlyEpisodeIds = onlyEpisodeIds,
                 ) { result ->
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1100,7 +1264,12 @@ class DetailActivity : BaseActivity() {
     private fun openEpisode(episode: Episode) {
         val item = item ?: return
         val source = source ?: return
-        val position = if (history?.episodeId == episode.id) history?.positionMs ?: 0 else 0
+        val saved = episodeProgress[episode.id]
+        val position = when {
+            saved != null -> if (saved.done) 0L else saved.positionMs
+            history?.episodeId == episode.id -> history?.positionMs ?: 0L
+            else -> 0L
+        }
         Router.openPlayer(
             this,
             itemId = item.id,
@@ -1118,6 +1287,11 @@ class DetailActivity : BaseActivity() {
     private fun openEpisodeById(episodeId: String, index: Int, position: Long) {
         val item = item ?: return
         val source = source ?: return
+        val saved = episodeProgress[episodeId]
+        val resumeAt = when {
+            saved != null -> if (saved.done) 0L else saved.positionMs
+            else -> position
+        }
         Router.openPlayer(
             this,
             itemId = item.id,
@@ -1126,7 +1300,7 @@ class DetailActivity : BaseActivity() {
             title = item.title,
             cover = item.cover,
             sourceId = source.record.id,
-            positionMs = position,
+            positionMs = resumeAt,
             albumId = albumHint(item),
             contentType = item.extraString("content_type"),
         )
@@ -1134,32 +1308,44 @@ class DetailActivity : BaseActivity() {
 
     private fun loadMoreEpisodes() {
         val source = source ?: return
+        val currentItemId = item?.id ?: return
+        if (moreEpisodesJob?.isActive == true) return
         if (!source.supports(Cap.EPISODES) || nextCursor.isEmpty() && !episodesFailed && episodes.isNotEmpty()) return
+        val requestCursor = nextCursor
         val restoreFocus = isTv && episodeMore.isFocused
         episodeMore.setLoading(true)
         episodeMore.descendants.filterIsInstance<android.widget.ProgressBar>().forEach {
             it.indeterminateTintList = android.content.res.ColorStateList.valueOf(ink.sand)
         }
-        lifecycleScope.launch {
-            val result = runCatching { source.episodes(itemId, nextCursor) }
-            episodeMore.setLoading(false)
-            result.onSuccess { page ->
-                if (nextCursor.isEmpty()) {
+        moreEpisodesJob = lifecycleScope.launch {
+            val job = coroutineContext[Job]
+            try {
+                val page = source.episodes(itemId, requestCursor)
+                if (!isCurrentDetail(source) || this@DetailActivity.item?.id != currentItemId) return@launch
+                if (requestCursor.isEmpty()) {
                     item?.let { bindEpisodePage(it, Result.success(page)) }
                 } else {
                     val seen = episodes.mapTo(hashSetOf()) { it.id }
-                    episodes.addAll(page.episodes.filter { seen.add(it.id) })
-                    nextCursor = page.next.takeUnless { it == nextCursor }.orEmpty()
+                    episodes.addAll(validEpisodeList(page.episodes).filter { seen.add(it.id) })
+                    // Reject immediate repeats and longer cursor cycles (A->B->A).
+                    nextCursor = advanceEpisodeCursor(requestCursor, page.next, visitedEpisodeCursors)
                     episodesFailed = false
                 }
                 renderEpisodes()
                 if (restoreFocus && episodeMore.visibility != View.VISIBLE) {
                     episodePages.post { if (!episodePages.focusEpisode()) spread.playButton.requestFocus() }
                 }
-            }.onFailure {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (!isCurrentDetail(source) || this@DetailActivity.item?.id != currentItemId) return@launch
                 episodesFailed = true
                 renderEpisodes()
                 if (restoreFocus) episodeMore.requestFocus()
+            } finally {
+                if (moreEpisodesJob === job || moreEpisodesJob?.isActive != true) {
+                    episodeMore.setLoading(false)
+                }
             }
         }
     }
@@ -1195,7 +1381,13 @@ class DetailActivity : BaseActivity() {
         likeAction?.setCount(likeCount)
         lifecycleScope.launch {
             try {
-                val result = runCatching { source.setLike(item.id, target, reviewEpisodeId) }
+                val result = try {
+                    Result.success(source.setLike(item.id, target, reviewEpisodeId))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
                 if (version != socialVersion || this@DetailActivity.item?.id != item.id || this@DetailActivity.source !== source) {
                     return@launch
                 }
@@ -1204,10 +1396,11 @@ class DetailActivity : BaseActivity() {
                     likeCount = (likeCount + if (target) -1 else 1).coerceAtLeast(0)
                     likeAction?.setActive(!target)
                     likeAction?.setCount(likeCount)
-                    handleError(result.exceptionOrNull())
+                    handleError(result.exceptionOrNull()) { toggleLike() }
                 } else {
                     pendingLoginAction = null
-                    runCatching { container.library.setLike(source.record.id, item, target) }
+                    try { container.library.setLike(source.record.id, item, target) }
+                    catch (e: CancellationException) { throw e } catch (_: Exception) { }
                 }
             } finally {
                 if (version == socialVersion) likePending = false
@@ -1277,8 +1470,10 @@ class DetailActivity : BaseActivity() {
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (owns()) {
-                    if (e.isFavoriteAuthError() && adapter.supports(Cap.AUTH)) loginLauncher.launch(Router.loginIntent(this@DetailActivity))
-                    else FpToast.show(this@DetailActivity, e.message ?: getString(R.string.state_error))
+                    if (e.isFavoriteAuthError() && adapter.supports(Cap.AUTH)) {
+                        pendingLoginAction = { toggleCloudFavorite(adapter) }
+                        loginLauncher.launch(Router.loginIntent(this@DetailActivity))
+                    } else FpToast.show(this@DetailActivity, e.message ?: getString(R.string.state_error))
                 }
             }
         }
@@ -1301,10 +1496,18 @@ class DetailActivity : BaseActivity() {
             renderFavorite()
             lifecycleScope.launch {
                 try {
-                    runCatching { container.library.setFavorite(source.record.id, item, target) }
+                    container.library.setFavorite(source.record.id, item, target)
                     if (version == socialVersion && this@DetailActivity.item?.id == item.id) {
                         pendingLoginAction = null
                         FpToast.show(this@DetailActivity, getString(if (target) R.string.detail_favorited else R.string.gallery_unfavorited))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (version == socialVersion && this@DetailActivity.item?.id == item.id) {
+                        favorited = !target
+                        renderFavorite()
+                        FpToast.show(this@DetailActivity, e.message ?: getString(R.string.state_error))
                     }
                 } finally {
                     if (version == socialVersion) favoritePending = false
@@ -1321,7 +1524,13 @@ class DetailActivity : BaseActivity() {
         renderFavorite()
         lifecycleScope.launch {
             try {
-                val result = runCatching { source.setFavorite(item.id, target) }
+                val result = try {
+                    Result.success(source.setFavorite(item.id, target))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
                 if (version != socialVersion || this@DetailActivity.item?.id != item.id || this@DetailActivity.source !== source) {
                     return@launch
                 }
@@ -1329,10 +1538,11 @@ class DetailActivity : BaseActivity() {
                     favorited = !target
                     favoriteCount = (favoriteCount + if (target) -1 else 1).coerceAtLeast(0)
                     renderFavorite()
-                    handleError(result.exceptionOrNull())
+                    handleError(result.exceptionOrNull()) { toggleFavorite() }
                 } else {
                     pendingLoginAction = null
-                    runCatching { container.library.setFavorite(source.record.id, item, target) }
+                    try { container.library.setFavorite(source.record.id, item, target) }
+                    catch (e: CancellationException) { throw e } catch (_: Exception) { }
                 }
             } finally {
                 if (version == socialVersion) favoritePending = false
@@ -1352,9 +1562,17 @@ class DetailActivity : BaseActivity() {
             followAction?.setActive(target)
             lifecycleScope.launch {
                 try {
-                    runCatching { container.library.setFollow(source.record.id, item, target) }
+                    container.library.setFollow(source.record.id, item, target)
                     if (version == socialVersion && this@DetailActivity.item?.id == item.id) {
                         FpToast.show(this@DetailActivity, getString(if (target) R.string.detail_followed else R.string.gallery_unfollowed))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (version == socialVersion && this@DetailActivity.item?.id == item.id) {
+                        followed = !target
+                        followAction?.setActive(!target)
+                        FpToast.show(this@DetailActivity, e.message ?: getString(R.string.state_error))
                     }
                 } finally {
                     if (version == socialVersion) followPending = false
@@ -1371,17 +1589,24 @@ class DetailActivity : BaseActivity() {
         followAction?.setActive(target)
         lifecycleScope.launch {
             try {
-                val result = runCatching { source.setFollow(item.id, target) }
+                val result = try {
+                    Result.success(source.setFollow(item.id, target))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
                 if (version != socialVersion || this@DetailActivity.item?.id != item.id || this@DetailActivity.source !== source) {
                     return@launch
                 }
                 if (result.isFailure) {
                     followed = !target
                     followAction?.setActive(!target)
-                    handleError(result.exceptionOrNull())
+                    handleError(result.exceptionOrNull()) { toggleFollow() }
                 } else {
                     pendingLoginAction = null
-                    runCatching { container.library.setFollow(source.record.id, item, target) }
+                    try { container.library.setFollow(source.record.id, item, target) }
+                    catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     FpToast.show(this@DetailActivity, getString(if (target) R.string.detail_followed else R.string.gallery_unfollowed))
                 }
             } finally {
@@ -1402,9 +1627,17 @@ class DetailActivity : BaseActivity() {
             reserveAction?.setActive(target)
             lifecycleScope.launch {
                 try {
-                    runCatching { container.library.setReservation(source.record.id, item, target) }
+                    container.library.setReservation(source.record.id, item, target)
                     if (version == socialVersion && this@DetailActivity.item?.id == item.id) {
                         FpToast.show(this@DetailActivity, getString(if (target) R.string.detail_reserved else R.string.gallery_unreserved))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (version == socialVersion && this@DetailActivity.item?.id == item.id) {
+                        reserved = !target
+                        reserveAction?.setActive(!target)
+                        FpToast.show(this@DetailActivity, e.message ?: getString(R.string.state_error))
                     }
                 } finally {
                     if (version == socialVersion) reservePending = false
@@ -1421,17 +1654,24 @@ class DetailActivity : BaseActivity() {
         reserveAction?.setActive(target)
         lifecycleScope.launch {
             try {
-                val result = runCatching { source.setReservation(item.id, target) }
+                val result = try {
+                    Result.success(source.setReservation(item.id, target))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
                 if (version != socialVersion || this@DetailActivity.item?.id != item.id || this@DetailActivity.source !== source) {
                     return@launch
                 }
                 if (result.isFailure) {
                     reserved = !target
                     reserveAction?.setActive(!target)
-                    handleError(result.exceptionOrNull())
+                    handleError(result.exceptionOrNull()) { toggleReserve() }
                 } else {
                     pendingLoginAction = null
-                    runCatching { container.library.setReservation(source.record.id, item, target) }
+                    try { container.library.setReservation(source.record.id, item, target) }
+                    catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     FpToast.show(this@DetailActivity, getString(if (target) R.string.detail_reserved else R.string.gallery_unreserved))
                 }
             } finally {
@@ -1450,10 +1690,21 @@ class DetailActivity : BaseActivity() {
         return true
     }
 
-    private fun handleError(error: Throwable?) {
+    private suspend fun <T> capture(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    private fun handleError(error: Throwable?, retry: (() -> Unit)? = null) {
         val message = error?.message ?: getString(R.string.state_error)
         if (source?.supports(Cap.AUTH) == true && error is SourceException &&
             (error.code == 401 || error.code == 403 || message.contains("登录"))) {
+            // A stale cookie on a locally "logged in" account also needs to
+            // replay the action after the user signs in again.
+            if (retry != null) pendingLoginAction = retry
             loginLauncher.launch(Router.loginIntent(this))
         } else {
             pendingLoginAction = null
@@ -1467,13 +1718,29 @@ class DetailActivity : BaseActivity() {
         val source = source ?: return
         if (!loaded) return
         refreshCloudFavorite(source)
-        lifecycleScope.launch {
-            history = container.library.historyFor(source.record.id, itemId)
-            renderEpisodes()
-            if (source.record.id == "hongguo-v2" && source.account.loggedIn && source.supports(Cap.HISTORY)) {
+        progressRefreshJob?.cancel()
+        progressRefreshJob = lifecycleScope.launch {
+            val id = itemId
+            suspend fun refreshLocal(): Boolean {
+                val nextHistory = container.library.historyFor(source.record.id, id)
+                val nextProgress = container.library.episodeProgressFor(source.record.id, id)
+                if (!isCurrentDetail(source) || itemId != id) return false
+                if (nextHistory == history && nextProgress == episodeProgress) return false
+                history = nextHistory
+                episodeProgress = nextProgress
+                renderEpisodes()
+                return true
+            }
+            refreshLocal()
+            if (source.record.isHongguoV2Package() && source.account.loggedIn && source.supports(Cap.HISTORY)) {
                 cloudHistoryJob?.cancel()
                 cloudHistoryJob = lifecycleScope.launch { loadCloudHistory(source, itemId) }
             }
+            // PlayerActivity persists progress on an application-scoped IO
+            // writer; catch a late local commit so the selected episode and
+            // its progress line reflect the episode just watched.
+            kotlinx.coroutines.delay(350)
+            if (!isFinishing && !isDestroyed) refreshLocal()
         }
     }
 
@@ -1482,25 +1749,32 @@ class DetailActivity : BaseActivity() {
 private class DetailAction(context: android.content.Context, private val iconCode: String, private val label: String, count: Long) : LinearLayout(context) {
     private val ink = DetailInk(context)
     private val tv = Tokens.isTv(context)
-    private val iconView = FpIconView(context).apply { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
-    private val labelView = Ui.text(context, label, if (tv) 16f else 13f, ink.text).apply {
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    private val iconView = FpIconView(context).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+    private val labelView = Ui.text(context, label, if (tv) 16f else 12.5f, ink.text, maxLines = 2).apply {
+        gravity = Gravity.CENTER
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    private val countView = Ui.text(context, "", if (tv) 14f else 11f, ink.quiet, maxLines = 1).apply {
+        gravity = Gravity.CENTER
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private var count = count
 
     init {
-        orientation = HORIZONTAL
+        orientation = VERTICAL
         gravity = Gravity.CENTER
         isFocusable = true
         isClickable = true
-        minimumWidth = Ui.dp(context, if (tv) 88 else 68)
-        val pad = Ui.dp(context, 8)
-        setPaddingRelative(pad, Ui.dp(context, 6), pad, Ui.dp(context, 6))
-        minimumHeight = Ui.dp(context, if (tv) 54 else 48)
+        setPaddingRelative(Ui.dp(context, 4), Ui.dp(context, 8), Ui.dp(context, 4), Ui.dp(context, 8))
+        minimumHeight = Ui.dp(context, if (tv) 88 else 78)
         ink.focus(this)
-        labelView.gravity = Gravity.CENTER
-        addView(iconView, Ui.lp(Ui.dp(context, 26), Ui.dp(context, 26)))
-        addView(labelView, Ui.lp().apply { marginStart = Ui.dp(context, 5) })
+        addView(iconView, Ui.lp(Ui.dp(context, if (tv) 26 else 24), Ui.dp(context, if (tv) 26 else 24), gravity = Gravity.CENTER))
+        addView(labelView, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Ui.dp(context, 4)
+        })
+        addView(countView, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Ui.dp(context, 1)
+        })
         syncLabel()
     }
 
@@ -1529,12 +1803,18 @@ private class DetailAction(context: android.content.Context, private val iconCod
         }
         val inkColor = if (isSelected) ink.sand else ink.text
         val actionLabel = if (isSelected && selectedLabel != null) context.getString(selectedLabel) else label
-        val combined = if (count > 0) "$actionLabel  ${context.compactCount(count)}" else actionLabel
+        val compact = if (count > 0) context.compactCount(count) else ""
         iconView.setIcon(if (isSelected) selectedIcon else iconCode, if (tv) 25 else 22, inkColor)
-        labelView.text = combined
+        labelView.text = actionLabel
         labelView.setTextColor(inkColor)
+        // Keep the count line in layout (invisible when empty) so every tile
+        // in a row shares the same internal rhythm.
+        countView.text = compact.ifEmpty { " " }
+        countView.visibility = if (compact.isNotEmpty()) View.VISIBLE else View.INVISIBLE
+        countView.setTextColor(if (isSelected) ink.sand else ink.quiet)
+        val combined = if (compact.isNotEmpty()) "$actionLabel  $compact" else actionLabel
         contentDescription = combined
-        if (Build.VERSION.SDK_INT >= 26) tooltipText = actionLabel
+        if (Build.VERSION.SDK_INT >= 26) tooltipText = combined
     }
 }
 private fun android.content.Context.compactCount(value: Long): String {

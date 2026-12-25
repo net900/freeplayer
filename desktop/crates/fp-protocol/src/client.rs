@@ -15,10 +15,52 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use reqwest::header::{ACCEPT, AUTHORIZATION, COOKIE};
+use reqwest::header::{HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, COOKIE};
+use reqwest::redirect::{Action, Attempt, Policy};
 use reqwest::{Client, Method as HttpMethod};
 use serde_json::Value;
 use url::Url;
+
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+fn redirect_action(attempt: Attempt<'_>) -> Action {
+    if attempt.previous().len() >= MAX_REDIRECTS {
+        return attempt.error("too many redirects");
+    }
+    let Some(previous) = attempt.previous().last() else {
+        return attempt.follow();
+    };
+    let next = attempt.url();
+    if !matches!(next.scheme(), "http" | "https")
+        || next.host_str().is_none()
+        || !next.username().is_empty()
+        || next.password().is_some()
+    {
+        return attempt.error("unsafe redirect target");
+    }
+    let same_host = previous
+        .host_str()
+        .zip(next.host_str())
+        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+    if !same_host || (previous.scheme() == "https" && next.scheme() == "http") {
+        return attempt.error("cross-origin redirect is not allowed");
+    }
+    let previous_port = previous.port_or_known_default();
+    let next_port = next.port_or_known_default();
+    let upgrade = previous.scheme() == "http"
+        && next.scheme() == "https"
+        && previous_port == Some(80)
+        && next_port == Some(443);
+    if previous_port != next_port && !upgrade {
+        return attempt.error("redirect port change is not allowed");
+    }
+    attempt.follow()
+}
+
+fn protocol_error(code: i64, message: impl Into<String>) -> GatewayError {
+    SpError::new(code, message, "").into()
+}
 
 use crate::model::{
     error_code, AccountUser, ApiEnvelope, CalendarResult, CommentPage, DanmakuPage, EpisodePage,
@@ -101,10 +143,30 @@ impl GatewayClient {
         client_id: impl Into<String>,
     ) -> Result<Self, GatewayError> {
         let base = Url::parse(base_url.as_ref())?;
-        let http = Client::builder().build()?;
+        if !matches!(base.scheme(), "http" | "https")
+            || !base.has_host()
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(protocol_error(
+                error_code::BAD_REQUEST,
+                "网关地址必须是有效的 HTTP(S) 地址",
+            ));
+        }
+        let client_id = client_id.into();
+        if client_id.len() > 128
+            || HeaderValue::from_str(&client_id).is_err()
+            || client_id.chars().any(|ch| ch.is_control())
+        {
+            return Err(protocol_error(error_code::BAD_REQUEST, "无效的客户端标识"));
+        }
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(Policy::custom(redirect_action))
+            .build()?;
         Ok(Self {
             base,
-            client_id: client_id.into(),
+            client_id,
             timeout: Duration::from_secs(15),
             http,
             routes: RwLock::new(HashMap::new()),
@@ -171,16 +233,22 @@ impl GatewayClient {
     }
 
     pub async fn sources(&self) -> Result<Vec<SourceManifest>, GatewayError> {
-        // The address the user typed may itself be the source-list endpoint,
-        // e.g. https://host/v1/xxx/sources_test.php. Only append the default
-        // path when the address has no path of its own.
+        // The address may be a path-prefixed gateway (`https://host/app`) or
+        // itself a source-list endpoint (`https://host/v1/xxx/sources.php`).
+        // Try the default route under the configured base first, then fall
+        // back to requesting the typed address directly.
         let path = self.base.path();
         let has_path = !path.is_empty() && path != "/";
-        let data = if has_path {
-            self.send(Verb::Get, self.base.clone(), None, None, None, None)
-                .await?
-        } else {
+        let data = if !has_path {
             self.get("/v1/sources", &[], None, None).await?
+        } else {
+            match self.get("/v1/sources", &[], None, None).await {
+                Ok(data) if !list_objects(data.get("sources")).is_empty() => data,
+                _ => {
+                    self.send(Verb::Get, self.base.clone(), None, None, None, None)
+                        .await?
+                }
+            }
         };
         Ok(list_objects(data.get("sources"))
             .iter()
@@ -382,35 +450,30 @@ impl GatewayClient {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Category listing with the full filter selection. `filters` is keyed by
+    /// the selector group id returned by [`Self::category_meta`] (for example
+    /// `genre`, `content_type`, `update_status` or `category_dim_art_style`);
+    /// multi-select values are comma joined. Legacy aliases (`theme`, `role`,
+    /// `epoch`, `online`) and their canonical `category_dim_*`/`online_time`
+    /// names are kept in sync for older gateways.
     pub async fn category(
         &self,
         source_id: &str,
         tag: Option<&str>,
-        genre: Option<&str>,
-        theme: Option<&str>,
-        role: Option<&str>,
-        epoch: Option<&str>,
-        sort: Option<&str>,
-        gender: Option<&str>,
-        online_time: Option<&str>,
+        filters: &BTreeMap<String, String>,
         cursor: Option<&str>,
         limit: i64,
     ) -> Result<ItemPage, GatewayError> {
-        let mut params = Vec::new();
-        for (key, value) in [
-            ("tag", tag),
-            ("genre", genre),
-            ("theme", theme),
-            ("role", role),
-            ("epoch", epoch),
-            ("sort", sort),
-            ("gender", gender),
-            ("online_time", online_time),
-            ("cursor", cursor),
-        ] {
-            push_non_empty(&mut params, key, value);
+        let normalized = normalize_category_filters(filters);
+        let mut params: Vec<(&str, String)> = Vec::new();
+        push_non_empty(&mut params, "tag", tag);
+        for (key, value) in &normalized {
+            if key == "tag" && tag.is_some_and(|tag| !tag.is_empty()) {
+                continue;
+            }
+            params.push((key.as_str(), value.clone()));
         }
+        push_non_empty(&mut params, "cursor", cursor);
         params.push(("limit", limit.to_string()));
         let path = format!("/v1/{}/category", encode_component(source_id));
         Ok(ItemPage::from_json(&Value::Object(
@@ -418,16 +481,33 @@ impl GatewayClient {
         )))
     }
 
+    /// Category selector panels. The current selection (notably `genre` and
+    /// `content_type`) is forwarded alongside the legacy `type` tag so the
+    /// gateway can return the matching panel for the active genre.
     pub async fn category_meta(
         &self,
         source_id: &str,
         tag: Option<&str>,
+        filters: &BTreeMap<String, String>,
     ) -> Result<Vec<FilterGroup>, GatewayError> {
         let path = format!("/v1/{}/category/meta", encode_component(source_id));
-        let params: Vec<(&str, String)> = tag
-            .filter(|tag| !tag.is_empty())
-            .map(|tag| vec![("type", tag.to_string())])
-            .unwrap_or_default();
+        let normalized = normalize_category_filters(filters);
+        let mut params: Vec<(&str, String)> = Vec::new();
+        let tag = tag.filter(|tag| !tag.is_empty());
+        push_non_empty(&mut params, "type", tag);
+        push_non_empty(&mut params, "tag", tag);
+        for (key, value) in &normalized {
+            if key == "tag" && tag.is_some() {
+                continue;
+            }
+            params.push((key.as_str(), value.clone()));
+        }
+        if !normalized.contains_key("genre") {
+            if let Some(genre) = tag {
+                params.push(("genre", genre.to_string()));
+            }
+        }
+        params.push(("scene", category_scene(&normalized, tag).to_string()));
         let data = self.get(&path, &params, None, None).await?;
         Ok(list_objects(data.get("groups"))
             .iter()
@@ -1110,10 +1190,12 @@ impl GatewayClient {
             .request(verb.http(), url.clone())
             .timeout(timeout.unwrap_or(self.timeout))
             .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
             .header("X-Client-Id", &self.client_id)
             .header("X-Source-Protocol", "1");
 
-        request = self.attach_credentials(request, source_id);
+        request =
+            self.attach_credentials(request, source_id, url.origin() == self.base.origin())?;
         if let Some(headers) = headers {
             for (name, value) in headers {
                 request = request.header(*name, *value);
@@ -1123,9 +1205,28 @@ impl GatewayClient {
             request = request.json(&body);
         }
 
-        let response = request.send().await?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| GatewayError::Http(error.without_url()))?;
         let status = response.status().as_u16();
-        let bytes = response.bytes().await?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(protocol_error(error_code::UPSTREAM_FAILED, "网关响应过大"));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| GatewayError::Http(error.without_url()))?
+        {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(protocol_error(error_code::UPSTREAM_FAILED, "网关响应过大"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
 
         let result = self.decode(status, &bytes);
         log::debug!(
@@ -1223,9 +1324,13 @@ impl GatewayClient {
         &self,
         mut request: reqwest::RequestBuilder,
         source_id: Option<&str>,
-    ) -> reqwest::RequestBuilder {
+        same_origin: bool,
+    ) -> Result<reqwest::RequestBuilder, GatewayError> {
+        if !same_origin {
+            return Ok(request);
+        }
         let Some(source_id) = source_id else {
-            return request;
+            return Ok(request);
         };
         let credentials = self
             .credentials
@@ -1234,7 +1339,7 @@ impl GatewayClient {
             .get(source_id)
             .cloned();
         let Some(credentials) = credentials else {
-            return request;
+            return Ok(request);
         };
 
         let authorization = credentials
@@ -1242,7 +1347,7 @@ impl GatewayClient {
             .cloned()
             .unwrap_or_default();
         if !authorization.is_empty() {
-            request = request.header(AUTHORIZATION, authorization);
+            request = request.header(AUTHORIZATION, header_value(&authorization)?);
         } else {
             let token = credentials.get("token").cloned().unwrap_or_default();
             if !token.is_empty() {
@@ -1255,18 +1360,22 @@ impl GatewayClient {
                     .cloned()
                     .unwrap_or_else(|| "Bearer ".to_string());
                 if !header.is_empty() {
-                    request = request.header(header, format!("{prefix}{token}"));
+                    request = request.header(
+                        credential_header_name(&header)?,
+                        header_value(&format!("{prefix}{token}"))?,
+                    );
                 } else {
-                    request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+                    request =
+                        request.header(AUTHORIZATION, header_value(&format!("Bearer {token}"))?);
                 }
             }
         }
 
         let cookie = credentials.get("cookie").cloned().unwrap_or_default();
         if !cookie.is_empty() {
-            request = request.header(COOKIE, cookie);
+            request = request.header(COOKIE, header_value(&cookie)?);
         }
-        request
+        Ok(request)
     }
 
     fn map_route(&self, path: &str) -> String {
@@ -1306,6 +1415,14 @@ impl GatewayClient {
                 relative
             ))?
         };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || (self.base.scheme() == "https" && url.scheme() == "http")
+        {
+            return Err(protocol_error(error_code::BAD_REQUEST, "网关请求地址无效"));
+        }
         if !query.is_empty() {
             let mut pairs: Vec<(String, String)> = url
                 .query_pairs()
@@ -1335,9 +1452,10 @@ impl GatewayClient {
                             )
                         {
                             *path = format!(
-                                "{}://{}{}",
+                                "{}://{}{}{}",
                                 self.base.scheme(),
                                 self.base.authority(),
+                                self.base.path().trim_end_matches('/'),
                                 path
                             );
                         }
@@ -1357,6 +1475,50 @@ impl GatewayClient {
 fn push_non_empty<'a>(params: &mut Vec<(&'a str, String)>, key: &'a str, value: Option<&str>) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         params.push((key, value.to_string()));
+    }
+}
+
+/// Normalizes a category filter selection map without dropping any selector
+/// group. Legacy aliases stay wire-compatible in both directions.
+fn normalize_category_filters(filters: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (key, value) in filters {
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        out.insert(key.to_string(), value.to_string());
+    }
+    for (alias, canonical) in [
+        ("theme", "category_dim_theme"),
+        ("role", "category_dim_role"),
+        ("epoch", "category_dim_epoch"),
+        ("online", "online_time"),
+    ] {
+        let value = out.get(canonical).or_else(|| out.get(alias)).cloned();
+        if let Some(value) = value {
+            out.insert(alias.to_string(), value.clone());
+            out.insert(canonical.to_string(), value);
+        }
+    }
+    out
+}
+
+/// Mirrors the gateway's short-filter scene selection so category metadata can
+/// be requested for the active genre even through legacy gateways.
+fn category_scene(filters: &BTreeMap<String, String>, tag: Option<&str>) -> &'static str {
+    let raw = filters
+        .get("content_type")
+        .or_else(|| filters.get("genre"))
+        .map(String::as_str)
+        .or(tag)
+        .unwrap_or("");
+    let first = raw.split(',').next().unwrap_or("").trim();
+    match first {
+        "comic_series" | "漫剧" => "comic_series",
+        "ai_series" | "AI剧" | "ai剧" => "ai_series",
+        _ => "default",
     }
 }
 
@@ -1477,6 +1639,39 @@ fn fill_template(template: &str, source_id: &str, rest: &str) -> String {
         .replace("{item_id}", &encode_component(item))
         .replace("{comment_id}", &encode_component(comment))
         .replace("{album_id}", &encode_component(item))
+}
+
+fn header_value(raw: &str) -> Result<HeaderValue, GatewayError> {
+    if raw.len() > 16 * 1024 || raw.chars().any(|ch| ch.is_control()) {
+        return Err(protocol_error(error_code::BAD_REQUEST, "网关登录凭据无效"));
+    }
+    HeaderValue::from_str(raw)
+        .map_err(|_| protocol_error(error_code::BAD_REQUEST, "网关登录凭据无效"))
+}
+
+fn credential_header_name(raw: &str) -> Result<HeaderName, GatewayError> {
+    let name = HeaderName::from_bytes(raw.as_bytes())
+        .map_err(|_| protocol_error(error_code::BAD_REQUEST, "网关登录凭据头无效"))?;
+    if matches!(
+        name.as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "x-client-id"
+            | "x-source-protocol"
+    ) {
+        return Err(protocol_error(
+            error_code::BAD_REQUEST,
+            "网关登录凭据头无效",
+        ));
+    }
+    Ok(name)
 }
 
 #[cfg(test)]

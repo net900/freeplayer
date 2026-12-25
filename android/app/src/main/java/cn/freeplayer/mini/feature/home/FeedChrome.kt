@@ -22,10 +22,28 @@ internal class FeedRoot(context: Context) : FrameLayout(context) {
     var idle: FeedCleanController? = null
     private val accessibility = context.getSystemService(AccessibilityManager::class.java)
     private val exploration = AccessibilityManager.TouchExplorationStateChangeListener { idle?.refresh() }
+    /** Top status-bar/cutout band reserved for the system pull-down gesture. */
+    var topGuardPx: Float = 0f
+    var onTopGuardChanged: ((Boolean) -> Unit)? = null
+    private var guardingTop = false
 
     fun allowsClean() = hasWindowFocus() && accessibility?.isTouchExplorationEnabled != true
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (topGuardPx > 0f && event.y < topGuardPx) {
+                    guardingTop = true
+                    onTopGuardChanged?.invoke(true)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (guardingTop) {
+                    guardingTop = false
+                    onTopGuardChanged?.invoke(false)
+                }
+            }
+        }
         // Hit-test first: never reveal a live control under the finger that wakes the screen.
         val handled = super.dispatchTouchEvent(event)
         when (event.actionMasked) {
@@ -53,6 +71,10 @@ internal class FeedRoot(context: Context) : FrameLayout(context) {
     }
 
     override fun onDetachedFromWindow() {
+        if (guardingTop) {
+            guardingTop = false
+            onTopGuardChanged?.invoke(false)
+        }
         accessibility?.removeTouchExplorationStateChangeListener(exploration)
         idle?.stop()
         super.onDetachedFromWindow()

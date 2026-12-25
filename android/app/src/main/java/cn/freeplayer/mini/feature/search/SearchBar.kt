@@ -7,7 +7,6 @@ import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.text.InputType
 import android.util.TypedValue
-import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -38,8 +37,7 @@ internal class SearchBar(
     private val palette = Tokens.palette(context)
     private val tv = Tokens.isTv(context)
     private val compact = resources.configuration.screenWidthDp < 360
-    private val editingContext = ContextThemeWrapper(context,
-        if (palette.isLight) R.style.SearchEditorTheme_Light else R.style.SearchEditorTheme)
+    private val editingContext = Ui.editorContext(context)
     private val editor = EditText(editingContext)
     private val backButton = FpIconButton(context, FpIcons.arrow_back)
     private val clear = FpIconButton(context, FpIcons.close)

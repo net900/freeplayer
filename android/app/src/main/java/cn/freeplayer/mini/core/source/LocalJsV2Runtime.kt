@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.core.source
 
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.SourceException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -31,6 +32,7 @@ internal class LocalJsV2Runtime(
     private val job: Job,
     private val deadline: Long,
     private val compiled: LocalJsV2Compiled? = null,
+    private val cacheKey: String = "",
 ) {
     private var jsStart = 0L
     private var jsRemaining = limits.jsMillis * 1_000_000L
@@ -55,9 +57,17 @@ internal class LocalJsV2Runtime(
         }
     }
 
-    fun load(script: String, readManifest: Boolean): JSONObject? = runJs { cx ->
+    private fun compileAndRun(cx: Context, script: String, readManifest: Boolean): Pair<LocalJsV2Compiled, JSONObject?> {
+        val (compiledScript, fromCache) = RhinoSnapshotCache.compileOrLoad(
+            cx,
+            script.removePrefix("\uFEFF"),
+            "fp-source-v2.js",
+            cacheKey,
+        )
+        if (fromCache) StartupTrace.markOnce("v2_script_cache_hit")
+        else if (cacheKey.isNotEmpty()) StartupTrace.markOnce("v2_script_cache_saved")
         val loadedScope = cx.initSafeStandardObjects()
-        cx.evaluateString(loadedScope, script.removePrefix("\uFEFF"), "fp-source-v2.js", 1, null)
+        compiledScript.exec(cx, loadedScope)
         val loadedSource = loadedScope.get("__FP_SOURCE_V2", loadedScope) as? NativeObject
             ?: invalidV2("Missing __FP_SOURCE_V2 object")
         val loadedStart = loadedSource.get("start", loadedSource) as? Function
@@ -65,22 +75,16 @@ internal class LocalJsV2Runtime(
         val loadedResume = loadedSource.get("resume", loadedSource) as? Function
             ?: invalidV2("Missing V2 resume function")
         scope = loadedScope; source = loadedSource; start = loadedStart; resume = loadedResume
-        if (readManifest) project(loadedSource.get("manifest", loadedSource)) else null
+        val manifest = if (readManifest) project(loadedSource.get("manifest", loadedSource)) else null
+        return LocalJsV2Compiled(Any(), loadedScope, loadedSource, loadedStart, loadedResume) to manifest
+    }
+
+    fun load(script: String, readManifest: Boolean): JSONObject? = runJs { cx ->
+        compileAndRun(cx, script, readManifest).second
     }
 
     fun compileScript(script: String, readManifest: Boolean): Pair<LocalJsV2Compiled, JSONObject?> =
-        runJs { cx ->
-            val loadedScope = cx.initSafeStandardObjects()
-            cx.evaluateString(loadedScope, script.removePrefix("\uFEFF"), "fp-source-v2.js", 1, null)
-            val loadedSource = loadedScope.get("__FP_SOURCE_V2", loadedScope) as? NativeObject
-                ?: invalidV2("Missing __FP_SOURCE_V2 object")
-            val loadedStart = loadedSource.get("start", loadedSource) as? Function
-                ?: invalidV2("Missing V2 start function")
-            val loadedResume = loadedSource.get("resume", loadedSource) as? Function
-                ?: invalidV2("Missing V2 resume function")
-            val manifest = if (readManifest) project(loadedSource.get("manifest", loadedSource)) else null
-            LocalJsV2Compiled(Any(), loadedScope, loadedSource, loadedStart, loadedResume) to manifest
-        }
+        runJs { cx -> compileAndRun(cx, script, readManifest) }
 
     private fun <T> withScope(block: (Context, ScriptableObject, NativeObject, Function, Function) -> T): T {
         val active = compiled ?: LocalJsV2Compiled(
@@ -92,9 +96,11 @@ internal class LocalJsV2Runtime(
         }
     }
 
-    fun start(operation: String, args: JSONObject): JSONObject =
+    fun start(operation: String, args: JSONObject): JSONObject = start(operation, args.toString())
+
+    fun start(operation: String, argsJson: String): JSONObject =
         withScope { cx, activeScope, activeSource, activeStart, _ ->
-            val scriptArgs = JsonParser(cx, activeScope).parseValue(args.toString())
+            val scriptArgs = JsonParser(cx, activeScope).parseValue(argsJson)
             project(activeStart.call(cx, activeScope, activeSource, arrayOf(operation, scriptArgs)))
         }
 
@@ -107,6 +113,22 @@ internal class LocalJsV2Runtime(
             val scriptResponse = cx.newObject(activeScope)
             ScriptableObject.putProperty(scriptResponse, "status", response.status.toDouble())
             ScriptableObject.putProperty(scriptResponse, "body", response.body)
+            project(activeResume.call(cx, activeScope, activeSource, arrayOf(scriptState, scriptResponse)))
+        }
+
+    fun resumeParallel(state: JSONObject, responses: List<LocalJsV2Response>): JSONObject =
+        withScope { cx, activeScope, activeSource, _, activeResume ->
+            val parser = JsonParser(cx, activeScope)
+            val scriptState = parser.parseValue(state.toString())
+            val array = cx.newArray(activeScope, responses.size)
+            responses.forEachIndexed { index, response ->
+                val item = cx.newObject(activeScope)
+                ScriptableObject.putProperty(item, "status", response.status.toDouble())
+                ScriptableObject.putProperty(item, "body", response.body)
+                ScriptableObject.putProperty(array, index, item)
+            }
+            val scriptResponse = cx.newObject(activeScope)
+            ScriptableObject.putProperty(scriptResponse, "responses", array)
             project(activeResume.call(cx, activeScope, activeSource, arrayOf(scriptState, scriptResponse)))
         }
 

@@ -59,11 +59,13 @@ internal fun View.insetSettingsContent(column: View, body: View) {
     val right = body.paddingRight
     val bottom = body.paddingBottom
     setOnApplyWindowInsetsListener { _, insets ->
-        val safe = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets).getInsets(
+        val compat = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets)
+        val safe = compat.getInsets(
             androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout(),
         )
+        val ime = compat.getInsets(androidx.core.view.WindowInsetsCompat.Type.ime()).bottom
         column.setPadding(safe.left, safe.top, safe.right, 0)
-        body.setPadding(left, top, right, bottom + safe.bottom)
+        body.setPadding(left, top, right, bottom + maxOf(safe.bottom, ime))
         insets
     }
 }
@@ -161,7 +163,7 @@ object SettingsWidgets {
 
     fun input(context: Context, hint: String, multiline: Boolean = false): EditText {
         val palette = Tokens.palette(context)
-        return EditText(context).apply {
+        return EditText(Ui.editorContext(context)).apply {
             this.hint = hint
             setTextColor(palette.text)
             setHintTextColor(palette.textFaint)
@@ -191,7 +193,7 @@ object SettingsWidgets {
 /** Tappable row that opens another page / list. */
 class SettingActionRow @JvmOverloads constructor(
     context: Context,
-    title: String,
+    private val titleText: String,
     summary: String = "",
     private val trailing: String = "",
     private val onClick: () -> Unit,
@@ -210,7 +212,7 @@ class SettingActionRow @JvmOverloads constructor(
         isFocusable = true
         FocusHelper.attach(this, 1.02f)
         val column = Ui.column(context)
-        val titleView = Ui.text(context, title, if (Tokens.isTv(context)) 19f else 16f, palette.text)
+        val titleView = Ui.text(context, titleText, if (Tokens.isTv(context)) 19f else 16f, palette.text)
         column.addView(titleView)
         summaryView = Ui.text(context, summary, if (Tokens.isTv(context)) 15f else 13f, palette.textDim, maxLines = 2)
         summaryView.visibility = if (summary.isBlank()) GONE else VISIBLE
@@ -223,12 +225,19 @@ class SettingActionRow @JvmOverloads constructor(
         chevron.setIcon(FpIcons.chevron_right, if (Tokens.isTv(context)) 22 else 18, palette.textFaint)
         addView(chevron, Ui.lp(Ui.dp(context, 22), Ui.dp(context, 22)).apply { leftMargin = Ui.dp(context, 4) })
         setOnClickListener { onClick() }
-        contentDescription = title
+        updateDescription()
     }
 
     fun setSummary(value: String) {
         summaryView.text = value
         summaryView.visibility = if (value.isBlank()) GONE else VISIBLE
+        updateDescription()
+    }
+
+    private fun updateDescription() {
+        contentDescription = listOf(titleText, summaryView.text?.toString().orEmpty(), trailing)
+            .filter { it.isNotBlank() }
+            .joinToString("，")
     }
 }
 
@@ -329,18 +338,21 @@ class SettingSliderRow @JvmOverloads constructor(
         addView(seek, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = Ui.dp(context, 6)
         })
-        setValue(initialValue, notify = false)
+        contentDescription = title
+        seek.contentDescription = title
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                 val value = valueFor(progress)
-                valueLabel.text = formatter(value)
+                val formatted = formatter(value)
+                valueLabel.text = formatted
+                androidx.core.view.ViewCompat.setStateDescription(bar, formatted)
                 if (fromUser && !binding) onChanged(value)
             }
 
             override fun onStartTrackingTouch(bar: SeekBar) = Unit
             override fun onStopTrackingTouch(bar: SeekBar) = Unit
         })
-        contentDescription = title
+        setValue(initialValue, notify = false)
     }
 
     fun setValue(value: Int, notify: Boolean = false) {
@@ -349,7 +361,9 @@ class SettingSliderRow @JvmOverloads constructor(
         binding = true
         seek.progress = progress
         binding = false
-        valueLabel.text = formatter(clamped)
+        val formatted = formatter(clamped)
+        valueLabel.text = formatted
+        androidx.core.view.ViewCompat.setStateDescription(seek, formatted)
         if (notify) onChanged(clamped)
     }
 

@@ -7,10 +7,9 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import cn.freeplayer.mini.core.download.OfflineDownloads
 import cn.freeplayer.mini.core.download.OfflineMediaCache
-import cn.freeplayer.mini.core.source.GatewayManager
 import cn.freeplayer.mini.core.source.LocalJsV2Plugin
 import cn.freeplayer.mini.core.source.OkHttpLocalJsV2Transport
-import cn.freeplayer.mini.core.source.RemoteV2Script
+import cn.freeplayer.mini.core.source.LocalV2Script
 import cn.freeplayer.mini.core.source.SourceRegistry
 import cn.freeplayer.mini.core.storage.Db
 import cn.freeplayer.mini.core.storage.LibraryStore
@@ -48,9 +47,10 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
         followItems = { id -> library.follows().filter { it.sourceId == id }.map { it.toItem() } },
         reservationItems = { id -> library.reservations().filter { it.sourceId == id }.map { it.toItem() } },
     )
-    val skip = cn.freeplayer.mini.core.storage.SkipStore(app)
-    val seriesSpeed = cn.freeplayer.mini.core.storage.SeriesSpeedStore(app)
-    private val v2Script = RemoteV2Script(app, sourceStore, http)
+    // Browse-only startup never opens the player-only preference files.
+    val skip by lazy { cn.freeplayer.mini.core.storage.SkipStore(app) }
+    val seriesSpeed by lazy { cn.freeplayer.mini.core.storage.SeriesSpeedStore(app) }
+    private val v2Script = LocalV2Script(app, sourceStore)
     /**
      * Host-owned V2 policy. For both the asset and explicit updates,
      * only these origins, headers and CDN suffixes are ever reachable.
@@ -86,13 +86,6 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
             localLibrary = v2LocalLibrary,
         )
     )
-    val gateway = GatewayManager(
-        context = app,
-        http = http,
-        clientId = settings.settings.value.clientId,
-        scope = scope,
-        onCoreUpdated = { cn.freeplayer.mini.core.update.AppRelaunch.restart(app) },
-    )
     /**
      * Lazy so a normal browse-only cold start does not open the download
      * database or scan the offline cache; the first player creation opens the
@@ -102,54 +95,71 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
     val offlineCache by lazy { OfflineMediaCache(app) }
     val playback by lazy { cn.freeplayer.mini.core.player.PlaybackEnvironment(app) }
     val downloads by lazy { OfflineDownloads(app, offlineCache, settings, playback, sources, scope) }
-    val decoder = cn.freeplayer.mini.core.player.DecoderManager(app, http)
     val sources = SourceRegistry(
         context = app,
         http = http,
         store = sourceStore,
         settings = settings,
-        gateway = gateway,
         scope = scope,
         localJsV2Plugins = v2Plugins,
-        onSourceRemoved = { id -> if (id == "hongguo-v2") clearV2Session() },
+        onSourceRemoved = { id -> if (id == "hongguo-v2" || id.startsWith("hongguo-v2_")) clearV2Session() },
     )
-    val updater = AppUpdater(app, http, BuildConfig.APP_UPDATE_URL)
+    val updater by lazy { AppUpdater(app, http, BuildConfig.APP_UPDATE_URL) }
     /**
      * Room-scoped, not Activity-scoped: the host can leave the player to pick
      * another show and the relay survives; the next PlayerActivity rebinds and
-     * broadcasts the new content.
+     * broadcasts the new content. Created on first player/room use.
      */
-    val together = cn.freeplayer.mini.core.player.TogetherSession(
-        context = app,
-        scope = scope,
-        selfId = settings.settings.value.clientId,
-    )
+    val decoder by lazy { cn.freeplayer.mini.core.player.DecoderManager(app, http) }
+
+    val together by lazy {
+        cn.freeplayer.mini.core.player.TogetherSession(
+            context = app,
+            scope = scope,
+            selfId = settings.settings.value.clientId,
+        )
+    }
 
     val isTv: Boolean = detectTv(app)
     /** Touch-first large screen: tablet, foldable unfolded, Chromebook. */
-    val isTablet: Boolean = detectTablet(app)
+    val isTablet: Boolean = !isTv && app.resources.configuration.smallestScreenWidthDp >= 600
 
     init {
-        // If a previous process left queued downloads, initialize the manager
-        // during app startup so its listener can restart the dataSync service;
-        // the lazy manager alone is not reachable from a browse-only launch.
-        if (File(app.filesDir, "offline_downloads").exists()) {
-            runCatching { downloads }
+        scope.launch {
+            runCatching { sources.init() }
+            // Startup loads only the cached local JS source. Non-essential
+            // maintenance waits until the first home frame and playback plan
+            // have had a chance to use the network and JS lock uncontended.
+            if (!BuildConfig.DEBUG) {
+                if (sources.needsStartupChoice) {
+                    // First run lands on the source picker: warm its catalog in
+                    // parallel with Activity inflation and the first frame.
+                    launch { runCatching { sources.fetchRecommended() } }
+                }
+                launch {
+                    kotlinx.coroutines.delay(8_000)
+                    runCatching { sources.syncInstalledLocalSources() }
+                }
+                launch {
+                    kotlinx.coroutines.delay(15_000)
+                    runCatching { updater.check() }
+                }
+            }
         }
         scope.launch {
+            kotlinx.coroutines.delay(1_500)
+            // If a previous process left queued downloads, initialize the manager
+            // shortly after startup so its listener can restart the dataSync service.
+            if (File(app.filesDir, "offline_downloads").exists()) {
+                runCatching { downloads }
+            }
+        }
+        scope.launch {
+            kotlinx.coroutines.delay(4_000)
             // Caches are memory-only now; remove the old on-disk budgets once
             // so an upgrade frees the hundreds of MB accumulated before.
             runCatching { File(app.cacheDir, "video_cache").deleteRecursively() }
             runCatching { File(app.cacheDir, "covers").deleteRecursively() }
-        }
-        scope.launch {
-            runCatching { sources.init() }
-            // Background checks for installed gateways and app updates.
-            if (!BuildConfig.DEBUG) {
-                kotlinx.coroutines.delay(4_000)
-                runCatching { sources.checkInstalledSourceUpdates() }
-                runCatching { updater.check() }
-            }
         }
     }
 

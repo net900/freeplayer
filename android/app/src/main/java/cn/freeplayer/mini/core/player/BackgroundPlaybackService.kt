@@ -75,7 +75,14 @@ class BackgroundPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_TOGGLE -> {
-                if (PlaybackBridge.player?.isPlaying == true) pause() else play()
+                val player = PlaybackBridge.player
+                if (player == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                bind(player)
+                if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) pause() else play()
+                startForegroundCompat()
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
@@ -83,11 +90,25 @@ class BackgroundPlaybackService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
+                val player = PlaybackBridge.player
+                if (player == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                bind(player)
                 pause()
+                startForegroundCompat()
                 return START_NOT_STICKY
             }
             ACTION_PLAY -> {
+                val player = PlaybackBridge.player
+                if (player == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                bind(player)
                 play()
+                startForegroundCompat()
                 return START_NOT_STICKY
             }
         }
@@ -128,6 +149,7 @@ class BackgroundPlaybackService : Service() {
 
     private fun play() {
         PlaybackBridge.player?.let { player ->
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
             player.play()
             PlaybackBridge.pausedByUser = false
         }
@@ -163,9 +185,10 @@ class BackgroundPlaybackService : Service() {
     private fun updateSessionAndNotification() {
         val player = PlaybackBridge.player ?: return
         val state = when {
+            player.playbackState == Player.STATE_ENDED -> PlaybackState.STATE_STOPPED
+            !player.playWhenReady -> PlaybackState.STATE_PAUSED
             player.isPlaying -> PlaybackState.STATE_PLAYING
             player.playbackState == Player.STATE_BUFFERING -> PlaybackState.STATE_BUFFERING
-            player.playbackState == Player.STATE_ENDED -> PlaybackState.STATE_STOPPED
             else -> PlaybackState.STATE_PAUSED
         }
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
@@ -190,7 +213,9 @@ class BackgroundPlaybackService : Service() {
 
     private fun buildNotification(): Notification {
         val player = PlaybackBridge.player
-        val playing = player?.isPlaying == true
+        val playing = player?.let {
+            it.playWhenReady && it.playbackState != Player.STATE_ENDED
+        } == true
         val toggle = if (playing) {
             notificationAction(android.R.drawable.ic_media_pause, "暂停", ACTION_TOGGLE)
         } else {
@@ -241,6 +266,12 @@ class BackgroundPlaybackService : Service() {
             putExtra(Router.EXTRA_EPISODE_INDEX, PlaybackBridge.episodeIndex)
             putExtra(Router.EXTRA_TITLE, PlaybackBridge.title)
             putExtra(Router.EXTRA_COVER, PlaybackBridge.cover)
+            if (PlaybackBridge.contentType.isNotEmpty()) {
+                putExtra(Router.EXTRA_CONTENT_TYPE, PlaybackBridge.contentType)
+            }
+            if (PlaybackBridge.albumId.isNotEmpty()) {
+                putExtra(Router.EXTRA_ALBUM_ID, PlaybackBridge.albumId)
+            }
             if (PlaybackBridge.downloadId.isNotEmpty()) {
                 putExtra(Router.EXTRA_DOWNLOAD_ID, PlaybackBridge.downloadId)
             }

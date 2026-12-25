@@ -13,9 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import cn.freeplayer.mini.BuildConfig
 import cn.freeplayer.mini.R
-import cn.freeplayer.mini.core.source.GatewayState
 import cn.freeplayer.mini.core.ui.BaseActivity
-import cn.freeplayer.mini.core.ui.Router
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
@@ -29,9 +27,8 @@ import cn.freeplayer.mini.core.update.UpdateState
 import kotlinx.coroutines.launch
 
 /**
- * APK update check/download/verify/install plus the Hongguo gateway core
- * installer. Network work always runs on IO inside the core updater; this
- * activity only renders state flows.
+ * APK update check/download/verify/install. Network work always runs on IO
+ * inside the core updater; this activity only renders state flows.
  */
 class UpdateActivity : BaseActivity() {
 
@@ -41,12 +38,8 @@ class UpdateActivity : BaseActivity() {
     private lateinit var appSize: TextView
     private lateinit var appProgress: ProgressBar
     private lateinit var appButton: FpButton
-    private lateinit var gatewayStatus: TextView
-    private lateinit var gatewayProgress: ProgressBar
-    private lateinit var gatewayButton: FpButton
 
     private var lastInfo: UpdateInfo? = null
-    private var gatewayBusy = false
     private var updateBusy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -139,34 +132,6 @@ class UpdateActivity : BaseActivity() {
         app.addRow(appWrap)
         content.addView(app)
 
-        // ----------------------------------------------------------- gateway core
-        val gateway = SettingsSection(this, getString(R.string.st_update_section_gateway))
-        val gatewayWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, Ui.dp(this@UpdateActivity, 12), 0, Ui.dp(this@UpdateActivity, 14))
-        }
-        gatewayStatus = Ui.text(this, getString(R.string.st_gateway_idle), if (isTv) 16f else 14f, palette.textDim, maxLines = 4)
-        gatewayStatus.setLineSpacing(Ui.dp(this, 2).toFloat(), 1.15f)
-        gatewayWrap.addView(gatewayStatus)
-        gatewayProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000
-            visibility = View.GONE
-            progressTintList = android.content.res.ColorStateList.valueOf(palette.accent)
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(palette.surface3)
-        }
-        gatewayWrap.addView(gatewayProgress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4)).apply {
-            topMargin = Ui.dp(this@UpdateActivity, 10)
-        })
-        gatewayButton = FpButton(this, getString(R.string.st_gateway_install), ButtonStyle.SECONDARY).apply {
-            minimumHeight = Ui.dp(this@UpdateActivity, 44)
-            setOnClickListener { runGatewayAction() }
-        }
-        gatewayWrap.addView(gatewayButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = Ui.dp(this@UpdateActivity, 12)
-        })
-        gateway.addRow(gatewayWrap)
-        content.addView(gateway)
-
         content.addView(View(this), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 12)))
     }
 
@@ -174,7 +139,6 @@ class UpdateActivity : BaseActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { container.updater.state.collect { renderUpdate(it) } }
-                launch { container.sources.gatewayState.collect { renderGateway(it) } }
             }
         }
     }
@@ -249,7 +213,7 @@ class UpdateActivity : BaseActivity() {
             }
             is UpdateState.Failed -> {
                 appStatus.text = getString(R.string.st_update_failed, state.message)
-                appStatus.setTextColor(palette.danger)
+                appStatus.setTextColor(palette.dangerText)
                 appProgress.visibility = View.GONE
                 appButton.setLabel(getString(R.string.st_update_retry))
                 appButton.setFpStyle(ButtonStyle.SECONDARY)
@@ -318,97 +282,4 @@ class UpdateActivity : BaseActivity() {
         const val EXTRA_AUTO_DOWNLOAD = "auto_update_download"
     }
 
-    private fun runGatewayAction() {
-        if (gatewayBusy) return
-        gatewayBusy = true
-        gatewayButton.setLoading(true)
-        lifecycleScope.launch {
-            if (container.gateway.checkForUpdate()) {
-                FpToast.show(this@UpdateActivity, getString(R.string.src_check_started))
-            } else {
-                Router.openSources(this@UpdateActivity)
-            }
-            gatewayBusy = false
-            renderGateway(container.sources.gatewayState.value)
-        }
-    }
-
-    private fun renderGateway(state: GatewayState) {
-        if (!::gatewayStatus.isInitialized) return
-        val palette = Tokens.palette(this)
-        if (!container.gateway.isSupported()) {
-            gatewayStatus.text = getString(R.string.st_gateway_unsupported)
-            gatewayStatus.setTextColor(palette.textDim)
-            gatewayProgress.visibility = View.GONE
-            gatewayButton.visibility = View.GONE
-            return
-        }
-        gatewayButton.visibility = View.VISIBLE
-        gatewayStatus.setTextColor(palette.textDim)
-        val version = container.gateway.currentVersion()
-        when (state) {
-            is GatewayState.Idle -> {
-                gatewayStatus.text = buildString {
-                    append(getString(R.string.st_gateway_idle))
-                    if (version.isNotBlank()) append('\n').append(getString(R.string.st_gateway_version, version))
-                }
-                gatewayProgress.visibility = View.GONE
-                gatewayButton.setLabel(getString(R.string.src_gateway_manage))
-                gatewayButton.setLoading(gatewayBusy)
-            }
-            is GatewayState.Checking -> {
-                gatewayStatus.text = getString(R.string.st_gateway_checking)
-                gatewayProgress.visibility = View.VISIBLE
-                gatewayProgress.isIndeterminate = true
-                gatewayButton.setLabel(getString(R.string.st_gateway_working))
-                gatewayButton.setLoading(true)
-            }
-            is GatewayState.Downloading -> {
-                val pct = if (state.total > 0) ((state.received * 100) / state.total).toInt() else 0
-                gatewayStatus.text = getString(R.string.st_gateway_downloading, pct)
-                gatewayProgress.visibility = View.VISIBLE
-                gatewayProgress.isIndeterminate = state.total <= 0
-                if (state.total > 0) gatewayProgress.progress = (pct * 10).coerceIn(0, 1000)
-                gatewayButton.setLabel(getString(R.string.st_gateway_working))
-                gatewayButton.setLoading(true)
-            }
-            is GatewayState.Installing -> {
-                gatewayStatus.text = getString(R.string.st_gateway_installing)
-                gatewayProgress.visibility = View.VISIBLE
-                gatewayProgress.isIndeterminate = true
-                gatewayButton.setLabel(getString(R.string.st_gateway_working))
-                gatewayButton.setLoading(true)
-            }
-            is GatewayState.Starting -> {
-                gatewayStatus.text = getString(R.string.st_gateway_starting)
-                gatewayProgress.visibility = View.VISIBLE
-                gatewayProgress.isIndeterminate = true
-                gatewayButton.setLabel(getString(R.string.st_gateway_working))
-                gatewayButton.setLoading(true)
-            }
-            is GatewayState.Ready -> {
-                gatewayStatus.text = buildString {
-                    append(getString(R.string.st_gateway_ready))
-                    val shown = state.version.ifBlank { version }
-                    if (shown.isNotBlank()) append('\n').append(getString(R.string.st_gateway_version, shown))
-                }
-                gatewayStatus.setTextColor(palette.green)
-                gatewayProgress.visibility = View.GONE
-                gatewayButton.setLabel(getString(R.string.st_gateway_restart))
-                gatewayButton.setLoading(gatewayBusy)
-            }
-            is GatewayState.Failed -> {
-                gatewayStatus.text = getString(R.string.st_gateway_failed, state.message)
-                gatewayStatus.setTextColor(palette.danger)
-                gatewayProgress.visibility = View.GONE
-                gatewayButton.setLabel(getString(R.string.src_gateway_manage))
-                gatewayButton.setLoading(gatewayBusy)
-            }
-            is GatewayState.Unsupported -> {
-                gatewayStatus.text = getString(R.string.st_gateway_unsupported)
-                gatewayProgress.visibility = View.GONE
-                gatewayButton.visibility = View.GONE
-            }
-        }
-    }
 }

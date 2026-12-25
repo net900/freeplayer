@@ -25,21 +25,26 @@ import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.model.SourceManifest
 import cn.freeplayer.mini.core.model.SourceRecord
 import cn.freeplayer.mini.core.model.SuggestResult
+import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.UIManifest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * A host-owned opt-in: the cloud loader and every network/media permission are
@@ -84,7 +89,7 @@ internal suspend fun createLocalJsAdapter(
 ): SourceAdapter = if (v2 != null) {
     LocalJsV2Source(record, v2)
 } else {
-    LocalJsSource(record, loadLegacy(), http, onRecordChanged)
+    LocalJsSource(record, loadLegacy(), http, onRecordChanged = onRecordChanged)
 }
 
 internal class LocalJsV2Source(
@@ -93,6 +98,7 @@ internal class LocalJsV2Source(
     private val limits: LocalJsV2Limits = LocalJsV2Limits(),
     private val loadScript: suspend () -> String = plugin.loadScript,
 ) : SourceAdapter {
+    private val inputManifestJson: String = record.manifestJson
     override val record = record.copy(credentialJson = "", manifestJson = "")
     override var account = AccountUser.GUEST
         private set
@@ -111,6 +117,8 @@ internal class LocalJsV2Source(
     @Volatile
     private var cachedDevice: JSONObject? = null
     @Volatile
+    private var cachedDeviceText: String = ""
+    @Volatile
     private var compiledScript: LocalJsV2Compiled? = null
     private val deviceRegisterMutex = kotlinx.coroutines.sync.Mutex()
     private val cacheLock = Any()
@@ -119,20 +127,37 @@ internal class LocalJsV2Source(
     private val feedCache = LinkedHashMap<String, Pair<Long, ItemPage>>()
     private val firstFeedLock = Any()
     private var firstFeedPending: CompletableDeferred<ItemPage>? = null
+    private val feedPageLock = Any()
+    private val feedPagePending = HashMap<String, CompletableDeferred<ItemPage>>()
+    private val compileMutex = kotlinx.coroutines.sync.Mutex()
     override val capabilities: Set<String> get() = manifest?.capabilities.orEmpty()
 
     override suspend fun init(): Result<Unit> = try {
-        val text = loadScript()
-        if (text.length > limits.scriptBytes || text.toByteArray(Charsets.UTF_8).size > limits.scriptBytes) {
-            invalidV2("V2 script byte budget exceeded")
+        // Cold start can trust the manifest/UI snapshot written after the same
+        // script SHA-256 was validated, and only stat the private script file
+        // instead of reading/decoding up to 2 MB before the first frame.
+        val cacheRoot = parseCacheRoot()
+        val deferFileRead = cacheRoot != null && scriptFileLooksValid()
+        if (!deferFileRead) {
+            script = validateScriptText(loadScript())
         }
-        script = text
-        val (compiled, manifestJson) = bounded { runtime, _, _ ->
-            runtime.compileScript(text, readManifest = true)
+        if (cacheRoot != null && restoreManifestCache(cacheRoot)) {
+            StartupTrace.markOnce("v2_manifest_cache_hit", "file_read=${if (deferFileRead) 0 else 1}")
+        } else if (!adoptCachedCompiled()) {
+            val text = script ?: validateScriptText(loadScript()).also { script = it }
+            val startedAt = System.nanoTime()
+            val (compiled, manifestJson) = bounded { runtime, _, _ ->
+                runtime.compileScript(text, readManifest = true)
+            }
+            compiledScript = compiled
+            manifest = readManifest(checkNotNull(manifestJson) { "Missing V2 manifest" })
+            rememberCompiled(compiled, manifestJson)
+            StartupTrace.markOnce("v2_init_compile", "ms=${(System.nanoTime() - startedAt) / 1_000_000}")
         }
-        compiledScript = compiled
-        manifest = readManifest(checkNotNull(manifestJson) { "Missing V2 manifest" })
-        if (cachedDevice == null) cachedDevice = authRuntime?.device()
+        if (cachedDevice == null) {
+            cachedDevice = authRuntime?.device()
+            cachedDeviceText = cachedDevice?.toString().orEmpty()
+        }
         authRuntime?.session()?.let { saved ->
             if (saved.userId.isNotBlank() || saved.userName.isNotBlank() || saved.cookie.isNotBlank() || saved.token.isNotBlank()) {
                 account = AccountUser(true, saved.userId, saved.userName, saved.avatar)
@@ -143,6 +168,106 @@ internal class LocalJsV2Source(
         throw e
     } catch (e: SourceException) {
         Result.failure(e)
+    } catch (e: Exception) {
+        Result.failure(SourceException(e.message ?: "V2 source init failed", kind = SourceException.Kind.PARSE, cause = e))
+    }
+
+    /** Serialized manifest/UI snapshot for the validated script SHA-256. */
+    internal fun manifestCacheJson(scriptSha: String = record.packageSha256): String? {
+        if (scriptSha.isBlank()) return null
+        val raw = manifest?.raw ?: return null
+        return runCatching {
+            val tabs = JSONArray()
+            uiManifest.homeTabs.forEach { tab ->
+                tabs.put(JSONObject().apply {
+                    put("key", tab.key)
+                    put("title", tab.title)
+                    put("channel", tab.channel)
+                    put("requires_auth", tab.requiresAuth)
+                    put("category_tag", tab.categoryTag)
+                })
+            }
+            JSONObject()
+                .put("v2_cache", 1)
+                .put("script_sha", scriptSha)
+                .put("manifest", JSONObject(raw.toString()))
+                .put("tabs", tabs)
+                .toString()
+        }.getOrNull()
+    }
+
+    private fun parseCacheRoot(): JSONObject? {
+        if (inputManifestJson.isBlank() || record.packageSha256.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(inputManifestJson)
+            if (root.optInt("v2_cache") != 1) return@runCatching null
+            if (!root.optString("script_sha").equals(record.packageSha256, ignoreCase = true)) return@runCatching null
+            if (root.optJSONObject("manifest") == null) return@runCatching null
+            root
+        }.getOrNull()
+    }
+
+    private fun scriptFileLooksValid(): Boolean {
+        val path = record.jsPath
+        if (path.isNotBlank()) {
+            val file = File(path)
+            return file.isFile && file.length() in 1..limits.scriptBytes.toLong()
+        }
+        return false
+    }
+
+    private fun validateScriptText(text: String): String {
+        if (text.isEmpty()) invalidV2("V2 script is empty")
+        if (text.length > limits.scriptBytes || utf8Length(text) > limits.scriptBytes) {
+            invalidV2("V2 script byte budget exceeded")
+        }
+        return text
+    }
+
+    private fun restoreManifestCache(root: JSONObject): Boolean = runCatching {
+        val raw = root.optJSONObject("manifest") ?: return@runCatching false
+        val ui = JSONObject().put("home_tabs", root.optJSONArray("tabs") ?: JSONArray())
+        val cached = readManifest(JSONObject(raw.toString()).put("ui", ui))
+        if (cached.version.isNotBlank() && root.optString("script_sha").isNotBlank()) {
+            manifest = cached
+            // Compilation (and the first script file read) is deferred until an
+            // operation actually needs JS state.
+            true
+        } else false
+    }.getOrDefault(false)
+
+    private suspend fun ensureCompiled() {
+        if (compiledScript != null) return
+        compileMutex.withLock {
+            if (compiledScript != null) return
+            if (adoptCachedCompiled()) return
+            val text = script ?: validateScriptText(loadScript()).also { script = it }
+            val startedAt = System.nanoTime()
+            val (compiled, manifestJson) = bounded { runtime, _, _ ->
+                runtime.compileScript(text, readManifest = true)
+            }
+            manifest = readManifest(checkNotNull(manifestJson) { "Missing V2 manifest" })
+            compiledScript = compiled
+            rememberCompiled(compiled, manifestJson)
+            StartupTrace.markOnce("v2_compile", "ms=${(System.nanoTime() - startedAt) / 1_000_000}")
+        }
+    }
+
+    /** Reuse a sandbox compiled earlier in this process by install/update validation. */
+    private fun adoptCachedCompiled(): Boolean {
+        val cacheKey = record.packageSha256.lowercase()
+        if (cacheKey.isEmpty()) return false
+        val cached = cachedCompiled(cacheKey) ?: return false
+        manifest = readManifest(JSONObject(cached.manifestJson))
+        compiledScript = cached.compiled
+        StartupTrace.markOnce("v2_compiled_cache_hit")
+        return true
+    }
+
+    private fun rememberCompiled(compiled: LocalJsV2Compiled, manifestJson: JSONObject?) {
+        val cacheKey = record.packageSha256.lowercase()
+        if (cacheKey.isEmpty() || manifestJson == null) return
+        storeCompiled(cacheKey, compiled, manifestJson.toString())
     }
 
     override suspend fun feed(channel: String, cursor: String, limit: Int, refresh: Boolean): ItemPage {
@@ -156,41 +281,40 @@ internal class LocalJsV2Source(
                 var rDone = state.reserveDone || !supports(Cap.RESERVE)
                 var followPage: ItemPage? = null
                 var reservePage: ItemPage? = null
+                var followError: Exception? = null
+                var reserveError: Exception? = null
                 val pageSize = limit.coerceAtLeast(1)
                 if (!fDone) {
-                    val page = try {
-                        follows(fCursor, pageSize)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (page != null) {
+                    try {
+                        val page = follows(fCursor, pageSize)
                         followPage = page
                         if (page.next.isBlank() || page.next == fCursor) fDone = true
                         else fCursor = page.next
-                    } else {
-                        fDone = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Keep this shelf pending so the next page retries it
+                        // instead of silently dropping followed content.
+                        followError = e
                     }
                 }
                 if (!rDone) {
-                    val page = try {
-                        reservationsByState(false, rCursor, pageSize)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (page != null) {
+                    try {
+                        val page = reservationsByState(false, rCursor, pageSize)
                         reservePage = page
                         if (page.next.isBlank() || page.next == rCursor) rDone = true
                         else rCursor = page.next
-                    } else {
-                        rDone = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        reserveError = e
                     }
                 }
                 val rows = ((followPage?.items.orEmpty()) + (reservePage?.items.orEmpty()))
                     .filter { it.id.isNotBlank() }.distinctBy { it.id }
+                if (rows.isEmpty()) {
+                    (followError ?: reserveError)?.let { throw it }
+                }
                 val next = if (fDone && rDone) "" else encodeFollowCursor(fCursor, rCursor, fDone, rDone)
                 val total = maxOf((followPage?.total ?: 0) + (reservePage?.total ?: 0), rows.size)
                 return ItemPage(rows, next, total)
@@ -200,24 +324,81 @@ internal class LocalJsV2Source(
                 .filter { it.id.isNotBlank() }.distinctBy { it.id }
             return ItemPage(rows, "", rows.size)
         }
-        if (record.id == "hongguo-v2" && channel.isEmpty() && cursor.isEmpty()) {
+        if (record.isHongguoV2Package() && channel.isEmpty() && cursor.isEmpty()) {
             return firstRecommendFeed(limit, refresh)
         }
-        val cacheKey = "${channel.trim().lowercase()}|$limit"
+        if (!record.isHongguoV2Package()) {
+            return fetchFeed(channel, cursor, limit, refresh)
+        }
+        // MyDouyin-style ahead prefetch: page and cursor are both cached, and
+        // concurrent load-more/prefetch for the same cursor share one JS call
+        // (the V2 sandbox executes operations serially anyway).
+        val cacheKey = feedCacheKey(channel, cursor, limit)
+        if (!refresh) cachedFeed(cacheKey)?.let { return it }
+        if (!refresh) {
+            val gate = synchronized(feedPageLock) {
+                val pending = feedPagePending[cacheKey]
+                if (pending != null && !pending.isCompleted) pending to false
+                else CompletableDeferred<ItemPage>().also { feedPagePending[cacheKey] = it } to true
+            }
+            val deferred = gate.first
+            if (!gate.second) {
+                return try {
+                    deferred.await()
+                } catch (e: CancellationException) {
+                    // The prefetch owner may be cancelled on tab switch while
+                    // load-more still wants this page; take over the fetch.
+                    if (!currentCoroutineContext().isActive) throw e
+                    return feed(channel, cursor, limit, refresh)
+                }
+            }
+            return try {
+                val loaded = fetchFeed(channel, cursor, limit, refresh)
+                rememberFeed(cacheKey, loaded)
+                deferred.complete(loaded)
+                loaded
+            } catch (e: Throwable) {
+                deferred.completeExceptionally(e)
+                throw e
+            } finally {
+                synchronized(feedPageLock) {
+                    if (feedPagePending[cacheKey] === deferred) feedPagePending.remove(cacheKey)
+                }
+            }
+        }
+        return fetchFeed(channel, cursor, limit, refresh).also { rememberFeed(cacheKey, it) }
+    }
+
+    private fun feedCacheKey(channel: String, cursor: String, limit: Int): String =
+        "${channel.trim().lowercase()}|${cursor.trim()}|$limit"
+
+    private fun cachedFeed(key: String): ItemPage? {
         val now = System.currentTimeMillis()
-        if (record.id == "hongguo-v2" && cursor.isEmpty() && !refresh) {
-            synchronized(cacheLock) {
-                feedCache[cacheKey]?.takeIf { now - it.first in 0..FEED_CACHE_MS }?.let { return it.second }
-            }
+        return synchronized(cacheLock) {
+            feedCache[key]?.takeIf { now - it.first in 0..FEED_CACHE_MS }?.second
         }
-        val loaded = fetchFeed(channel, cursor, limit, refresh)
-        if (record.id == "hongguo-v2" && cursor.isEmpty()) {
-            synchronized(cacheLock) {
-                feedCache[cacheKey] = now to loaded
-                trimCache(feedCache)
-            }
+    }
+
+    private fun rememberFeed(key: String, page: ItemPage) {
+        synchronized(cacheLock) {
+            feedCache[key] = System.currentTimeMillis() to page
+            trimCache(feedCache)
         }
-        return loaded
+    }
+
+    override suspend fun prefetchFeed(channel: String, cursor: String, limit: Int) {
+        if (!record.isHongguoV2Package() || !supports(Cap.FEED) || limit <= 0) return
+        val channelKey = channel.trim().lowercase()
+        if (channelKey == "follow" || channelKey == "关注" || channelKey == "following" || channelKey == "track") return
+        // A miss is filled into feedCache; if FeedViewModel later asks for the
+        // same cursor it awaits the in-flight operation instead of re-running JS.
+        try {
+            feed(channel, cursor, limit, refresh = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Speculative prefetch failures are retried by a foreground load.
+        }
     }
 
     private suspend fun fetchFeed(channel: String, cursor: String, limit: Int, refresh: Boolean): ItemPage =
@@ -228,13 +409,8 @@ internal class LocalJsV2Source(
 
     /** Hero and the first feed page are the same upstream recommendation payload. */
     private suspend fun firstRecommendFeed(limit: Int, refresh: Boolean): ItemPage {
-        val cacheKey = "|$limit"
-        if (!refresh) {
-            val now = System.currentTimeMillis()
-            synchronized(cacheLock) {
-                feedCache[cacheKey]?.takeIf { now - it.first in 0..FEED_CACHE_MS }?.let { return it.second }
-            }
-        }
+        val cacheKey = feedCacheKey("", "", limit)
+        if (!refresh) cachedFeed(cacheKey)?.let { return it }
         val gate = synchronized(firstFeedLock) {
             val pending = firstFeedPending
             if (!refresh && pending != null && !pending.isCompleted) pending to false
@@ -244,10 +420,7 @@ internal class LocalJsV2Source(
         if (!gate.second) return deferred.await()
         return try {
             val loaded = fetchFeed("", "", limit, refresh)
-            synchronized(cacheLock) {
-                feedCache[cacheKey] = System.currentTimeMillis() to loaded
-                trimCache(feedCache)
-            }
+            rememberFeed(cacheKey, loaded)
             deferred.complete(loaded)
             loaded
         } catch (e: Throwable) {
@@ -262,7 +435,9 @@ internal class LocalJsV2Source(
 
     override suspend fun hero(): List<Item> {
         if (!supports(Cap.HERO)) return emptyList()
-        if (record.id == "hongguo-v2") return firstRecommendFeed(10, false).items.take(10)
+        // Same canonical first-page size as FeedViewModel.PAGE_SIZE so hero
+        // and feed share one payload/cache entry instead of fetching 10 + 12.
+        if (record.isHongguoV2Package()) return firstRecommendFeed(FEED_PAGE_SIZE, false).items.take(10)
         return operate(Cap.HERO, JSONObject()) { data ->
             val rows = data.optJSONArray("items") ?: invalidV2("V2 hero requires an items array")
             List(rows.length()) { item(rows.optJSONObject(it) ?: invalidV2("Invalid V2 hero entry")) }
@@ -319,8 +494,9 @@ internal class LocalJsV2Source(
             .put("tag", params["tag"].orEmpty()).put("cursor", cursor).put("limit", limit),
     ) { data -> ItemPage(items(data, ::item), next(data, cursor), data.optInt("total")) }
 
-    override suspend fun categoryMeta(tag: String): List<FilterGroup> = operate(
-        Cap.CATEGORY_META, JSONObject().put("tag", tag),
+    override suspend fun categoryMeta(tag: String, params: Map<String, String>): List<FilterGroup> = operate(
+        Cap.CATEGORY_META,
+        JSONObject().put("tag", tag).put("params", JSONObject(params as Map<*, *>)),
     ) { data ->
         val rows = data.optJSONArray("groups") ?: invalidV2("V2 category meta requires groups")
         List(rows.length()) { FilterGroup.from(rows.optJSONObject(it) ?: invalidV2("Invalid V2 filter group")) }
@@ -354,10 +530,16 @@ internal class LocalJsV2Source(
         return operate(Cap.RELATED_WORKS, args) { data -> RelatedWorks.from(data) }
     }
 
-    override suspend fun danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int): DanmakuPage = operate(
+    override suspend fun danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int): DanmakuPage =
+        danmaku(itemId, episodeId, durationSec, offsetSec, "")
+
+    override suspend fun danmaku(
+        itemId: String, episodeId: String, durationSec: Int, offsetSec: Int, cursor: String,
+    ): DanmakuPage = operate(
         Cap.DANMAKU,
         JSONObject().put("item_id", itemId).put("episode_id", episodeId)
-            .put("duration_sec", durationSec).put("offset_sec", offsetSec),
+            .put("duration_sec", durationSec).put("offset_sec", offsetSec)
+            .put("cursor", cursor),
     ) { data -> DanmakuPage.from(data) }
 
     override suspend fun comments(
@@ -492,6 +674,7 @@ internal class LocalJsV2Source(
         }
         emojiCache = null
         synchronized(firstFeedLock) { firstFeedPending = null }
+        synchronized(feedPageLock) { feedPagePending.clear() }
     }
 
     override suspend fun setLike(itemId: String, liked: Boolean, episodeId: String) {
@@ -765,6 +948,7 @@ internal class LocalJsV2Source(
     override suspend fun browserSmsAccount(): AccountUser = accountInfo()
 
     private suspend fun verifyCandidate(candidate: V2AuthCandidate): AccountUser {
+        ensureCompiled()
         val authJson = JSONObject().put("cookie", candidate.cookie).put("token", candidate.token)
         val data = bounded { runtime, job, deadline ->
             runOperation(runtime, "account", JSONObject(), job, deadline, authOverride = authJson)
@@ -809,6 +993,7 @@ internal class LocalJsV2Source(
         if (capability !in capabilities) {
             throw SourceException("V2 operation is unavailable: $operation", kind = SourceException.Kind.UNSUPPORTED)
         }
+        ensureCompiled()
         val execute: suspend () -> T = {
             bounded { runtime, job, deadline ->
                 val data = runOperation(runtime, operation, args, job, deadline)
@@ -822,9 +1007,11 @@ internal class LocalJsV2Source(
         runtime: LocalJsV2Runtime, operation: String, args: JSONObject, job: Job, deadline: Long,
         authOverride: JSONObject? = null,
     ): JSONObject {
-        if (args.toString().length > limits.requestBytes) invalidV2("V2 arguments exceed the input limit")
-        val startArgs = JSONObject(args.toString())
-        cachedDevice?.let { startArgs.put("__device", JSONObject(it.toString())) }
+        val argsJson = args.toString()
+        if (utf8Length(argsJson) > limits.requestBytes) invalidV2("V2 arguments exceed the input limit")
+        val startArgs = JSONObject(argsJson)
+        val deviceText = cachedDeviceText
+        if (deviceText.isNotEmpty()) startArgs.put("__device", JSONObject(deviceText))
         if (operation != "play") {
             val authJson = authOverride ?: authRuntime?.session()?.let {
                 JSONObject().put("cookie", it.cookie).put("token", it.token)
@@ -833,9 +1020,15 @@ internal class LocalJsV2Source(
             if (authJson != null && (authJson.optString("cookie").isNotEmpty() || authJson.optString("token").isNotEmpty())) {
                 startArgs.put("__auth", JSONObject(authJson.toString()))
             }
+            startArgs.put("__parallel", true)
+            // Capability flags are scoped to operations that use them so small
+            // operations keep compact arguments and strict byte budgets.
+            if (operation == "danmaku") startArgs.put("__danmaku_cursor", true)
+            if (operation == "feed" || operation == "hero") startArgs.put("__feed_fast", true)
         }
-        if (startArgs.toString().length > limits.requestBytes) invalidV2("V2 arguments exceed the input limit")
-        var step = runtime.start(operation, startArgs)
+        val startJson = startArgs.toString()
+        if (utf8Length(startJson) > limits.requestBytes) invalidV2("V2 arguments exceed the input limit")
+        var step = runtime.start(operation, startJson)
         rememberDevice(step)
         var requests = 0
         var requestBytes = limits.requestBytes
@@ -856,10 +1049,63 @@ internal class LocalJsV2Source(
                     job.ensureActive()
                     remaining(deadline)
                     requireV2ResponseStatus(response.status)
-                    if (response.body.length > responseBytes) invalidV2("V2 response byte budget exceeded")
-                    responseBytes -= response.body.toByteArray(Charsets.UTF_8).size
-                    if (responseBytes < 0) invalidV2("V2 response byte budget exceeded")
+                    val bodyBytes = utf8Length(response.body)
+                    if (bodyBytes > responseBytes) invalidV2("V2 response byte budget exceeded")
+                    responseBytes -= bodyBytes
                     step = runtime.resume(state, response)
+                    rememberDevice(step)
+                }
+                "parallel" -> {
+                    val rawRequests = step.optJSONArray("requests")
+                        ?: invalidV2("V2 parallel step is missing requests")
+                    val state = step.optJSONObject("state")
+                        ?: invalidV2("V2 parallel step requires an object state")
+                    val count = rawRequests.length()
+                    if (count !in 1..8) invalidV2("V2 parallel request count is out of range")
+                    if (requests + count > limits.maxRequests) invalidV2("V2 request count budget exceeded")
+                    requests += count
+                    val prepared = ArrayList<LocalJsV2Request>(count)
+                    for (index in 0 until count) {
+                        val rawRequest = rawRequests.optJSONObject(index)
+                            ?: invalidV2("V2 parallel step has an invalid request")
+                        val (request, bytes) = plugin.policy.validate(rawRequest, requestBytes)
+                        requestBytes -= bytes
+                        prepared.add(request)
+                    }
+                    val timeoutNanos = remaining(deadline)
+                    // Give every request a fair share of the remaining response
+                    // budget so concurrent untrusted requests stay memory-bounded.
+                    val perResponseCap = (responseBytes / count).coerceAtLeast(1)
+                    val responses = coroutineScope {
+                        prepared.map { request ->
+                            async {
+                                try {
+                                    val response = plugin.transport.execute(request, timeoutNanos, perResponseCap)
+                                    requireV2ResponseStatus(response.status)
+                                    response
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: SourceException) {
+                                    if (e.kind == SourceException.Kind.TIMEOUT && System.nanoTime() >= deadline) throw e
+                                    LocalJsV2Response(0, "")
+                                } catch (_: Exception) {
+                                    LocalJsV2Response(0, "")
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    job.ensureActive()
+                    remaining(deadline)
+                    var consumed = 0L
+                    for (response in responses) {
+                        val bodyBytes = utf8Length(response.body)
+                        if (bodyBytes > perResponseCap || consumed + bodyBytes > responseBytes) {
+                            invalidV2("V2 response byte budget exceeded")
+                        }
+                        consumed += bodyBytes
+                    }
+                    responseBytes -= consumed.toInt()
+                    step = runtime.resumeParallel(state, responses)
                     rememberDevice(step)
                 }
                 else -> invalidV2("Unknown V2 step type")
@@ -882,9 +1128,31 @@ internal class LocalJsV2Source(
             val value = d.opt(key)
             if (value != null && value != JSONObject.NULL) next.put(key, value.toString().take(2048))
         }
-        val changed = cachedDevice?.toString() != next.toString()
+        val nextText = next.toString()
+        val changed = cachedDeviceText != nextText
         cachedDevice = next
+        cachedDeviceText = nextText
         if (changed) authRuntime?.saveDevice(next)
+    }
+
+    /** UTF-8 byte length without allocating a copy for multi-MB payloads. */
+    private fun utf8Length(text: String): Int {
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c.code < 0x80 -> bytes += 1
+                c.code < 0x800 -> bytes += 2
+                c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate() -> {
+                    bytes += 4
+                    i++
+                }
+                else -> bytes += 3
+            }
+            i++
+        }
+        return bytes
     }
 
     private suspend fun <T : Any> bounded(block: suspend (LocalJsV2Runtime, Job, Long) -> T): T {
@@ -892,7 +1160,11 @@ internal class LocalJsV2Source(
         return withTimeoutOrNull(limits.totalMillis) {
             withContext(Dispatchers.Default) {
                 val job = checkNotNull(coroutineContext[Job])
-                block(LocalJsV2Runtime(limits, job, deadline, compiledScript), job, deadline).also { remaining(deadline) }
+                block(
+                    LocalJsV2Runtime(limits, job, deadline, compiledScript, record.packageSha256),
+                    job,
+                    deadline,
+                ).also { remaining(deadline) }
             }
         } ?: throw deadlineExceeded()
     }
@@ -908,7 +1180,8 @@ internal class LocalJsV2Source(
         val name = json.opt("name") as? String ?: invalidV2("Missing V2 manifest name")
         val caps = json.optJSONArray("capabilities") ?: invalidV2("Missing V2 manifest capabilities")
         val capabilities = (0 until caps.length()).map { caps.opt(it) as? String }
-        if (json.opt("protocol") != "2" || id != record.id || !SOURCE_ID.matches(id) ||
+        if (json.opt("protocol") != "2" ||
+            !(record.id == id || record.id.startsWith("${id}_")) || !SOURCE_ID.matches(id) ||
             name.isBlank() || name.length > 256 || capabilities.isEmpty() ||
             capabilities.any { it !in V2_CAPABILITIES } || capabilities.toSet().size != capabilities.size
         ) invalidV2("Invalid V2 manifest or source ID")
@@ -919,7 +1192,11 @@ internal class LocalJsV2Source(
                 !it.requiresAuth && it.categoryTag.isBlank() && it.channel.length <= 64 && it.title.length in 1..32
             }.take(8), "", emptyMap(), true)
         }
-        return SourceManifest.from(JSONObject().put("id", id).put("name", name).put("protocol", "2").put("capabilities", caps))
+        return SourceManifest.from(
+            JSONObject().put("id", id).put("name", name)
+                .put("version", json.optString("version"))
+                .put("protocol", "2").put("capabilities", caps)
+        )
     }
 
     private fun scriptError(step: JSONObject): SourceException {
@@ -950,10 +1227,44 @@ internal class LocalJsV2Source(
         ((data.opt("id") as? String)?.takeIf { it.isNotBlank() } ?: (data.opt(alias) as? String))
             ?.takeIf { it.isNotBlank() } ?: invalidV2("Missing V2 catalog ID")
 
+    private class CompiledCacheEntry(val compiled: LocalJsV2Compiled, val manifestJson: String)
+
     companion object {
+        /** Cheap check used to defer reading the script file on cached cold starts. */
+        internal fun recordHasManifestCache(record: SourceRecord): Boolean {
+            if (record.manifestJson.isBlank() || record.packageSha256.isBlank()) return false
+            return runCatching {
+                val root = JSONObject(record.manifestJson)
+                root.optInt("v2_cache") == 1 &&
+                    root.optString("script_sha").equals(record.packageSha256, ignoreCase = true) &&
+                    root.optJSONObject("manifest") != null
+            }.getOrDefault(false)
+        }
+
         private const val DETAIL_CACHE_MS = 5 * 60 * 1000L
         private const val FEED_CACHE_MS = 60 * 1000L
+        private const val FEED_PAGE_SIZE = 12 // Keep in sync with FeedViewModel.PAGE_SIZE.
         private const val CACHE_ENTRIES = 16
+        private const val COMPILED_CACHE_ENTRIES = 2
+        private val compiledCacheLock = Any()
+        private val compiledCache = object : LinkedHashMap<String, CompiledCacheEntry>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CompiledCacheEntry>?): Boolean =
+                size > COMPILED_CACHE_ENTRIES
+        }
+
+        private fun cachedCompiled(scriptSha: String): CompiledCacheEntry? =
+            synchronized(compiledCacheLock) { compiledCache[scriptSha] }
+
+        private fun storeCompiled(scriptSha: String, compiled: LocalJsV2Compiled, manifestJson: String) {
+            synchronized(compiledCacheLock) {
+                compiledCache[scriptSha] = CompiledCacheEntry(compiled, manifestJson)
+            }
+        }
+
+        /** Test hook: the install/update probe and active adapter share one compile per script SHA. */
+        internal fun hasCompiledCache(scriptSha: String): Boolean =
+            synchronized(compiledCacheLock) { compiledCache.containsKey(scriptSha.lowercase()) }
+
         private val SOURCE_ID = Regex("[A-Za-z0-9._-]{1,64}")
         val V2_CAPABILITIES = setOf(
             Cap.SEARCH, Cap.DETAIL, Cap.EPISODES, Cap.PLAY,

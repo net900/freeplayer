@@ -1,0 +1,1114 @@
+import SwiftUI
+import UIKit
+import Combine
+
+enum PlayerSheet: String, Identifiable {
+    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series
+    var id: String { rawValue }
+}
+
+private enum PlayerDragMode {
+    case brightness, volume, seek, episode
+}
+
+struct PlayerScreen: View {
+    let source: any SourceAdapter
+    let library: LibraryStore
+    @ObservedObject var settings: SettingsStore
+    let request: PlaybackRequest
+
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var toast: ToastCenter
+    @EnvironmentObject private var auth: AuthGate
+    @EnvironmentObject private var coordinator: PlayerCoordinator
+    @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var network: NetworkMonitor
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    @StateObject private var vm: PlayerViewModel
+    @StateObject private var pip = PlayerPictureInPictureController()
+    @State private var sheet: PlayerSheet?
+    @State private var showDetail = false
+    @State private var showLogin = false
+    @State private var pendingLike: EpisodeReference?
+    @State private var pendingFavorite: Item?
+    @State private var commentReference: EpisodeReference?
+    @State private var selectedWork: Item?
+    @State private var pendingPlayback: PlaybackRequest?
+    @State private var brightnessBefore: CGFloat = UIScreen.main.brightness
+    @State private var brightnessSetByPlayer: CGFloat?
+    @State private var landscape = false
+    @State private var locked = false
+    @State private var dragMode: PlayerDragMode?
+    @State private var dragStart = 0.0
+    @State private var dragSeekTarget = 0.0
+    @State private var hudText: String?
+    @State private var hudIcon = FpIcons.speed
+    @State private var hudTask: Task<Void, Never>?
+    @State private var hideTask: Task<Void, Never>?
+    @State private var backgroundPauseTask: Task<Void, Never>?
+    @State private var resumeAfterDetail = false
+    @State private var resumeAfterLogin = false
+    @State private var resumeAfterComments = false
+    @State private var seekScrub: Double?
+    @GestureState private var boosting = false
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
+    private let saveTimer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
+
+    init(source: any SourceAdapter, library: LibraryStore, settings: SettingsStore,
+         request: PlaybackRequest) {
+        self.source = source
+        self.library = library
+        _settings = ObservedObject(wrappedValue: settings)
+        self.request = request
+        _vm = StateObject(wrappedValue: PlayerViewModel(
+            source: source, library: library, settings: settings, request: request
+        ))
+    }
+
+    @State private var displayedItem: ObjectIdentifier?
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if vm.state == .error || vm.player?.currentItem == nil || displayedItem != (vm.player?.currentItem).map(ObjectIdentifier.init) {
+                    FpFillImage(url: vm.item.cover, fallbackTitle: vm.title)
+                        .overlay(FpColor.cinemaBg.opacity(0.62)).ignoresSafeArea()
+                }
+                PlayerLayerView(player: vm.player, gravity: .resizeAspect, onLayer: { layer in
+                    Task { @MainActor in
+                        guard let layer, let player = vm.player else {
+                            pip.detach()
+                            return
+                        }
+                        pip.attach(layer: layer, player: player, autoStart: settings.settings.autoPip)
+                    }
+                }) { item in
+                    displayedItem = item.map { ObjectIdentifier($0) }
+                }
+                    .ignoresSafeArea()
+                // Smooth episode handoff: the old frame/cover fades through a
+                // full-bleed cover while the next stream opens, then dissolves
+                // into the first frame instead of flashing black or chrome.
+                ZStack {
+                    FpFillImage(url: vm.item.cover, fallbackTitle: vm.title)
+                    FpColor.cinemaBg.opacity(0.32)
+                }
+                .ignoresSafeArea()
+                .opacity(vm.episodeTransitionActive ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: vm.episodeTransitionActive)
+                .allowsHitTesting(false)
+                if vm.danmakuEnabled && source.supports(Cap.danmaku) && !vm.danmakuLines.isEmpty {
+                    DanmakuLayer(
+                        lines: vm.danmakuLines,
+                        timeProvider: { vm.currentTimeSeconds() },
+                        settings: settings.settings,
+                        playing: vm.isPlaying && scenePhase == .active,
+                        rate: vm.playbackSpeed
+                    )
+                }
+                if locked {
+                    HStack {
+                        FpIconButton(icon: FpIcons.unlock, label: "解锁", tint: .white) {
+                            locked = false
+                            bumpChrome()
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12).fpMediaShadow()
+                } else if sheet == nil {
+                    gestureLayer(size: geo.size)
+                    Group {
+                        if vm.chromeVisible {
+                            FpMediaScrim().ignoresSafeArea().transition(.opacity)
+                            chrome(width: geo.size.width).transition(.opacity)
+                        }
+                    }
+                    .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: vm.chromeVisible)
+                    overlays
+                }
+                if !locked, sheet == nil, let hudText {
+                    HStack(spacing: FpSpacing.x2) {
+                        Image(systemName: hudIcon).font(.system(size: 15, weight: .semibold))
+                        Text(hudText).fpFont(.body).fontWeight(.semibold)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, FpSpacing.x4)
+                    .frame(height: 44)
+                    .fpMediaShadow().allowsHitTesting(false)
+                }
+            }
+        }
+        .background(Color.black)
+        .accessibilityHidden(sheet != nil)
+        .overlay {
+            GeometryReader { bounds in
+                let edge: Edge = PlayerPanelLayout.isSide(bounds.size) ? .trailing : .bottom
+                ZStack {
+                    if let sheet {
+                        PlayerModal(compact: sheet == .speed, close: closeSheet) {
+                            sheetContent(sheet).id(sheet).transition(reduceMotion ? .identity : .opacity)
+                        }
+                        .transition(reduceMotion ? .identity : .move(edge: edge).combined(with: .opacity))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(FpMotion.animation(FpMotion.sheet, reduceMotion: reduceMotion), value: sheet)
+            }
+            .allowsHitTesting(sheet != nil)
+        }
+        .overlay { if !locked { FpToastOverlay(center: toast).allowsHitTesting(false) } }
+        .environment(\.colorScheme, .dark)
+        .tint(FpColor.cinemaAccent)
+        .statusBar(hidden: true)
+        .persistentSystemOverlays(.hidden)
+        .task {
+            brightnessBefore = UIScreen.main.brightness
+            PlaybackEngine.holdIdleTimer("player")
+            pip.onRestore = { [weak model = vm] in
+                Task { @MainActor in model?.showChrome() }
+            }
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                OrientationController.lockPortrait()
+            }
+            vm.setSceneActive(scenePhase == .active)
+            await vm.start(toast: toast)
+            bumpChrome()
+        }
+        .task(id: vm.request.itemId) {
+            guard registry.active === source, source.supports(Cap.album) else { return }
+            // Let the episode resolve first; switching episodes should not cancel a series lookup.
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            await vm.loadSeries()
+        }
+        .onDisappear {
+            backgroundPauseTask?.cancel()
+            backgroundPauseTask = nil
+            hideTask?.cancel()
+            hudTask?.cancel()
+            pip.onRestore = nil
+            pip.detach()
+            vm.stop()
+            PlaybackEngine.releaseIdleTimer("player")
+            if let playerSet = brightnessSetByPlayer,
+               abs(UIScreen.main.brightness - playerSet) < 0.03 {
+                UIScreen.main.brightness = brightnessBefore
+            }
+            brightnessSetByPlayer = nil
+            OrientationController.restoreDefault()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                backgroundPauseTask?.cancel()
+                backgroundPauseTask = nil
+                if pip.isActive, !pip.lastStopWasRestore { pip.stop() }
+                vm.setSceneActive(true)
+            } else if phase == .background {
+                hideTask?.cancel()
+                hudTask?.cancel()
+                hudText = nil
+                dragMode = nil
+                seekScrub = nil
+                vm.setTemporaryRate(nil)
+                vm.flushProgress()
+                if !pip.isActive {
+                    if settings.settings.autoPip, vm.hasPlaybackIntent, pip.isPossible {
+                        pip.start()
+                        backgroundPauseTask?.cancel()
+                        backgroundPauseTask = Task { @MainActor in
+                            // Wait for the PiP delegate instead of pausing on a
+                            // fixed 450 ms guess that can race a slow handoff.
+                            for _ in 0..<25 {
+                                do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                                if Task.isCancelled || pip.isActive { return }
+                                if !pip.isStarting { break }
+                            }
+                            if !pip.isActive { vm.setSceneActive(false) }
+                        }
+                    } else {
+                        vm.setSceneActive(false)
+                    }
+                }
+            } else {
+                hideTask?.cancel()
+                hudTask?.cancel()
+                hudText = nil
+                dragMode = nil
+                seekScrub = nil
+                vm.showChrome()
+            }
+        }
+        .onChange(of: pip.isActive) { active in
+            vm.setPictureInPictureActive(active)
+            if active {
+                backgroundPauseTask?.cancel()
+                backgroundPauseTask = nil
+                hideTask?.cancel()
+                if scenePhase != .active { vm.resumeForPictureInPicture() }
+            } else if scenePhase != .active {
+                if !pip.lastStopWasRestore {
+                    backgroundPauseTask?.cancel()
+                    backgroundPauseTask = nil
+                    vm.setSceneActive(false)
+                }
+            } else {
+                vm.setSceneActive(true)
+            }
+        }
+        .onChange(of: pip.failureCount) { _ in
+            toast.show("无法进入画中画")
+        }
+        .onChange(of: vm.player == nil) { isNil in
+            if isNil { pip.detach() }
+        }
+        .onChange(of: settings.settings.autoPip) { enabled in
+            pip.updateAutoStart(enabled)
+        }
+        .onChange(of: vm.isPlaying) { playing in
+            if playing {
+                if vm.takeAutomaticTransition() {
+                    // Seamless auto-next keeps the chrome hidden.
+                    hideTask?.cancel()
+                } else {
+                    bumpChrome()
+                }
+            } else {
+                hideTask?.cancel()
+                if !vm.isAutomaticTransition { vm.showChrome() }
+            }
+        }
+        .onChange(of: boosting) { held in
+            if held && vm.isPlaying {
+                hideTask?.cancel()
+                vm.setTemporaryRate(2)
+                showHUD("2× 快进中", icon: FpIcons.speed)
+            } else {
+                vm.setTemporaryRate(nil)
+                hideHUDSoon()
+                if vm.chromeVisible { bumpChrome() }
+            }
+        }
+        .onChange(of: vm.state) { state in
+            if state == .error || state == .ended || state == .opening {
+                seekScrub = nil
+                if state == .error || (!vm.isAutomaticTransition && !vm.episodeTransitionActive) {
+                    hideTask?.cancel()
+                    if state == .error {
+                        vm.cancelAutomaticTransition()
+                        if pip.isActive { pip.stop() }
+                    }
+                    vm.showChrome()
+                }
+            }
+        }
+        .onChange(of: sheet) { value in
+            if value == nil { bumpChrome() } else { hideTask?.cancel() }
+        }
+        .onChange(of: vm.canChangeQuality) { available in
+            if !available && sheet == .quality { closeSheet() }
+        }
+        .onChange(of: network.generation) { _ in
+            vm.networkChanged()
+        }
+        .onReceive(saveTimer) { _ in
+            vm.saveProgress()
+        }
+        .sheet(isPresented: $showDetail, onDismiss: {
+            selectedWork = nil
+            Task { await vm.loadEpisodeInteractions() }
+            if let selection = pendingPlayback {
+                pendingPlayback = nil
+                resumeAfterDetail = false
+                vm.playFromDetail(selection)
+                bumpChrome()
+            } else if resumeAfterDetail {
+                resumeAfterDetail = false
+                vm.resumePlayback()
+                bumpChrome()
+            } else {
+                resumeAfterDetail = false
+            }
+        }) {
+            let work = selectedWork ?? vm.item
+            NavigationStack {
+                DetailView(
+                    source: source, library: library, itemId: work.id,
+                    initialTitle: work.title, initialCover: work.cover, itemType: work.type,
+                    onPlay: { selection in
+                        pendingPlayback = selection
+                        showDetail = false
+                    }
+                )
+            }
+            .environmentObject(registry)
+            .environmentObject(library)
+            .environmentObject(toast)
+            .environmentObject(coordinator)
+            .environmentObject(auth)
+            .environmentObject(navigation)
+        }
+        .sheet(isPresented: $showLogin, onDismiss: {
+            pendingLike = nil
+            pendingFavorite = nil
+            if resumeAfterLogin {
+                resumeAfterLogin = false
+                vm.resumePlayback()
+                bumpChrome()
+            }
+        }) {
+            LoginSheet(
+                source: source,
+                onSuccess: {
+                    if let ref = pendingLike {
+                        pendingLike = nil
+                        Task { await vm.toggleLike(ref) }
+                    }
+                    if let item = pendingFavorite, vm.item.id == item.id {
+                        pendingFavorite = nil
+                        Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                    }
+                    showLogin = false
+                },
+                onCancel: { pendingLike = nil; pendingFavorite = nil; showLogin = false }
+            )
+            .environmentObject(registry)
+            .environmentObject(toast)
+            .presentationDetents([.large])
+        }
+    }
+
+    // MARK: - chrome
+
+    private var canSelectEpisodes: Bool {
+        source.supports(Cap.episodes) && (vm.episodes.count > 1 || vm.request.episodeCount > 1
+            || !vm.episodeCursor.isEmpty || vm.loadingEpisodes || vm.episodesError != nil)
+    }
+
+    private var hasWorkSeries: Bool {
+        registry.active === source && source.supports(Cap.album) && !vm.series.isEmpty
+    }
+
+    private var canOpenEpisodePicker: Bool { canSelectEpisodes || hasWorkSeries }
+
+    private func chrome(width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            topChrome
+            Spacer(minLength: 0)
+            bottomChrome(width: width)
+        }
+        .overlay {
+            if vm.state != .error {
+                HStack {
+                    FpIconButton(icon: FpIcons.lock, label: "锁定屏幕", tint: .white) {
+                        hideTask?.cancel()
+                        hudTask?.cancel()
+                        hudText = nil
+                        seekScrub = nil
+                        dragMode = nil
+                        vm.setTemporaryRate(nil)
+                        locked = true
+                    }
+                    Spacer()
+                    if canOpenEpisodePicker {
+                        FpIconButton(icon: FpIcons.list, label: "选集", tint: .white) { sheet = .episodes }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .fpMediaShadow()
+    }
+
+    private var topChrome: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: FpSpacing.x1) {
+                Button {
+                    if landscape { toggleFullscreen() } else { closePlayer() }
+                } label: {
+                    Image(systemName: FpIcons.back)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel(landscape ? "退出横屏" : "返回")
+                if source.supports(Cap.detail) {
+                    Button {
+                        resumeAfterDetail = vm.hasPlaybackIntent
+                        vm.pause()
+                        showDetail = true
+                    } label: {
+                        playerTitleLabel
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel(playerTitleAccessibilityLabel)
+                    .accessibilityHint("查看详情")
+                } else {
+                    playerTitleLabel
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(playerTitleAccessibilityLabel)
+                }
+                Spacer(minLength: 4)
+                if pip.isPossible || pip.isActive {
+                    Button {
+                        if pip.isActive { pip.stop() } else { pip.start() }
+                        bumpChrome()
+                    } label: {
+                        Image(systemName: pip.isActive ? FpIcons.pipExit : FpIcons.pip)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel(pip.isActive ? "退出画中画" : "画中画")
+                }
+                if source.supports(Cap.danmaku) {
+                    Button {
+                        vm.toggleDanmaku()
+                        bumpChrome()
+                    } label: {
+                        Image(systemName: FpIcons.danmaku)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(vm.danmakuEnabled ? FpColor.cinemaAccent : .white.opacity(0.55))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel(vm.danmakuEnabled ? "关闭弹幕" : "打开弹幕")
+                    .accessibilityAddTraits(vm.danmakuEnabled ? .isSelected : [])
+                }
+                Button {
+                    sheet = .more
+                    bumpChrome()
+                } label: {
+                    Image(systemName: FpIcons.more)
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("更多")
+            }
+            .padding(.horizontal, 4).padding(.vertical, 6)
+            .padding(.horizontal, 12).padding(.top, 4)
+        }
+    }
+
+    private func bottomChrome(width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            if vm.state != .opening && vm.state != .error {
+                if width >= 418 && vm.canGoPrevious { previousButton }
+                transportButton(icon: vm.showsPauseControl ? FpIcons.pause : FpIcons.play,
+                                label: vm.showsPauseControl ? "暂停" : "播放", enabled: true) {
+                    vm.playPause(); bumpChrome()
+                }
+                if width >= 350 && vm.canGoNext { nextButton }
+            }
+            if vm.duration > 0 && vm.state != .opening && vm.state != .error {
+                timeline
+            } else { Spacer(minLength: 0) }
+            if width >= 620 { options }
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                FpIconButton(icon: landscape ? FpIcons.fullscreenExit : FpIcons.fullscreen,
+                             label: landscape ? "退出横屏" : "横屏播放", tint: .white) {
+                    toggleFullscreen()
+                    bumpChrome()
+                }
+            }
+        }
+        .frame(maxWidth: 1000)
+        .padding(.horizontal, 8).padding(.bottom, 4)
+    }
+
+    private var timeline: some View {
+        PlayerTimeline(
+            clock: vm.clock,
+            duration: vm.duration,
+            seekScrub: $seekScrub,
+            onScrub: { value in
+                hideTask?.cancel()
+                seekScrub = vm.duration > 0 ? value * vm.duration : 0
+            },
+            onCommit: { value in
+                seekScrub = nil
+                vm.seek(to: vm.duration > 0 ? value * vm.duration : 0)
+                bumpChrome()
+            },
+            onCancel: {
+                guard seekScrub != nil else { return }
+                seekScrub = nil
+                bumpChrome()
+            }
+        )
+    }
+
+    private var previousButton: some View {
+        transportButton(icon: FpIcons.previous, label: "上一集", enabled: true) {
+            sheet = nil
+            vm.previousEpisode(); bumpChrome()
+        }
+    }
+
+    private var nextButton: some View {
+        transportButton(icon: FpIcons.next, label: "下一集", enabled: true) {
+            sheet = nil
+            Task { await vm.nextEpisode(manual: true) }
+            bumpChrome()
+        }
+    }
+
+    private var options: some View {
+        HStack(spacing: 8) {
+            Button { sheet = .speed } label: {
+                Text(String(format: "%.3g×", vm.rate)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("倍速")
+            if vm.canChangeQuality {
+                Button { sheet = .quality } label: {
+                    Text(vm.renderedResolution.isEmpty ? "清晰度" : vm.renderedResolution)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(minWidth: 60, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("清晰度")
+                .accessibilityValue(vm.renderedResolution.isEmpty ? "当前分辨率尚未可用" : vm.renderedResolution)
+            } else if !vm.renderedResolution.isEmpty {
+                Text(vm.renderedResolution)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(minWidth: 60, minHeight: 44)
+                    .accessibilityLabel("当前清晰度 \(vm.renderedResolution)")
+            }
+        }
+        .fpFont(.body).foregroundStyle(.white).buttonStyle(FpCardButtonStyle())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private var interactionRow: some View {
+        if let reference = vm.episodeReference {
+            HStack(spacing: 4) {
+                if source.supportsHongguoCloudCollections {
+                    let item = vm.item
+                    FpActionRailButton(icon: FpIcons.bookmark, label: "收藏作品", active: registry.isHongguoFavorite(item)) {
+                        if !registry.account.loggedIn {
+                            resumeAfterLogin = vm.hasPlaybackIntent
+                            vm.pause()
+                            pendingFavorite = item
+                            sheet = nil
+                            showLogin = true
+                        } else {
+                            Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                        }
+                    }
+                    .disabled(registry.hongguoFavoriteRequests[item.id] != nil)
+                }
+                if source.supports(Cap.like) || source.usesLocalVideoLikes {
+                    FpActionRailButton(icon: FpIcons.heart, label: source.usesLocalVideoLikes ? "本机点赞" : "点赞",
+                                       count: source.usesLocalVideoLikes ? "本机" : vm.episodeInteractions.likes.map(fpCompact) ?? "",
+                                       active: vm.episodeInteractions.liked == true) {
+                        if source.videoLikeNeedsLogin && !registry.account.loggedIn {
+                            resumeAfterLogin = vm.hasPlaybackIntent
+                            vm.pause()
+                            pendingLike = reference
+                            sheet = nil
+                            showLogin = true
+                        } else { Task { await vm.toggleLike(reference) } }
+                    }
+                    .disabled(vm.liking)
+                }
+                if source.supports(Cap.comments) && !reference.episodeId.isEmpty {
+                    FpActionRailButton(icon: FpIcons.comment, label: "本集评论",
+                                       count: vm.episodeInteractions.comments.map(fpCompact) ?? "") {
+                        resumeAfterComments = vm.hasPlaybackIntent
+                        vm.pause()
+                        commentReference = reference
+                        sheet = .comments
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func transportButton(icon: String, label: String, enabled: Bool,
+                                 action: @escaping () -> Void) -> some View {
+        let primary = icon == FpIcons.play || icon == FpIcons.pause
+        return Button(action: action) {
+            Image(systemName: primary ? icon + ".fill" : icon)
+                .font(.system(size: primary ? 28 : 20, weight: .medium))
+                .foregroundStyle(.white.opacity(enabled ? 1 : 0.4))
+                .frame(width: 44, height: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - gesture layer
+
+    private func gestureLayer(size: CGSize) -> some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                ExclusiveGesture(SpatialTapGesture(count: 2), SpatialTapGesture(count: 1))
+                    .onEnded { value in
+                        switch value {
+                        case .first(let tap):
+                            handleDoubleTap(tap.location, size: size)
+                        case .second(_):
+                            toggleChrome()
+                        }
+                    }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 22)
+                    .onChanged { value in
+                        handleDragChanged(value, size: size)
+                    }
+                    .onEnded { value in
+                        handleDragEnded(value, size: size)
+                    }
+            )
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.35, maximumDistance: 18)
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .updating($boosting) { value, state, _ in
+                        if case .second(true, _) = value { state = true }
+                    }
+            )
+    }
+
+    /// Status-bar / notch band reserved for iOS system gestures. Keeping it
+    /// out of player gestures stops a pull-down for the clock from changing episodes.
+    private var topGestureGuard: CGFloat {
+        let inset = (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first { $0.isKeyWindow }?.safeAreaInsets.top) ?? 0
+        return max(44, inset + 12)
+    }
+
+    private func handleDoubleTap(_ point: CGPoint, size: CGSize) {
+        if point.y < topGestureGuard {
+            toggleChrome()
+            return
+        }
+        let third = size.width / 3
+        if point.x < third {
+            vm.seekDelta(-10)
+            showHUD("快退 10 秒", icon: FpIcons.rewind)
+            hideHUDSoon()
+        } else if point.x > third * 2 {
+            vm.seekDelta(10)
+            showHUD("快进 10 秒", icon: FpIcons.forward)
+            hideHUDSoon()
+        } else {
+            vm.playPause()
+            bumpChrome()
+        }
+    }
+
+    private func handleDragChanged(_ value: DragGesture.Value, size: CGSize) {
+        guard !boosting else { return }
+        if dragMode == nil {
+            if value.startLocation.y < topGestureGuard { return }
+            let x = value.startLocation.x
+            if x < size.width * 0.28 {
+                dragMode = .brightness
+                dragStart = Double(UIScreen.main.brightness)
+            } else if x > size.width * 0.72 {
+                dragMode = .volume
+                dragStart = Double(vm.volume)
+            } else if abs(value.translation.height) > abs(value.translation.width) {
+                dragMode = .episode
+            } else {
+                dragMode = .seek
+                dragStart = vm.position
+            }
+            if vm.chromeVisible { vm.hideChrome() }
+        }
+        guard let mode = dragMode else { return }
+        let dy = value.translation.height
+        let dx = value.translation.width
+        switch mode {
+        case .brightness:
+            let next = min(1, max(0, dragStart - Double(dy / size.height)))
+            UIScreen.main.brightness = CGFloat(next)
+            brightnessSetByPlayer = CGFloat(next)
+            showHUD("亮度 \(Int(next * 100))%", icon: FpIcons.sun)
+        case .volume:
+            let next = min(1, max(0, dragStart - Double(dy / size.height)))
+            vm.setVolume(Float(next))
+            showHUD("音量 \(Int(next * 100))%", icon: FpIcons.volume)
+        case .seek:
+            let span = min(180, max(30, vm.duration * 0.5))
+            let delta = Double(dx / size.width) * span
+            dragSeekTarget = min(max(0, dragStart + delta), max(0, vm.duration))
+            showHUD(
+                "\(fpDuration(fpMillis(dragSeekTarget))) / \(fpDuration(fpMillis(vm.duration)))",
+                icon: FpIcons.forward
+            )
+        case .episode:
+            if abs(dy) > 36 {
+                showHUD(dy < 0 ? "松开切换下一集" : "松开切换上一集", icon: dy < 0 ? FpIcons.next : FpIcons.previous)
+            }
+        }
+    }
+
+    private func handleDragEnded(_ value: DragGesture.Value, size: CGSize) {
+        let mode = dragMode
+        dragMode = nil
+        if !boosting { hideHUDSoon() }
+        if !vm.isPlaying { vm.showChrome() }
+        guard let mode else { return }
+        switch mode {
+        case .seek:
+            vm.seek(to: dragSeekTarget)
+        case .episode:
+            if value.translation.height < -60, vm.canGoNext {
+                Task { await vm.nextEpisode(manual: true) }
+            } else if value.translation.height > 60, vm.canGoPrevious {
+                vm.previousEpisode()
+            }
+        default:
+            break
+        }
+    }
+
+    private func showHUD(_ text: String, icon: String) {
+        hudTask?.cancel()
+        hudIcon = icon
+        hudText = text
+    }
+
+    private func hideHUDSoon() {
+        hudTask?.cancel()
+        hudTask = Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { hudText = nil }
+        }
+    }
+
+    // MARK: - overlays
+
+    @ViewBuilder
+    private var overlays: some View {
+        if vm.state == .error, let error = vm.error {
+            VStack(spacing: FpSpacing.x4) {
+                Image(systemName: FpIcons.warning)
+                    .font(.system(size: 36))
+                    .foregroundStyle(FpColor.cinemaText)
+                    .accessibilityHidden(true)
+                Text("当前线路播放失败")
+                    .fpFont(.title).foregroundStyle(FpColor.cinemaText)
+                    .accessibilityAddTraits(.isHeader)
+                Text(error)
+                    .fpFont(.body).foregroundStyle(FpColor.cinemaText2)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: FpSpacing.x2) {
+                    Button("重试") { vm.retry(); bumpChrome() }
+                        .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                    if vm.canChangeQuality {
+                        Button("换清晰度") { sheet = .quality }
+                            .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                    }
+                    Button("返回") { closePlayer() }
+                        .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                }
+            }
+            .padding(FpSpacing.x6)
+            .fpMediaShadow()
+            .padding(.horizontal, 12)
+        } else if vm.state == .opening || vm.isBuffering {
+            if !vm.isAutomaticTransition {
+                PlaybackWait(text: vm.state == .opening ? "正在打开…" : "正在缓冲…")
+                    .id(vm.currentEpisode?.id)
+            }
+        } else if vm.state == .ended && !vm.isPlaying && !vm.isAutomaticTransition {
+            VStack {
+                Spacer()
+                VStack(spacing: FpSpacing.x2) {
+                    Text("本集已播完").fpFont(.title).foregroundStyle(.white)
+                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: FpSpacing.x2) {
+                        Button("重播") { vm.seek(to: 0); vm.playPause(); bumpChrome() }
+                            .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                        if vm.canGoNext {
+                            Button("下一集") { Task { await vm.nextEpisode(manual: true) } }
+                                .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                        }
+                        if source.supports(Cap.detail) {
+                            Button("查看详情") { showDetail = true }
+                                .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                        }
+                    }
+                }
+                .padding(FpSpacing.x4)
+                .fpMediaShadow()
+
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - sheets
+
+    private func closeSheet() {
+        if sheet == .comments {
+            commentReference = nil
+            Task { await vm.loadEpisodeInteractions() }
+        }
+        sheet = nil
+        if resumeAfterComments {
+            resumeAfterComments = false
+            vm.resumePlayback()
+        }
+    }
+
+    @ViewBuilder
+    private var moreActions: some View {
+        if vm.state != .error {
+            interactionRow
+            if hasWorkSeries || (registry.active === source && source.supports(Cap.album) && vm.seriesError != nil) {
+                Button { sheet = .series } label: {
+                    Label("作品系列", systemImage: FpIcons.series)
+                        .fpFont(.body)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+            }
+            if vm.state != .opening {
+                HStack(spacing: 12) {
+                    if vm.canGoPrevious { previousButton }
+                    if vm.duration > 0 {
+                        transportButton(icon: FpIcons.rewind, label: "快退 10 秒", enabled: true) {
+                            sheet = nil; vm.seekDelta(-10)
+                        }
+                        transportButton(icon: FpIcons.forward, label: "快进 10 秒", enabled: true) {
+                            sheet = nil; vm.seekDelta(10)
+                        }
+                    }
+                    if vm.canGoNext { nextButton }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ which: PlayerSheet) -> some View {
+        switch which {
+        case .quality:
+            QualitySheet(
+                streams: vm.streams,
+                selected: vm.selectedStream,
+                renderedResolution: vm.renderedResolution,
+                automatic: settings.settings.defaultQuality == "auto",
+                onAutomatic: { closeSheet(); vm.selectAutomaticQuality() },
+                onSelect: { stream in
+                    sheet = nil
+                    vm.selectStream(stream)
+                }, onClose: closeSheet
+            )
+        case .speed:
+            SpeedSheet(current: vm.rate, onSelect: vm.setRate, onCommit: vm.persistRate, onClose: closeSheet)
+        case .episodes:
+            EpisodeBrowser(
+                title: "选集", episodes: vm.episodes, current: vm.currentEpisode,
+                total: vm.request.episodeCount, hasMore: !vm.episodeCursor.isEmpty,
+                loading: vm.loadingEpisodes, error: vm.episodesError,
+                watched: { vm.isEpisodeWatched($0) },
+                progress: { vm.episodeResumeFraction($0) },
+                onSelect: { episode in
+                    sheet = nil
+                    vm.selectEpisode(episode)
+                }, onLoad: vm.loadMoreEpisodes, onClose: closeSheet,
+                onSeries: hasWorkSeries ? { sheet = .series } : nil
+            )
+        case .danmaku:
+            DanmakuPanel(vm: vm, clock: vm.clock, settings: settings, onClose: closeSheet)
+        case .more:
+            MoreSheet(
+                canQuality: vm.canChangeQuality,
+                canEpisodes: canOpenEpisodePicker,
+                canDanmaku: source.supports(Cap.danmaku),
+                rate: vm.rate,
+                qualityLabel: vm.renderedResolution.isEmpty ? "" : "当前 " + vm.renderedResolution,
+                episodeLabel: vm.currentEpisode?.displayTitle ?? "",
+                onQuality: { sheet = .quality },
+                onSpeed: { sheet = .speed },
+                onEpisodes: { sheet = .episodes },
+                onDanmaku: { sheet = .danmaku },
+                onSettings: { sheet = .settings },
+                onClose: closeSheet
+            ) { moreActions }
+        case .settings:
+            PlayerSettingsSheet(vm: vm, settings: settings, showAutoNext: canSelectEpisodes,
+                                onDanmakuSettings: source.supports(Cap.danmaku) ? { sheet = .danmakuSettings } : nil,
+                                onBack: { sheet = .more }, onClose: closeSheet)
+        case .danmakuSettings:
+            DanmakuPanel(vm: vm, clock: vm.clock, settings: settings, onClose: closeSheet, onBack: { sheet = .settings })
+        case .comments:
+            if let reference = commentReference, reference == vm.episodeReference {
+                CommentsSheet(source: source, item: vm.item, kind: "comment", episodeId: reference.episodeId, onClose: closeSheet)
+                    .environmentObject(registry)
+                    .environmentObject(toast)
+            }
+        case .series:
+            VStack(spacing: FpSpacing.x2) {
+                FpSheetHeader(title: "作品系列", onClose: closeSheet)
+                if let error = vm.seriesError {
+                    FpInlineError(message: error) { Task { await vm.loadSeries() } }
+                } else if vm.loadingSeries {
+                    FpLoadingView(text: "正在加载作品系列…")
+                } else if vm.series.isEmpty {
+                    FpStateView(icon: FpIcons.empty, title: "没有其他系列作品", message: "")
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
+                            ForEach(vm.series) { work in
+                                FpPosterCard(item: work) {
+                                    resumeAfterDetail = vm.hasPlaybackIntent
+                                    vm.pause()
+                                    selectedWork = work
+                                    sheet = nil
+                                    showDetail = true
+                                }
+                            }
+                        }
+                        .padding(.horizontal, FpSpacing.x4)
+                    }
+                }
+            }
+            .padding(.bottom, FpSpacing.x3)
+        }
+    }
+
+    private func closePlayer() {
+        backgroundPauseTask?.cancel()
+        backgroundPauseTask = nil
+        hideTask?.cancel()
+        hudTask?.cancel()
+        pip.onRestore = nil
+        pip.detach()
+        vm.stop()
+        PlaybackEngine.releaseIdleTimer("player")
+        dismiss()
+    }
+
+    private func toggleFullscreen() {
+        landscape.toggle()
+        if landscape {
+            OrientationController.lockLandscape()
+        } else {
+            OrientationController.lockPortrait()
+        }
+    }
+
+    private func bumpChrome() {
+        vm.cancelAutomaticTransition()
+        vm.showChrome()
+        hideTask?.cancel()
+        guard !locked, sheet == nil, vm.isPlaying, !voiceOver, !boosting, scenePhase == .active else { return }
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if vm.isPlaying && vm.state == .playing && !boosting && !voiceOver &&
+                    sheet == nil && seekScrub == nil && scenePhase == .active { vm.hideChrome() }
+            }
+        }
+    }
+
+    private func toggleChrome() {
+        if vm.chromeVisible && vm.isPlaying {
+            hideTask?.cancel()
+            vm.hideChrome()
+        } else {
+            bumpChrome()
+        }
+    }
+
+    private var episodeSubtitle: String {
+        if vm.episodeIndex > 0, !vm.episodes.isEmpty {
+            return "第 \(vm.episodeIndex) 集 / 共 \(vm.episodes.count) 集"
+        }
+        return vm.item.tags.first ?? "正在播放"
+    }
+
+    private var playerTitleLabel: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(vm.title)
+                .fpFont(.title)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            HStack(spacing: 4) {
+                Text(episodeSubtitle)
+                    .fpFont(.micro).fontWeight(.medium).tracking(0.12)
+                    .foregroundStyle(FpColor.cinemaText).lineLimit(1)
+                if let stream = vm.selectedStream {
+                    Text("· \(stream.label)")
+                        .fpFont(.micro).fontWeight(.regular)
+                        .foregroundStyle(FpColor.cinemaText2).lineLimit(1)
+                }
+            }
+        }
+        .frame(minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var playerTitleAccessibilityLabel: String {
+        [vm.title, episodeSubtitle, vm.selectedStream?.label ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: "，")
+    }
+}
+
+/// Observes only PlayerClock so the playback clock ticks do not rebuild the
+/// player body, sheets, overlays and danmaku layer.
+private struct PlayerTimeline: View {
+    @ObservedObject var clock: PlayerClock
+    let duration: Double
+    @Binding var seekScrub: Double?
+    let onScrub: (Double) -> Void
+    let onCommit: (Double) -> Void
+    let onCancel: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(fpDuration(fpMillis(clock.position)))
+                .fpFont(.micro).monospacedDigit().foregroundStyle(FpColor.cinemaAccent)
+                .lineLimit(1).minimumScaleFactor(0.6).frame(maxWidth: 60)
+            FpSeekBar(
+                progress: duration > 0 ? (seekScrub ?? clock.position) / duration : 0,
+                buffered: clock.buffered,
+                accent: FpColor.cinemaAccent,
+                onScrub: onScrub,
+                onCommit: onCommit,
+                onCancel: onCancel
+            )
+            .frame(minWidth: 64)
+            .overlay(alignment: .top) {
+                if let seekScrub {
+                    Text(fpDuration(fpMillis(seekScrub)))
+                        .fpFont(.section).monospacedDigit().foregroundStyle(.white)
+                        .fixedSize().fpMediaShadow().offset(y: -32)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                        .transition(reduceMotion ? .identity : .opacity)
+                }
+            }
+            Text(fpDuration(fpMillis(duration)))
+                .fpFont(.micro).monospacedDigit().foregroundStyle(FpColor.cinemaText2)
+                .lineLimit(1).minimumScaleFactor(0.6).frame(maxWidth: 60)
+        }
+    }
+}

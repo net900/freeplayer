@@ -18,8 +18,8 @@ android {
         applicationId = "cn.freeplayer.mini"
         minSdk = 24
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.1.7"
+        versionCode = 16
+        versionName = "0.2.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("zh", "en")
         vectorDrawables.useSupportLibrary = false
@@ -30,7 +30,6 @@ android {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
-        buildConfigField("String", "GATEWAY_MANIFEST_URL", "\"https://free-hg.8a5.cn/api/core/check\"")
         buildConfigField("String", "RECOMMENDED_SOURCES_URL", "\"https://freeplayer.8a5.cn/api/sources?featured=1\"")
         buildConfigField("String", "APP_UPDATE_URL", "\"https://v4.gh-proxy.org/https://api.github.com/repos/net900/freeplayer/releases/latest\"")
         buildConfigField("String", "GITHUB_API_DIRECT", "\"https://api.github.com/repos/net900/freeplayer/releases/latest\"")

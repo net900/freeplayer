@@ -100,11 +100,14 @@ internal class SeekThumbView(context: Context) : View(context) {
         setShadowLayer(2.5f * dp, 0f, dp, 0xCC000000.toInt())
     }
     private val path = Path()
+    private val srcRect = Rect()
+    private val dstRect = RectF()
+    private val labelChars = CharArray(10)
+    private var labelCount = 0
     private var strip: ThumbStrip? = null
     private var bitmap: Bitmap? = null
     private var targetMs = 0L
     private var durationMs = 1L
-    private var label = ""
 
     init {
         visibility = GONE
@@ -128,8 +131,22 @@ internal class SeekThumbView(context: Context) : View(context) {
         val index = if (strip.intervalSec > 0.0) floor(sec / strip.intervalSec).toInt()
         else floor(targetMs.toDouble() / durationMs * strip.count).toInt()
         // Update the label only while visible without re-laying out the view.
-        val total = (targetMs / 1000).toInt()
-        label = "%d:%02d".format(total / 60, total % 60)
+        // Reuse a char buffer: scrubbing calls show() at refresh rate, and
+        // String.format on every move created garbage during gestures.
+        val total = (targetMs / 1000).coerceIn(0L, 59_999_999L).toInt()
+        var minutes = total / 60
+        var i = 0
+        var divisor = 10
+        while (minutes / divisor >= 10) divisor *= 10
+        while (divisor > 0) {
+            labelChars[i++] = '0' + minutes / divisor
+            minutes %= divisor
+            divisor /= 10
+        }
+        labelChars[i++] = ':'
+        labelChars[i++] = '0' + (total % 60) / 10
+        labelChars[i++] = '0' + total % 10
+        labelCount = i
         if (visibility != VISIBLE) visibility = VISIBLE
         invalidate()
     }
@@ -169,15 +186,16 @@ internal class SeekThumbView(context: Context) : View(context) {
         val sx = col * tileW
         val sy = row * tileH
         if (sx < bitmap.width && sy < bitmap.height) {
-            val src = Rect(sx, sy, minOf(sx + tileW, bitmap.width), minOf(sy + tileH, bitmap.height))
+            srcRect.set(sx, sy, minOf(sx + tileW, bitmap.width), minOf(sy + tileH, bitmap.height))
             val scale = minOf(w / tileW, imageH / tileH)
             val drawW = tileW * scale
             val drawH = tileH * scale
             val left = (w - drawW) * 0.5f
             val top = (imageH - drawH) * 0.5f
-            canvas.drawBitmap(bitmap, src, RectF(left, top, left + drawW, top + drawH), tilePaint)
+            dstRect.set(left, top, left + drawW, top + drawH)
+            canvas.drawBitmap(bitmap, srcRect, dstRect, tilePaint)
         }
-        canvas.drawText(label, w * 0.5f, h - 6f * dp, timePaint)
+        canvas.drawText(labelChars, 0, labelCount, w * 0.5f, h - 6f * dp, timePaint)
         canvas.restore()
     }
 }

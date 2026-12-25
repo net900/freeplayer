@@ -12,12 +12,14 @@ import android.widget.TextView
 import androidx.core.view.descendants
 import androidx.test.core.app.ApplicationProvider
 import cn.freeplayer.mini.R
+import cn.freeplayer.mini.core.model.AccountUser
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.HomeTab
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.ItemStats
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.model.SourceRecord
+import cn.freeplayer.mini.core.model.UIManifest
 import cn.freeplayer.mini.core.source.ProtocolSource
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.SourceStatus
@@ -68,6 +70,20 @@ class FeedWakeTest : FeedPageView.Actions {
         selection.clear() // Leaving the screen releases the current player.
         assertNull(selection.position)
         assertTrue(selection.commit(4, settled = false, immediate = true)) // Return without waiting for IDLE.
+    }
+
+    @Test fun hongguoLoadsFreshFeedWithoutRestoringStaleSnapshot() {
+        assertFalse(partialHongguo().restoresFeedSnapshot())
+        val jiguang = object : SourceAdapter {
+            override val record = SourceRecord("jiguang", "极光", SourceKind.LOCAL_JS,
+                packageUrl = "https://example.invalid/jiguang.js")
+            override val manifest = null
+            override val capabilities = emptySet<String>()
+            override val account = AccountUser.GUEST
+            override val uiManifest = UIManifest.EMPTY
+            override suspend fun init() = Result.success(Unit)
+        }
+        assertTrue(jiguang.restoresFeedSnapshot())
     }
 
     @Test fun feedCountsRetainInlineZeroOnlyFillMissingAndNeverSubstituteFollows() {
