@@ -16,7 +16,7 @@ Free Player 是一个**只提供播放器、协议宿主和通用界面**的多�
 
 - **Windows**：Rust + egui 原生桌面客户端，Media Foundation + 内置解码/渲染核心
 - **Android**：Kotlin + Android Views + Media3 ExoPlayer，手机与 Android TV 共用安装包
-- **iOS**：SwiftUI + AVPlayer + JavaScriptCore，支持 GitHub Actions 自动打包未签名 IPA
+- **iOS**：SwiftUI + AVPlayer + JavaScriptCore（源码完整；可通过 GitHub Actions 手动打包未签名 IPA）
 - **网关脚本**：SourceProtocol V2 协议脚本与完整协议文档（`gateway/`）
 
 > 旧的 Flutter / Dart 版本源码已迁移到独立归档仓库，不再维护或用于构建：<https://github.com/net900/freeplayer_old_flutter>
@@ -112,7 +112,7 @@ Free Player 是一个**只提供播放器、协议宿主和通用界面**的多�
 
 ### 更新与资料库
 
-- **发布校验**：GitHub Release 固定提供 Windows 安装包、Android APK、iOS 未签名 IPA 与 `version.txt`、`sha256.txt`、`apk-sha256.txt`、`ios-sha256.txt`；客户端优先走镜像并自动回退直连，下载后校验 SHA-256。
+- **发布校验**：GitHub Release 提供 Windows 安装包、Android APK 与 `version.txt`、`sha256.txt`、`apk-sha256.txt`（iOS 未签名 IPA 可按需手动构建后附带 `ios-sha256.txt`）；客户端优先走镜像并自动回退直连，下载后校验 SHA-256。
 - **数据库隔离**：历史、收藏、追更/预约、下载记录按源保存；切换源时界面只显示当前源的数据，避免不同源相互混用。
 - **下载实现**：Windows 自行管理下载队列、分片并发、`.part` 与分片进度 sidecar；Android 基于 Media3 `DownloadManager` 与直接下载服务，支持前台服务、暂停/恢复、过期签名地址重试与本地离线播放。
 
@@ -139,7 +139,7 @@ Free Player 是一个**只提供播放器、协议宿主和通用界面**的多�
 | Android（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
 
 - 更新校验文件随 Release 发布：`version.txt`、`sha256.txt`、`apk-sha256.txt`、`ios-sha256.txt`。
-- iOS 源码在 `ios/`；推送 `v*` 标签后由 GitHub Actions 构建未签名 IPA 并附加到对应 Release（也可自行用 Xcode 构建）。
+- iOS 源码在 `ios/`；如需安装包，可在 GitHub Actions 手动触发 `ios.yml` 构建未签名 IPA，或自行用 Xcode 构建。
 - Windows 安装到 `%LOCALAPPDATA%\Programs\FreePlayer`，不需要管理员权限。
 - Android 包名 `cn.freeplayer.mini`，要求 Android 7.0+（minSdk 24）。
 
