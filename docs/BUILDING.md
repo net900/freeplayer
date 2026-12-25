@@ -96,7 +96,7 @@ keyPassword=...
 ### 本地构建未签名 IPA
 
 ```bash
-xcodebuild   -project ios/FreePlayerMini.xcodeproj   -scheme FreePlayerMini   -configuration Release   -sdk iphoneos   -derivedDataPath build/ios   CODE_SIGNING_ALLOWED=NO   CODE_SIGNING_REQUIRED=NO   CODE_SIGN_IDENTITY=""   build
+xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini -configuration Release -sdk iphoneos -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 mkdir -p Payload
 cp -R build/ios/Build/Products/Release-iphoneos/FreePlayerMini.app Payload/
 zip -qry FreePlayer-iOS-unsigned.ipa Payload
@@ -104,7 +104,7 @@ zip -qry FreePlayer-iOS-unsigned.ipa Payload
 
 ### GitHub Actions 自动打包
 
-`.github/workflows/ios.yml` 支持手动 `workflow_dispatch` 和 `v*` 标签触发：在 `macos-15` runner 上执行上述构建，上传 `FreePlayer-iOS-unsigned.ipa`、`ios-sha256.txt` 与构建日志；标签触发时自动附加到对应 GitHub Release。
+`.github/workflows/ios.yml` 支持手动 `workflow_dispatch` 和 `v*` 标签触发：在 `macos-latest` runner 上执行上述构建，上传 `FreePlayer-iOS-unsigned.ipa`、`ios-sha256.txt` 与构建日志；标签触发时自动附加到对应 GitHub Release。
 
 未签名 IPA 需要自行使用证书签名或通过侧载工具重签后安装。
 
