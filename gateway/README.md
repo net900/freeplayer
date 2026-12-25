@@ -299,6 +299,7 @@ ui: {
 
 - `page: "home.feed" | "search" | "library.*"` 复用宿主的首页/搜索/媒体库；`page: "page"` 或 `"list"` 打开通用 JS 页面，由宿主调用 `ui_page`。
 - **按能力过滤界面**：宿主会按 manifest 的 `capabilities` 隐藏当前源不支持的导航项、详情操作与资料库页签——`library.follows` / `library.follow` / `library.reservations` 需要 `follow` 或 `reserve`，`library.downloads` 需要 `download`，`page:"search"` 需要 `search`；历史记录与收藏属于宿主本地资料库，仍会显示。
+- **源自声明网络策略（`manifest.policy`）**：manifest 可选声明 `{ origins, headers, media_origins, media_domains, request_domains, metadata_domains, media_headers }`；宿主校验后用于授予并约束该源的 HTTPS 请求、媒体域名与媒体请求头。未声明 `policy` 的 V2 脚本默认获得允许公网 HTTPS 源、任意请求头与任意媒体域名的宽松策略，因此新源无需宿主硬编码；`manifest.ech.domains` 仍需落在该源允许的域名范围内。
 - `ui_page` 参数：`{ page, tab, cursor, href, title, sort, filter, q, params }`；返回 `{ title, layout: "grid"|"data", tabs:[{id,title}], active_tab, items, has_more, next_cursor, empty_text, sorts, filters, active_sort, active_filter, page, total_pages }`。
   - `layout:"grid"` 的 `items` 与 `feed` 相同（V2 `Item`，支持横屏封面、`extra.preview`、时长、彩色标签）；
   - `layout:"data"` 的条目为 `{ id, title, image, subtitle, badge, badge_color, target }`（如女优排行、类型/女优数据网格）；

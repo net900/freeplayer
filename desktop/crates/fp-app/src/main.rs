@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use clap::Parser;
 use eframe::egui;
 use fp_local_js::{
-    LocalSource, LocalV2Source, V2DirectPlan, V2FixtureTransport, V2HttpPolicy, V2ReqwestTransport,
+    LocalSource, LocalV2Source, V2DirectPlan, V2FixtureTransport, V2ReqwestTransport,
 };
 use fp_media::DecryptServer;
 use fp_playback::{DirectPlayback, NativePlayer as RenderPlayer};
@@ -2320,131 +2320,22 @@ fn v2_script_has_catalog(text: &str) -> bool {
 }
 
 async fn load_live_v2_script(script: &str) -> Result<Catalog, String> {
-    let origins = [
-        "https://log5-applog-lq.fqnovel.com",
-        "https://api5-normal-lq.fqnovel.com",
-        "https://api5-normal-lf.fqnovel.com",
-        "https://api5-normal-hl.fqnovel.com",
-        "https://api3-normal-lq.fqnovel.com",
-        "https://reading.snssdk.com",
-        "https://api5-normal-sinfonlinea.fqnovel.com",
-        "https://api5-normal-sinfonlineb.fqnovel.com",
-        "https://api5-normal-sinfonlinec.fqnovel.com",
-    ];
-    let headers = [
-        "user-agent",
-        "cookie",
-        "accept",
-        "accept-encoding",
-        "x-helios",
-        "x-medusa",
-        "content-type",
-        "content-encoding",
-        "log-encode-type",
-        "sdk-version",
-        "passport-sdk-version",
-        "x-vc-bdturing-sdk-version",
-        "x-ss-dp",
-        "x-ss-stub",
-        "x-xs-from-web",
-        "x-ss-req-ticket",
-        "comment-source",
-        "server-channel",
-        "x-gorgon",
-        "x-argus",
-        "x-ladon",
-        "x-khronos",
-        "x-tt-token",
-        "lc",
-        "x-reading-request",
-    ];
-    let policy = V2HttpPolicy::new(CLOUD_V2_PLUGIN, &origins)
-        .and_then(|policy| policy.with_headers(&headers))
-        .and_then(|policy| policy.with_media_domains(&["qznovelvod.com"]))
-        .and_then(|policy| {
-            policy.with_metadata_domains(&[
-                "snssdk.com",
-                "fqnovel.com",
-                "bytedance.com",
-                "bytevcloudapi.com",
-                "toutiaoapi.com",
-            ])
-        })
-        .map_err(|error| error.to_string())?;
     let transport = Arc::new(V2ReqwestTransport::new().map_err(|error| error.to_string())?);
-    let source = LocalV2Source::load_source(script, policy, transport)
+    let source = LocalV2Source::load_source_auto(script, transport)
         .await
         .map_err(|error| error.to_string())?;
-    let auth = attach_v2_auth(&source);
+    let auth = if source.manifest().id == CLOUD_V2_PLUGIN {
+        attach_v2_auth(&source)
+    } else {
+        None
+    };
     Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, auth))
 }
 
-const THISAV2_V2_PLUGIN: &str = "thisav2-v2";
-const THISAV2_V2_ORIGIN: &str = "https://thisav2.com";
-const THISAV2_V2_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-const HUANGGUOAI_V2_PLUGIN: &str = "huangguoai-v2";
-const HUANGGUOAI_V2_ORIGINS: &[&str] = &[
-    "https://d2f1636icqru0f.cloudfront.net",
-    "https://d2prlw64zv3q3a.cloudfront.net",
-];
-
-/// Host-owned plugin policies for local V2 scripts. The script manifest may
-/// narrow per-host transport (for example opt into ECH) but can never widen
-/// origins, headers or media suffixes beyond these entries.
+/// Any V2 script is accepted: its manifest can declare its own policy, and a
+/// manifest without one gets the permissive public-HTTPS policy.
 async fn load_known_v2_script(script: &str) -> Result<Catalog, String> {
-    if script.contains(HUANGGUOAI_V2_PLUGIN) {
-        return load_live_huangguoai_script(script).await;
-    }
-    if script.contains(THISAV2_V2_PLUGIN) {
-        return load_live_thisav2_script(script).await;
-    }
-    if script.contains(CLOUD_V2_PLUGIN) {
-        return load_live_v2_script(script).await;
-    }
-    Err("本地 V2 脚本没有对应的宿主策略".to_string())
-}
-
-async fn load_live_huangguoai_script(script: &str) -> Result<Catalog, String> {
-    let policy = V2HttpPolicy::new(HUANGGUOAI_V2_PLUGIN, HUANGGUOAI_V2_ORIGINS)
-        .and_then(|policy| policy.with_headers(&["accept", "content-type"]))
-        .and_then(|policy| policy.with_media_domains(&["bustvg.cn", "bnghgs.cn"]))
-        .map_err(|error| error.to_string())?;
-    let transport = Arc::new(V2ReqwestTransport::new().map_err(|error| error.to_string())?);
-    let source = LocalV2Source::load_source(script, policy, transport)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, None))
-}
-
-async fn load_live_thisav2_script(script: &str) -> Result<Catalog, String> {
-    let origins = [THISAV2_V2_ORIGIN];
-    let headers = [
-        "user-agent",
-        "accept",
-        "accept-language",
-        "referer",
-        "origin",
-        "content-type",
-        "accept-encoding",
-    ];
-    let policy = V2HttpPolicy::new(THISAV2_V2_PLUGIN, &origins)
-        .and_then(|policy| policy.with_headers(&headers))
-        .and_then(|policy| policy.with_media_domains(&["surrit.com"]))
-        .and_then(|policy| policy.with_metadata_domains(&["surrit.com"]))
-        .and_then(|policy| {
-            policy.with_media_headers(&[
-                ("referer", "https://thisav2.com/"),
-                ("origin", "https://thisav2.com"),
-                ("user-agent", THISAV2_V2_UA),
-            ])
-        })
-        .map_err(|error| error.to_string())?;
-    let transport = Arc::new(V2ReqwestTransport::new().map_err(|error| error.to_string())?);
-    let source = LocalV2Source::load_source(script, policy, transport)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, None))
+    load_live_v2_script(script).await
 }
 
 /// Sidecar checksum URL: `script.js` -> `script.js.sha256`, preserving query/fragment.

@@ -88,38 +88,6 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
             auth = v2Auth,
             localLibrary = v2LocalLibrary,
         ),
-        "huangguoai-v2" to LocalJsV2Plugin(
-            loadScript = { throw SourceException("黄果短剧源脚本需从本地文件读取") },
-            allowedOrigins = setOf(
-                "https://d2f1636icqru0f.cloudfront.net",
-                "https://d2prlw64zv3q3a.cloudfront.net",
-            ),
-            allowedHeaders = setOf("accept", "content-type"),
-            mediaDomains = setOf("bustvg.cn", "bnghgs.cn"),
-            transport = OkHttpLocalJsV2Transport(http),
-        ),
-        "thisav2-v2" to LocalJsV2Plugin(
-            loadScript = { throw SourceException("ThisAv2 源脚本需从本地文件读取") },
-            allowedOrigins = setOf("https://thisav2.com"),
-            allowedHeaders = setOf(
-                "user-agent", "accept", "accept-language", "referer", "origin",
-                "content-type", "accept-encoding",
-            ),
-            mediaDomains = setOf("surrit.com"),
-            requestDomains = setOf("surrit.com"),
-            transport = OkHttpLocalJsV2Transport(
-                http,
-                java.io.File(app.filesDir, "thisav2_ech_cookies.json"),
-                EchChallengeVerifier { client, host, path ->
-                    EchChallengeGate.verify(app, client, host, path)
-                },
-            ),
-            mediaHeaders = mapOf(
-                "Referer" to "https://thisav2.com/",
-                "Origin" to "https://thisav2.com",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ),
-        )
     )
     /**
      * Lazy so a normal browse-only cold start does not open the download

@@ -65,13 +65,17 @@ class LocalJsV2Plugin(
     internal val auth: HongguoV2Auth? = null,
     internal val localLibrary: V2LocalLibrary? = null,
     /** Host-fixed media headers applied when playing HLS streams. */
-    internal val mediaHeaders: Map<String, String> = emptyMap(),
+    mediaHeaders: Map<String, String> = emptyMap(),
+    allowAll: Boolean = false,
 ) {
     /** Offline fixture tests keep the original three-argument shape. */
     constructor(script: String, allowedOrigins: Set<String>, transport: LocalJsV2Transport) :
         this({ script }, allowedOrigins, setOf("accept", "content-type"), emptySet(), emptySet(), transport)
 
-    internal val policy = LocalJsV2HttpPolicy(allowedOrigins, allowedHeaders, mediaDomains, requestDomains)
+    @Volatile
+    internal var policy = LocalJsV2HttpPolicy(allowedOrigins, allowedHeaders, mediaDomains, requestDomains, allowAll)
+    @Volatile
+    internal var mediaHeaders: Map<String, String> = mediaHeaders
 }
 
 internal data class LocalJsV2Limits(
@@ -1218,6 +1222,12 @@ internal class LocalJsV2Source(
             name.isBlank() || name.length > 256 || capabilities.isEmpty() ||
             capabilities.any { it !in V2_CAPABILITIES } || capabilities.toSet().size != capabilities.size
         ) invalidV2("Invalid V2 manifest or source ID")
+        val policyJson = json.optJSONObject("policy")
+        if (policyJson != null) {
+            val parsedPolicy = LocalJsV2HttpPolicy.fromManifest(policyJson)
+            plugin.policy = parsedPolicy.policy
+            if (parsedPolicy.mediaHeaders.isNotEmpty()) plugin.mediaHeaders = parsedPolicy.mediaHeaders
+        }
         val echJson = json.optJSONObject("ech")
         var declaredEch: Set<String> = emptySet()
         if (echJson != null && echJson.optBoolean("enabled", false)) {
@@ -1269,6 +1279,7 @@ internal class LocalJsV2Source(
             .put("version", json.optString("version"))
             .put("protocol", "2").put("capabilities", caps)
         if (echJson != null) raw.put("ech", echJson)
+        if (policyJson != null) raw.put("policy", policyJson)
         return SourceManifest.from(raw)
     }
 
