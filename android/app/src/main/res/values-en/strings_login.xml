@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="lg_method_sms">Text message login</string>
+    <string name="lg_qr_login_failed">Login failed. Refresh the QR code and try again.</string>
+    <string name="lg_qr_cancelled">Login cancelled.</string>
     <string name="lg_qr_save">Save to gallery</string>
     <string name="lg_qr_saved">QR code saved to your gallery (Pictures/FreePlayer)</string>
     <string name="lg_qr_save_failed">Could not save the QR code. Try again.</string>

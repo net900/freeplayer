@@ -19,6 +19,7 @@ struct LoginSheet: View {
     @State private var qrLoading = false
     @State private var qrError: String?
     @State private var qrExpired = false
+    @State private var qrFailure: String?
     @State private var qrLoadTask: Task<Void, Never>?
     @State private var pollTask: Task<Void, Never>?
     @State private var savingQr = false
@@ -129,6 +130,9 @@ struct LoginSheet: View {
             } else if let qr {
                 if qrExpired {
                     FpStateView(icon: FpIcons.qr, title: "二维码已过期", actionTitle: "刷新二维码", action: requestQr)
+                } else if let failure = qrFailure {
+                    FpStateView(icon: FpIcons.warning, title: "登录未完成", message: failure,
+                                actionTitle: "刷新二维码", action: requestQr)
                 } else if let qrImage {
                     Color.white.aspectRatio(1, contentMode: .fit)
                         .overlay {
@@ -181,6 +185,7 @@ struct LoginSheet: View {
         qrLoading = true
         qrError = nil
         qrExpired = false
+        qrFailure = nil
         qr = nil
         qrImage = nil
         qrStatus = ""
@@ -267,19 +272,32 @@ struct LoginSheet: View {
         pollTask?.cancel()
         guard !token.isEmpty else { return }
         pollTask = Task { @MainActor in
-            let expiry = qr?.expireAt ?? 0
+            let deadline = Date().addingTimeInterval(600)
+            var failures = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 2_100_000_000) } catch { return }
                 guard !Task.isCancelled, methodKind == .qr, isCurrentSource, qr?.token == token else { return }
+                if Date() >= deadline {
+                    qrExpired = true
+                    qrStatus = "二维码已过期"
+                    return
+                }
                 do {
                     let status = try await source.loginQrStatus(token: token)
                     guard !Task.isCancelled, methodKind == .qr, isCurrentSource, qr?.token == token else { return }
+                    failures = 0
                     if status.expired {
                         qrExpired = true
                         qrStatus = "二维码已过期"
                         return
                     }
                     if !status.description.isEmpty { qrStatus = status.description }
+                    if status.status == "failed" || status.status == "cancelled" {
+                        qrFailure = status.description.isEmpty
+                            ? (status.status == "cancelled" ? "已取消登录" : "登录失败，请刷新二维码重试")
+                            : status.description
+                        return
+                    }
                     if status.confirmed || status.loggedIn {
                         await registry.refreshAccount()
                         guard !Task.isCancelled, isCurrentSource else { return }
@@ -293,12 +311,8 @@ struct LoginSheet: View {
                     if status.status == "scanned" { qrStatus = "已扫码，请在手机上确认" }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    qrStatus = "等待扫码…"
-                }
-                if expiry > 0, Date() >= BrowserSmsSession.expiryDate(expiry) {
-                    qrExpired = true
-                    qrStatus = "二维码已过期"
-                    return
+                    failures += 1
+                    qrStatus = failures >= 3 ? "状态查询失败，正在重试…" : "等待扫码…"
                 }
             }
         }

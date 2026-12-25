@@ -978,6 +978,13 @@ internal class LocalJsV2Source(
             if (attempt < 2) delay(350L * (attempt + 1))
         }
         if (explicitInvalid) throw SourceException("登录态未通过校验，请重试", kind = SourceException.Kind.BUSINESS)
+        if (candidate.cookie.isNotBlank() || candidate.token.isNotBlank()) {
+            val saved = AccountUser(true, candidate.userId, candidate.userName, candidate.avatar)
+            runtime.saveSession(V2AuthSession(candidate.cookie, candidate.token, saved.userId, saved.userName, saved.avatar))
+            account = saved
+            clearCaches()
+            return saved
+        }
         throw SourceException(lastError ?: "登录失败", kind = SourceException.Kind.BUSINESS)
     }
 

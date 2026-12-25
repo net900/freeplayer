@@ -440,10 +440,8 @@ class LoginActivity : BaseActivity() {
                     }
                 }
                 if (!isCurrentLogin()) return@launch
-                if (expiresAt > 0 && System.currentTimeMillis() >= expiresAt) {
-                    showQrExpired(image, status, action)
-                    return@launch
-                }
+                // Expiry is enforced by the passport service; a local clock skew must
+                // not discard a QR code the user can still scan and confirm.
                 image.setImageBitmap(bitmap)
                 if (qr.copywriting.isNotBlank()) {
                     copy.text = qr.copywriting
@@ -455,26 +453,27 @@ class LoginActivity : BaseActivity() {
                     isEnabled = !requestingGalleryPermission
                     visibility = View.VISIBLE
                 }
-                pollQr(qr, expiresAt, image, status, action)
+                pollQr(qr, image, status, action)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 if (!isCurrentLogin()) return@launch
                 clearQr()
                 image.setImageDrawable(null)
                 status.setTextColor(palette.dangerText)
-                status.text = getString(R.string.lg_qr_failed, getString(R.string.lg_qr_invalid))
+                status.text = getString(R.string.lg_qr_failed, e.message ?: getString(R.string.lg_qr_invalid))
                 action.setLabel(getString(R.string.lg_qr_retry))
                 action.visibility = View.VISIBLE
             }
         }
     }
 
-    private suspend fun pollQr(qr: LoginQr, expiresAt: Long, image: ImageView, status: TextView, action: FpButton) {
+    private suspend fun pollQr(qr: LoginQr, image: ImageView, status: TextView, action: FpButton) {
         var failures = 0
+        val deadline = System.currentTimeMillis() + 10 * 60_000L
         while (isCurrentLogin()) {
             delay(2_000)
-            if (expiresAt > 0 && System.currentTimeMillis() >= expiresAt) {
+            if (System.currentTimeMillis() >= deadline) {
                 showQrExpired(image, status, action)
                 return
             }
@@ -497,8 +496,18 @@ class LoginActivity : BaseActivity() {
                 completeLogin()
                 return
             }
-            if (phase.contains("expire") || phase.contains("cancel") || phase == "failed") {
+            if (phase.contains("expire")) {
                 showQrExpired(image, status, action)
+                return
+            }
+            if (phase.contains("cancel")) {
+                showQrFailed(image, status, action,
+                    value.description.ifBlank { getString(R.string.lg_qr_cancelled) })
+                return
+            }
+            if (phase == "failed") {
+                showQrFailed(image, status, action,
+                    value.description.ifBlank { getString(R.string.lg_qr_login_failed) })
                 return
             }
             status.text = value.description.ifBlank {
@@ -512,6 +521,15 @@ class LoginActivity : BaseActivity() {
         image.setImageDrawable(null)
         status.setTextColor(Tokens.palette(this).textDim)
         status.text = getString(R.string.lg_qr_expired)
+        action.setLabel(getString(R.string.lg_qr_refresh))
+        action.visibility = View.VISIBLE
+    }
+
+    private fun showQrFailed(image: ImageView, status: TextView, action: FpButton, message: String) {
+        clearQr()
+        image.setImageDrawable(null)
+        status.setTextColor(Tokens.palette(this).dangerText)
+        status.text = message
         action.setLabel(getString(R.string.lg_qr_refresh))
         action.visibility = View.VISIBLE
     }

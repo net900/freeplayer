@@ -26,6 +26,8 @@
     <string name="lg_qr_retry">重试</string>
     <string name="lg_qr_failed">获取二维码失败：%1$s</string>
     <string name="lg_qr_invalid">二维码内容无效</string>
+    <string name="lg_qr_login_failed">登录失败，请刷新二维码重试</string>
+    <string name="lg_qr_cancelled">已取消登录</string>
     <string name="lg_qr_poll_failed">状态查询失败，正在重试…</string>
     <string name="lg_qr_expire_hint">二维码失效后请刷新</string>
 

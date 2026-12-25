@@ -1935,6 +1935,27 @@ async fn v2_finish_login(
     if explicit_invalid {
         return Err("登录态未通过校验，请重试".into());
     }
+    if !candidate.cookie.is_empty() || !candidate.token.is_empty() {
+        // The official passport already confirmed the scan. Keep the session
+        // when the profile check failed only because of a timeout or network
+        // error; the next account refresh will retry the profile.
+        let user = AccountUser {
+            logged_in: true,
+            user_id: candidate.user_id.clone(),
+            user_name: candidate.user_name.clone(),
+            avatar: candidate.avatar.clone(),
+        };
+        let session = V2AuthSession {
+            cookie: candidate.cookie.clone(),
+            token: candidate.token.clone(),
+            user_id: user.user_id.clone(),
+            user_name: user.user_name.clone(),
+            avatar: user.avatar.clone(),
+        };
+        auth.save_session(&session);
+        v2_apply_session(source, auth, &session);
+        return Ok(user);
+    }
     Err(last_error.unwrap_or_else(|| "登录失败".into()))
 }
 
@@ -6039,8 +6060,12 @@ impl App {
                                 _ => {}
                             }
                         }
-                        Err(_) => {
-                            self.login_status = "等待登录…".to_string();
+                        Err(error) => {
+                            self.login_status = if error.trim().is_empty() {
+                                "等待登录…".to_string()
+                            } else {
+                                error
+                            };
                         }
                     }
                 }
