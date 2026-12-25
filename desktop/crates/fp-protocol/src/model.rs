@@ -1324,6 +1324,8 @@ pub struct UIManifest {
     pub labels: BTreeMap<String, String>,
     /// Whether the new-items page shows its audience row (全部/男频/女频).
     pub new_gender_tabs: bool,
+    /// Declarative display hints (cover aspect, preview, badge colors...).
+    pub display: UiDisplay,
 }
 
 impl Default for UIManifest {
@@ -1335,6 +1337,7 @@ impl Default for UIManifest {
             theme: None,
             labels: BTreeMap::new(),
             new_gender_tabs: true,
+            display: UiDisplay::default(),
         }
     }
 }
@@ -1351,8 +1354,77 @@ impl UIManifest {
                 Some(value) => bool_or(Some(value), true),
                 None => true,
             },
+            display: opt_object(v.get("display"), UiDisplay::from_json).unwrap_or_default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct UiDisplay {
+    pub cover_aspect: String,
+    pub paging: String,
+    pub hover_preview: bool,
+    pub preview_muted: bool,
+    pub show_badges: bool,
+    pub show_duration: bool,
+    pub badge_styles: BTreeMap<String, BadgeStyle>,
+}
+
+impl UiDisplay {
+    pub fn from_json(v: &Value) -> Self {
+        let mut badge_styles = BTreeMap::new();
+        if let Some(map) = v.get("badge_styles").and_then(Value::as_object) {
+            for (name, style) in map {
+                let bg = style
+                    .get("bg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let fg = style
+                    .get("fg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("#ffffff")
+                    .trim()
+                    .to_string();
+                if !bg.is_empty() {
+                    badge_styles.insert(name.clone(), BadgeStyle { bg, fg });
+                }
+            }
+        }
+        Self {
+            cover_aspect: str_or(v.get("cover_aspect")).to_ascii_lowercase(),
+            paging: {
+                let value = str_or(v.get("paging"));
+                if value.trim().is_empty() {
+                    str_or(v.get("pagination"))
+                } else {
+                    value
+                }
+            }
+            .trim()
+            .to_ascii_lowercase(),
+            hover_preview: bool_or(v.get("hover_preview"), false),
+            preview_muted: bool_or(v.get("preview_muted"), false),
+            show_badges: bool_or(v.get("show_badges"), true),
+            show_duration: bool_or(v.get("show_duration"), false),
+            badge_styles,
+        }
+    }
+
+    pub fn landscape(&self) -> bool {
+        self.cover_aspect == "landscape" || self.cover_aspect == "horizontal" || self.cover_aspect == "16:9"
+    }
+
+    pub fn pages_by_default(&self) -> bool {
+        self.paging != "load_more" && self.paging != "lazy"
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct BadgeStyle {
+    pub bg: String,
+    pub fg: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]

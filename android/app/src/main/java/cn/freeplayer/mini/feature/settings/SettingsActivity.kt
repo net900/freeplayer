@@ -38,6 +38,7 @@ class SettingsActivity : BaseActivity() {
         PLAYER(R.string.preferences_player),
         AUTOMATION(R.string.preferences_automation),
         APPEARANCE(R.string.preferences_appearance),
+        BROWSING(R.string.preferences_browsing),
         STORAGE(R.string.preferences_storage),
     }
 
@@ -72,6 +73,7 @@ class SettingsActivity : BaseActivity() {
             Page.PLAYER -> buildPlayer(body)
             Page.AUTOMATION -> buildAutomation(body)
             Page.APPEARANCE -> buildAppearance(body)
+            Page.BROWSING -> buildBrowsing(body)
             Page.STORAGE -> buildStorage(body)
         }
         scroll.addView(
@@ -135,6 +137,7 @@ class SettingsActivity : BaseActivity() {
         val danmaku = Ui.column(this)
         destinations.addRow(danmaku)
         destination(Page.APPEARANCE)
+        destination(Page.BROWSING)
         val source = SettingActionRow(this, getString(R.string.st_section_sources)) { Router.openSources(this) }
         destinations.addRow(source)
         destination(Page.STORAGE)
@@ -226,6 +229,30 @@ class SettingsActivity : BaseActivity() {
         applyWrap.addView(applyButton, Ui.lp())
         appearance.addRow(applyWrap)
         content.addView(appearance)
+    }
+
+    private fun buildBrowsing(content: LinearLayout) {
+        val settings = container.settings.settings.value
+        val group = group()
+        val modes = listOf("source", "pages", "load_more")
+        val labels = listOf(
+            getString(R.string.st_paging_source),
+            getString(R.string.st_paging_pages),
+            getString(R.string.st_paging_lazy),
+        )
+        group.addRow(
+            SettingChoiceRow(
+                this,
+                getString(R.string.st_paging_mode),
+                labels,
+                modes.indexOf(settings.v2Paging).coerceAtLeast(0),
+                onSelect = { index ->
+                    container.settings.update { it.copy(v2Paging = modes[index]) }
+                },
+                summary = getString(R.string.st_paging_summary),
+            ),
+        )
+        content.addView(group)
     }
 
     private fun buildPlayer(content: LinearLayout) {

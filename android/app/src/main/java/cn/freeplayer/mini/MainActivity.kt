@@ -22,6 +22,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.model.Cap
+import cn.freeplayer.mini.core.model.NavItem
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.widget.FpDialog
@@ -259,11 +260,36 @@ class MainActivity : BaseActivity() {
                 if (isTv) marginEnd = dp(28) else bottomMargin = dp(28)
             })
         }
-        labels.forEachIndexed { index, label ->
-            destinations += menuText(getString(label)) { selectTab(index) }
-            updateDestination(index)
-        }
         val active = container.sources.active.value
+        val manifestNav = active?.uiManifest?.navigation.orEmpty()
+        if (manifestNav.isNotEmpty()) {
+            for (group in manifestNav) {
+                if (group.title.isNotBlank()) {
+                    menu.addView(
+                        Ui.text(this, group.title, if (isTv) 12f else 11f, palette.textFaint, maxLines = 1).apply {
+                            setPadding(dp(12), dp(10), dp(8), dp(2))
+                        },
+                        Ui.lp(if (isTv) WRAP_CONTENT else MATCH_PARENT, WRAP_CONTENT),
+                    )
+                }
+                for (item in group.items) {
+                    if (!navItemSupported(active, item)) continue
+                    val label = item.title.ifBlank { item.page }
+                    if (label.isBlank()) continue
+                    val entry = menuText(label) { openNavItem(item) }
+                    if (navItemActive(item)) {
+                        entry.isSelected = true
+                        entry.setTextColor(palette.accent)
+                        entry.typeface = FpType.display(this)
+                    }
+                }
+            }
+        } else {
+            labels.forEachIndexed { index, label ->
+                destinations += menuText(getString(label)) { selectTab(index) }
+                updateDestination(index)
+            }
+        }
         if (isTv && active?.isShortDramaHome() == true) {
             if (currentTab == 0 && !homeCatalog()) {
                 menuText(getString(R.string.catalog_browse)) { (pages[0] as? HomeHostFragment)?.showCatalog(true) }
@@ -296,7 +322,10 @@ class MainActivity : BaseActivity() {
                 val child = menu.getChildAt(i)
                 if (child.isFocusable) child.setOnKeyListener(enterContent)
             }
-            if (focusMenu && (restore || currentFocus == null)) menu.post { destinations.getOrNull(currentTab)?.requestFocus() }
+            if (focusMenu && (restore || currentFocus == null)) menu.post {
+                destinations.getOrNull(currentTab)?.requestFocus()
+                    ?: menu.getChildAt(0)?.takeIf { it.isFocusable }?.requestFocus()
+            }
         }
     }
 
@@ -314,10 +343,38 @@ class MainActivity : BaseActivity() {
         return item
     }
 
+    private fun navItemSupported(source: cn.freeplayer.mini.core.source.SourceAdapter?, item: NavItem): Boolean {
+        if (source == null) return false
+        return when (item.page) {
+            "library.follows", "library.follow", "library.reservations" ->
+                source.supports(Cap.FOLLOW) || source.supports(Cap.RESERVE) ||
+                    source.supports(Cap.RESERVATION_ALIAS)
+            "library.downloads" -> source.supports(Cap.DOWNLOAD)
+            "search" -> source.supports(Cap.SEARCH)
+            "page" -> if (item.params["page"] == "search") source.supports(Cap.SEARCH) else true
+            else -> true
+        }
+    }
+
+    private fun navItemActive(item: NavItem): Boolean = when (item.page) {
+        "home.feed", "home" -> currentTab == 0
+        else -> false
+    }
+
+    private fun openNavItem(item: NavItem) {
+        when (item.page) {
+            "home.feed", "home" -> selectTab(0)
+            "search" -> Router.openSearch(this)
+            "library.history", "library.favorites", "library.follows" -> selectTab(2)
+            "library.downloads" -> Router.openDownloads(this)
+            else -> Router.openV2PageFromNav(this, item)
+        }
+    }
+
     private fun updateDestination(index: Int) {
         val selected = currentTab == index
         val colors = navPalette()
-        destinations[index].apply {
+        destinations.getOrNull(index)?.apply {
             isSelected = selected
             tag = if (selected && isTv) "fp_tv_current_tab" else null
             typeface = if (selected) FpType.display(context) else FpType.body(context)
@@ -361,9 +418,14 @@ class MainActivity : BaseActivity() {
                 }
             }
         } else {
-            updateDestination(previous)
-            updateDestination(index)
-            if (isTv) destinations[index].requestFocus()
+            val manifestNav = container.sources.active.value?.uiManifest?.navigation.orEmpty()
+            if (manifestNav.isNotEmpty()) {
+                renderNav(focusMenu = false)
+            } else {
+                updateDestination(previous)
+                updateDestination(index)
+            }
+            if (isTv) destinations.getOrNull(index)?.requestFocus()
         }
         applyBars()
     }

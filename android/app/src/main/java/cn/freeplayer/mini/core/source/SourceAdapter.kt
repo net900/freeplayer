@@ -50,6 +50,7 @@ interface SourceAdapter {
     suspend fun personWorks(userId: String, cursor: String = "", limit: Int = 20): ItemPage =
         unsupported("person_works")
     suspend fun detail(id: String): Item = unsupported("detail")
+    suspend fun uiPage(args: org.json.JSONObject): org.json.JSONObject = unsupported("ui_page")
     suspend fun episodes(id: String, cursor: String = ""): EpisodePage = unsupported("episodes")
     suspend fun album(id: String): ItemPage = unsupported("album")
     suspend fun album(id: String, albumId: String): ItemPage = album(id)

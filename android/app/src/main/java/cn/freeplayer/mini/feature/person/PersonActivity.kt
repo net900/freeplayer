@@ -162,6 +162,8 @@ class PersonActivity : BaseActivity() {
         if (adapter != null && adapter === boundAdapter && adapter.record.id == boundSourceId) return
         boundAdapter = adapter
         boundSourceId = adapter?.record?.id.orEmpty()
+        posterAdapter.display = adapter?.uiManifest?.display
+            ?: cn.freeplayer.mini.core.model.UiDisplay()
         generation++
         request?.cancel()
         items.clear()

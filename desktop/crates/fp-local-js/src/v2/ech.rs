@@ -104,51 +104,113 @@ impl EchClient {
         body: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<V2HttpResponse, V2Error> {
-        let url = Url::parse(raw_url).map_err(|_| V2Error::host("invalid V2 ECH URL"))?;
-        if url.scheme() != "https" {
+        let initial = Url::parse(raw_url).map_err(|_| V2Error::host("invalid V2 ECH URL"))?;
+        if initial.scheme() != "https" {
             return Err(V2Error::host("V2 ECH requires HTTPS"));
         }
-        let host = url
+        let origin_host = initial
             .host_str()
             .filter(|host| !host.is_empty())
             .ok_or_else(|| V2Error::host("V2 ECH requires a hostname"))?
             .to_ascii_lowercase();
-        if host.parse::<IpAddr>().is_ok() {
+        if origin_host.parse::<IpAddr>().is_ok() {
             return Err(V2Error::host("V2 ECH requires a DNS hostname"));
         }
-        let mut path = url.path().to_owned();
-        if path.is_empty() {
-            path.push('/');
-        }
-        if let Some(query) = url.query() {
-            path.push('?');
-            path.push_str(query);
-        }
-        let base_headers = headers.to_vec();
-        for attempt in 0..2 {
-            let mut request_headers = base_headers.clone();
-            self.apply_stored_cookies(&host, &mut request_headers);
-            let (status, response_headers, raw_body) =
-                self.fetch_raw(method, &host, &path, &request_headers, body, timeout)?;
-            self.store_response_cookies(&host, &response_headers);
-            if attempt == 0 && is_cloudflare_challenge(status, &response_headers, &raw_body) {
-                self.clear_cloudflare_cookies(&host);
-                if self.verify_challenge(&host, &path, &base_headers) {
-                    continue;
+        let origin_port = initial.port_or_known_default();
+        let mut current_url = initial;
+        let mut method = method.to_owned();
+        let mut base_headers = headers.to_vec();
+        let mut body = body.map(|bytes| bytes.to_vec());
+        for hop in 0..=5u8 {
+            let host = current_url
+                .host_str()
+                .filter(|host| !host.is_empty())
+                .ok_or_else(|| V2Error::host("V2 ECH requires a hostname"))?
+                .to_ascii_lowercase();
+            if host.parse::<IpAddr>().is_ok() {
+                return Err(V2Error::host("V2 ECH requires a DNS hostname"));
+            }
+            let mut path = current_url.path().to_owned();
+            if path.is_empty() {
+                path.push('/');
+            }
+            if let Some(query) = current_url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            let mut followed = false;
+            for attempt in 0..2 {
+                let mut request_headers = base_headers.clone();
+                self.apply_stored_cookies(&host, &mut request_headers);
+                let (status, response_headers, raw_body) = self.fetch_raw(
+                    &method,
+                    &host,
+                    &path,
+                    &request_headers,
+                    body.as_deref(),
+                    timeout,
+                )?;
+                self.store_response_cookies(&host, &response_headers);
+                if attempt == 0 && is_cloudflare_challenge(status, &response_headers, &raw_body) {
+                    self.clear_cloudflare_cookies(&host);
+                    if self.verify_challenge(&host, &path, &base_headers) {
+                        continue;
+                    }
+                    return Err(V2Error::host(
+                        "V2 ECH 需要人工安全验证，请完成验证后重试",
+                    ));
                 }
-                return Err(V2Error::host(
-                    "V2 ECH 需要人工安全验证，请完成验证后重试",
-                ));
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hop >= 5 {
+                        return Err(V2Error::host("V2 HTTP too many redirects"));
+                    }
+                    let location = response_headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                        .map(|(_, value)| value.trim().to_string())
+                        .unwrap_or_default();
+                    if location.is_empty() {
+                        return Err(V2Error::host("V2 HTTP redirect location is missing"));
+                    }
+                    let next = current_url
+                        .join(&location)
+                        .map_err(|_| V2Error::host("V2 HTTP redirect location is invalid"))?;
+                    if next.scheme() != "https"
+                        || next.host_str().map(|h| h.to_ascii_lowercase()).as_deref()
+                            != Some(origin_host.as_str())
+                        || next.port_or_known_default() != origin_port
+                    {
+                        return Err(V2Error::host(
+                            "V2 HTTP cross-origin redirects are forbidden",
+                        ));
+                    }
+                    if status == 303
+                        || ((status == 301 || status == 302) && method.eq_ignore_ascii_case("POST"))
+                    {
+                        method = "GET".to_string();
+                        body = None;
+                        base_headers.retain(|(name, _)| {
+                            !name.eq_ignore_ascii_case("content-type")
+                                && !name.eq_ignore_ascii_case("content-length")
+                        });
+                    }
+                    current_url = next;
+                    followed = true;
+                    break;
+                }
+                validate_status(status)?;
+                if raw_body.len() > MAX_RESPONSE_BYTES {
+                    return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+                }
+                let text = String::from_utf8(raw_body)
+                    .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
+                return Ok(V2HttpResponse { status, body: text });
             }
-            validate_status(status)?;
-            if raw_body.len() > MAX_RESPONSE_BYTES {
-                return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+            if !followed {
+                return Err(V2Error::host("V2 ECH request failed after verification"));
             }
-            let text = String::from_utf8(raw_body)
-                .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
-            return Ok(V2HttpResponse { status, body: text });
         }
-        Err(V2Error::host("V2 ECH request failed after verification"))
+        Err(V2Error::host("V2 HTTP too many redirects"))
     }
 
     /// Raw request path used by the verification proxy (cookies merged, no

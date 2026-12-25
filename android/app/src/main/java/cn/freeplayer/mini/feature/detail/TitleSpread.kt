@@ -7,6 +7,9 @@ import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.ColorDrawable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -14,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.core.view.ViewCompat
 import cn.freeplayer.mini.R
+import cn.freeplayer.mini.core.model.BadgeStyle
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.storage.LibraryEntry
 import cn.freeplayer.mini.core.ui.FpIcons
@@ -41,7 +45,7 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
         clipToOutline = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
-    internal val title = Ui.display(context, "", if (tv) 36f else 28f, ink.text).also {
+    internal val title = Ui.display(context, "", if (tv) 30f else 24f, ink.text).also {
         ViewCompat.setAccessibilityHeading(it, true)
     }
     internal val facts = Ui.text(context, "", if (tv) 17f else 14f, ink.quiet, maxLines = 2).apply { setLineSpacing(dp(3).toFloat(), 1f) }
@@ -62,6 +66,8 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
         setBackgroundColor(Ui.withAlpha(ink.onSand, 54))
         foreground = ClipDrawable(ColorDrawable(ink.onSand), Gravity.START, ClipDrawable.HORIZONTAL)
     }
+    var landscapeCover = false
+    var badgeStyles: Map<String, BadgeStyle> = emptyMap()
     private var stillUrl = ""
     private var coverUrl = ""
     private var failedStill = ""
@@ -105,11 +111,15 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
         inset = dp(programmeInsetDp(tv, width >= dp(600)))
         val inner = (width - 2 * inset).coerceAtLeast(0)
         val posterWidth = if (poster.visibility == VISIBLE) {
-            // Give narrow large-font windows more room for the title and localised action.
-            val ratio = if (resources.configuration.fontScale >= 1.5f) 4 else 3
-            minOf(if (ratio == 4) inner / 4 else inner * 36 / 100, dp(if (tv) 160 else 144))
+            if (landscapeCover) {
+                minOf(inner * 46 / 100, dp(if (tv) 260 else 220))
+            } else {
+                // Give narrow large-font windows more room for the title and localised action.
+                val ratio = if (resources.configuration.fontScale >= 1.5f) 4 else 3
+                minOf(if (ratio == 4) inner / 4 else inner * 36 / 100, dp(if (tv) 160 else 144))
+            }
         } else 0
-        val posterHeight = posterWidth * 3 / 2
+        val posterHeight = if (landscapeCover) posterWidth * 9 / 16 else posterWidth * 3 / 2
         if (posterWidth > 0) poster.measure(exact(posterWidth), exact(posterHeight))
         val artSpace = if (posterWidth > 0) posterWidth + dp(if (tv) 24 else 14) else 0
         val copyWidth = (inner - artSpace).coerceAtLeast(0).let {
@@ -199,19 +209,32 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
             bindArtwork()
         }
         val score = usable(item.extraString("score"))
-        facts.text = buildList {
-            if (score.toDoubleOrNull()?.let { it.isFinite() && it > 0 } == true) add(context.getString(R.string.detail_score, score))
-            add(usable(item.extraString("year")))
-            add(usable(item.extraString("area")))
-            addAll(item.tags.map(this@TitleSpread::usable).filter(String::isNotEmpty).distinct().take(3))
-            add(item.badges.firstNotNullOfOrNull { usable(it).takeIf(String::isNotEmpty) }.orEmpty())
-            add(popularity)
-        }.filter(String::isNotBlank).distinct().joinToString("   ").let { copy ->
-            val rating = context.getString(R.string.detail_score, score)
-            if (!copy.startsWith(rating)) copy else android.text.SpannableString(copy).apply {
-                setSpan(android.text.style.ForegroundColorSpan(ink.sand), 0, rating.length, 0)
+        val builder = SpannableStringBuilder()
+        fun addFact(value: String, color: Int? = null) {
+            if (value.isBlank()) return
+            if (builder.isNotEmpty()) builder.append("   ")
+            val start = builder.length
+            builder.append(value)
+            if (color != null) {
+                builder.setSpan(ForegroundColorSpan(color), start, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
+        if (score.toDoubleOrNull()?.let { it.isFinite() && it > 0 } == true) {
+            addFact(context.getString(R.string.detail_score, score), ink.sand)
+        }
+        addFact(usable(item.extraString("year")))
+        addFact(usable(item.extraString("area")))
+        item.tags.map(this@TitleSpread::usable).filter(String::isNotEmpty).distinct().take(3)
+            .forEach { addFact(it) }
+        item.badges.map(this@TitleSpread::usable).filter(String::isNotEmpty).distinct().take(2)
+            .forEach { badge ->
+                val color = badgeStyles[badge]?.bg?.let { raw ->
+                    runCatching { android.graphics.Color.parseColor(raw) }.getOrNull()
+                }
+                addFact(badge, color)
+            }
+        addFact(popularity)
+        facts.text = builder
         facts.visibility = if (facts.text.isBlank()) GONE else VISIBLE
     }
 

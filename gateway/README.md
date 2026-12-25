@@ -1,23 +1,23 @@
-# SourceProtocol V2：红果单文件源
+# SourceProtocol V2：单文件源协议
 
 本目录只保留新版 V2 的交付物：
 
 | 文件 | 说明 |
 | --- | --- |
-| `hongguo-v2.js` | 真实红果 V2 源，单文件 ES5，约 428 KB（1.0.4：首页 feed/hero 快速首屏、`related_works` 并行与缓存修复、全量清晰度保留、弹幕单窗游标与去重、meta/热搜账号隔离缓存、播放匿名化、源更新 sidecar 与审查修复） |
-| `thisav2-v2.js` | ThisAV V2 源（源名 `ThisAv2`，插件 id `thisav2-v2`），manifest 声明 `ech`，封面横屏、动态预览视频、多张进度条雪碧图、HLS 播放计划；云端地址 `https://freeplayer.8a5.cn/sources/thisav2-v2.js`（同时部署 `.sha256`） |
-| `thisav2-v2.js.sha256` | `thisav2-v2.js` 的 LF 归一化 SHA-256 sidecar |
+| SourceProtocol V2 示例脚本 | 单文件 ES5，约 428 KB（1.0.4：首页 feed/hero 快速首屏、`related_works` 并行与缓存修复、全量清晰度保留、弹幕单窗游标与去重、meta/热搜账号隔离缓存、播放匿名化、源更新 sidecar 与审查修复） |
+| SourceProtocol V2 媒体示例脚本 | manifest 声明 `ech`，封面横屏、动态预览视频、多张进度条雪碧图、HLS 播放计划、自定义导航/页面与排序筛选分页；部署时同时提供 `.sha256` sidecar |
+| 脚本 SHA-256 sidecar | 对应脚本的 LF 归一化 SHA-256 校验文件 |
 | `README.md` | 接口、上游流程、宿主接入与边界 |
 
 V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本地 HTTP 服务；目录和播放计划请求由宿主执行，媒体由播放组件直连 CDN。V1 HTTP 网关已废弃并删除，不作为 V2 失败后的回退。
 
 ## 插件接口
 
-`hongguo-v2.js` 定义全局 `__FP_SOURCE_V2`：
+`source-v2.js` 定义全局 `__FP_SOURCE_V2`：
 
 | 成员 | 形状 |
 | --- | --- |
-| `manifest` | `{id: "hongguo-v2", name, protocol: "2", capabilities: [...]}`，见下方操作表 |
+| `manifest` | `{id: "source-v2", name, protocol: "2", capabilities: [...]}`，见下方操作表 |
 | `start(operation, args)` | 返回一个步骤 |
 | `resume(state, response)` | 返回下一步骤；`response` 为 `{status, body}`，`body` 是 UTF-8 文本 |
 
@@ -45,7 +45,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 | `reservations` | `cursor`, `limit`, 可选 `online` | `ItemPage` | 预约列表：`reading/user/subscribe/list/v1/`；未传 `online` 时先待上线再以 `o:` 游标切到已上线 |
 | `favorite` / `follow` / `reserve` / `reserve_delete` / `like` | `item_id`, 布尔开关 / `episode_id` / `item_ids`,`online` | `{...state}` | 账号写操作：legacy Medusa + gzip JSON 签名 POST（书架更新、`do_action`、预约、取消预约） |
 | `progress` | `item_id`, `episode_id`, `episode_index`, `position_sec`, `duration_sec` | `{saved}` | 同时写 `read_progress/upload/v` 与 `read_history/update/v`，保持跨端历史/进度同步 |
-| `share` | `item_id`, 可选 `episode_id` | `{link,target}` | `reading/user/share/short_url/`：按旧网关规则构造 `novelquickapp.com/hongguo/...` 落地页并换取短链 |
+| `share` | `item_id`, 可选 `episode_id` | `{link,target}` | `reading/user/share/short_url/`：按旧网关规则构造 `share.example.com/...` 落地页并换取短链 |
 | `stats` | `ids` 或 `item_id`, 可选 `vid` | `{stats:{id:ItemStats}}` | 保留操作实现，但 manifest 不再声明该能力；详情/信息流已内联计数与点赞态，避免重复拉取整份详情 |
 | `account` | 无（使用宿主传入 `__auth`） | `{logged_in,user_id,biz_user_id,user_name,avatar}` | 先用 `/passport/account/info/v2/` 校验会话（过期返回 `error_code=13`，不再把游客资料误判为已登录），再取 `/reading/user/info/v1/`（回退 `/v`）补全昵称/头像；缺少 `biz_user_id` 视为账号未初始化并返回明确提示 |
 | `comments` / `comments_reply` | `item_id`, `episode_id`, `kind`, `comment_id`, `cursor`, `limit` | `CommentPage`（含 `score`、`score_count`、回复 `reply_to`/`is_reply`、`images:[{url,thumb_url,width,height}]`，允许纯图片评论） | 评论 API（自带 `fqArgus`/`fqLadon`/`fqGorgon`）+ `api5-normal-sinfonlineb.fqnovel.com`；剧评返回评分与每评分数；图片来自 `common.content.image_data_list.image_data` |
@@ -83,21 +83,21 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 ## 身份与登录
 
 - 匿名设备：宿主未传 `args.__device` 时，`start` 才生成并注册一台新设备；Android/Windows 宿主会缓存并**持久化**匿名设备档案，跨操作、跨启动复用，避免每次冷启动先等设备注册。
-- 账号：宿主完成官方 passport 扫码、官方 web passport 验证码或旧 `hglogin.8a5.cn` 浏览器登录后，把 `{cookie, token, user_id}` 通过 `args.__auth` 传入；读接口、云端资料库与 `account` 携带账号 Cookie / `x-tt-token` 并把 `user_is_login` 置为 1。播放保持匿名，只带 guest cookie。
+- 账号：宿主完成官方 passport 扫码、官方 web passport 验证码或旧 `login.example.com` 浏览器登录后，把 `{cookie, token, user_id}` 通过 `args.__auth` 传入；读接口、云端资料库与 `account` 携带账号 Cookie / `x-tt-token` 并把 `user_is_login` 置为 1。播放保持匿名，只带 guest cookie。
 - 云端资料库：登录后宿主读取 `favorites/history/likes/follows/reservations`，写入 `favorite/like/follow/reserve/reserve_delete`，播放器通过 `progress` 实时同步历史/进度（每 5 秒及切集/暂停/退出时刷新，同时刷新本地续播缓存）。Windows/Android 登录态直接以云端列表展示，预约拆分待上线/已上线，点赞按剧集分组展示，追更显示观看进度，详情页会后台合并云端历史以显示“继续观看”；未登录时回退本地资料库。分享短链、评论/弹幕发送、回复、删除、点赞、表情与举报均已接入；Windows/Android 下载可按 CENC 解密保存为本地 MP4 离线播放。
 
 ## 播放计划
 
 ```json
 {
-  "source": "hongguo-v2",
+  "source": "source-v2",
   "item_id": "7655313736701316120",
   "episode_id": "7655315657646427198",
   "expires_at": 1797692194,
   "duration_ms": 224584,
   "next_episode_id": "7655315709727099966",
   "streams": [
-    {"id":"1080p","quality":"1080p","url":"https://v5-reading-video-a.qznovelvod.com/…","protocol":"http","container":"mp4","codec":"hevc","mime_type":"video/mp4","width":1080,"height":1920,
+    {"id":"1080p","quality":"1080p","url":"https://edge.video-cdn.example.com/…","protocol":"http","container":"mp4","codec":"hevc","mime_type":"video/mp4","width":1080,"height":1920,
      "decryption":{"location":"client","scheme":"cenc-ctr","algorithm":"cenc-aes-ctr","required":true,"key_hex":"784f6aa875a51937cf126225d38901fe","iv_size":8}}
   ],
   "decryption": {
@@ -124,7 +124,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 4. **预算**：每操作最多约 24 次请求（JS 自身在第 24 次尝试继续发请求时返回 `upstream` 预算错误）、总时长 45 s（Android 90 s）、单次响应 8 MiB（Android 24 MiB），单步输出 16 MiB。宿主必须放开这些上限，否则 `hero`/详情等大响应会被拒绝；评论/弹幕响应缺少列表字段时 JS 最多重发 2 次，不无限重试；播放失败重试按“每条线路主域名 + 最多 2 台设备轮换”控制在 17 次请求内。
 5. **精确 HTTPS origin + 元数据后缀**：注册/读/播放共 8 个 origin；另需给 `fallback_api` 放行**元数据域名后缀** `snssdk.com`、`fqnovel.com`、`bytedance.com`、`bytevcloudapi.com`、`toutiaoapi.com`（仍是 HTTPS、公网 DNS、禁跳转）。origin：
    `log5-applog-lq.fqnovel.com`、`api5-normal-lq.fqnovel.com`、`api5-normal-lf.fqnovel.com`、`api5-normal-hl.fqnovel.com`、`api3-normal-lq.fqnovel.com`、`reading.snssdk.com`、`api5-normal-sinfonlinea.fqnovel.com`、`api5-normal-sinfonlineb.fqnovel.com`（评论/弹幕/部分云端资料库）、`api5-normal-sinfonlinec.fqnovel.com`。
-6. **媒体域名后缀白名单**：红果 CDN 主机是动态的（`v5-reading-video-a.qznovelvod.com` 等），无法逐个 origin 固定。宿主配置允许后缀（如 `qznovelvod.com`），仍要求 HTTPS、公网 DNS、禁跳转。
+6. **媒体域名后缀白名单**：内容源 CDN 主机是动态的（`edge.video-cdn.example.com` 等），无法逐个 origin 固定。宿主配置允许后缀（如 `video-cdn.example.com`），仍要求 HTTPS、公网 DNS、禁跳转。
 7. **播放契约**：允许 `codec` 为 `h264|hevc|bytevc2`；允许逐流或计划级 `decryption.location = "client"`、`algorithm = "cenc-aes-ctr"`、`key_hex`（32 hex）、可选 `kid_hex`（32 hex）和 `iv_size = 8`，选中流优先使用自己的 `decryption`；把 key 交给客户端的 CENC 解密器，不能把加密 URL 直接交给普通播放器。
 8. **Cookie 隔离**：宿主不得附加自己的 Cookie；插件只携带自己构造的 `install_id`，不读取其他源或账号的凭据。禁跳转、禁 URL 凭据、大小限制保持不变。
 
@@ -132,8 +132,8 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 
 ```json
 {
-  "script": "hongguo-v2.js",
-  "plugin_id": "hongguo-v2",
+  "script": "source-v2.js",
+  "plugin_id": "source-v2",
   "metadata_origins": [
     "https://log5-applog-lq.fqnovel.com",
     "https://api5-normal-lq.fqnovel.com",
@@ -145,7 +145,7 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
     "https://api5-normal-sinfonlineb.fqnovel.com",
     "https://api5-normal-sinfonlinec.fqnovel.com"
   ],
-  "media_domains": ["qznovelvod.com"],
+  "media_domains": ["video-cdn.example.com"],
   "metadata_domains": ["snssdk.com", "fqnovel.com", "bytedance.com", "bytevcloudapi.com", "toutiaoapi.com"],
   "request_headers": [
     "user-agent", "cookie", "accept", "accept-encoding", "content-type", "content-encoding",
@@ -163,13 +163,13 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 
 ## 云端分发与更新
 
-客户端从本地缓存立即启动（Windows 启动不再等待云端下载，Android 启动不发起网络刷新）；显式更新/云端分发地址为 `https://freeplayer.8a5.cn/sources/hongguo-v2.js`。
+客户端从本地缓存立即启动（Windows 启动不再等待云端下载，Android 启动不发起网络刷新）；显式更新/云端分发地址为 `https://your-static-host.example.com/sources/source-v2.js`。
 
-更新检查采用双文件：脚本本体 `hongguo-v2.js` + 旁边的校验文件 `hongguo-v2.js.sha256`（内容为 64 位 SHA-256，兼容 `sha256sum` 的 `<hex>  hongguo-v2.js` 格式）。客户端先请求体积很小的 `.sha256`，与本地已安装脚本的 SHA-256 比较：相同则不发完整 JS 请求；不同才下载 `hongguo-v2.js` 并要求下载内容的 SHA-256 与校验文件一致。旧部署没有 `.sha256` 时客户端自动回退为原来的整文件下载比较。部署 `hongguo-v2.js` 时必须同时上传同目录的 `hongguo-v2.js.sha256`（极光 `jiguang.js` 同理可放 `jiguang.js.sha256`）。校验文件按 Git 仓库中的 LF 内容生成；若静态托管上传的是 Windows 工作区 CRLF 文件，请先转换为 LF，或按实际上传字节重新生成 `.sha256`。新版客户端的 sidecar/推荐源校验会同时接受原始字节与 CRLF↔LF 规范化后的哈希，避免仅因换行符不同导致启动或更新失败。源站、请求头和媒体后缀等权限仍由宿主内置配置授予，脚本不能扩大权限。
+更新检查采用双文件：脚本本体 `source-v2.js` + 旁边的校验文件 `source-v2.js.sha256`（内容为 64 位 SHA-256，兼容 `sha256sum` 的 `<hex>  source-v2.js` 格式）。客户端先请求体积很小的 `.sha256`，与本地已安装脚本的 SHA-256 比较：相同则不发完整 JS 请求；不同才下载 `source-v2.js` 并要求下载内容的 SHA-256 与校验文件一致。旧部署没有 `.sha256` 时客户端自动回退为原来的整文件下载比较。部署 `source-v2.js` 时必须同时上传同目录的 `source-v2.js.sha256`（其他脚本 `other.js` 同理可放 `other.js.sha256`）。校验文件按 Git 仓库中的 LF 内容生成；若静态托管上传的是 Windows 工作区 CRLF 文件，请先转换为 LF，或按实际上传字节重新生成 `.sha256`。新版客户端的 sidecar/推荐源校验会同时接受原始字节与 CRLF↔LF 规范化后的哈希，避免仅因换行符不同导致启动或更新失败。源站、请求头和媒体后缀等权限仍由宿主内置配置授予，脚本不能扩大权限。
 
 ## 真实登录账号验证（2026-12-20）
 
-使用宿主保存的真实红果登录会话，通过最终同步版本 `hongguo-v2.js` 联网验证：
+使用宿主保存的真实内容源登录会话，通过最终同步版本 `source-v2.js` 联网验证：
 
 - 账号：`/passport/account/info/v2/` + `/reading/user/info/v1/` 正确返回登录用户。
 - 云端列表：历史/收藏/点赞/追更/预约均返回真实数据；读取耗时约 350–460 ms，JS 60 秒列表缓存二次读取为 0 请求。
@@ -186,13 +186,13 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 
 - **匿名设备缓存**：宿主不传 `args.__device` 时，插件才注册新设备；一次播放全部线路空包时仍会临时换 2 台设备重试。Android/Windows 已持久化匿名设备并在启动时复用；长期高频调用仍可能触发上游限流。
 - **账号与写入边界**：宿主已接入扫码、官方验证码与浏览器登录，读接口/`account` 使用账号态、播放保持匿名；`account` 用 passport 校验后再取资料，过期会话会被明确判为未登录。历史、收藏、点赞、追更、预约、播放进度、分享、评论/弹幕/举报与 CENC 本地下载均已接入；Android 直连/CENC 下载任务持久化、并发 2、暂停/失败/重启后从 `.part` 续传；仍不提供本地网关/转码。
-- **评论图片边界**：评论/回复读取并展示上游 `image_data_list` 图片；红果评论发布接口没有可用的图片附件字段（真实账号实测猜测字段被上游忽略），因此评论发布只发文本，不编造上传参数。
+- **评论图片边界**：评论/回复读取并展示上游 `image_data_list` 图片；内容源评论发布接口没有可用的图片附件字段（真实账号实测猜测字段被上游忽略），因此评论发布只发文本，不编造上传参数。
 - **无网关转码**：V2 不启动本地网关，因此无法把 bytevc2 全片转成 H.264。JS 会返回真实 codec；VVC-only 时走 `fallback_api` 换 HEVC；仍不能解的客户端由宿主显式报不支持。需要“全片默认 H.264”的验收项必须另配转码器/网关，单文件本身做不到。
 - **player_captured / 签名桥**：player_captured 需要宿主抓包回放，签名桥需要宿主提供 HTTP 端点；V2 插件没有宿主配置通道，因此两者仍只保留为文档线路。V5 SEAL、F13、Argus 551/Ladon 已内嵌，不依赖这些线路。
 - **纯 JS 直连**：依赖客户端 CENC 能力和 HEVC 解码；不支持 CENC 或 HEVC 的宿主会显式失败，不会回退代理。
 - **封面**：沿用旧版 Go `JPEGCover` 规则，把签名 `/novel-pic/` 封面（含 `.heic/.heif`）改写为 `https://p3-novel.byteimg.com/...~tplv-shrink:640:0.image` 的 JPEG 地址（绝对 URL 也正确解析路径，不再因判断相对路径失败而返回 HEIC）；其他签名路径不能改模板（会 403），保留原 URL 并由宿主解码（Android Coil；Windows WIC，缺失 HEIF 扩展时跳过该封面/预览，不再依赖 FFmpeg）。
 - **详情 ID**：真实 `video_detail` 的 `series_id` 是 19 位数字，`JSON.parse` 会丢精度；插件用请求里的 `item_id` 作为详情/分集身份。
-- **单文件维护**：`hongguo-v2.js` 是唯一脚本交付物（另配同内容 SHA-256 的 `hongguo-v2.js.sha256` 校验文件供更新检查）；修改时直接改脚本，不要再拆出 `require` 或外部表文件。签名表已以十六进制字符串内嵌。
+- **单文件维护**：`source-v2.js` 是唯一脚本交付物（另配同内容 SHA-256 的 `source-v2.js.sha256` 校验文件供更新检查）；修改时直接改脚本，不要再拆出 `require` 或外部表文件。签名表已以十六进制字符串内嵌。
 
 
 ## 通用 V2 扩展：ECH、动态预览与多图雪碧图（其他源可复用）
@@ -203,9 +203,9 @@ V2 的约定不变：源只分发 JavaScript，不附带 DLL、Go 网关或本�
 
 ```js
 manifest: {
-  id: 'thisav2-v2', name: 'ThisAv2', protocol: '2', version: '1.0.0',
-  ech: { enabled: true, domains: ['thisav2.com'] },
-  capabilities: ['feed', 'hero', 'search', 'detail', 'episodes', 'play', ...]
+  id: 'media-v2', name: '示例媒体源', protocol: '2', version: '1.0.1',
+  ech: { enabled: true, domains: ['media.example.com'] },
+  capabilities: ['feed', 'hero', 'search', 'detail', 'episodes', 'play', 'download', 'ui_page', ...]
 }
 ```
 
@@ -213,17 +213,18 @@ manifest: {
 - 源内声明后，宿主仅对列出的 **域名**（当前源自身允许的 origin/域名后缀内）启用 DoH + ECH 直连；脚本不能借此扩大 origins 或 headers 权限。
 - 每个域名只能在其宿主授予的 origin/请求域名范围内声明，越权声明会被宿主拒绝（manifest 无效）。
 - 传输流程：AliDNS DoH 查 `cloudflare-ech.com` 的 HTTPS(65) 记录取 `ech="..."` → base64 解码 ECHConfigList（TTL 缓存）→ DNSPod DoH 解析目标 A 记录 + Cloudflare Anycast 兜底 → TLS 1.3 + ECH 握手，必须 `ECHAccepted=true`，拒绝/失败时用 DoH 刷新配置重试，不降级为明文 SNI。
-- 宿主实现：Windows 使用 rustls ECH（`fp-local-js` 的 `V2ReqwestTransport`），Android 使用 Conscrypt 2.8.0 ECH（`OkHttpLocalJsV2Transport`）。`manifest.ech` 由宿主在 V2 加载时校验，仅对该源请求生效。
+  - 宿主实现：Windows 使用 rustls ECH（`fp-local-js` 的 `V2ReqwestTransport`），Android 使用 Conscrypt 2.8.0 ECH（`OkHttpLocalJsV2Transport`）。`manifest.ech` 由宿主在 V2 加载时校验，仅对该源请求生效。
+  - **同源重定向**：V2 传输允许最多 5 次同源（scheme/host/port 完全一致）的 301/302/303/307/308 跳转（303 或 POST 301/302 会按标准改为 GET），跨源跳转仍被禁止并返回错误；示例媒体源的 `/cn/...` 路径会 301 到 `/dmXX/cn/...`，由宿主自动跟随。ECH 分支同样在 TLS/ECH 连接内跟随同源跳转。
 
 ### 2. 封面、动态预览视频与进度条雪碧图
 
-- **横屏封面**：`Item.cover` 可由源返回任意宽高比（ThisAV 为 16:9/3:2 横图）；详情/播放可选提供 `extra.backdrop` / `extra.cover_large`。
-- **动态预览**：列表项 `extra.preview` 可带短预览视频 URL（ThisAV 为 `https://d.surrit.com/<id>/preview.mp4`，短 H.264 MP4）。宿主在列表/信息流预览时会以 `play` 操作携带 `args.preview=true` 请求播放计划；源可直接返回一个短时长明文 MP4 计划（`streams[0]` 为 `protocol:"http", container:"mp4", mime_type:"video/mp4"` 的 preview 流），无需再请求完整页面。列表项建议同时带 `extra.vid` / `extra.episode_id` 指向首集，省去 `episodes` 预请求。
+- **横屏封面**：`Item.cover` 可由源返回任意宽高比（示例媒体源 为 16:9/3:2 横图）；详情/播放可选提供 `extra.backdrop` / `extra.cover_large`。
+- **动态预览**：列表项 `extra.preview` 可带短预览视频 URL（示例媒体源 为 `https://d.cdn.example.com/<id>/preview.mp4`，短 H.264 MP4）。宿主在列表/信息流预览时会以 `play` 操作携带 `args.preview=true` 请求播放计划；源可直接返回一个短时长明文 MP4 计划（`streams[0]` 为 `protocol:"http", container:"mp4", mime_type:"video/mp4"` 的 preview 流），无需再请求完整页面。列表项建议同时带 `extra.vid` / `extra.episode_id` 指向首集，省去 `episodes` 预请求。
 - **多图进度条雪碧图**：播放计划 `extra.thumbs` 支持单图或多图：
 
 ```json
 {
-  "url": "https://c.surrit.com/<uuid>/seek/_0.jpg",
+  "url": "https://c.cdn.example.com/<uuid>/seek/_0.jpg",
   "urls": ["https://.../seek/_0.jpg", "https://.../seek/_1.jpg"],
   "cols": 6, "rows": 6,
   "count": 5259,
@@ -233,7 +234,7 @@ manifest: {
 ```
 
   - `urls` 为可选数组（没有时回退单 `url`）；每张图切成 `cols × rows` 个小图；
-  - `count` 为所有图片合计的小图数量（ThisAV 等于 `pic_num`），宿主按全局序号 `index` 取 `sheet = index / (cols*rows)`、`tile = index % (cols*rows)`，再定位 `col/row`；
+  - `count` 为所有图片合计的小图数量（示例媒体源 等于 `pic_num`），宿主按全局序号 `index` 取 `sheet = index / (cols*rows)`、`tile = index % (cols*rows)`，再定位 `col/row`；
   - `interval_sec > 0` 时按时间取帧，否则按进度比例取 `count` 内序号；
   - Windows 与 Android 均按需加载当前 sheet（Android 悬停/拖动时异步加载对应 sheet 并缓存；Windows 端在进度条悬停时加载当前 sheet）。
 
@@ -245,41 +246,98 @@ V2 播放计划在原有「直连 MP4 + 明文/CENC」契约上增加 HLS 分支
 streams: [{
   "id": "hls-1080", "protocol": "hls", "container": "hls", "codec": "h264",
   "mime_type": "application/vnd.apple.mpegurl",
-  "url": "https://c.surrit.com/<uuid>/1080p/video.m3u8",
+  "url": "https://c.cdn.example.com/<uuid>/1080p/video.m3u8",
   "quality": "1080p", "width": 1920, "height": 1080,
   "decryption": {"location": "none", "scheme": "none", "required": false}
 }]
 ```
 
 - 所有流需同为 HLS（`protocol="hls"`、`container="hls"`、`mime_type="application/vnd.apple.mpegurl"`），`codec` 允许 `h264`/`hevc`；计划级与流级 `decryption` 必须为明文（`required:false`）。HLS 与 MP4 流不能混在同一个计划中。
-- 媒体 URL 必须落在宿主授予的 media origin/域名后缀白名单内（ThisAv2 为 `surrit.com`）；脚本**不能**自带媒体请求头，CDN 所需 `Referer`/`Origin`/`User-Agent` 由宿主插件配置（`media_headers`）固定注入：
+- 媒体 URL 必须落在宿主授予的 media origin/域名后缀白名单内（示例媒体源 为 `cdn.example.com`）；脚本**不能**自带媒体请求头，CDN 所需 `Referer`/`Origin`/`User-Agent` 由宿主插件配置（`media_headers`）固定注入：
   - Windows：V2 HLS 计划通过本地 loopback HLS 代理（fp-hls）改写播放列表并注入宿主媒体头，播放器只访问 `127.0.0.1`；
   - Android：Media3 `HlsMediaSource` + `DefaultHttpDataSource`，宿主媒体头作为默认请求头应用到播放列表与全部分段；`extra.thumbs` 多图寻址、`extra.subtitle_url` 等既有扩展保持兼容。
 - 这些字段均为可选扩展，不改变已有 MP4/CENC 源的行为；其他源可以按同样契约接入横屏封面、预览视频、雪碧图和 HLS。
+- 封面/雪碧图等 CDN 图片请求在宿主的 media 白名单域名上同样会注入 `media_headers`（`c.cdn.example.com/seek/*.jpg` 缺少 Referer/Origin/UA 会返回 403）。
 
-## ThisAv2 源（`thisav2-v2.js`）
+### 4. JS 自定义导航、页面与展示属性（`manifest.ui` + `ui_page`）
 
-- 目标：`https://thisav2.com/`（Cloudflare 站点，域名 SNI/系统 DNS 被污染）；manifest：`id: "thisav2-v2"`, `name: "ThisAv2"`, `ech: {enabled:true, domains:["thisav2.com"]}`。
-- 能力：`feed` / `hero`（最新、今日/本周/本月热门、中文字幕等频道）、`search`、`detail`、`episodes`（单片一集）、`play`（HLS 多清晰度 360p/480p/720p/1080p + `preview:true` 短预览 MP4）、`rank` / `rank_meta`、`new`、`category` / `category_meta`。
+宿主不再硬编码导航与页面内容；源可在 manifest 中声明导航和展示属性，并通过 `ui_page` 操作返回页面数据（示例媒体源 已使用；旧源不声明时宿主保留原有默认界面）：
+
+```js
+ui: {
+  default_page: 'home.feed',
+  navigation: [
+    { title: '', items: [
+      { title: '推荐', icon: 'home', page: 'home.feed' },
+      { title: '搜索', icon: 'search', page: 'search' }
+    ]},
+    { title: '类型', items: [
+      { title: '排行榜', icon: 'leaderboard', page: 'page', params: { page: 'ranking' } },
+      { title: '新剧', icon: 'new', page: 'page', params: { page: 'new' } },
+      { title: '分类', icon: 'category', page: 'page', params: { page: 'categories' } },
+      { title: '中文字幕', icon: 'subtitle', page: 'page', params: { page: 'list', href: '/dm278/cn/chinese-subtitle', title: '中文字幕' } },
+      { title: '亚洲AV', icon: 'asia', page: 'page', params: { page: 'asia' } }
+    ]},
+    { title: '我的', items: [
+      { title: '历史记录', page: 'library.history' },
+      { title: '收藏 / 点赞', page: 'library.favorites' },
+      { title: '追更 / 预约', page: 'library.follows' },
+      { title: '下载', page: 'library.downloads' }
+    ]}
+  ],
+  display: {
+    cover_aspect: 'landscape',      // landscape 或 portrait
+    paging: 'pages',                // 源默认分页；宿主设置可在“浏览”中强制分页/懒加载
+    hover_preview: true,            // Windows 悬停播放预览；Android 点击一次播放预览、第二次进详情
+    preview_muted: true,            // 首页/列表预览默认静音
+    show_badges: true,
+    show_duration: true,
+    badge_styles: { '中文字幕': { bg: '#b91c1c', fg: '#ffffff' }, '无码影片': { bg: '#1d4ed8', fg: '#ffffff' } }
+  }
+}
+```
+
+- `page: "home.feed" | "search" | "library.*"` 复用宿主的首页/搜索/媒体库；`page: "page"` 或 `"list"` 打开通用 JS 页面，由宿主调用 `ui_page`。
+- **按能力过滤界面**：宿主会按 manifest 的 `capabilities` 隐藏当前源不支持的导航项、详情操作与资料库页签——`library.follows` / `library.follow` / `library.reservations` 需要 `follow` 或 `reserve`，`library.downloads` 需要 `download`，`page:"search"` 需要 `search`；历史记录与收藏属于宿主本地资料库，仍会显示。
+- `ui_page` 参数：`{ page, tab, cursor, href, title, sort, filter, q, params }`；返回 `{ title, layout: "grid"|"data", tabs:[{id,title}], active_tab, items, has_more, next_cursor, empty_text, sorts, filters, active_sort, active_filter, page, total_pages }`。
+  - `layout:"grid"` 的 `items` 与 `feed` 相同（V2 `Item`，支持横屏封面、`extra.preview`、时长、彩色标签）；
+  - `layout:"data"` 的条目为 `{ id, title, image, subtitle, badge, badge_color, target }`（如女优排行、类型/女优数据网格）；
+  - `target` 统一为 `{ kind:"page", page, args }`、`{ kind:"item", id }` 或 `{ kind:"search", q }`，宿主据此跳转（元数据点击、排行/分类砖块点击均走此协议）。
+- **排序、筛选与页码分页**：页面可返回 `sorts: [{id,title}]`、`filters: [{id,title}]`、`active_sort`、`active_filter`、`page`、`total_pages`；宿主在页面顶部渲染排序/筛选 pills，底部渲染居中页码栏（上一页 / 1…当前附近页…末页 / 下一页 / `第 page / total_pages 页` / 跳页输入），点击后以 `sort`、`filter` 和 `cursor=目标页` 重新请求；未返回分页字段时保留旧的 `has_more` + `加载更多` 回退。声明 `page:"search"` 的通用页面会显示搜索输入框，提交后以 `q` 查询并同样支持排序/筛选/分页（示例媒体源的搜索页即走此协议）。
+- **多维度筛选（`filter_groups`）**：页面可选返回 `filter_groups: [{ key, title, active, options:[{id,title}] }]`；宿主在“属性/更多筛选”中折叠展示各组选项，点击后把 `key=id` 写入请求 `params` 并以 `cursor=""` 重新请求，缓存键包含全部 params。示例媒体源的「分类 → 女优」即使用该协议提供出道年份、年龄、身高、罩杯筛选。
+- **滚动复位**：切换页码、排序、筛选、Tab、搜索词或返回页面时宿主自动滚动到顶部；懒加载追加时保持当前位置。
+- 详情 `extra.meta_fields`：`[{ label, values:[{ text, target }] }]`，宿主渲染为可点击的字段（发行日期、番号、女优、男优、类型、系列、发行商、导演、标籤等）；`extra.related_groups` 为多组相关推荐 `[{ title, items:[Item...] }]`（示例媒体源生成「同女优推荐 / 同类型推荐 / 其他推荐」等；`extra.related` 保留合并列表以兼容旧宿主），宿主按分组以横屏/竖屏卡片网格或横向货架展示。
+- 宿主分页设置：Windows「设置 → 浏览」、Android「设置 → 浏览」提供列表翻页方式（跟随源默认 / 分页 / 懒加载）；示例媒体源默认 `pages`（页码分页 + 跳页），可切换为 `load_more`（滚动到底自动加载）。
+- 预览静音：`display.preview_muted` 同时作用于 Windows 首页全屏 feed 预览与 Android 首页 feed（`FeedPlaybackController`）。
+- 下载展示：HLS 下载进度按已完成分片数计算百分比（未知最终字节数时仍能显示百分比与已下大小），Windows 下载资料库与 Android 下载列表的封面跟随源声明的横屏/竖屏比例。
+
+## 示例媒体源（`media-v2.js`）
+
+- 目标：`https://media.example.com/`（Cloudflare 站点，域名 SNI/系统 DNS 被污染）；manifest：`id: "media-v2"`, `name: "示例媒体源"`, `version: "1.0.1"`, `ech: {enabled:true, domains:["media.example.com"]}`。
+- 能力：`feed` / `hero`（最新、今日/本周/本月热门、中文字幕等频道）、`search`、`detail`、`episodes`（单片一集）、`play`（HLS 多清晰度 360p/480p/720p/1080p + `preview:true` 短预览 MP4）、`download`（宿主复用 `play` 的 HLS/直连计划下载）、`rank` / `rank_meta`、`new`、`category` / `category_meta`、`ui_page`（JS 自定义页面）。
+- 自定义导航（`ui.navigation`）：推荐（首页）、搜索（通用搜索页，支持排序/7 种筛选/分页）；类型分组下：排行榜（`/cn/actresses/ranking` 数据网格）、新剧（Tab：新作上市 `/dm635/cn/release` / 最近更新 `/dm540/cn/new`）、分类（Tab：类型 `/cn/genres` / 女优 `/cn/actresses`，仅数据网格，女优支持影片/出道排序）、中文字幕 `/dm278/cn/chinese-subtitle`、无码流出 `/dm817/cn/uncensored-leak`、亚洲AV（Tab：麻豆传媒、TWAV、Furuke、韩国直播、中国直播）、素人（Tab：SIRO、LUXU、GANA、PRESTIGE PREMIUM、S-CUTE、ARA）、无码影片（Tab：FC2、HEYZO、东京热、一本道、Caribbeancom、Caribbeancompr、10musume、pacopacomama、Gachinco、XXX-AV、人妻斩、顽皮 4610、顽皮 0930）；我的分组：历史记录/收藏点赞/下载（源未声明 `follow`/`reserve`，宿主不会显示追更/预约）。
+- 排序/筛选/分页：所有视频列表页（新剧、中文字幕、无码流出、亚洲AV、搜索、女优/类型/发行商/导演/标籤/演员筛选列表）解析站点的排序（发行日期/最近更新/收藏数/今日·本周·本月浏览数/总浏览数）与筛选（所有/单人作品/多人作品/中文字幕；搜索页额外含日本AV/亚洲AV/无码流出/无码影片），并显示站点总页数与页码按钮/跳页输入；分类页的类型/女优数据网格同样支持分页，女优支持按影片数/出道排序及出道年份、年龄、身高、罩杯多维筛选。
+- 详情：`extra.meta_fields` 返回发行日期、番号、标题、女优、男优、类型、系列、发行商、导演、标籤等字段；每项带可点击 `target`（女优/类型/系列/发行商/导演/标籤跳到对应筛选列表，番号/标题跳搜索，发行日期跳发行列表）。`extra.related_groups` 并行抓取同女优/同类型/最近更新生成多组推荐（每组最多 12、合计最多 36，`extra.related` 保留合并列表），宿主详情页以多行卡片/多横向货架展示。
+- 封面/展示：列表统一使用 800×538 高清横图 `cover-n.jpg`；`extra.preview` 所有卡片均带短预览 MP4；卡片显示彩色标签（中文字幕红、无码影片蓝）与时长；`ui.display` 声明横屏、悬停/点击预览、默认静音。
 - 宿主必须内置插件策略（脚本不能扩大权限）：
-  - `allowed_origins`: `https://thisav2.com`
+  - `allowed_origins`: `https://media.example.com`
   - `allowed_headers`: `user-agent`, `accept`, `accept-language`, `referer`, `origin`, `content-type`, `accept-encoding`
-  - `media_domains` / `request_domains`: `surrit.com`（`c.surrit.com` 播放列表与分段、`d.surrit.com` 封面/预览/VTT）
-  - `media_headers`: `Referer: https://thisav2.com/`, `Origin: https://thisav2.com`, 浏览器 `User-Agent`
-  - ECH 由 manifest 声明、宿主校验域名后仅对该源启用；宿主策略中必须已授予 `thisav2.com`。
-- 部署：`https://freeplayer.8a5.cn/sources/thisav2-v2.js` 与 `thisav2-v2.js.sha256` 同目录部署；推荐源列表条目 `{id:"src_thisav2", kind:"local-js", name:"ThisAv2", source_id:"thisav2-v2", package_url:"https://freeplayer.8a5.cn/sources/thisav2-v2.js", package_sha256:"<sidecar>", package_size:<bytes>, package_version:"1.0.0", ...}`。
-- 已知边界：仅匿名访问，无账号/收藏/评论/下载能力；播放依赖宿主允许 HLS 流（Media3 HlsMediaSource / fp-hls 代理）与宿主注入的 Referer；封面为横屏图，列表/详情按源返回比例展示；`surrit.com` 使用 HTTP/2 或规范头大小写访问（c.surrit.com 对 HTTP/1.1 小写头会返回 403）。
+  - `media_domains` / `request_domains`: `cdn.example.com`（`c.cdn.example.com` 播放列表/分段/雪碧图、`d.cdn.example.com` 封面/头像/预览/VTT）
+  - `media_headers`: `Referer: https://media.example.com/`, `Origin: https://media.example.com`, 浏览器 `User-Agent`（同时用于 HLS、封面、雪碧图与播放器缩略图请求）
+  - ECH 由 manifest 声明、宿主校验域名后仅对该源启用；宿主策略中必须已授予 `media.example.com`。
+- 部署：`https://your-static-host.example.com/sources/media-v2.js` 与 `media-v2.js.sha256` 同目录部署；推荐源列表条目 `{id:"src_media-v2", kind:"local-js", name:"示例媒体源", source_id:"media-v2", package_url:"https://your-static-host.example.com/sources/media-v2.js", package_sha256:"<sidecar>", package_size:<bytes>, package_version:"1.0.1", ...}`。
+- 已知边界：仅匿名访问（收藏由宿主本地库保存；无云端账号/评论）；播放依赖宿主允许 HLS 流（Media3 HlsMediaSource / fp-hls 代理）与宿主注入的 Referer；`cdn.example.com` 使用 HTTP/2 或规范头大小写访问（c.cdn.example.com 对 HTTP/1.1 小写头会返回 403）。
 
-### 4. Cloudflare 人机验证（ECH 挑战）
+### 5. Cloudflare 人机验证（ECH 挑战）
 
 - 触发：ECH 请求收到 `cf-mitigated: challenge` 或 403/429/503 的 `Just a moment...` / `Attention Required! | Cloudflare` 页面（含 `challenges.cloudflare.com`、`/cdn-cgi/challenge-platform/`、`cf-chl` 等标记）。
 - Windows：宿主识别挑战后打开一个独立 Edge/Chrome 验证窗口（使用固定浏览器 UA、独立临时 profile 与 `--proxy-server=http://127.0.0.1:<port>`、`--ignore-certificate-errors`）；本地代理对目标域名做 TLS 终结并把所有 HTTP 请求经 ECH 直连转发，其他域名（如 `challenges.cloudflare.com`）直接隧道。Cloudflare 自动 JS 校验通过后自动关闭窗口并继续原请求；若出现交互式 Turnstile/验证码，由用户在窗口内人工完成，完成后同样自动继续。
 - Android：宿主启动 `EchVerifyActivity`（WebView，`androidx.webkit.ProxyController` 仅对 WebView 设置本地代理；本地代理仅对目标域名 MITM 并经 Conscrypt ECH 转发，`onReceivedSslError` 仅放行内嵌校验证书），同样支持自动 JS 挑战和人工 Turnstile；完成后关闭页面并重试原请求。
-- 验证凭据：代理捕获 `Set-Cookie` 中的 `cf_clearance`、`__cf_bm`、`cf_chl_*` 等并持久化（Windows `%APPDATA%/FreePlayer2/ech_cookies.json`，Android `filesDir/thisav2_ech_cookies.json`），后续 ECH 请求自动附带 `Cookie` 且 UA 与验证窗口一致；再次遇到挑战会先清理旧 Cloudflare cookie 再重新验证。
+- 验证凭据：代理捕获 `Set-Cookie` 中的 `cf_clearance`、`__cf_bm`、`cf_chl_*` 等并持久化（Windows `%APPDATA%/FreePlayer2/ech_cookies.json`，Android `filesDir/media_ech_cookies.json`），后续 ECH 请求自动附带 `Cookie` 且 UA 与验证窗口一致；再次遇到挑战会先清理旧 Cloudflare cookie 再重新验证。
 - 失败/超时：用户取消或 180 秒内未完成时返回明确的“需要人工安全验证”错误，不降级为明文 SNI。
 - 源脚本无需处理验证页面；只按普通 V2 请求获得正常内容或错误即可。
 
-### 5. 程序内版本更新测速
+### 6. 程序内版本更新测速
 
 宿主更新安装包前会并发对以下候选地址做一次有上限的 Range 测速（256 KB，5–7 秒超时），按实测吞吐从快到慢排序后下载，失败自动回退下一个候选：
 

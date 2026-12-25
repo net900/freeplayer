@@ -101,6 +101,7 @@ class DownloadsActivity : BaseActivity() {
             adapter = null
         }
         adapter = DownloadAdapter(
+            landscape = container.sources.active.value?.uiManifest?.display?.landscape() == true,
             onPlay = { item -> Router.openOfflinePlayer(this, item) },
             onPause = { item ->
                 container.downloads.pause(item.id) { result ->
@@ -224,6 +225,7 @@ class DownloadsActivity : BaseActivity() {
     }
 
     private class DownloadAdapter(
+        private val landscape: Boolean,
         private val onPlay: (OfflineItem) -> Unit,
         private val onRetry: (OfflineItem) -> Unit,
         private val onPause: (OfflineItem) -> Unit,
@@ -249,7 +251,13 @@ class DownloadsActivity : BaseActivity() {
                 )
             }
             val cover = FpCover(context, 3f)
-            card.addView(cover, Ui.lp(Ui.dp(context, if (Tokens.isTv(context)) 78 else 54), Ui.dp(context, if (Tokens.isTv(context)) 112 else 76)).apply {
+            val coverHeight = Ui.dp(context, if (Tokens.isTv(context)) 112 else 76)
+            val coverWidth = if (landscape) {
+                (coverHeight * 16f / 9f).toInt()
+            } else {
+                Ui.dp(context, if (Tokens.isTv(context)) 78 else 54)
+            }
+            card.addView(cover, Ui.lp(coverWidth, coverHeight).apply {
                 rightMargin = Ui.dp(context, 12)
             })
             val column = Ui.column(context)

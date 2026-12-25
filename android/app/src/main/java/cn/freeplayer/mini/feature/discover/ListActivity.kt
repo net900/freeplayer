@@ -225,6 +225,7 @@ class ListActivity : BaseActivity() {
         if (source != null && source === boundAdapter && source.record.id == boundSourceId) return
         boundAdapter = source
         boundSourceId = source?.record?.id.orEmpty()
+        adapter.display = source?.uiManifest?.display ?: cn.freeplayer.mini.core.model.UiDisplay()
 
         loadToken++
         loadJob?.cancel()

@@ -103,6 +103,9 @@ class FeedPlaybackController(
     private var unmeteredCheckedAt: Long? = null
     private var unmeteredValue = true
 
+    private fun feedVolume(): Float =
+        if (adapterProvider()?.uiManifest?.display?.previewMuted == true) 0f else 1f
+
     fun setItems(newItems: List<Item>, currentPosition: Int = 0, startPlayback: Boolean = true) {
         val source = adapterProvider()
         val sourceChanged = planSource !== source
@@ -307,7 +310,7 @@ class FeedPlaybackController(
             if (slot.player.playbackState == Player.STATE_ENDED) {
                 slot.player.seekTo(0)
             }
-            slot.player.volume = 1f
+            slot.player.volume = feedVolume()
             slot.playIntent.requested = true
             applyPlayIntent(slot)
             listener.onPlayingChanged(current, true)
@@ -465,7 +468,7 @@ class FeedPlaybackController(
                     if (trackedPosition == position && !slot.ready) {
                         tracker.onBuffering(slot.player.playbackState == Player.STATE_BUFFERING)
                     }
-                    slot.player.volume = 1f
+                    slot.player.volume = feedVolume()
                     slot.playIntent.requested = true
                     applyPlayIntent(slot)
                 }
@@ -583,7 +586,7 @@ class FeedPlaybackController(
             }
         })
         views[position]?.takeIf { items.getOrNull(position)?.sameFeedCard(it.item) == true }?.let { attach(slot, it.view) }
-        player.volume = if (slot.active) 1f else 0f
+        player.volume = if (slot.active) feedVolume() else 0f
         applyPlayIntent(slot)
         environment.setOnlineMedia(player, cached.plan, cached.stream, mediaId, attempt.resumeMs.takeIf { it > 0L })
         attempt.resumeMs = 0L

@@ -5,6 +5,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -152,6 +157,8 @@ class DetailActivity : BaseActivity() {
     private lateinit var episodeError: TextView
     private lateinit var extraSections: LinearLayout
     private var novelSection: View? = null
+    private var metaSection: View? = null
+    private var extraRelatedSection: View? = null
     private var peopleSection: View? = null
     private var detailJob: Job? = null
     private var moreEpisodesJob: Job? = null
@@ -365,6 +372,9 @@ class DetailActivity : BaseActivity() {
     private fun sectionTitle(text: Int) = Ui.display(this, getString(text), if (isTv) 25f else 20f,
         ink.text).apply { androidx.core.view.ViewCompat.setAccessibilityHeading(this, true) }
 
+    private fun sectionTitleText(text: String) = Ui.display(this, text, if (isTv) 25f else 20f,
+        ink.text).apply { androidx.core.view.ViewCompat.setAccessibilityHeading(this, true) }
+
     private fun bindDescription(column: LinearLayout) {
         synopsis = column
         synopsis.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 20), dp(hpad()), 0)
@@ -445,13 +455,25 @@ class DetailActivity : BaseActivity() {
     }
 
     private fun showShelf(column: LinearLayout, title: Int, items: List<Item>, cardWidth: Int, adapter: SourceAdapter) {
+        showShelfTitle(column, sectionTitle(title), items, cardWidth, adapter)
+    }
+
+    private fun showShelfTitle(column: LinearLayout, titleView: TextView, items: List<Item>, cardWidth: Int, adapter: SourceAdapter) {
         val open: ((Item) -> Unit)? = if (adapter.supports(Cap.DETAIL)) ({
             if (isCurrentDetail(adapter)) Router.openDetail(this, it, adapter.record.id)
         }) else null
-        val shelf = DetailShelf(cardWidth, isTv, open)
+        val shelf = DetailShelf(
+            cardWidth,
+            isTv,
+            open,
+            landscape = adapter.uiManifest.display.landscape(),
+            showDuration = adapter.uiManifest.display.showDuration,
+            previewEnabled = adapter.uiManifest.display.hoverPreview,
+            display = adapter.uiManifest.display,
+        )
         column.removeAllViews()
         column.visibility = View.VISIBLE
-        column.addView(sectionTitle(title), Ui.lp().apply { bottomMargin = dp(10) })
+        column.addView(titleView, Ui.lp().apply { bottomMargin = dp(10) })
         val recycler = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@DetailActivity, LinearLayoutManager.HORIZONTAL, false)
             isFocusable = false
@@ -566,6 +588,104 @@ class DetailActivity : BaseActivity() {
         }
         if (!ownsShelf()) return
         if (items.isEmpty()) slot.visibility = View.GONE else showShelf(slot, title, items, width, adapter)
+    }
+
+    private fun renderMetaFields(item: Item) {
+        metaSection?.let { extraSections.removeView(it) }
+        metaSection = null
+        val rows = item.extra?.optJSONArray("meta_fields") ?: return
+        if (rows.length() == 0) return
+        val column = Ui.column(this)
+        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 18), dp(hpad()), 0)
+        column.addView(
+            Ui.display(this, "详细信息", if (isTv) 21f else 17f, ink.text, maxLines = 1),
+            Ui.lp().apply { bottomMargin = dp(6) },
+        )
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: continue
+            val label = row.optString("label").trim()
+            val values = row.optJSONArray("values") ?: continue
+            if (label.isEmpty()) continue
+            val builder = SpannableStringBuilder()
+            builder.append(label).append("：")
+            var added = false
+            for (vi in 0 until values.length()) {
+                val value = values.optJSONObject(vi) ?: continue
+                val text = value.optString("text").trim()
+                if (text.isEmpty()) continue
+                if (added) builder.append("  ")
+                val start = builder.length
+                builder.append(text)
+                val target = value.optJSONObject("target")
+                if (target != null) {
+                    builder.setSpan(
+                        object : ClickableSpan() {
+                            override fun onClick(widget: View) {
+                                Router.openTarget(this@DetailActivity, target)
+                            }
+
+                            override fun updateDrawState(ds: TextPaint) {
+                                ds.color = ink.sand
+                                ds.isUnderlineText = false
+                            }
+                        },
+                        start,
+                        builder.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+                added = true
+            }
+            if (!added) continue
+            val line = Ui.text(this, "", if (isTv) 17f else 14f, ink.text, maxLines = 8).apply {
+                text = builder
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.TRANSPARENT
+                setLineSpacing(dp(3).toFloat(), 1.05f)
+            }
+            column.addView(line, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                topMargin = dp(4)
+            })
+        }
+        extraSections.addView(column, 0, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+        metaSection = column
+    }
+
+    private fun renderExtraRelated(item: Item, adapter: SourceAdapter) {
+        extraRelatedSection?.let { extraSections.removeView(it) }
+        extraRelatedSection = null
+        val groups = ArrayList<Pair<String, List<Item>>>()
+        val rawGroups = item.extra?.optJSONArray("related_groups")
+        if (rawGroups != null) {
+            for (gi in 0 until rawGroups.length()) {
+                val group = rawGroups.optJSONObject(gi) ?: continue
+                val array = group.optJSONArray("items") ?: continue
+                val entries = (0 until array.length()).mapNotNull { index ->
+                    array.optJSONObject(index)?.let { Item.from(it) }
+                }.filter { it.id.isNotBlank() && it.id != item.id }.distinctBy { it.id }
+                if (entries.isNotEmpty()) {
+                    groups.add(group.optString("title").ifBlank { getString(R.string.detail_related) } to entries)
+                }
+            }
+        }
+        if (groups.isEmpty()) {
+            val array = item.extra?.optJSONArray("related") ?: return
+            val entries = (0 until array.length()).mapNotNull { index ->
+                array.optJSONObject(index)?.let { Item.from(it) }
+            }.filter { it.id.isNotBlank() && it.id != item.id }.distinctBy { it.id }
+            if (entries.isNotEmpty()) groups.add(getString(R.string.detail_related) to entries)
+        }
+        if (groups.isEmpty()) return
+        val wrapper = Ui.column(this)
+        for ((title, entries) in groups) {
+            val column = Ui.column(this).apply {
+                setPadding(dp(hpad()), dp(if (isTv) 24 else 20), dp(hpad()), 0)
+            }
+            wrapper.addView(column, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+            showShelfTitle(column, sectionTitleText(title), entries, if (isTv) 156 else 118, adapter)
+        }
+        extraSections.addView(wrapper, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+        extraRelatedSection = wrapper
     }
 
     private fun renderPeople(item: Item) {
@@ -968,6 +1088,9 @@ class DetailActivity : BaseActivity() {
 
     private fun bindTitle(item: Item) {
         val popularity = stats?.playCount?.takeIf { it > 0 }?.let { getString(R.string.detail_hot, compactCount(it)) }.orEmpty()
+        val display = source?.uiManifest?.display
+        spread.landscapeCover = display?.landscape() == true
+        spread.badgeStyles = display?.badgeStyles ?: emptyMap()
         spread.bind(item, initialItem, intent.getStringExtra(Router.EXTRA_TITLE).orEmpty(),
             intent.getStringExtra(Router.EXTRA_COVER).orEmpty(), popularity)
         toolbarTitle.text = spread.title.text
@@ -977,11 +1100,13 @@ class DetailActivity : BaseActivity() {
         bindTitle(item)
         renderPeople(item)
         renderRelatedNovel(item)
+        renderMetaFields(item)
         descView.text = item.description.ifBlank { initialItem?.description.orEmpty() }.trim()
         synopsis.visibility = if (descView.text.isBlank()) View.GONE else View.VISIBLE
         socialRow.clearActions()
         downloadButton = null
         val adapter = source
+        if (adapter != null) renderExtraRelated(item, adapter)
         favoriteButton = if (adapter == null || adapter.usesHongguoCloudFavorites() &&
             (!adapter.supports(Cap.FAVORITE) || !adapter.account.loggedIn && !adapter.supports(Cap.AUTH))) null else
             DetailAction(this, FpIcons.star_border, getString(R.string.detail_favorite), favoriteCount).apply {
@@ -1012,14 +1137,14 @@ class DetailActivity : BaseActivity() {
             likeAction = action
         }
         renderFavorite()
-        if (caps.contains(Cap.FOLLOW) || adapter?.record?.kind == cn.freeplayer.mini.core.model.SourceKind.LOCAL_JS) {
+        if (caps.contains(Cap.FOLLOW)) {
             val action = DetailAction(this, FpIcons.notifications_active, getString(R.string.detail_follow), 0)
             action.setActive(followed)
             action.setOnClickListener { toggleFollow() }
             addAction(action)
             followAction = action
         }
-        if (caps.contains(Cap.RESERVE) || caps.contains(Cap.RESERVATION_ALIAS) || adapter?.record?.kind == cn.freeplayer.mini.core.model.SourceKind.LOCAL_JS) {
+        if (caps.contains(Cap.RESERVE) || caps.contains(Cap.RESERVATION_ALIAS)) {
             val action = DetailAction(this, FpIcons.event_available, getString(R.string.detail_reserve), 0)
             action.setActive(reserved)
             action.setOnClickListener { toggleReserve() }
