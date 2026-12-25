@@ -587,7 +587,8 @@ final class RepliesViewModel: ObservableObject {
             error = nil
         } catch {
             guard !Task.isCancelled, revision == loadRevision else { return }
-            error = (error as? SourceError)?.message ?? "回复加载失败"
+            let failure = error as? SourceError
+            self.error = failure?.message ?? "回复加载失败"
         }
     }
 

@@ -452,7 +452,7 @@ struct Item: Identifiable {
     }
 
     var scoreText: String {
-        let value = extra.dbl("score")
+        let value = extra?.dbl("score") ?? 0
         return value > 0 ? String(format: "%.1f", value) : ""
     }
 

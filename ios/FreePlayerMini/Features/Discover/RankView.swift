@@ -271,7 +271,8 @@ final class RankViewModel: ObservableObject {
             loadedPage = true
         } catch {
             guard token == revision, !Task.isCancelled else { return }
-            error = (error as? SourceError)?.message ?? "榜单加载失败"
+            let failure = error as? SourceError
+            self.error = failure?.message ?? "榜单加载失败"
         }
     }
 }

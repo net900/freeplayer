@@ -386,7 +386,7 @@ struct RemoteGatewaySheet: View {
     }
 
     private func validate() async {
-        guard !validating, !installing else { return }
+        guard !validating, !saving else { return }
         validating = true
         error = nil
         manifest = nil
