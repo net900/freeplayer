@@ -47,16 +47,35 @@
 | Windows（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe> |
 | Android APK | <https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
 | Android（镜像） | <https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk> |
-| iOS IPA（未签名，需自签） | <https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-iOS-unsigned.ipa> |
 
 更新校验文件同样随 Release 固定发布：
 
 - `version.txt`
 - `sha256.txt`（Windows 安装包 SHA-256）
 - `apk-sha256.txt`（Android APK SHA-256）
-- `ios-sha256.txt`（iOS IPA SHA-256）
+
+iOS 源码仍保留在 `ios/`，0.1.9 暂不打包发布 IPA（如需可自行用 Xcode 或 GitHub Actions 构建）。
 
 Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），不需要管理员权限；可从桌面和开始菜单启动。
+
+---
+
+## v0.1.9 更新内容
+
+### 红果扫码登录修复
+
+- 修复红果二维码扫描后手机端已显示“已确认”、客户端无响应或回到过期的问题：改用服务端状态决定二维码过期（保留 10 分钟上限），不再按本机时间提前停止轮询；放宽可信确认跳转域名与路径，支持跳转失败回退会话 Cookie、从会话 Cookie 派生 `x-tt-token`、Android 数字状态解析、Windows 轮询 Cookie/token 状态保存；失败时显示具体原因。
+- 修复 Android/Windows 扫码登录确认链路及登录失败提示。
+
+### Windows 启动失败修复与云端兜底
+
+- 修复部分用户更新后出现 **“加载失败，重试”**：云端部署的脚本使用 CRLF 换行，而 `.sha256` 是 Git LF 内容的哈希，导致无本地缓存的用户首次启动校验失败。现在 sidecar 校验同时接受原始字节与 CRLF↔LF 规范化后的哈希（Android/Windows 的源更新与推荐源安装同步兼容）。
+- **本地 JS 兜底**：Windows 默认启动优先使用本地缓存脚本，不依赖云端；云端不可用、校验失败或脚本过期时，继续使用本地缓存或 `%APPDATA%\FreePlayer2\sources` 下已安装的本地 JS 源，不再卡在启动失败。旧缓存首页读取失败时会自动刷新一次云端脚本。
+- 启动失败界面显示具体失败原因并写入日志，方便排查。
+
+### 发布信息
+
+- Windows 0.1.9；Android 0.1.9（versionCode 18）。iOS 源码版本同步为 0.1.9，但本次不打包、不发布 IPA。
 
 ---
 
