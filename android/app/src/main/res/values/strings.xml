@@ -444,10 +444,6 @@
     <string name="source_update_action">更新并重载</string>
     <string name="source_update_done">已更新 %1$d 个网关并重载</string>
     <string name="source_update_failed">网关更新失败：%1$s</string>
-    <string name="settings_gateway">红果核心</string>
-    <string name="settings_gateway_check">检查核心更新</string>
-    <string name="settings_gateway_version">核心版本 %1$s</string>
-    <string name="settings_gateway_missing">尚未安装</string>
     <string name="settings_about">关于</string>
     <string name="settings_version">版本</string>
     <string name="settings_licenses">开源许可</string>
@@ -483,8 +479,6 @@
     <string name="sources_update">更新源</string>
     <string name="sources_installed">已安装</string>
     <string name="sources_unavailable">不可用</string>
-    <string name="sources_gateway_install">安装红果核心</string>
-    <string name="sources_gateway_installing">正在下载核心 %1$d%%</string>
     <string name="sources_gateway_starting">正在启动核心…</string>
     <string name="sources_gateway_failed">核心启动失败</string>
     <string name="sources_gateway_ios">iOS 无法运行本地核心；请添加远程网关，或使用极光源。</string>

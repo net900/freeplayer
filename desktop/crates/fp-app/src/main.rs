@@ -40,7 +40,7 @@ use fp_store::{DownloadRecord, LibraryDb, SeriesRecord};
 use serde_json::{json, Value};
 use v2_auth::{V2Auth, V2AuthCandidate, V2AuthSession};
 
-mod core_update;
+mod hash_util;
 mod danmaku;
 mod design;
 mod feed_preview;
@@ -69,7 +69,7 @@ struct Args {
     #[arg(
         long,
         requires = "local_v2_fixtures",
-        conflicts_with_all = ["base", "local", "demo", "core", "file", "install_hevc"]
+        conflicts_with_all = ["base", "local", "demo", "file", "install_hevc"]
     )]
     local_v2: Option<PathBuf>,
     /// Shared V2 fixture JSON to replay for --local-v2; never uses the network.
@@ -79,7 +79,7 @@ struct Args {
     #[arg(
         long,
         conflicts_with_all = ["file", "base", "local", "local_v2", "local_v2_fixtures", "demo",
-            "core", "install_hevc", "shots", "autoplay", "hero_repeat", "toast_demo", "login_sms",
+            "install_hevc", "shots", "autoplay", "hero_repeat", "toast_demo", "login_sms",
             "list_cache_test", "back_test", "download_first", "switch_bench"]
     )]
     local_v2_config: Option<PathBuf>,
@@ -119,12 +119,6 @@ struct Args {
     /// Hidden: download the first episode of the opened detail (test hook).
     #[arg(long, hide = true)]
     download_first: bool,
-    /// Start the shipped playback/decryption core DLL and use its gateway.
-    #[arg(long)]
-    core: Option<PathBuf>,
-    /// Hidden: the running catalog comes from the managed cloud core.
-    #[arg(skip)]
-    managed_core: bool,
     /// Hidden: install the HEVC video extension and exit (support/testing).
     #[arg(long, hide = true)]
     install_hevc: bool,
@@ -141,7 +135,6 @@ impl Args {
             && self.local.is_none()
             && self.file.is_none()
             && !self.demo
-            && self.core.is_none()
     }
 
     fn selects_v2(&self) -> bool {
@@ -151,7 +144,6 @@ impl Args {
                 && self.base.is_none()
                 && self.local.is_none()
                 && !self.demo
-                && self.core.is_none()
                 && !self.install_hevc
                 && self.shots.is_none()
                 && !self.autoplay
@@ -161,88 +153,6 @@ impl Args {
                 && !self.back_test
                 && !self.download_first
                 && self.switch_bench == 0)
-    }
-}
-
-/// Hosts `freeplayer_core.dll` (FPCoreStart/FPCorePort) in-process and exposes
-/// its loopback gateway to the app. The library must outlive the UI.
-struct CoreHost {
-    _library: libloading::Library,
-    port: u16,
-}
-
-impl CoreHost {
-    fn start(path: &Path) -> Result<Self, String> {
-        use std::ffi::{c_char, c_int, CStr, CString};
-        unsafe {
-            let library =
-                libloading::Library::new(path).map_err(|error| format!("加载核心失败：{error}"))?;
-            let start: libloading::Symbol<
-                unsafe extern "C" fn(*const c_char, *const c_char) -> c_int,
-            > = library
-                .get(b"FPCoreStart")
-                .map_err(|error| format!("核心缺少 FPCoreStart：{error}"))?;
-            let port_of: libloading::Symbol<unsafe extern "C" fn() -> c_int> = library
-                .get(b"FPCorePort")
-                .map_err(|error| format!("核心缺少 FPCorePort：{error}"))?;
-            let error_of: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = library
-                .get(b"FPCoreError")
-                .map_err(|error| format!("核心缺少 FPCoreError：{error}"))?;
-            let data = data_dir().join("core");
-            let _ = std::fs::create_dir_all(&data);
-            let tools = path
-                .parent()
-                .map(|parent| parent.join("tools"))
-                .unwrap_or_else(|| PathBuf::from("tools"));
-            let _ = std::fs::create_dir_all(&tools);
-            let data_c = CString::new(data.to_string_lossy().as_bytes())
-                .map_err(|error| error.to_string())?;
-            let tools_c = CString::new(tools.to_string_lossy().as_bytes())
-                .map_err(|error| error.to_string())?;
-            let started = start(data_c.as_ptr(), tools_c.as_ptr());
-            if started != 0 {
-                let message = CStr::from_ptr(error_of()).to_string_lossy().to_string();
-                return Err(if message.is_empty() {
-                    "本地核心启动失败".to_string()
-                } else {
-                    message
-                });
-            }
-            let deadline = std::time::Instant::now() + Duration::from_secs(60);
-            while std::time::Instant::now() < deadline {
-                let port = port_of();
-                if port > 0 {
-                    return Ok(Self {
-                        _library: library,
-                        port: port as u16,
-                    });
-                }
-                if port < 0 {
-                    let message = CStr::from_ptr(error_of()).to_string_lossy().to_string();
-                    return Err(if message.is_empty() {
-                        "本地核心启动失败".to_string()
-                    } else {
-                        message
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            Err("本地核心启动超时".to_string())
-        }
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
-    }
-}
-
-impl Drop for CoreHost {
-    fn drop(&mut self) {
-        unsafe {
-            if let Ok(stop) = self._library.get::<unsafe extern "C" fn()>(b"FPCoreStop") {
-                stop();
-            }
-        }
     }
 }
 
@@ -298,57 +208,8 @@ fn fit_window_to_work_area(base: [f32; 2]) -> ([f32; 2], Option<egui::Pos2>) {
     (base, None)
 }
 
-/// Makes sure the managed core is installed and up to date. Runs before the
-/// window so the welcome screen never opens against a core that is still
-/// downloading; an installed core is used immediately while a newer build is
-/// staged in the background for the next launch.
-fn ensure_managed_core() -> Option<PathBuf> {
-    let dir = data_dir();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(240))
-        .user_agent("FreePlayer2")
-        .build()
-        .ok()?;
-    let mut reported = 0u64;
-    // Nothing is mapped yet: a newer core replaces the DLL now and this launch
-    // starts on it, instead of being deferred to the next launch.
-    let result = runtime.block_on(core_update::ensure_core(
-        &client,
-        &dir,
-        false,
-        &mut |received, total| {
-            if received.saturating_sub(reported) < 512 * 1024 {
-                return;
-            }
-            reported = received;
-            if total > 0 {
-                eprintln!(
-                    "资源核心 {:.1} / {:.1} MB",
-                    received as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0
-                );
-            } else {
-                eprintln!("资源核心 {:.1} MB", received as f64 / 1_048_576.0);
-            }
-        },
-    ));
-    match result {
-        Ok(state) => state.path.or_else(|| core_update::installed_core(&dir)),
-        Err(error) => {
-            eprintln!("{error}");
-            core_update::installed_core(&dir)
-        }
-    }
-}
-
 /// One UI instance per session. A second launch activates the existing window
-/// and exits instead of loading a second copy of the core DLL; two processes
-/// would otherwise lock `freeplayer_core.dll` against updates forever.
+/// and exits.
 /// Returns the existing process id (0 when only the mutex/title matched).
 #[cfg(windows)]
 fn ensure_single_instance() -> Option<u32> {
@@ -445,7 +306,7 @@ fn show_already_running() {
     unsafe {
         MessageBoxW(
             None,
-            w!("FreePlayer 2 已在运行。\n\n请先关闭已有窗口，再启动这个版本；否则两个进程会同时锁住核心 DLL，更新会反复下载。"),
+            w!("FreePlayer 2 已在运行。\n\n请先关闭已有窗口，再启动这个版本。"),
             w!("FreePlayer 2"),
             MB_OK | MB_ICONINFORMATION,
         );
@@ -538,37 +399,6 @@ fn main() -> eframe::Result<()> {
     if !args.selects_v2() {
         let _ = ffmpeg::ensure_environment();
     }
-    let core_path = args.core.clone().or_else(|| {
-        if args.base.is_some() || args.demo || args.local.is_some() || args.selects_v2() {
-            return None;
-        }
-        let exe = std::env::current_exe().ok()?;
-        let candidate = exe.parent()?.join("freeplayer_core.dll");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        // Nothing packaged: the website only announces the build, the client
-        // downloads and verifies the DLL itself before the window opens.
-        let managed = ensure_managed_core();
-        if managed.is_some() {
-            args.managed_core = true;
-        }
-        managed
-    });
-    let _core = if let Some(path) = core_path {
-        match CoreHost::start(&path) {
-            Ok(host) => {
-                args.base = Some(host.base_url());
-                Some(host)
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     let base_size = if args.compact {
         [1152.0, 648.0]
     } else {
@@ -2048,15 +1878,10 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
     if let Some(base) = &args.base {
         let client = fp_protocol::GatewayClient::new(base, "freeplayer2")
             .map_err(|error| error.to_string())?;
-        let cache_key = if args.managed_core || args.core.is_some() {
-            let (version, sha) = core_update::installed_info(&data_dir()).unwrap_or_default();
-            format!("core|{version}|{}", &sha[..sha.len().min(12)])
-        } else {
-            format!("gateway|{base}")
-        };
+        let cache_key = format!("gateway|{base}");
         let cache_path = data_dir().join("cache").join(format!(
             "source-{}.json",
-            core_update::sha256_hex(cache_key.as_bytes())
+            hash_util::sha256_hex(cache_key.as_bytes())
         ));
         let cached = read_source_cache(&cache_path, SOURCE_CACHE_TTL);
         if let Some((sources, ui)) = &cached {
@@ -2143,6 +1968,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
 
 const CLOUD_V2_PLUGIN: &str = "hongguo-v2";
 const CLOUD_V2_URL: &str = "https://freeplayer.8a5.cn/sources/hongguo-v2.js";
+const RECOMMENDED_ENDPOINT: &str = "https://freeplayer.8a5.cn/api/sources?featured=1";
 
 fn cloud_v2_cache_path() -> PathBuf {
     data_dir().join("v2").join("hongguo-v2.js")
@@ -2429,9 +2255,9 @@ fn source_sha256_matches(bytes: &[u8], expected: &str) -> bool {
     if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return false;
     }
-    core_update::sha256_hex(bytes).eq_ignore_ascii_case(expected)
-        || core_update::sha256_hex(&lf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
-        || core_update::sha256_hex(&crlf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
+    hash_util::sha256_hex(bytes).eq_ignore_ascii_case(expected)
+        || hash_util::sha256_hex(&lf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
+        || hash_util::sha256_hex(&crlf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
 }
 
 fn crlf_normalized_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -2471,8 +2297,8 @@ fn source_size_matches(bytes: &[u8], expected: u64) -> bool {
 
 fn script_content_equal(left: &[u8], right: &[u8]) -> bool {
     left == right
-        || core_update::sha256_hex(&lf_normalized_bytes(left))
-            == core_update::sha256_hex(&lf_normalized_bytes(right))
+        || hash_util::sha256_hex(&lf_normalized_bytes(left))
+            == hash_util::sha256_hex(&lf_normalized_bytes(right))
 }
 
 async fn fetch_cloud_v2_network() -> Result<String, String> {
@@ -2599,7 +2425,6 @@ enum ToastKind {
 #[derive(Clone)]
 enum ToastAction {
     UndoHistory(Box<SeriesRecord>),
-    RestartForCore,
     DownloadAppUpdate(Box<update_check::UpdateInfo>),
 }
 
@@ -3239,8 +3064,6 @@ enum Msg {
     LocalScan(u64, Result<Vec<LocalEntry>, String>),
     LocalCaptions(String, Option<local_player_ui::Captions>),
     LocalFolderPicked(Option<PathBuf>),
-    CoreReady(Result<core_update::CoreState, String>),
-    CoreChecked(Result<core_update::CoreState, String>),
     HevcInstalled(Result<hevc_install::Outcome, String>),
     FfmpegInstalled(Result<PathBuf, String>),
     PrefetchProgress {
@@ -4059,17 +3882,6 @@ struct App {
     // The replay-only pilot has no general-purpose network client.
     http: Option<reqwest::Client>,
     cover_slots: Arc<tokio::sync::Semaphore>,
-    /// Hosts a core installed from the sources page; the startup core is kept
-    /// alive by `main` instead.
-    core_host: Option<CoreHost>,
-    core_installing: bool,
-    core_checking: bool,
-    core_staged: Option<core_update::StagedInfo>,
-    staged_poll_at: std::time::Instant,
-    core_check_at: std::time::Instant,
-    core_check_first: bool,
-    core_progress: Arc<AtomicU64>,
-    core_total: Arc<AtomicU64>,
     source_installs: Vec<SourceInstall>,
     pending_source_updates: Vec<PendingSourceUpdate>,
     source_update_prompt: bool,
@@ -4081,15 +3893,9 @@ struct App {
     /// Full cache and lightweight feed warmups share one download slot.
     download_gate: Arc<tokio::sync::Semaphore>,
     feed_cache_episode: Option<String>,
-    /// Loopback base of the core this app is using, so "core" can be resumed
-    /// after switching to another source without starting a second DLL.
-    core_base: Option<String>,
     /// Identity of the active catalog (`core`, `demo`, a gateway base or a
     /// local .js path) used to highlight the current entry in the source rack.
     source_key: String,
-    /// A core is already running (started by `main` or installed from the
-    /// sources page); a second module must not be loaded.
-    core_running: bool,
     /// Media Foundation has no HEVC decoder (the Windows extension is missing).
     hevc_missing: bool,
     hevc_prompt: bool,
@@ -4440,18 +4246,11 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        let core_base = if args.managed_core || args.core.is_some() {
-            args.base.clone()
-        } else {
-            None
-        };
         // Stable identity of the source (the loopback port changes per launch).
         let source_kind = if any_v2 {
             "v2"
         } else if args.demo {
             "demo"
-        } else if core_base.is_some() {
-            "core"
         } else if args.local.is_some() {
             "local"
         } else {
@@ -4461,8 +4260,6 @@ impl App {
             catalog.source_id()
         } else if args.demo {
             "demo".to_string()
-        } else if core_base.is_some() {
-            "core".to_string()
         } else if let Some(path) = args.local.as_ref() {
             path.display().to_string()
         } else {
@@ -4514,7 +4311,6 @@ impl App {
         let onboarded = store.meta("onboarded").ok().flatten().as_deref() == Some("1");
         let onboarding = !onboarded
             && history.is_empty()
-            && args.managed_core
             && !args.demo
             && args.local.is_none()
             && shots.is_none()
@@ -4731,19 +4527,6 @@ impl App {
                 )
             },
             cover_slots: Arc::new(tokio::sync::Semaphore::new(6)),
-            core_host: None,
-            core_installing: false,
-            core_checking: false,
-            core_staged: if any_v2 {
-                None
-            } else {
-                core_update::staged_info(&data_dir())
-            },
-            staged_poll_at: std::time::Instant::now(),
-            core_check_at: std::time::Instant::now(),
-            core_check_first: true,
-            core_progress: Arc::new(AtomicU64::new(0)),
-            core_total: Arc::new(AtomicU64::new(0)),
             source_installs,
             pending_source_updates: Vec::new(),
             source_update_prompt: false,
@@ -4753,9 +4536,7 @@ impl App {
             feed_warm: None,
             download_gate: Arc::new(tokio::sync::Semaphore::new(3)),
             feed_cache_episode: None,
-            core_base,
             source_key: initial_source_key,
-            core_running: args.managed_core || args.core.is_some(),
             hevc_missing,
             hevc_prompt,
             hevc_installing: false,
@@ -4953,13 +4734,6 @@ impl App {
             }
         }
         app.start_local_source_updates();
-        if app.core_staged.is_some() && args.managed_core {
-            app.notify_action(
-                ToastKind::Info,
-                "资源核心新版本已下载，重启后自动生效",
-                ToastAction::RestartForCore,
-            );
-        }
         if let Some((session, status)) = startup_login {
             app.handle_login_return(session, status);
         } else if let Some(file) = startup_file {
@@ -5150,7 +4924,7 @@ impl App {
         let in_update_dir = path_below_root(&app_update_dir(), installer).is_some();
         let digest_ok = expected.len() == 64
             && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && core_update::sha256_file(installer)
+            && hash_util::sha256_file(installer)
                 .is_some_and(|digest| digest.eq_ignore_ascii_case(&expected));
         if !in_update_dir || !digest_ok {
             let _ = std::fs::remove_file(installer);
@@ -5255,7 +5029,7 @@ impl App {
                 if script_content_equal(&bytes, &current_bytes) {
                     continue;
                 }
-                let digest = core_update::sha256_hex(&bytes);
+                let digest = hash_util::sha256_hex(&bytes);
                 found.push(PendingSourceUpdate {
                     path: install.path,
                     origin: install.origin,
@@ -5347,8 +5121,6 @@ impl App {
                     list_cache_test: false,
                     back_test: false,
                     download_first: false,
-                    core: None,
-                    managed_core: false,
                     install_hevc: false,
                     switch_bench: 0,
                 };
@@ -6738,115 +6510,6 @@ impl App {
                         Err(error) => {
                             self.local_error = Some(error);
                         }
-                    }
-                }
-                Msg::CoreChecked(result) => {
-                    self.core_checking = false;
-                    if self.source_key == "core" && result.is_ok() {
-                        let staged = core_update::staged_info(&data_dir());
-                        if staged.is_some() && self.core_staged.is_none() {
-                            self.notify_action(
-                                ToastKind::Info,
-                                "资源核心更新已就绪，可稍后手动重启",
-                                ToastAction::RestartForCore,
-                            );
-                        }
-                        self.core_staged = staged;
-                    }
-                }
-                Msg::CoreReady(result) => {
-                    self.core_installing = false;
-                    self.core_progress.store(0, Ordering::Relaxed);
-                    self.core_total.store(0, Ordering::Relaxed);
-                    match result {
-                        Ok(state) if state.staged => {
-                            // The background staging thread has only just been
-                            // started here; only offer the restart once the
-                            // `.next` file and descriptor are actually ready.
-                            let staged = core_update::staged_info(&data_dir());
-                            let ready = staged.is_some();
-                            self.core_staged = staged;
-                            if ready {
-                                self.notify_action(
-                                    ToastKind::Info,
-                                    format!(
-                                        "资源核心 {} 已下载，重启后生效",
-                                        if state.version.is_empty() {
-                                            "新版本"
-                                        } else {
-                                            &state.version
-                                        }
-                                    ),
-                                    ToastAction::RestartForCore,
-                                );
-                            } else {
-                                self.push_toast(
-                                    ToastKind::Info,
-                                    "资源核心更新正在后台下载，完成后会提示重启".to_string(),
-                                    None,
-                                );
-                            }
-                        }
-                        Ok(_state) if self.core_host.is_some() || self.core_running => {
-                            self.push_toast(ToastKind::Info, "资源核心已在运行".to_string(), None);
-                        }
-                        Ok(state) => {
-                            let Some(path) = state.path else {
-                                self.error = Some("资源核心没有安装成功".to_string());
-                                continue;
-                            };
-                            match CoreHost::start(&path) {
-                                Ok(host) => {
-                                    let base = host.base_url();
-                                    let core_base = base.clone();
-                                    let args = Args {
-                                        base: Some(base),
-                                        local_v2: None,
-                                        local_v2_fixtures: None,
-                                        local_v2_config: None,
-                                        local: None,
-                                        file: None,
-                                        demo: false,
-                                        shots: None,
-                                        autoplay: false,
-                                        light: self.light,
-                                        compact: false,
-                                        hero_repeat: false,
-                                        toast_demo: false,
-                                        login_sms: false,
-                                        list_cache_test: false,
-                                        back_test: false,
-                                        download_first: false,
-                                        core: Some(path),
-                                        managed_core: true,
-                                        install_hevc: false,
-                                        switch_bench: 0,
-                                    };
-                                    self.core_host = Some(host);
-                                    self.core_running = true;
-                                    self.core_base = Some(core_base);
-                                    if self.switching.is_none()
-                                        && self.package_job.is_none()
-                                        && self.source_js_job.is_none()
-                                        && matches!(
-                                            self.screen,
-                                            Screen::Home | Screen::Settings | Screen::Sources
-                                        )
-                                    {
-                                        self.queue_source(
-                                            SwitchOrigin::External {
-                                                url: "core".into(),
-                                                kind: "core",
-                                                editing: None,
-                                            },
-                                            async move { build_catalog(&args).await },
-                                        );
-                                    }
-                                }
-                                Err(error) => self.error = Some(error),
-                            }
-                        }
-                        Err(error) => self.error = Some(error),
                     }
                 }
                 Msg::HevcInstalled(result) => {
@@ -11424,7 +11087,7 @@ impl App {
             "文件关联",
             "诊断",
             "关于",
-            "解密器",
+            "解码器",
             "浏览",
         ];
         let content = design::page_rect(body, 980.0);
@@ -12299,9 +11962,9 @@ impl App {
                             });
                     }
                     _ => {
-                        ui.label(egui::RichText::new("解密器").size(design::SECTION_TITLE).color(palette.text));
+                        ui.label(egui::RichText::new("解码器").size(design::SECTION_TITLE).color(palette.text));
                         ui.label(
-                            egui::RichText::new("自定义解密插件")
+                            egui::RichText::new("Media Foundation 与 HEVC 扩展")
                                 .size(11.0)
                                 .color(palette.text3),
                         );
@@ -12312,113 +11975,7 @@ impl App {
                             .corner_radius(egui::CornerRadius::same(design::CARD_RADIUS))
                             .inner_margin(egui::Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                row(ui, "内置", "cenc-aes-ctr · abi 1");
-                                ui.add_space(6.0);
-                                let core_path = core_update::installed_core(&data_dir());
-                                let core_info = core_update::installed_info(&data_dir());
-                                let core_label = match core_path.as_ref() {
-                                    Some(_) => {
-                                        let (version, sha) =
-                                            core_info.unwrap_or_default();
-                                        let short = if sha.len() >= 8 {
-                                            &sha[..8]
-                                        } else {
-                                            sha.as_str()
-                                        };
-                                        if version.is_empty() {
-                                            format!("已安装 · {short}")
-                                        } else {
-                                            format!("v{version} · {short}")
-                                        }
-                                    }
-                                    None => "未安装 · 云端自动下载".to_string(),
-                                };
-                                row(ui, "资源核心", &core_label);
-                                ui.add_space(6.0);
-                                row(
-                                    ui,
-                                    "自动更新",
-                                    "启动时自动检测 · 运行中每 30 分钟检查",
-                                );
-                                if let Some(staged) = self.core_staged.clone() {
-                                    ui.add_space(6.0);
-                                    let short = if staged.sha256.len() >= 8 {
-                                        &staged.sha256[..8]
-                                    } else {
-                                        staged.sha256.as_str()
-                                    };
-                                    let size = if staged.size > 0 {
-                                        format!(
-                                            " · {:.1} MB",
-                                            staged.size as f64 / 1_048_576.0
-                                        )
-                                    } else {
-                                        String::new()
-                                    };
-                                    row(
-                                        ui,
-                                        "待应用",
-                                        &format!(
-                                            "{} · {short}{size} · 重启后生效",
-                                            if staged.version.is_empty() {
-                                                "新版本"
-                                            } else {
-                                                &staged.version
-                                            }
-                                        ),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "云端已自动下载并校验；当前进程仍在使用旧核心的 DLL，重启即可切换。",
-                                        )
-                                        .size(10.0)
-                                        .color(palette.text3),
-                                    );
-                                    ui.add_space(6.0);
-                                    if design::primary_pill(ui, "重启并应用").clicked() {
-                                        let ctx = ui.ctx().clone();
-                                        self.restart_app(&ctx);
-                                    }
-                                }
-                                ui.add_space(6.0);
-                                let installing = self.core_installing;
-                                let received = self.core_progress.load(Ordering::Relaxed);
-                                let total = self.core_total.load(Ordering::Relaxed);
-                                if installing {
-                                    ui.label(
-                                        egui::RichText::new(if total > 0 {
-                                            format!(
-                                                "正在从云端下载核心 {:.1} / {:.1} MB",
-                                                received as f64 / 1_048_576.0,
-                                                total as f64 / 1_048_576.0
-                                            )
-                                        } else {
-                                            format!(
-                                                "正在检查/下载资源核心 {:.1} MB",
-                                                received as f64 / 1_048_576.0
-                                            )
-                                        })
-                                        .size(10.0)
-                                        .color(palette.text3),
-                                    );
-                                }
-                                ui.horizontal(|ui| {
-                                    let label = if core_path.is_some() {
-                                        "检查核心更新"
-                                    } else {
-                                        "下载资源核心"
-                                    };
-                                    if design::ghost_pill_p(ui, label, palette).clicked()
-                                        && !installing
-                                    {
-                                        self.install_core_source();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new("SHA-256 校验后本地加载")
-                                            .size(9.5)
-                                            .color(palette.text3),
-                                    );
-                                });
+                                row(ui, "内置", "Media Foundation · H.264 / HEVC（系统支持时）");
                                 ui.add_space(6.0);
                                 let hevc_missing = self.hevc_missing;
                                 let hevc_installing = self.hevc_installing;
@@ -12427,7 +11984,7 @@ impl App {
                                     ui,
                                     "HEVC 解码器",
                                     if hevc_missing {
-                                        "未安装 · 红果 HEVC 无法播放"
+                                        "未安装 · 部分 HEVC 视频无法播放"
                                     } else {
                                         "已安装 · Media Foundation"
                                     },
@@ -12452,84 +12009,6 @@ impl App {
                                         );
                                     });
                                     ui.add_space(6.0);
-                                }
-                                let directory = data_dir().join("decryptors");
-                                ui.label(
-                                    egui::RichText::new(format!("目录 {}", directory.display()))
-                                        .size(10.0)
-                                        .color(palette.text3),
-                                );
-                                ui.horizontal(|ui| {
-                                    if design::ghost_pill_p(ui, "打开目录", palette).clicked() {
-                                        let _ = std::process::Command::new("cmd")
-                                            .args([
-                                                "/C",
-                                                "start",
-                                                &directory.display().to_string(),
-                                            ])
-                                            .spawn();
-                                    }
-                                    if design::ghost_pill_p(ui, "刷新", palette).clicked() {
-                                        ui.ctx().request_repaint();
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                let mut found: Vec<String> = std::fs::read_dir(&directory)
-                                    .map(|reader| {
-                                        reader
-                                            .flatten()
-                                            .filter_map(|entry| {
-                                                let path = entry.path();
-                                                (path.extension().and_then(|value| value.to_str())
-                                                    == Some("dll"))
-                                                .then(|| {
-                                                    path.file_name()
-                                                        .map(|name| name.to_string_lossy().to_string())
-                                                        .unwrap_or_default()
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                found.sort();
-                                if found.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("目录中没有额外的解密器。")
-                                            .size(10.0)
-                                            .color(palette.text3),
-                                    );
-                                } else {
-                                    for name in found.iter().take(8) {
-                                        row(ui, name, "已发现 · 本机 DLL");
-                                        ui.add_space(3.0);
-                                    }
-                                }
-                                let manifest = self.catalog.manifest().clone();
-                                if manifest.decryptors.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("当前源没有额外的解密器。")
-                                            .size(10.5)
-                                            .color(palette.text3),
-                                    );
-                                } else {
-                                    for spec in manifest.decryptors.iter().take(8) {
-                                        row(
-                                            ui,
-                                            &spec.id,
-                                            &format!(
-                                                "v{} · {} · {}{}",
-                                                spec.version,
-                                                spec.os,
-                                                spec.arch,
-                                                if spec.url.is_empty() {
-                                                    " · 内置".to_string()
-                                                } else {
-                                                    format!(" · {}", spec.sha256)
-                                                }
-                                            ),
-                                        );
-                                        ui.add_space(4.0);
-                                    }
                                 }
                             });
                     }
@@ -12950,14 +12429,21 @@ impl App {
             return true;
         }
         if is_removed_demo_source(&url, "", "") {
-            self.error = Some("演示源已移除，请选择红果短剧或添加自己的源".to_string());
+            self.error = Some("演示源已移除，请选择或添加自己的内容源".to_string());
+            return false;
+        }
+        let lower_url = url.to_ascii_lowercase();
+        if lower_url == "core"
+            || lower_url == "core:hongguo"
+            || lower_url.contains("freeplayer_core.dll")
+        {
+            self.error =
+                Some("当前版本不再支持旧版核心 DLL，请使用 V2 JS 脚本或 SourceProtocol 网关".to_string());
             return false;
         }
         let demo = false;
-        let core = url == "core" || url == "core:hongguo";
         let remote_url = url.starts_with("https://") || url.starts_with("http://");
         let remote_js = !demo
-            && !core
             && remote_url
             && url::Url::parse(&url)
                 .ok()
@@ -12990,26 +12476,9 @@ impl App {
             self.egui_ctx.request_repaint();
             return true;
         }
-        let local = !demo && !core && !remote_url && url.to_ascii_lowercase().ends_with(".js");
-        let core_base = if core {
-            match self.core_base.clone() {
-                Some(base) => Some(base),
-                None => {
-                    // No core in this session: install/start it first.
-                    self.source_url_input = "core".to_string();
-                    self.install_core_source();
-                    return false;
-                }
-            }
-        } else {
-            None
-        };
+        let local = !demo && !remote_url && lower_url.ends_with(".js");
         let args = Args {
-            base: if core {
-                core_base.clone()
-            } else {
-                (!local && !demo).then_some(url.clone())
-            },
+            base: (!local && !demo).then_some(url.clone()),
             local_v2: None,
             local_v2_fixtures: None,
             local_v2_config: None,
@@ -13026,15 +12495,11 @@ impl App {
             list_cache_test: false,
             back_test: false,
             download_first: false,
-            core: None,
-            managed_core: core,
             install_hevc: false,
             switch_bench: 0,
         };
         let kind = if demo {
             "demo"
-        } else if core {
-            "core"
         } else if local {
             "local"
         } else {
@@ -13156,7 +12621,7 @@ impl App {
         self.rt.spawn(async move {
             let result = async {
                 let response = http
-                    .get(core_update::RECOMMENDED_ENDPOINT)
+                    .get(RECOMMENDED_ENDPOINT)
                     .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .send()
                     .await
@@ -15064,7 +14529,6 @@ impl App {
                 }
                 self.notify(ToastKind::Success, "已恢复历史记录");
             }
-            ToastAction::RestartForCore => {}
             ToastAction::DownloadAppUpdate(info) => {
                 self.screen = Screen::Settings;
                 self.settings_section = 6;
@@ -15198,7 +14662,6 @@ impl App {
                                     if let Some(toast_action) = &toast_action {
                                         let label = match toast_action {
                                             ToastAction::UndoHistory(_) => "撤销",
-                                            ToastAction::RestartForCore => "重启",
                                             ToastAction::DownloadAppUpdate(_) => "下载更新",
                                         };
                                         if ui.small_button(label).clicked() {
@@ -15220,7 +14683,6 @@ impl App {
         }
         if let Some(action) = action {
             match action {
-                ToastAction::RestartForCore => self.restart_app(ctx),
                 other => self.run_toast_action(other),
             }
         }
@@ -17820,7 +17282,6 @@ impl App {
         let entries = self.recommended_sources.clone();
         let saved = self.saved_sources.clone();
         let installs = self.source_installs.clone();
-        let core_installed = core_update::installed_core(&data_dir()).is_some();
         let mut add: Option<usize> = None;
         let mut remove: Option<usize> = None;
         egui::ScrollArea::horizontal()
@@ -17836,8 +17297,7 @@ impl App {
                         }) || installs.iter().any(|install| {
                             (!entry.url.is_empty() && install.origin == entry.url)
                                 || (!entry.name.is_empty() && install.name == entry.name)
-                        }) || (entry.source_id == core_update::CORE_SOURCE_ID
-                            && core_installed);
+                        });
                         let tile_width = if wide { 292.0 } else { 262.0 };
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
@@ -17852,9 +17312,7 @@ impl App {
                             if response.clicked() && !added {
                                 add = Some(index);
                             }
-                            if added
-                                && entry.source_id != core_update::CORE_SOURCE_ID
-                                && console_text_key(ui, "卸载", c::FAINT).clicked()
+                            if added && console_text_key(ui, "卸载", c::FAINT).clicked()
                             {
                                 remove = Some(index);
                             }
@@ -17908,10 +17366,9 @@ impl App {
             self.install_local_package(entry);
             return;
         }
-        // The Hongguo recommendation points at the core publisher, which has
-        // no source API: installing it means downloading the local core.
-        if entry.source_id == core_update::CORE_SOURCE_ID {
-            self.install_core_source();
+        if entry.kind == "gateway" || entry.source_id == "hongguo" {
+            self.error =
+                Some("当前版本不再支持旧版核心 DLL，请选择 V2 JS 源".to_string());
             return;
         }
         if entry.url.is_empty() {
@@ -18018,7 +17475,7 @@ impl App {
             self.error = Some(format!("保存本地源失败：{error}"));
             return;
         }
-        let digest = core_update::sha256_hex(&bytes);
+        let digest = hash_util::sha256_hex(&bytes);
         let path_text = path.display().to_string();
         self.source_installs
             .retain(|install| install.path != path_text && !same_source_url(&install.origin, &url));
@@ -18050,8 +17507,6 @@ impl App {
             list_cache_test: false,
             back_test: false,
             download_first: false,
-            core: None,
-            managed_core: false,
             install_hevc: false,
             switch_bench: 0,
         };
@@ -18115,7 +17570,7 @@ impl App {
             self.error = Some(format!("保存本地源失败：{error}"));
             return;
         }
-        let digest = core_update::sha256_hex(&bytes);
+        let digest = hash_util::sha256_hex(&bytes);
         let path_text = path.display().to_string();
         self.source_installs
             .retain(|install| install.path != path_text);
@@ -18144,64 +17599,6 @@ impl App {
         self.save_saved_sources();
         self.source_url_input = path_text;
         self.switch_source();
-    }
-
-    /// Runs the cloud core install/update pass in the background. The result
-    /// comes back through `Msg::CoreReady` because loading the DLL must happen
-    /// on the UI thread.
-    fn install_core_source(&mut self) {
-        self.run_core_update(false);
-    }
-
-    /// Periodic silent pass. While a core is loaded the new build can only be
-    /// staged, so this never opens the blocking install overlay.
-    fn auto_check_core(&mut self) {
-        if !self.core_running && self.core_host.is_none() {
-            return;
-        }
-        self.run_core_update(true);
-        self.core_check_at = std::time::Instant::now();
-    }
-
-    fn run_core_update(&mut self, automatic: bool) {
-        let Some(http) = self.http.clone() else {
-            return;
-        };
-        if self.core_installing || self.core_checking {
-            return;
-        }
-        if automatic {
-            self.core_checking = true;
-        } else {
-            self.core_installing = true;
-            self.core_progress.store(0, Ordering::Relaxed);
-            self.core_total.store(0, Ordering::Relaxed);
-        }
-        // A mapped core cannot be replaced on disk; stage beside it instead.
-        let allow_background_stage = self.core_running || self.core_host.is_some();
-        let dir = data_dir();
-        let progress = self.core_progress.clone();
-        let total = self.core_total.clone();
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let result = core_update::ensure_core(
-                &http,
-                &dir,
-                allow_background_stage,
-                &mut |received, all| {
-                    progress.store(received, Ordering::Relaxed);
-                    if all > 0 {
-                        total.store(all, Ordering::Relaxed);
-                    }
-                },
-            )
-            .await;
-            let _ = tx.send(if automatic {
-                Msg::CoreChecked(result)
-            } else {
-                Msg::CoreReady(result)
-            });
-        });
     }
 
     /// Downloads and deploys Microsoft's free HEVC extension in the
@@ -26859,9 +26256,6 @@ impl App {
                 }
                 return true;
             }
-            if self.core_installing {
-                return true;
-            }
             if self.onboarding {
                 self.finish_onboarding();
                 return true;
@@ -27821,71 +27215,6 @@ impl App {
         });
     }
 
-    fn core_download_overlay(&mut self, ui: &mut egui::Ui) {
-        if !self.core_installing {
-            return;
-        }
-        let ctx = ui.ctx().clone();
-        ctx.request_repaint_after(Duration::from_millis(120));
-        let received = self.core_progress.load(Ordering::Relaxed);
-        let total = self.core_total.load(Ordering::Relaxed);
-        let palette = self.palette();
-        let accent = self.accent;
-        design::modal_scrim(
-            &ctx,
-            ui.max_rect(),
-            egui::Color32::from_black_alpha(120),
-            "core-download",
-        );
-        egui::Area::new(egui::Id::unique("core-download-overlay"))
-            .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(&ctx, |ui| {
-                egui::Frame::new()
-                    .fill(palette.surface)
-                    .stroke(egui::Stroke::new(1.0, palette.border))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(20, 16))
-                    .show(ui, |ui| {
-                        ui.set_width(320.0);
-                        ui.label(
-                            egui::RichText::new("正在从云端获取资源核心")
-                                .size(14.0)
-                                .color(palette.text),
-                        );
-                        ui.add_space(10.0);
-                        let fraction = if total > 0 {
-                            (received as f32 / total as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(320.0 - 40.0, 6.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(rect, 3.0, palette.border);
-                        let mut fill = rect;
-                        fill.set_width(rect.width() * fraction);
-                        ui.painter().rect_filled(fill, 3.0, accent);
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(if total > 0 {
-                                format!(
-                                    "{:.1} / {:.1} MB（{:.0}%）",
-                                    received as f64 / 1_048_576.0,
-                                    total as f64 / 1_048_576.0,
-                                    fraction * 100.0
-                                )
-                            } else {
-                                format!("{:.1} MB", received as f64 / 1_048_576.0)
-                            })
-                            .size(10.0)
-                            .color(palette.text3),
-                        );
-                    });
-            });
-    }
-
     fn hevc_prompt_overlay(&mut self, ui: &mut egui::Ui) {
         if !self.hevc_prompt {
             return;
@@ -27926,7 +27255,7 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(
-                                "红果短剧使用 HEVC 编码，Windows 默认不附带该解码器。\n\
+                                "部分视频使用 HEVC 编码，Windows 默认不附带该解码器。\n\
                                  可以由本应用直接从微软服务器下载并校验微软官方签名的免费扩展，\
                                  不经过应用商店，也不需要账号。安装完成后即可继续播放。",
                             )
@@ -28208,17 +27537,14 @@ impl App {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(
-                                "云端资源核心已经就绪。也可以接入自己的网关或本地 JS 源。",
-                            )
-                            .size(11.5)
-                            .color(palette.text3),
+                            egui::RichText::new("请选择内容来源，或稍后在「源」页切换。")
+                                .size(11.5)
+                                .color(palette.text3),
                         );
                         ui.add_space(14.0);
                         let options = [
-                            ("core", "红果短剧 · 云端核心", "推荐 · 已内置，无需配置"),
-                            ("gateway", "添加网关", "填写自己的 SourceProtocol 地址"),
-                            ("local", "本地 JS 源", "选择一个本地 .js 源文件"),
+                            ("gateway", "添加网关或脚本 URL", "支持 SourceProtocol 网关地址或远程 .js 脚本 URL"),
+                            ("local", "本地 JS 脚本", "填写或选择本地 .js 文件路径"),
                         ];
                         for (key, title, hint) in options {
                             let frame = egui::Frame::new()
@@ -28291,13 +27617,6 @@ impl App {
                     });
             });
         match choice {
-            "core" => {
-                if self.source_key != "core" {
-                    self.source_url_input = "core".to_string();
-                    self.try_switch_source();
-                }
-                self.finish_onboarding();
-            }
             "gateway" => {
                 self.source_url_input.clear();
                 self.go(Screen::Sources);
@@ -28329,102 +27648,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------------ updates
-
-    /// Background core cadence: catch a staging download that finished after
-    /// the startup pass, and check the cloud again for builds published while
-    /// the app stayed open. Checks are silent; a ready build only raises the
-    /// restart notice.
-    fn core_update_tick(&mut self, ctx: &egui::Context) {
-        if self.source_key != "core" || self.catalog.is_v2() {
-            return;
-        }
-        if self.staged_poll_at.elapsed() >= Duration::from_secs(5) {
-            self.staged_poll_at = std::time::Instant::now();
-            let staged = core_update::staged_info(&data_dir());
-            if staged.is_some() && self.core_staged.is_none() {
-                self.notify_action(
-                    ToastKind::Info,
-                    "资源核心更新已就绪，可稍后手动重启",
-                    ToastAction::RestartForCore,
-                );
-            }
-            self.core_staged = staged;
-        }
-        let wait = if self.core_check_first {
-            30
-        } else if self.core_staged.is_some() {
-            3600
-        } else {
-            1800
-        };
-        if self.core_check_at.elapsed() >= Duration::from_secs(wait) {
-            self.core_check_at = std::time::Instant::now();
-            self.core_check_first = false;
-            if !self.core_installing && !self.core_checking {
-                self.auto_check_core();
-            }
-        }
-        if self.core_checking {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-    }
-
-    /// Relaunches the exe after a staged core was downloaded. The old process
-    /// exits first; the new one promotes the staged DLL before loading it.
-    fn restart_app(&mut self, ctx: &egui::Context) {
-        let Ok(exe) = std::env::current_exe() else {
-            self.push_toast(ToastKind::Error, "无法找到程序路径".to_string(), None);
-            return;
-        };
-        let exe = exe.display().to_string();
-        let pid = std::process::id();
-        // Start the replacement only after this process has exited: otherwise
-        // the new window opens while the old one still maps core DLL, promotion
-        // fails, and the updater stages the same core again in a loop.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let quoted = exe.replace('\'', "''");
-            let script = format!(
-                "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 400; \
-                 Start-Process -FilePath '{quoted}'"
-            );
-            let spawned = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &script,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            match spawned {
-                Ok(_) => {
-                    self.checkpoint_local();
-                    self.persist_downloads_for_exit();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(error) => self.push_toast(ToastKind::Error, format!("重启失败：{error}"), None),
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            match std::process::Command::new(exe).spawn() {
-                Ok(_) => {
-                    self.checkpoint_local();
-                    self.persist_downloads_for_exit();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(error) => self.push_toast(ToastKind::Error, format!("重启失败：{error}"), None),
-            }
-        }
-    }
+    // ------------------------------------------------------------------ local library
 
     fn save_local_library(&self) {
         #[derive(serde::Serialize)]
@@ -31200,7 +30424,6 @@ impl eframe::App for App {
             }
         }
         self.login_tick();
-        self.core_update_tick(&ctx);
         self.app_update_tick(&ctx);
         if self.login_open {
             let skeleton = self.login_qr_texture.is_none()
@@ -31368,7 +30591,6 @@ impl eframe::App for App {
         self.comments_drawer(ui);
         self.login_drawer(ui);
         self.download_drawer(ui);
-        self.core_download_overlay(ui);
         self.welcome_overlay(ui);
         self.onboarding_overlay(ui);
         self.hevc_prompt_overlay(ui);
@@ -31391,7 +30613,7 @@ fn download_root(settings_dir: &str) -> PathBuf {
 }
 
 fn short_hash(value: &str) -> String {
-    let digest = core_update::sha256_hex(value.as_bytes());
+    let digest = hash_util::sha256_hex(value.as_bytes());
     digest[..8.min(digest.len())].to_string()
 }
 
@@ -32382,8 +31604,13 @@ fn is_removed_demo_source(url: &str, kind: &str, name: &str) -> bool {
     let url = url.trim().trim_end_matches('/');
     let kind = kind.trim();
     let name = name.trim();
-    matches!(url, "demo" | "demo-local")
-        || matches!(kind, "demo" | "demo-local")
+    let lower = url.to_ascii_lowercase();
+    matches!(url, "core" | "core:hongguo" | "demo" | "demo-local")
+        || matches!(kind, "core" | "demo" | "demo-local")
+        || lower.contains("freeplayer_core.dll")
+        || name.contains("云端核心")
+        || name.contains("本地核心")
+        || name.contains("红果完整版")
         || name == "演示本地源"
         || name == "演示内容"
 }
@@ -36413,7 +35640,6 @@ mod v2_catalog_tests {
         for extra in [
             &["--base", "http://127.0.0.1"][..],
             &["--local", "v1.js"],
-            &["--core", "freeplayer_core.dll"],
             &["--demo"],
             &["--install-hevc"],
             &["movie.mp4"],
@@ -36425,7 +35651,7 @@ mod v2_catalog_tests {
 
     #[test]
     fn live_v2_cli_excludes_other_sources_and_automation() {
-        // Bare launch is the cloud V2 source now; V1/DLL/demo are explicit opt-ins.
+        // Bare launch uses the cloud V2 script; demo/extra modes are explicit opt-ins.
         assert!(Args::try_parse_from(["fp-app"]).unwrap().selects_v2());
         let live = ["fp-app", "--local-v2-config", "source.json"];
         assert!(Args::try_parse_from(live).unwrap().selects_v2());
@@ -36439,7 +35665,6 @@ mod v2_catalog_tests {
             &["--local-v2-fixtures", "fixtures.json"],
             &["--base", "http://127.0.0.1"],
             &["--local", "v1.js"],
-            &["--core", "freeplayer_core.dll"],
             &["--demo"],
             &["--install-hevc"],
             &["movie.mp4"],
@@ -37622,8 +36847,8 @@ mod round11_settings_tests {
     fn script_sidecar_hash_accepts_crlf_and_lf_content() {
         let lf = b"var a = 1;\nvar b = 2;\n";
         let crlf = b"var a = 1;\r\nvar b = 2;\r\n";
-        let lf_sha = core_update::sha256_hex(lf);
-        let crlf_sha = core_update::sha256_hex(crlf);
+        let lf_sha = hash_util::sha256_hex(lf);
+        let crlf_sha = hash_util::sha256_hex(crlf);
         assert!(source_sha256_matches(lf, &lf_sha));
         assert!(source_sha256_matches(crlf, &crlf_sha));
         assert!(source_sha256_matches(crlf, &lf_sha));

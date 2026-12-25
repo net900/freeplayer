@@ -3,3 +3,5 @@ ios/build/
 ios-sha256.txt
 Payload/
 xcodebuild.log
+
+desktop/target/

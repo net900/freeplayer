@@ -424,10 +424,6 @@
     <string name="source_update_action">Update and reload</string>
     <string name="source_update_done">Updated %1$d gateway(s) and reloaded</string>
     <string name="source_update_failed">Gateway update failed: %1$s</string>
-    <string name="settings_gateway">Hongguo core</string>
-    <string name="settings_gateway_check">Check core updates</string>
-    <string name="settings_gateway_version">Core version %1$s</string>
-    <string name="settings_gateway_missing">Not installed</string>
     <string name="settings_about">About</string>
     <string name="settings_version">Version</string>
     <string name="settings_licenses">Open-source licenses</string>
@@ -463,8 +459,6 @@
     <string name="sources_update">Update source</string>
     <string name="sources_installed">Installed</string>
     <string name="sources_unavailable">Unavailable</string>
-    <string name="sources_gateway_install">Install Hongguo core</string>
-    <string name="sources_gateway_installing">Downloading core %1$d%%</string>
     <string name="sources_gateway_starting">Starting core…</string>
     <string name="sources_gateway_failed">Core failed to start</string>
     <string name="sources_gateway_ios">iOS cannot run the local core. Add a remote gateway or use Jiguang.</string>
