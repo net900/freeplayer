@@ -134,6 +134,16 @@ struct Args {
 }
 
 impl Args {
+    fn uses_cloud_v2(&self) -> bool {
+        self.local_v2_config.is_none()
+            && self.local_v2.is_none()
+            && self.base.is_none()
+            && self.local.is_none()
+            && self.file.is_none()
+            && !self.demo
+            && self.core.is_none()
+    }
+
     fn selects_v2(&self) -> bool {
         self.local_v2.is_some()
             || self.local_v2_config.is_some()
@@ -2112,19 +2122,139 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
 const CLOUD_V2_PLUGIN: &str = "hongguo-v2";
 const CLOUD_V2_URL: &str = "https://freeplayer.8a5.cn/sources/hongguo-v2.js";
 
-/// Default source: use the cached cloud copy when present, otherwise download
-/// the JS deployed at [CLOUD_V2_URL]. No Hongguo script is bundled in the app.
-async fn load_cloud_v2() -> Result<Catalog, String> {
-    let cache = data_dir().join("v2").join("hongguo-v2.js");
-    if let Some(bytes) = read_limited_file(&cache, 2 * 1024 * 1024) {
-        if let Ok(cached) = String::from_utf8(bytes) {
-            if v2_script_usable(&cached) {
-                return load_live_v2_script(&cached).await;
+fn cloud_v2_cache_path() -> PathBuf {
+    data_dir().join("v2").join("hongguo-v2.js")
+}
+
+fn read_cloud_v2_cache() -> Option<String> {
+    let bytes = read_limited_file(&cloud_v2_cache_path(), 2 * 1024 * 1024)?;
+    let text = String::from_utf8(bytes).ok()?;
+    v2_script_usable(&text).then_some(text)
+}
+
+fn write_cloud_v2_cache(script: &str) {
+    let cache = cloud_v2_cache_path();
+    if let Some(parent) = cache.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temp = cache.with_extension("js.tmp");
+    if std::fs::write(&temp, script.as_bytes()).is_ok() && std::fs::rename(&temp, &cache).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+/// Last resort when the cloud script is unreachable: use a locally installed
+/// JS source from the app data directory so the user can still open the app.
+async fn load_local_js_fallback() -> Option<Catalog> {
+    let dir = data_dir().join("sources");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        })
+        .collect();
+    paths.sort_by(|left, right| {
+        let left = std::fs::metadata(left)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let right = std::fs::metadata(right)
+            .and_then(|meta| meta.modified())
+            .ok();
+        right.cmp(&left)
+    });
+    for path in paths {
+        let Some(bytes) = read_limited_file(&path, 2 * 1024 * 1024) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if v2_script_usable(&text) {
+            if let Ok(catalog) = load_live_v2_script(&text).await {
+                return Some(catalog);
+            }
+        } else if text.contains("__FP_SOURCE") {
+            if let Ok(source) = LocalSource::load_file(&path).await {
+                return Some(Catalog::Local(Arc::new(source)));
             }
         }
     }
-    let script = download_cloud_v2().await?;
-    load_live_v2_script(&script).await
+    None
+}
+
+/// Default source: prefer a cached full-catalog script without any network
+/// round trip. If the cloud copy is unavailable, fall back to any usable
+/// cached script or a locally installed JS source instead of blocking startup.
+/// A cache write only happens after the script loads successfully, so an
+/// incompatible download can never poison the next launch.
+async fn load_cloud_v2() -> Result<Catalog, String> {
+    let cached = read_cloud_v2_cache();
+    if let Some(cached) = &cached {
+        if v2_script_has_catalog(cached) {
+            if let Ok(catalog) = load_live_v2_script(cached).await {
+                return Ok(catalog);
+            }
+        }
+    }
+    let mut cloud_error = "云端 V2 源不可用".to_string();
+    match fetch_cloud_v2_network().await {
+        Ok(script) => match load_live_v2_script(&script).await {
+            Ok(catalog) => {
+                write_cloud_v2_cache(&script);
+                return Ok(catalog);
+            }
+            Err(error) => cloud_error = error,
+        },
+        Err(error) => cloud_error = error,
+    }
+    // Cloud failed: keep using the local JS cache even when it is an older
+    // build, then try locally installed JS sources as a final fallback.
+    if let Some(cached) = cached {
+        if let Ok(catalog) = load_live_v2_script(&cached).await {
+            return Ok(catalog);
+        }
+    }
+    if let Some(catalog) = load_local_js_fallback().await {
+        return Ok(catalog);
+    }
+    Err(cloud_error)
+}
+
+/// A stale cached script or a first home request can fail after an app update.
+/// For the default cloud source, refresh the script once and retry, then fall
+/// back to a local JS source before showing the startup failure screen.
+async fn prepare_startup_home(args: &Args) -> Result<SourceHome, String> {
+    let had_cached_script = read_cloud_v2_cache().is_some();
+    let catalog = build_catalog(args).await?;
+    let first_error = match prepare_home(catalog).await {
+        Ok(home) => return Ok(home),
+        Err(error) => error,
+    };
+    if !args.uses_cloud_v2() {
+        return Err(first_error);
+    }
+    if had_cached_script {
+        if let Ok(script) = fetch_cloud_v2_network().await {
+            if let Ok(catalog) = load_live_v2_script(&script).await {
+                if let Ok(home) = prepare_home(catalog).await {
+                    write_cloud_v2_cache(&script);
+                    return Ok(home);
+                }
+            }
+        }
+    }
+    if let Some(catalog) = load_local_js_fallback().await {
+        if let Ok(home) = prepare_home(catalog).await {
+            return Ok(home);
+        }
+    }
+    Err(first_error)
 }
 
 fn v2_script_usable(text: &str) -> bool {
@@ -2310,55 +2440,93 @@ async fn fetch_source_script(client: &reqwest::Client, script_url: &str) -> Opti
     (!bytes.is_empty()).then_some(bytes)
 }
 
-async fn download_cloud_v2() -> Result<String, String> {
-    let cache = data_dir().join("v2").join("hongguo-v2.js");
-    let cached =
-        read_limited_file(&cache, 2 * 1024 * 1024).and_then(|bytes| String::from_utf8(bytes).ok());
+/// SHA-256 must accept the deployed bytes and the same script normalized to
+/// LF line endings. The sidecar is generated from the Git blob (LF), while
+/// static hosts often upload a checkout that still has CRLF endings.
+fn source_sha256_matches(bytes: &[u8], expected: &str) -> bool {
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    core_update::sha256_hex(bytes).eq_ignore_ascii_case(expected)
+        || core_update::sha256_hex(&lf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
+        || core_update::sha256_hex(&crlf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
+}
+
+fn crlf_normalized_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
+}
+
+fn lf_normalized_bytes(bytes: &[u8]) -> Vec<u8> {
+    if !bytes.contains(&b'\r') {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            index += 2;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn source_size_matches(bytes: &[u8], expected: u64) -> bool {
+    expected == 0
+        || bytes.len() as u64 == expected
+        || lf_normalized_bytes(bytes).len() as u64 == expected
+}
+
+fn script_content_equal(left: &[u8], right: &[u8]) -> bool {
+    left == right
+        || core_update::sha256_hex(&lf_normalized_bytes(left))
+            == core_update::sha256_hex(&lf_normalized_bytes(right))
+}
+
+async fn fetch_cloud_v2_network() -> Result<String, String> {
     let client = reqwest::Client::builder()
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let announced = fetch_source_sha256(&client, CLOUD_V2_URL, Duration::from_secs(10)).await;
-    let fetched = async {
-        let response = client
-            .get(CLOUD_V2_URL)
-            .header("Accept", "application/javascript, text/javascript, */*")
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("云端 V2 源 HTTP {}", response.status()));
-        }
-        let bytes = read_limited_response(response, 2 * 1024 * 1024)
-            .await
-            .map_err(|_| "云端 V2 源过大".to_string())?;
-        if let Some(expected) = &announced {
-            if core_update::sha256_hex(&bytes) != *expected {
-                return Err("云端 V2 源 SHA-256 与校验文件不一致".to_string());
-            }
-        }
-        String::from_utf8(bytes).map_err(|_| "云端 V2 源不是 UTF-8".to_string())
+    let response = client
+        .get(CLOUD_V2_URL)
+        .header("Accept", "application/javascript, text/javascript, */*")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("云端 V2 源 HTTP {}", response.status()));
     }
-    .await;
-    let chosen = match fetched {
-        Ok(script) => {
-            if v2_script_usable(&script) {
-                Ok(script)
-            } else {
-                Err("云端 V2 源内容无效".to_string())
-            }
+    let bytes = read_limited_response(response, 2 * 1024 * 1024)
+        .await
+        .map_err(|_| "云端 V2 源过大".to_string())?;
+    if let Some(expected) = &announced {
+        if !source_sha256_matches(&bytes, expected) {
+            return Err("云端 V2 源 SHA-256 与校验文件不一致".to_string());
         }
-        Err(error) => cached.filter(|text| v2_script_usable(text)).ok_or(error),
-    };
-    let script = chosen?;
-    if let Some(parent) = cache.parent() {
-        let _ = std::fs::create_dir_all(parent);
     }
-    let temp = cache.with_extension("js.tmp");
-    let _ = std::fs::write(&temp, script.as_bytes());
-    let _ = std::fs::rename(&temp, &cache);
+    let script = String::from_utf8(bytes).map_err(|_| "云端 V2 源不是 UTF-8".to_string())?;
+    if !v2_script_usable(&script) {
+        return Err("云端 V2 源内容无效".to_string());
+    }
+    if !v2_script_has_catalog(&script) {
+        return Err("云端 V2 源缺少首页目录能力".to_string());
+    }
     Ok(script)
 }
 
@@ -3066,28 +3234,42 @@ enum Msg {
 async fn prepare_home(next: Catalog) -> Result<SourceHome, String> {
     let channels = home_channels(next.ui());
     let channel = channels[0].channel.clone();
-    let (feed, emoji_map) = tokio::join!(next.feed(&channel, "", 30), async {
-        match tokio::time::timeout(Duration::from_secs(3), next.emoji_map()).await {
-            Ok(Ok(map)) => map,
-            _ => HashMap::new(),
+    let mut feed_error = String::new();
+    for attempt in 0..2 {
+        let (feed, emoji_map) = tokio::join!(next.feed(&channel, "", 30), async {
+            match tokio::time::timeout(Duration::from_secs(3), next.emoji_map()).await {
+                Ok(Ok(map)) => map,
+                _ => HashMap::new(),
+            }
+        });
+        match feed {
+            Ok(feed) => {
+                let hero = if next.is_v2() {
+                    feed.items.iter().take(8).cloned().collect()
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(1500), next.hero()).await {
+                        Ok(Ok(items)) if !items.is_empty() => items,
+                        _ => feed.items.iter().take(8).cloned().collect(),
+                    }
+                };
+                return Ok(SourceHome {
+                    catalog: next,
+                    channels,
+                    feed,
+                    hero,
+                    emoji_map: Arc::new(emoji_map),
+                });
+            }
+            Err(error) => {
+                feed_error = format!("读取首页失败：{error}");
+                if !next.is_v2() || attempt == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
         }
-    });
-    let feed = feed.map_err(|e| format!("读取首页失败：{e}"))?;
-    let hero = if next.is_v2() {
-        feed.items.iter().take(8).cloned().collect()
-    } else {
-        match tokio::time::timeout(Duration::from_millis(1500), next.hero()).await {
-            Ok(Ok(items)) if !items.is_empty() => items,
-            _ => feed.items.iter().take(8).cloned().collect(),
-        }
-    };
-    Ok(SourceHome {
-        catalog: next,
-        channels,
-        feed,
-        hero,
-        emoji_map: Arc::new(emoji_map),
-    })
+    }
+    Err(feed_error)
 }
 struct Startup {
     rt: Option<tokio::runtime::Runtime>,
@@ -3095,6 +3277,7 @@ struct Startup {
     job: Option<source_job::Job<SourceHome>>,
     app: Option<Box<App>>,
     started: std::time::Instant,
+    error: Option<String>,
 }
 impl Startup {
     fn new(cc: &eframe::CreationContext<'_>, args: Args) -> std::io::Result<Self> {
@@ -3107,6 +3290,7 @@ impl Startup {
             job: None,
             app: None,
             started: std::time::Instant::now(),
+            error: None,
         };
         this.start(&cc.egui_ctx);
         design::install_fonts(&cc.egui_ctx, "yahei");
@@ -3115,6 +3299,7 @@ impl Startup {
     }
     fn start(&mut self, ctx: &egui::Context) {
         let args = self.args.clone();
+        self.error = None;
         if let Some(rt) = &self.rt {
             self.started = std::time::Instant::now();
             self.job = Some(source_job::Job::start(
@@ -3125,7 +3310,7 @@ impl Startup {
                     // Resolve ffmpeg alongside catalogue/feed loading so the
                     // PATH probe (a child process) never delays the first frame.
                     let ffmpeg_probe = tokio::task::spawn_blocking(ffmpeg::ensure_environment);
-                    let home = prepare_home(build_catalog(&args).await?).await;
+                    let home = prepare_startup_home(&args).await;
                     let _ = ffmpeg_probe.await;
                     home
                 },
@@ -3169,7 +3354,11 @@ impl eframe::App for Startup {
                         Err(_) => switch_log("startup ui_init_failed"),
                     }
                 }
-                Err(_) => switch_log("startup home_failed"),
+                Err(error) => {
+                    let detail = clamp_chars(&error.replace(['\r', '\n'], " "), 240);
+                    switch_log(&format!("startup home_failed error={detail}"));
+                    self.error = Some(error);
+                }
             }
         }
         let body = ui.max_rect();
@@ -3216,6 +3405,16 @@ impl eframe::App for Startup {
             }
             if retry.clicked() {
                 self.start(&ctx);
+            }
+            if let Some(error) = &self.error {
+                let text = clamp_chars(&error.replace(['\r', '\n'], " "), 90);
+                ui.painter().text(
+                    center + egui::vec2(0., 58.),
+                    egui::Align2::CENTER_CENTER,
+                    format!("原因：{text}"),
+                    egui::FontId::proportional(12.),
+                    design::TEXT2,
+                );
             }
         } else {
             ui.painter().text(
@@ -4915,29 +5114,29 @@ impl App {
         self.rt.spawn(async move {
             let mut found: Vec<PendingSourceUpdate> = Vec::new();
             for install in installs {
-                let current_digest = std::fs::read(&install.path)
-                    .map(|existing| core_update::sha256_hex(&existing))
-                    .unwrap_or_default();
+                let current_bytes = std::fs::read(&install.path).unwrap_or_default();
                 // Light check: fetch only `<script>.sha256`; download the full
                 // script only when the announced digest differs. Old servers
                 // without a sidecar fall back to the full-script comparison.
                 let announced =
                     fetch_source_sha256(&http, &install.origin, Duration::from_secs(10)).await;
-                if announced.as_deref() == Some(current_digest.as_str()) {
-                    continue;
+                if let Some(expected) = &announced {
+                    if source_sha256_matches(&current_bytes, expected) {
+                        continue;
+                    }
                 }
                 let Some(bytes) = fetch_source_script(&http, &install.origin).await else {
                     continue;
                 };
-                let digest = core_update::sha256_hex(&bytes);
                 if let Some(expected) = &announced {
-                    if digest != *expected {
+                    if !source_sha256_matches(&bytes, expected) {
                         continue;
                     }
                 }
-                if digest == current_digest {
+                if script_content_equal(&bytes, &current_bytes) {
                     continue;
                 }
+                let digest = core_update::sha256_hex(&bytes);
                 found.push(PendingSourceUpdate {
                     path: install.path,
                     origin: install.origin,
@@ -16591,11 +16790,11 @@ impl App {
             self.error = Some(format!("「{}」下载内容过大", entry.name));
             return;
         }
-        if core_update::sha256_hex(&bytes) != expected_sha {
+        if !source_sha256_matches(&bytes, &expected_sha) {
             self.error = Some(format!("「{}」校验失败：云端 SHA-256 不匹配", entry.name));
             return;
         }
-        if entry.package_size > 0 && bytes.len() as i64 != entry.package_size {
+        if entry.package_size > 0 && !source_size_matches(&bytes, entry.package_size as u64) {
             self.error = Some(format!(
                 "「{}」下载不完整：{} / {} 字节",
                 entry.name,
@@ -34285,5 +34484,26 @@ mod round11_settings_tests {
             "startup_volume": 0.0
         }));
         assert_eq!(clamped.startup_playback_volume(), (0.01, false));
+    }
+
+    #[test]
+    fn script_sidecar_hash_accepts_crlf_and_lf_content() {
+        let lf = b"var a = 1;\nvar b = 2;\n";
+        let crlf = b"var a = 1;\r\nvar b = 2;\r\n";
+        let lf_sha = core_update::sha256_hex(lf);
+        let crlf_sha = core_update::sha256_hex(crlf);
+        assert!(source_sha256_matches(lf, &lf_sha));
+        assert!(source_sha256_matches(crlf, &crlf_sha));
+        assert!(source_sha256_matches(crlf, &lf_sha));
+        assert!(source_sha256_matches(lf, &crlf_sha));
+        assert!(source_sha256_matches(crlf, &lf_sha.to_uppercase()));
+        assert!(!source_sha256_matches(crlf, "not-a-sha"));
+        assert!(!source_sha256_matches(b"var a = 1;\r\n", &lf_sha));
+        assert!(!source_sha256_matches(b"var a = 1;\nvar b = 3;\n", &lf_sha));
+        assert!(source_size_matches(crlf, lf.len() as u64));
+        assert!(source_size_matches(crlf, crlf.len() as u64));
+        assert!(!source_size_matches(crlf, 3));
+        assert!(script_content_equal(lf, crlf));
+        assert!(!script_content_equal(lf, b"var a = 1;\n"));
     }
 }
