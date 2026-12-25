@@ -810,7 +810,7 @@ struct DetailView: View {
             if vm.source.supports(Cap.comments) && !vm.reviewEpisodeId.isEmpty {
                 let total = (vm.previewCommentTotal ?? 0)
                 DetailActionButton(icon: FpIcons.comment,
-                                   title: total > 0 ? "剧评 \(fpCompact(total))" : "剧评",
+                                   title: total > 0 ? "剧评 \(fpCompact(Int64(total)))" : "剧评",
                                    active: false) {
                     openComments()
                 }

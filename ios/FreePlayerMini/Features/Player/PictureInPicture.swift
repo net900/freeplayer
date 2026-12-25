@@ -37,7 +37,10 @@ final class PlayerPictureInPictureController: NSObject, ObservableObject, AVPict
         self.layer = layer
         self.player = player
         self.autoStart = autoStart
-        let controller = AVPictureInPictureController(playerLayer: layer)
+        guard let controller = AVPictureInPictureController(playerLayer: layer) else {
+            detach()
+            return
+        }
         controller.delegate = self
         controller.canStartPictureInPictureAutomaticallyFromInline = autoStart
         self.controller = controller
