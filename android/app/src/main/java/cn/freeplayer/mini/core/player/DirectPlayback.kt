@@ -9,7 +9,10 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.drm.DrmSessionManager
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -45,11 +48,25 @@ internal class DirectMedia(
 
     val item: MediaItem = MediaItem.Builder().setMediaId(mediaId).setUri(stream.url).setMimeType(stream.mimeType).build()
 
-    fun mediaSource(): ProgressiveMediaSource = ProgressiveMediaSource.Factory(
-        ::dataSource, ExtractorsFactory { arrayOf(Mp4Extractor(), FragmentedMp4Extractor()) },
-    ).setDrmSessionManagerProvider { DrmSessionManager.DRM_UNSUPPORTED }
-        .setLoadErrorHandlingPolicy(DirectLoadPolicy)
-        .createMediaSource(item)
+    fun mediaSource(): MediaSource {
+        if (stream.container.equals("hls", true) ||
+            stream.mimeType.equals("application/vnd.apple.mpegurl", true)) {
+            val headers = HashMap(plan.mediaHeaders)
+            val factory = DefaultHttpDataSource.Factory()
+                .setDefaultRequestProperties(headers)
+                .setConnectTimeoutMs(12_000)
+                .setReadTimeoutMs(30_000)
+                .setAllowCrossProtocolRedirects(false)
+            return HlsMediaSource.Factory(factory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(item)
+        }
+        return ProgressiveMediaSource.Factory(
+            ::dataSource, ExtractorsFactory { arrayOf(Mp4Extractor(), FragmentedMp4Extractor()) },
+        ).setDrmSessionManagerProvider { DrmSessionManager.DRM_UNSUPPORTED }
+            .setLoadErrorHandlingPolicy(DirectLoadPolicy)
+            .createMediaSource(item)
+    }
 
     fun dataSource(): androidx.media3.datasource.DataSource {
         val decryption = stream.decryption ?: plan.decryption

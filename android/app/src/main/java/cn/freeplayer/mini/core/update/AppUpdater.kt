@@ -11,6 +11,9 @@ import cn.freeplayer.mini.core.net.readTextBounded
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -196,6 +199,74 @@ class AppUpdater(
         }
     }
 
+    /** Build all supported GitHub mirrors for an asset URL. */
+    private fun downloadCandidates(urls: List<String>): List<String> {
+        val distinct = urls.filter { it.isNotBlank() }.distinct()
+        val direct = distinct.firstOrNull { it.startsWith("https://github.com/") } ?: return distinct
+        return listOf(
+            "https://wget.la/$direct",
+            "https://v4.gh-proxy.org/$direct",
+            "https://gh-proxy.org/$direct",
+            direct,
+        ).distinct()
+    }
+
+    private suspend fun probeDownloadSpeed(client: OkHttpClient, url: String): Pair<Double, String>? =
+        withContext(Dispatchers.IO) {
+            val probeBytes = 256 * 1024
+            val started = System.nanoTime()
+            val request = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-${probeBytes - 1}")
+                .header("Accept-Encoding", "identity")
+                .header("User-Agent", "FreePlayer/${BuildConfig.VERSION_NAME}")
+                .get()
+                .build()
+            var call: okhttp3.Call? = null
+            try {
+                call = client.newCall(request)
+                call.execute().use { response ->
+                    if (!response.isSuccessful) return@withContext null
+                    val body = response.body ?: return@withContext null
+                    var received = 0
+                    val buffer = ByteArray(32 * 1024)
+                    body.byteStream().use { input ->
+                        while (received < probeBytes) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            received += read
+                        }
+                    }
+                    if (received < 32 * 1024) return@withContext null
+                    val elapsedMs = ((System.nanoTime() - started) / 1_000_000.0).coerceAtLeast(1.0)
+                    (received * 1000.0 / elapsedMs) to url
+                }
+            } catch (e: CancellationException) {
+                runCatching { call?.cancel() }
+                throw e
+            } catch (_: Exception) {
+                runCatching { call?.cancel() }
+                null
+            }
+        }
+
+    /** Race mirrors with a small Range request and put the fastest first. */
+    private suspend fun rankDownloadUrls(urls: List<String>): List<String> {
+        val candidates = downloadCandidates(urls)
+        val probeClient = http.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .build()
+        val scored = coroutineScope {
+            candidates.map { url ->
+                async { probeDownloadSpeed(probeClient, url) }
+            }.awaitAll()
+        }.filterNotNull().sortedByDescending { it.first }.map { it.second }
+        return (scored + candidates.filter { it !in scored }).distinct()
+    }
+
     suspend fun download(info: UpdateInfo): UpdateState = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -207,7 +278,7 @@ class AppUpdater(
             if (info.size > MAX_APK_BYTES) throw IOException("安装包过大")
             _state.value = UpdateState.Downloading(0, info.size)
             try {
-                val urls = listOf(info.url, info.mirrorUrl).filter { it.isNotBlank() }.distinct()
+                val urls = rankDownloadUrls(listOf(info.url, info.mirrorUrl))
                 var lastError: Exception? = null
                 for (url in urls) {
                     ensureActive()

@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use fp_protocol::{
     CalendarResult, CommentPage, DanmakuPage, Episode, EpisodePage, FilterGroup, Item, ItemPage,
-    PlayRequest, RankMeta, SourceManifest, SuggestResult, UIManifest,
+    MediaPlan, PlayRequest, RankMeta, SourceManifest, SuggestResult, UIManifest,
 };
 
 mod config;
+mod ech;
 mod network;
 mod play;
 pub use play::V2DirectPlan;
@@ -127,6 +128,13 @@ pub struct V2HttpPolicy {
     media_domains: HashSet<String>,
     metadata_domains: HashSet<String>,
     headers: HashSet<HeaderName>,
+    /// Host-fixed headers forwarded by the local HLS proxy for this plugin's
+    /// media URLs (for example a required Referer/User-Agent). Scripts cannot
+    /// supply or widen these.
+    media_headers: BTreeMap<String, String>,
+    /// Per-source hosts allowed to use the DoH + ECH transport. Empty by
+    /// default; filled only from a validated `manifest.ech` declaration.
+    ech_domains: HashSet<String>,
 }
 
 impl V2HttpPolicy {
@@ -138,6 +146,8 @@ impl V2HttpPolicy {
             media_domains: HashSet::new(),
             metadata_domains: HashSet::new(),
             headers: HashSet::from([ACCEPT, CONTENT_TYPE]),
+            media_headers: BTreeMap::new(),
+            ech_domains: HashSet::new(),
         })
     }
 
@@ -173,6 +183,60 @@ impl V2HttpPolicy {
                 .insert(valid_domain(domain, "metadata")?);
         }
         Ok(self)
+    }
+
+    /// Host-fixed media request headers (Referer/Origin/User-Agent) applied
+    /// by the HLS proxy. Values are validated as HTTP header values.
+    pub fn with_media_headers(mut self, headers: &[(&str, &str)]) -> Result<Self, V2Error> {
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| V2Error::host("invalid V2 media header name"))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|_| V2Error::host("invalid V2 media header value"))?;
+            self.media_headers.insert(
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().unwrap_or_default().to_owned(),
+            );
+        }
+        Ok(self)
+    }
+
+    pub(super) fn media_headers(&self) -> BTreeMap<String, String> {
+        self.media_headers.clone()
+    }
+
+    fn host_allowed(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.origins
+            .iter()
+            .any(|origin| origin_has_host(origin, &host))
+            || self.domain_allowed(&self.metadata_domains, &host)
+            || self.domain_allowed(&self.media_domains, &host)
+    }
+
+    fn domain_allowed(&self, suffixes: &HashSet<String>, host: &str) -> bool {
+        suffixes.iter().any(|suffix| {
+            host == *suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    fn ech_allowed(&self, url: &Url) -> bool {
+        if self.ech_domains.is_empty() {
+            return false;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.ech_domains.iter().any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
     }
 
     fn metadata_allowed(&self, url: &Url) -> bool {
@@ -253,14 +317,33 @@ impl V2HttpPolicy {
                 return Err(V2Error::host("duplicate V2 HTTP header"));
             }
         }
+        let ech = self.ech_allowed(&url);
         Ok(V2HttpRequest {
             method,
             url,
             raw_url: wire.url,
             headers,
             body,
+            ech,
         })
     }
+}
+
+fn origin_has_host(origin: &Origin, host: &str) -> bool {
+    // Origin serialization is scheme://host[:port]; strip scheme/port so the
+    // comparison stays exact after URL normalization.
+    let text = origin.unicode_serialization();
+    let authority = text
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&text);
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let value = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    value.eq_ignore_ascii_case(host)
 }
 
 fn valid_domain(domain: &str, kind: &str) -> Result<String, V2Error> {
@@ -339,6 +422,7 @@ pub struct V2HttpRequest {
     raw_url: String,
     headers: HeaderMap,
     body: Option<Vec<u8>>,
+    ech: bool,
 }
 
 impl V2HttpRequest {
@@ -353,6 +437,9 @@ impl V2HttpRequest {
     }
     pub fn body(&self) -> Option<&[u8]> {
         self.body.as_deref()
+    }
+    pub fn uses_ech(&self) -> bool {
+        self.ech
     }
 }
 
@@ -380,11 +467,19 @@ pub trait V2HttpTransport: Send + Sync {
     fn finish(&self, _operation: &str, _args: &Value, _count: usize) -> Result<(), V2Error> {
         Ok(())
     }
+
+    fn ech_supported(&self) -> bool {
+        false
+    }
 }
 
 /// Explicit live metadata transport. No platform proxy, cookie jar,
-/// authentication, redirects or retries.
-pub struct V2ReqwestTransport(reqwest::Client);
+/// authentication, redirects or retries. Requests for a source's declared
+/// ECH hosts use the DoH + TLS 1.3 ECH endpoint instead of system DNS/TLS.
+pub struct V2ReqwestTransport {
+    client: reqwest::Client,
+    ech: Arc<ech::EchClient>,
+}
 
 impl V2ReqwestTransport {
     pub fn new() -> Result<Self, V2Error> {
@@ -402,10 +497,13 @@ impl V2ReqwestTransport {
     }
 
     fn build(builder: reqwest::ClientBuilder) -> Result<Self, V2Error> {
-        builder
+        let client = builder
             .build()
-            .map(Self)
-            .map_err(|_| V2Error::host("could not build V2 HTTP client"))
+            .map_err(|_| V2Error::host("could not build V2 HTTP client"))?;
+        Ok(Self {
+            client,
+            ech: Arc::new(ech::EchClient::new()),
+        })
     }
 }
 
@@ -437,8 +535,21 @@ impl V2HttpTransport for V2ReqwestTransport {
                 request.url.authority(),
                 request.url.path()
             );
+            if request.uses_ech() {
+                let response = self.ech.as_ref().clone().send(request, timeout).await?;
+                if std::env::var_os("FP_V2_LOG").is_some() {
+                    eprintln!(
+                        "v2 {} {} -> {} {} bytes (ech)",
+                        log_method,
+                        log_url,
+                        response.status,
+                        response.body.len()
+                    );
+                }
+                return Ok(response);
+            }
             let mut builder = self
-                .0
+                .client
                 .request(request.method, request.url)
                 .headers(request.headers)
                 .timeout(timeout);
@@ -481,6 +592,10 @@ impl V2HttpTransport for V2ReqwestTransport {
             }
             Ok(V2HttpResponse { status, body })
         })
+    }
+
+    fn ech_supported(&self) -> bool {
+        true
     }
 }
 
@@ -602,6 +717,16 @@ struct Manifest {
     capabilities: Vec<String>,
     #[serde(default)]
     ui: Option<Value>,
+    #[serde(default)]
+    ech: Option<EchDeclaration>,
+}
+
+#[derive(Deserialize, Default)]
+struct EchDeclaration {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    domains: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -655,6 +780,7 @@ pub struct LocalV2Source {
     device_file: std::sync::Mutex<Option<PathBuf>>,
     session_auth: std::sync::Mutex<Option<Value>>,
     emoji_map: std::sync::Mutex<Option<HashMap<String, String>>>,
+    hls: tokio::sync::Mutex<Option<fp_hls::HlsProxy>>,
     limits: Limits,
 }
 
@@ -743,7 +869,7 @@ impl LocalV2Source {
         {
             return Err(V2Error::host("invalid V2 manifest"));
         }
-        let policy = policies
+        let mut policy = policies
             .into_iter()
             .find(|policy| policy.plugin_id == m.id)
             .ok_or_else(|| V2Error::host("V2 HTTP policy is not configured for this plugin id"))?;
@@ -755,6 +881,13 @@ impl LocalV2Source {
                 "V2 play capability requires a host media allowlist",
             ));
         }
+        let ech_domains = validate_ech_declaration(m.ech.as_ref(), &policy)?;
+        if !ech_domains.is_empty() && !transport.ech_supported() {
+            return Err(V2Error::host(
+                "V2 ECH transport is not configured for this plugin",
+            ));
+        }
+        policy.ech_domains = ech_domains;
         Ok(Self {
             worker,
             ui: m.ui.as_ref().map(UIManifest::from_json).unwrap_or_default(),
@@ -772,6 +905,7 @@ impl LocalV2Source {
             device_file: std::sync::Mutex::new(None),
             session_auth: std::sync::Mutex::new(None),
             emoji_map: std::sync::Mutex::new(None),
+            hls: tokio::sync::Mutex::new(None),
             limits,
         })
     }
@@ -1561,7 +1695,47 @@ impl LocalV2Source {
             }
         }
         let data = self.run("play", args).await?;
-        play::direct_plan(data, request, &self.policy)
+        let plan = play::direct_plan(data, request, &self.policy)?;
+        if !plan.is_hls() {
+            return Ok(plan);
+        }
+        self.register_hls_plan(plan).await
+    }
+
+    async fn register_hls_plan(&self, plan: V2DirectPlan) -> Result<V2DirectPlan, V2Error> {
+        let Some(hls) = plan.clone().hls_plan() else {
+            return Ok(plan);
+        };
+        let proxy = {
+            let mut guard = self.hls.lock().await;
+            if let Some(proxy) = guard.as_ref() {
+                proxy.clone()
+            } else {
+                let proxy = fp_hls::HlsProxy::start()
+                    .await
+                    .map_err(|_| V2Error::host("could not start V2 HLS proxy"))?;
+                *guard = Some(proxy.clone());
+                proxy
+            }
+        };
+        let headers = self.policy.media_headers();
+        let mut streams = Vec::with_capacity(hls.streams.len());
+        for mut stream in hls.streams {
+            let upstream = stream.url.clone();
+            if upstream.is_empty() {
+                return Err(V2Error::host("V2 HLS stream URL is missing"));
+            }
+            let loopback = proxy
+                .register(&upstream, &headers)
+                .await
+                .map_err(|_| V2Error::host("could not register V2 HLS stream"))?;
+            stream.url = loopback;
+            streams.push(stream);
+        }
+        Ok(plan.with_hls_plan(MediaPlan {
+            streams,
+            ..hls
+        }))
     }
 
     async fn run(&self, operation: &str, mut args: Value) -> Result<Value, V2Error> {
@@ -1794,6 +1968,32 @@ impl LocalV2Source {
 
 // Passing parsed JSON rather than an object literal preserves keys such as
 // `__proto__` and prevents text received from HTTP being evaluated as code.
+fn validate_ech_declaration(
+    declaration: Option<&EchDeclaration>,
+    policy: &V2HttpPolicy,
+) -> Result<HashSet<String>, V2Error> {
+    let Some(declaration) = declaration else {
+        return Ok(HashSet::new());
+    };
+    if !declaration.enabled {
+        return Ok(HashSet::new());
+    }
+    if declaration.domains.is_empty() || declaration.domains.len() > 16 {
+        return Err(V2Error::host("invalid V2 manifest ech domains"));
+    }
+    let mut domains = HashSet::new();
+    for raw in &declaration.domains {
+        let domain = valid_domain(raw, "manifest ech")?;
+        if !policy.host_allowed(&domain) {
+            return Err(V2Error::host(
+                "V2 manifest ech domain is not granted by the host policy",
+            ));
+        }
+        domains.insert(domain);
+    }
+    Ok(domains)
+}
+
 fn json_argument(raw: &str) -> String {
     // Serialize the string once and wrap it in the JSON.parse call; `json!`
     // used to clone the whole raw payload into a temporary Value first.

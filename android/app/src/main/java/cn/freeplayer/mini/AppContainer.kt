@@ -7,6 +7,9 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import cn.freeplayer.mini.core.download.OfflineDownloads
 import cn.freeplayer.mini.core.download.OfflineMediaCache
+import cn.freeplayer.mini.core.model.SourceException
+import cn.freeplayer.mini.core.source.EchChallengeGate
+import cn.freeplayer.mini.core.source.EchChallengeVerifier
 import cn.freeplayer.mini.core.source.LocalJsV2Plugin
 import cn.freeplayer.mini.core.source.OkHttpLocalJsV2Transport
 import cn.freeplayer.mini.core.source.LocalV2Script
@@ -84,6 +87,28 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
             transport = OkHttpLocalJsV2Transport(http),
             auth = v2Auth,
             localLibrary = v2LocalLibrary,
+        ),
+        "thisav2-v2" to LocalJsV2Plugin(
+            loadScript = { throw SourceException("ThisAv2 源脚本需从本地文件读取") },
+            allowedOrigins = setOf("https://thisav2.com"),
+            allowedHeaders = setOf(
+                "user-agent", "accept", "accept-language", "referer", "origin",
+                "content-type", "accept-encoding",
+            ),
+            mediaDomains = setOf("surrit.com"),
+            requestDomains = setOf("surrit.com"),
+            transport = OkHttpLocalJsV2Transport(
+                http,
+                java.io.File(app.filesDir, "thisav2_ech_cookies.json"),
+                EchChallengeVerifier { client, host, path ->
+                    EchChallengeGate.verify(app, client, host, path)
+                },
+            ),
+            mediaHeaders = mapOf(
+                "Referer" to "https://thisav2.com/",
+                "Origin" to "https://thisav2.com",
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
         )
     )
     /**

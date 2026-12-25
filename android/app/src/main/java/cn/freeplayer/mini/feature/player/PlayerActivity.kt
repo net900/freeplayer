@@ -259,6 +259,8 @@ class PlayerActivity : BaseActivity() {
     private var stream: Stream? = null
     private var seekThumb: SeekThumbView? = null
     private var thumbStrip: ThumbStrip? = null
+    private var thumbStripKey: String? = null
+    private var thumbSheet = -1
     private var thumbJob: Job? = null
     private var episodeId = ""
     private var episodeIndex = 0
@@ -2265,26 +2267,42 @@ class PlayerActivity : BaseActivity() {
         val total = duration()
         hud.preview(target, startPosition, total)
         seekThumb?.show(target, total)
+        loadThumbSheetFor(target, total)
     }
 
     private fun setThumbPlan(newPlan: MediaPlan?) {
         val strip = newPlan?.thumbs
-        if (strip?.url == thumbStrip?.url) return
+        val key = strip?.let { "${it.sheetUrls.joinToString("|")}|${it.cols}x${it.rows}|${it.count}" }
+        if (key == thumbStripKey) return
+        thumbStripKey = key
         thumbStrip = strip
+        thumbSheet = -1
         thumbJob?.cancel()
         thumbJob = null
-        seekThumb?.setStrip(strip, null)
+        seekThumb?.setStrip(strip, null, -1)
         if (strip == null) return
+        loadThumbSheetFor(0L, duration())
+    }
+
+    private fun loadThumbSheetFor(target: Long, total: Long) {
+        val strip = thumbStrip ?: return
+        val index = strip.indexAt(target, total)
+        val perSheet = (strip.cols * strip.rows).coerceAtLeast(1)
+        val sheet = index / perSheet
+        val url = strip.sheetUrls.getOrNull(sheet) ?: return
+        if (sheet == thumbSheet && (seekThumb?.hasSheet(sheet) == true || thumbJob?.isActive == true)) return
+        thumbSheet = sheet
+        thumbJob?.cancel()
         thumbJob = lifecycleScope.launch {
             val bitmap = runCatching {
                 val request = ImageRequest.Builder(this@PlayerActivity)
-                    .data(strip.url)
+                    .data(url)
                     .allowHardware(false)
                     .build()
                 (this@PlayerActivity.imageLoader.execute(request).drawable as? BitmapDrawable)?.bitmap
             }.getOrNull()
-            if (thumbStrip?.url != strip.url) return@launch
-            seekThumb?.setStrip(strip, bitmap)
+            if (thumbStrip !== strip || thumbSheet != sheet) return@launch
+            seekThumb?.setSheetBitmap(sheet, bitmap)
         }
     }
 

@@ -241,6 +241,107 @@ pub fn parse_github_release(
     })
 }
 
+/// Candidate download URLs for a GitHub release asset, ordered by latest
+/// measured speed. `wget.la`, the two gh-proxy hosts and GitHub direct are all
+/// probed concurrently on a bounded Range request before the installer starts.
+pub fn download_candidates(urls: &[String]) -> Vec<String> {
+    let direct = urls
+        .iter()
+        .find(|url| url.starts_with("https://github.com/"))
+        .cloned();
+    let Some(direct) = direct else {
+        return urls
+            .iter()
+            .filter(|url| !url.is_empty())
+            .cloned()
+            .collect();
+    };
+    let mut out = Vec::new();
+    for candidate in [
+        format!("https://wget.la/{direct}"),
+        format!("https://v4.gh-proxy.org/{direct}"),
+        format!("https://gh-proxy.org/{direct}"),
+        direct,
+    ] {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+async fn probe_download_speed(client: &reqwest::Client, url: &str) -> Option<(f64, String)> {
+    const PROBE_BYTES: usize = 256 * 1024;
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(6),
+        client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes=0-{}", PROBE_BYTES - 1))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header("User-Agent", format!("FreePlayer/{}", APP_VERSION))
+            .timeout(Duration::from_secs(6))
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut response = response;
+    let mut received = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while received < PROBE_BYTES {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining.min(Duration::from_secs(2)), response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                received += chunk.len();
+            }
+            _ => break,
+        }
+    }
+    if received < 32 * 1024 {
+        return None;
+    }
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    Some((received as f64 / elapsed, url.to_string()))
+}
+
+/// Race the candidate mirrors with a bounded Range download and return the
+/// fastest reachable URL first; failed/slow candidates stay as fallbacks.
+pub async fn rank_download_urls(client: &reqwest::Client, urls: &[String]) -> Vec<String> {
+    let candidates = download_candidates(urls);
+    let mut handles = Vec::new();
+    for url in &candidates {
+        let client = client.clone();
+        let url = url.clone();
+        handles.push(tokio::spawn(async move {
+            probe_download_speed(&client, &url).await
+        }));
+    }
+    let mut scored: Vec<(f64, String)> = Vec::new();
+    for (index, handle) in handles.into_iter().enumerate() {
+        if let Ok(Some((speed, url))) = handle.await {
+            scored.push((speed, url));
+        } else if let Some(url) = candidates.get(index) {
+            // Keep an unreachable candidate only as a last-resort fallback.
+            let _ = url;
+        }
+    }
+    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
+    let mut ordered: Vec<String> = scored.into_iter().map(|(_, url)| url).collect();
+    for url in candidates {
+        if !ordered.contains(&url) {
+            ordered.push(url);
+        }
+    }
+    ordered
+}
+
 async fn fetch_text(client: &reqwest::Client, url: &str, accept: &str) -> Result<String, String> {
     let response = client
         .get(url)

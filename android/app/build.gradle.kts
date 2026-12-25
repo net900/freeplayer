@@ -18,8 +18,8 @@ android {
         applicationId = "cn.freeplayer.mini"
         minSdk = 24
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.1.9"
+        versionCode = 19
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("zh", "en")
         vectorDrawables.useSupportLibrary = false
@@ -127,6 +127,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.conscrypt:conscrypt-android:2.8.0")
     implementation("io.coil-kt:coil:2.7.0")
     implementation("org.mozilla:rhino:1.7.15")
     implementation("com.google.zxing:core:3.5.3")
@@ -137,6 +138,7 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.11.1")
     implementation("androidx.media3:media3-datasource:1.11.1")
     implementation("androidx.media3:media3-database:1.11.1")
+    implementation("androidx.webkit:webkit:1.12.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
@@ -144,6 +146,7 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.6.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.conscrypt:conscrypt-openjdk-uber:2.8.0")
 
     // On-device smoke tests. `assembleDebugAndroidTest` compiles them in CI;
     // running them needs adb with a device/emulator.

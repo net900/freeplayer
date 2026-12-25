@@ -536,7 +536,7 @@ class SkipSegment(
 /** Host-validated, credential-free V2 playback; never populated by the legacy JSON decoder. */
 class DirectPlayback internal constructor(val sourceId: String, val expiresAtMs: Long)
 
-/** Progress-bar preview sprite sheet (`extra.thumbs`). */
+/** Progress-bar preview sprite sheet (`extra.thumbs`). May span several sheets. */
 class ThumbStrip(
     val url: String,
     val cols: Int,
@@ -545,20 +545,47 @@ class ThumbStrip(
     val tileWidth: Int,
     val tileHeight: Int,
     val intervalSec: Double,
+    val urls: List<String> = if (url.isNotEmpty()) listOf(url) else emptyList(),
 ) {
+    val sheetUrls: List<String> get() = urls.ifEmpty { if (url.isNotEmpty()) listOf(url) else emptyList() }
+
+    /** Global thumbnail index for a target time; `count` is the total across sheets. */
+    fun indexAt(targetMs: Long, durationMs: Long): Int {
+        val sec = targetMs / 1000.0
+        val raw = if (intervalSec > 0.0) kotlin.math.floor(sec / intervalSec).toInt()
+        else kotlin.math.floor(targetMs.toDouble() / durationMs.coerceAtLeast(1L) * count).toInt()
+        return raw.coerceIn(0, count.coerceAtLeast(1) - 1)
+    }
+
     companion object {
         fun from(json: JSONObject?): ThumbStrip? {
             if (json == null) return null
-            val url = json.str("url").trim()
+            val urls = ArrayList<String>()
+            json.optJSONArray("urls")?.let { array ->
+                for (i in 0 until array.length()) {
+                    val value = (array.opt(i) as? String)?.trim().orEmpty()
+                    if (value.isNotEmpty() && urls.size < 512) urls.add(value)
+                }
+            }
+            var url = json.str("url").trim()
+            if (url.isEmpty()) url = urls.firstOrNull().orEmpty()
+            if (urls.isEmpty() && url.isNotEmpty()) urls.add(url)
             if (url.isEmpty()) return null
             val cols = json.int("cols").takeIf { it > 0 } ?: 10
             val rows = json.int("rows").takeIf { it > 0 } ?: 1
             val tileW = json.int("tile_width").takeIf { it > 0 } ?: 240
             val tileH = json.int("tile_height").takeIf { it > 0 } ?: 136
             if (cols > 64 || rows > 64 || tileW > 4096 || tileH > 4096) return null
-            val count = (cols * rows).coerceAtLeast(1)
+            val perSheet = (cols * rows).coerceAtLeast(1)
+            val maxCount = perSheet * urls.size.coerceAtLeast(1)
+            val requested = json.int("count")
+            val count = when {
+                requested in 1..maxCount -> requested
+                requested > maxCount -> maxCount
+                else -> perSheet
+            }
             val interval = json.dbl("interval_sec").takeIf { it >= 0.0 } ?: 0.0
-            return ThumbStrip(url, cols, rows, count, tileW, tileH, interval)
+            return ThumbStrip(url, cols, rows, count, tileW, tileH, interval, urls)
         }
     }
 }
@@ -580,6 +607,8 @@ class MediaPlan(
     val skipSegments: List<SkipSegment> = emptyList(),
     val directPlayback: DirectPlayback? = null,
     val thumbs: ThumbStrip? = ThumbStrip.from(extra?.obj("thumbs")),
+    /** Host-fixed media headers for HLS requests (never script supplied). */
+    val mediaHeaders: Map<String, String> = emptyMap(),
 ) {
     val bestStream: Stream? get() = streams.firstOrNull()
 

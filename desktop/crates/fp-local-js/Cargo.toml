@@ -17,9 +17,10 @@ serde_json = { workspace = true }
 url = { workspace = true }
 regex = "1"
 base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 axum = "0.8"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "time", "rt-multi-thread", "macros"] }

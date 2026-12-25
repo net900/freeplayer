@@ -1144,10 +1144,14 @@ impl MediaPlan {
     }
 }
 
-/// Progress-bar preview sprite: one image cut into cols x rows tiles.
+/// Progress-bar preview sprite. A source may publish one sheet (`url`) or
+/// multiple sheets (`urls`, each cut into cols x rows tiles); `count` is the
+/// total number of thumbnails across all sheets.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct ThumbStrip {
     pub url: String,
+    #[serde(default)]
+    pub urls: Vec<String>,
     pub cols: i64,
     pub rows: i64,
     pub count: i64,
@@ -1158,19 +1162,65 @@ pub struct ThumbStrip {
 
 impl ThumbStrip {
     pub fn valid(&self) -> bool {
-        !self.url.is_empty()
+        (!self.url.is_empty() || !self.urls.is_empty())
             && self.cols > 0
+            && self.cols <= 64
             && self.rows > 0
+            && self.rows <= 64
+            && self.count > 0
             && self.tile_width > 0
+            && self.tile_width <= 4096
             && self.tile_height > 0
+            && self.tile_height <= 4096
+    }
+
+    pub fn sheet_urls(&self) -> Vec<String> {
+        if !self.urls.is_empty() {
+            return self.urls.clone();
+        }
+        if self.url.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.url.clone()]
+        }
     }
 
     pub fn from_json(v: &Value) -> Self {
+        let mut urls: Vec<String> = string_list(v.get("urls"))
+            .into_iter()
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .collect();
+        let mut url = str_or(v.get("url"));
+        if url.trim().is_empty() {
+            url = urls.first().cloned().unwrap_or_default();
+        } else {
+            url = url.trim().to_string();
+        }
+        if urls.is_empty() && !url.is_empty() {
+            urls.push(url.clone());
+        }
+        if url.is_empty() {
+            url = urls.first().cloned().unwrap_or_default();
+        }
+        let cols = int_or(v.get("cols"), 0);
+        let rows = int_or(v.get("rows"), 0);
+        let per_sheet = cols.max(0).saturating_mul(rows.max(0));
+        let sheet_total = per_sheet.saturating_mul(urls.len().max(1) as i64);
+        let raw_count = int_or(v.get("count"), 0);
+        let count = if raw_count > 0 && sheet_total > 0 {
+            raw_count.min(sheet_total)
+        } else if sheet_total > 0 {
+            sheet_total
+        } else {
+            raw_count.max(0)
+        };
         Self {
-            url: str_or(v.get("url")),
-            cols: int_or(v.get("cols"), 0),
-            rows: int_or(v.get("rows"), 0),
-            count: int_or(v.get("count"), 0),
+            url,
+            urls,
+            cols,
+            rows,
+            count,
             tile_width: int_or(v.get("tile_width"), 0),
             tile_height: int_or(v.get("tile_height"), 0),
             interval_sec: double_or(v.get("interval_sec"), double_or(v.get("interval"), 1.0)),

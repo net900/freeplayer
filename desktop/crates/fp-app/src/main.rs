@@ -1863,6 +1863,9 @@ impl Catalog {
                 .map_err(|error| error.message),
             Self::LocalV2(source, mode, _) => {
                 let plan = source.play(request).await.map_err(|e| e.to_string())?;
+                if plan.is_hls() {
+                    return Ok(PlaybackPlan::Legacy(plan.legacy_plan()));
+                }
                 if plan.metadata().decryption.required
                     && !plan.metadata().decryption.key_hex.is_empty()
                 {
@@ -2098,8 +2101,8 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.len() > 0 && meta.len() <= 2 * 1024 * 1024 {
                 if let Ok(text) = std::fs::read_to_string(path) {
-                    if text.contains("__FP_SOURCE_V2") && text.contains(CLOUD_V2_PLUGIN) {
-                        return load_live_v2_script(&text).await;
+                    if text.contains("__FP_SOURCE_V2") {
+                        return load_known_v2_script(&text).await;
                     }
                 }
             }
@@ -2107,7 +2110,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
         let source = LocalSource::load_file(path).await.map_err(|error| {
             if error.message.contains("__FP_SOURCE") {
                 format!(
-                    "{}（本地 V2 红果源请使用内置红果 V2 或 hongguo-v2.js）",
+                    "{}（本地 V2 源需使用已内置策略的脚本，如 hongguo-v2.js / thisav2-v2.js）",
                     error.message
                 )
             } else {
@@ -2175,8 +2178,8 @@ async fn load_local_js_fallback() -> Option<Catalog> {
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        if v2_script_usable(&text) {
-            if let Ok(catalog) = load_live_v2_script(&text).await {
+        if text.contains("__FP_SOURCE_V2") {
+            if let Ok(catalog) = load_known_v2_script(&text).await {
                 return Some(catalog);
             }
         } else if text.contains("__FP_SOURCE") {
@@ -2355,6 +2358,53 @@ async fn load_live_v2_script(script: &str) -> Result<Catalog, String> {
         .map_err(|error| error.to_string())?;
     let auth = attach_v2_auth(&source);
     Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, auth))
+}
+
+const THISAV2_V2_PLUGIN: &str = "thisav2-v2";
+const THISAV2_V2_ORIGIN: &str = "https://thisav2.com";
+const THISAV2_V2_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Host-owned plugin policies for local V2 scripts. The script manifest may
+/// narrow per-host transport (for example opt into ECH) but can never widen
+/// origins, headers or media suffixes beyond these entries.
+async fn load_known_v2_script(script: &str) -> Result<Catalog, String> {
+    if script.contains(THISAV2_V2_PLUGIN) {
+        return load_live_thisav2_script(script).await;
+    }
+    if script.contains(CLOUD_V2_PLUGIN) {
+        return load_live_v2_script(script).await;
+    }
+    Err("本地 V2 脚本没有对应的宿主策略".to_string())
+}
+
+async fn load_live_thisav2_script(script: &str) -> Result<Catalog, String> {
+    let origins = [THISAV2_V2_ORIGIN];
+    let headers = [
+        "user-agent",
+        "accept",
+        "accept-language",
+        "referer",
+        "origin",
+        "content-type",
+        "accept-encoding",
+    ];
+    let policy = V2HttpPolicy::new(THISAV2_V2_PLUGIN, &origins)
+        .and_then(|policy| policy.with_headers(&headers))
+        .and_then(|policy| policy.with_media_domains(&["surrit.com"]))
+        .and_then(|policy| policy.with_metadata_domains(&["surrit.com"]))
+        .and_then(|policy| {
+            policy.with_media_headers(&[
+                ("referer", "https://thisav2.com/"),
+                ("origin", "https://thisav2.com"),
+                ("user-agent", THISAV2_V2_UA),
+            ])
+        })
+        .map_err(|error| error.to_string())?;
+    let transport = Arc::new(V2ReqwestTransport::new().map_err(|error| error.to_string())?);
+    let source = LocalV2Source::load_source(script, policy, transport)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, None))
 }
 
 /// Sidecar checksum URL: `script.js` -> `script.js.sha256`, preserving query/fragment.
@@ -4923,6 +4973,7 @@ impl App {
                     urls.push(url.clone());
                 }
             }
+            let urls = update_check::rank_download_urls(&http, &urls).await;
             let mut result: Result<PathBuf, String> = Err("没有可用的更新下载地址".to_string());
             for url in urls {
                 progress.store(0, Ordering::Relaxed);
@@ -20591,8 +20642,11 @@ impl App {
                     .clamp(0, count - 1);
                     let cols = strip.cols.max(1);
                     let rows = strip.rows.max(1);
-                    let col = index % cols;
-                    let row = index / cols;
+                    let per_sheet = (cols * rows).max(1);
+                    let sheet = (index / per_sheet) as usize;
+                    let local = index % per_sheet;
+                    let col = local % cols;
+                    let row = local / cols;
                     sprite_uv = egui::Rect::from_min_max(
                         egui::pos2(col as f32 / cols as f32, row as f32 / rows as f32),
                         egui::pos2(
@@ -20600,9 +20654,17 @@ impl App {
                             (row + 1) as f32 / rows as f32,
                         ),
                     );
-                    let key = jpeg_image_url(&self.cover_url(&strip.url), 1600);
-                    if let Some(texture) = self.images.get(&key) {
-                        sprite_texture = Some(texture.id());
+                    let sheets = strip.sheet_urls();
+                    let sheet_url = sheets
+                        .get(sheet)
+                        .cloned()
+                        .unwrap_or_else(|| strip.url.clone());
+                    if !sheet_url.is_empty() {
+                        self.ensure_sprite(&sheet_url);
+                        let key = jpeg_image_url(&self.cover_url(&sheet_url), 1600);
+                        if let Some(texture) = self.images.get(&key) {
+                            sprite_texture = Some(texture.id());
+                        }
                     }
                 }
                 // Never substitute the poster as a fake progress thumbnail:

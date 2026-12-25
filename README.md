@@ -54,9 +54,31 @@
 - `sha256.txt`（Windows 安装包 SHA-256）
 - `apk-sha256.txt`（Android APK SHA-256）
 
-iOS 源码仍保留在 `ios/`，0.1.9 暂不打包发布 IPA（如需可自行用 Xcode 或 GitHub Actions 构建）。
+iOS 源码仍保留在 `ios/`；推送 `v*` 标签后由 GitHub Actions 自动构建未签名 IPA 并附加到对应 Release（也可自行用 Xcode 构建）。
 
 Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），不需要管理员权限；可从桌面和开始菜单启动。
+
+---
+
+## v0.2.0 更新内容
+
+### ECH 免代理直连与 ThisAv2 源
+
+- 新增 **ThisAv2** V2 源（`gateway/thisav2-v2.js`，`id: thisav2-v2`，名称 `ThisAv2`）：首页/频道、搜索、详情、分集、HLS 播放（360p/480p/720p/1080p）、榜单与分类；横屏封面、短动态预览视频、多张进度条雪碧图（`extra.thumbs.urls`/`count`）。
+- **源级 ECH**：V2 源可在 `manifest.ech` 声明域名，宿主默认关闭，仅对该源声明的域名启用 DoH + ECH（TLS 1.3）直连，不降级明文 SNI；Windows 使用 rustls ECH，Android 使用 Conscrypt 2.8 ECH；支持 Cookie 持久化。
+- **Cloudflare 安全验证**：ECH 请求遇到 `Just a moment...`/`cf-mitigated: challenge` 时，Windows 自动打开 Edge/Chrome 验证窗口（本地 ECH 转发代理，自动 JS 挑战无需操作，Turnstile 可人工完成）；Android 打开内置 WebView 验证页（`ProxyController` + 本地代理）；完成后自动捕获 `cf_clearance` 等 Cookie 并重试原请求。
+- **V2 播放扩展**：支持 HLS 播放计划（宿主媒体头注入，Windows loopback HLS 代理 / Android Media3 HlsMediaSource）；`play(preview=true)` 可返回短 MP4 动态预览；进度条雪碧图支持多张按需加载；协议文档同步更新。
+
+### 版本更新测速
+
+- 程序内更新安装包前并发对 `wget.la`、`v4.gh-proxy.org`、`gh-proxy.org` 与 GitHub 原生地址做 256 KB Range 测速，按实测速度选择最优线路，失败自动回退下一候选（Windows/Android）。
+- Windows 版访问 `c.surrit.com` 等 Cloudflare CDN 时使用 HTTP/2 + 规范请求头，避免被 WAF 403。
+
+### 发布信息
+
+- Windows 0.2.0：`FreePlayer-Setup.exe`，SHA-256 `9c0e541966391dacb30879a40d545a935bb26c4c1a7380b42f30e9128483fb3e`
+- Android 0.2.0（versionCode 19）：`FreePlayer-Android.apk`，SHA-256 `2b8f8d6f8dceff837da78e039eeebab244c041f969f7e919d4394016789ba00c`
+- iOS 源码版本 0.2.0（build 19），推送 tag 后由 Actions 构建未签名 IPA 并附加到 Release。
 
 ---
 
