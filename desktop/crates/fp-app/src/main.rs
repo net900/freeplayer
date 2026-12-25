@@ -2129,7 +2129,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
         let source = LocalSource::load_file(path).await.map_err(|error| {
             if error.message.contains("__FP_SOURCE") {
                 format!(
-                    "{}（本地 V2 源需使用已内置策略的脚本，如 hongguo-v2.js / thisav2-v2.js）",
+                    "{}（本地 V2 源需使用已内置策略的脚本，如 hongguo-v2.js / thisav2-v2.js / huangguoai-v2.js）",
                     error.message
                 )
             } else {
@@ -2383,10 +2383,19 @@ const THISAV2_V2_PLUGIN: &str = "thisav2-v2";
 const THISAV2_V2_ORIGIN: &str = "https://thisav2.com";
 const THISAV2_V2_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const HUANGGUOAI_V2_PLUGIN: &str = "huangguoai-v2";
+const HUANGGUOAI_V2_ORIGINS: &[&str] = &[
+    "https://d2f1636icqru0f.cloudfront.net",
+    "https://d2prlw64zv3q3a.cloudfront.net",
+];
+
 /// Host-owned plugin policies for local V2 scripts. The script manifest may
 /// narrow per-host transport (for example opt into ECH) but can never widen
 /// origins, headers or media suffixes beyond these entries.
 async fn load_known_v2_script(script: &str) -> Result<Catalog, String> {
+    if script.contains(HUANGGUOAI_V2_PLUGIN) {
+        return load_live_huangguoai_script(script).await;
+    }
     if script.contains(THISAV2_V2_PLUGIN) {
         return load_live_thisav2_script(script).await;
     }
@@ -2394,6 +2403,18 @@ async fn load_known_v2_script(script: &str) -> Result<Catalog, String> {
         return load_live_v2_script(script).await;
     }
     Err("本地 V2 脚本没有对应的宿主策略".to_string())
+}
+
+async fn load_live_huangguoai_script(script: &str) -> Result<Catalog, String> {
+    let policy = V2HttpPolicy::new(HUANGGUOAI_V2_PLUGIN, HUANGGUOAI_V2_ORIGINS)
+        .and_then(|policy| policy.with_headers(&["accept", "content-type"]))
+        .and_then(|policy| policy.with_media_domains(&["bustvg.cn", "bnghgs.cn"]))
+        .map_err(|error| error.to_string())?;
+    let transport = Arc::new(V2ReqwestTransport::new().map_err(|error| error.to_string())?);
+    let source = LocalV2Source::load_source(script, policy, transport)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Catalog::LocalV2(Arc::new(source), V2Mode::Live, None))
 }
 
 async fn load_live_thisav2_script(script: &str) -> Result<Catalog, String> {
