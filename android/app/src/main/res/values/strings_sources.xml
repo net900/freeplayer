@@ -82,14 +82,14 @@
 
     <!-- 添加内容源页 -->
     <string name="src_add_title">添加内容源</string>
-    <string name="src_mode_url">网关地址</string>
+    <string name="src_mode_url">网关 / 脚本地址</string>
     <string name="src_mode_js">本地 JS</string>
     <string name="src_mode_recommended">推荐源</string>
     <string name="src_add_select_hint">添加成功后会自动切换，并返回上一页。</string>
-    <string name="src_url_label">SourceProtocol 网关地址</string>
-    <string name="src_url_hint">https://example.com（需支持 /v1/meta 与 /v1/sources）</string>
+    <string name="src_url_label">SourceProtocol 网关地址或 JS 脚本 URL</string>
+    <string name="src_url_hint">https://example.com 或 https://…/source.js</string>
     <string name="src_url_verify">验证并添加</string>
-    <string name="src_url_empty">请输入网关地址</string>
+    <string name="src_url_empty">请输入网关地址或脚本 URL</string>
     <string name="src_url_invalid">地址必须以 http:// 或 https:// 开头</string>
     <string name="src_url_adding">正在验证…</string>
     <string name="src_added">已添加「%1$s」</string>
