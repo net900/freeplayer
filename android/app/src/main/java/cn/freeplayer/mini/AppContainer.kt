@@ -88,6 +88,16 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
             auth = v2Auth,
             localLibrary = v2LocalLibrary,
         ),
+        "huangguoai-v2" to LocalJsV2Plugin(
+            loadScript = { throw SourceException("黄果短剧源脚本需从本地文件读取") },
+            allowedOrigins = setOf(
+                "https://d2f1636icqru0f.cloudfront.net",
+                "https://d2prlw64zv3q3a.cloudfront.net",
+            ),
+            allowedHeaders = setOf("accept", "content-type"),
+            mediaDomains = setOf("bustvg.cn", "bnghgs.cn"),
+            transport = OkHttpLocalJsV2Transport(http),
+        ),
         "thisav2-v2" to LocalJsV2Plugin(
             loadScript = { throw SourceException("ThisAv2 源脚本需从本地文件读取") },
             allowedOrigins = setOf("https://thisav2.com"),
