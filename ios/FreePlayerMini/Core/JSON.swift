@@ -117,7 +117,7 @@ extension Dictionary where Key == String, Value == Any {
     }
 
     func objects(_ key: String) -> [JSONObject] {
-        objects(from: arr(key))
+        FreePlayerMini.objects(from: arr(key))
     }
 
     func strList(_ key: String) -> [String] {
