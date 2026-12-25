@@ -104,7 +104,7 @@ zip -qry FreePlayer-iOS-unsigned.ipa Payload
 
 ### GitHub Actions 自动打包
 
-`.github/workflows/ios.yml` 支持手动 `workflow_dispatch` 和 `v*` 标签触发：在 `macos-latest` runner 上执行上述构建，上传 `FreePlayer-iOS-unsigned.ipa`、`ios-sha256.txt` 与构建日志；标签触发时自动附加到对应 GitHub Release。
+`.github/workflows/ios.yml` 仅通过 `workflow_dispatch` 手动触发：在 `macos-latest` runner 上执行上述构建，上传 `FreePlayer-iOS-unsigned.ipa`、`ios-sha256.txt` 与构建日志（不会随正式版本标签自动打包）。
 
 未签名 IPA 需要自行使用证书签名或通过侧载工具重签后安装。
 
