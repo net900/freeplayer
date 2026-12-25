@@ -1222,8 +1222,9 @@ function startInner(operation, args) {
         var eid = normalizeSlug(args.item_id || args.id);
         if (!eid) return fail('bad_request', 'invalid item_id');
         var cached = cache.detail[eid];
-        if (cached && cached.duration) {
-            return ok(episodeResult(eid, cached.duration));
+        var cachedDuration = cached ? (cached.duration || (cached.extra && cached.extra.duration_sec) || 0) : 0;
+        if (cached && cachedDuration) {
+            return ok(episodeResult(eid, cachedDuration));
         }
         return getStep({ op: 'episodes', itemId: eid }, itemUrl(eid), headerMap());
     }
