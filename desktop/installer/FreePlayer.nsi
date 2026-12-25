@@ -3,7 +3,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !define APP_NAME "Free Player"
-!define APP_VERSION "0.1.8"
+!define APP_VERSION "0.1.9"
 !define APP_PUBLISHER "net900"
 !define APP_EXE "free_player.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FreePlayer"
@@ -22,12 +22,12 @@ ShowUninstDetails nevershow
 BrandingText "Free Player"
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.8.0"
+VIProductVersion "0.1.9.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey /LANG=1033 "FileVersion" "0.1.8.0"
-VIAddVersionKey /LANG=1033 "ProductVersion" "0.1.8"
+VIAddVersionKey /LANG=1033 "FileVersion" "0.1.9.0"
+VIAddVersionKey /LANG=1033 "ProductVersion" "0.1.9"
 
 Var FP_PID
 Var FP_NOLAUNCH

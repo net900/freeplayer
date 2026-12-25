@@ -516,7 +516,7 @@ class SourceRegistry(
                         }
                         val bytes = download(source.packageUrl)
                         val actual = sha256(bytes)
-                        if (pinned.isNotEmpty() && !actual.equals(pinned, ignoreCase = true)) {
+                        if (pinned.isNotEmpty() && !scriptSha256Matches(bytes, pinned)) {
                             throw SourceException("源包 SHA-256 校验失败")
                         }
                         installLocalScript(
@@ -639,11 +639,14 @@ class SourceRegistry(
      * file is missing/unreadable. A missing file must not be confused with the
      * last installed digest: update checks need to re-download and restore it.
      */
-    private fun currentScriptSha(record: SourceRecord): String? {
+    private fun currentScriptBytes(record: SourceRecord): ByteArray? {
         val file = ownedSourceScript(File(context.filesDir, "sources"), record.jsPath)
         if (file?.isFile != true) return null
-        return runCatching { sha256(file.readBytes()) }.getOrNull()
+        return runCatching { file.readBytes() }.getOrNull()
     }
+
+    private fun currentScriptSha(record: SourceRecord): String? =
+        currentScriptBytes(record)?.let(::sha256)
 
     private data class ValidatedScript(val version: String, val cacheJson: String)
 
@@ -722,16 +725,18 @@ class SourceRegistry(
     suspend fun updateLocalJsSource(record: SourceRecord): Boolean = withContext(Dispatchers.IO) {
         if (record.kind != SourceKind.LOCAL_JS) throw SourceException("只有本地 JS 源支持脚本更新")
         if (record.packageUrl.isBlank()) throw SourceException("此源没有脚本地址，无法在线更新")
-        val currentSha = currentScriptSha(record)
+        val currentBytes = currentScriptBytes(record)
         val announcedSha = fetchSidecarSha(record.packageUrl)
-        if (announcedSha != null && currentSha != null && announcedSha.equals(currentSha, true)) return@withContext false
+        if (announcedSha != null && currentBytes != null && scriptSha256Matches(currentBytes, announcedSha)) {
+            return@withContext false
+        }
         val bytes = download(record.packageUrl)
         if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) throw SourceException("JS 源过大")
         val sha = sha256(bytes)
-        if (announcedSha != null && !sha.equals(announcedSha, true)) {
+        if (announcedSha != null && !scriptSha256Matches(bytes, announcedSha)) {
             throw SourceException("源脚本 SHA-256 与校验文件不一致")
         }
-        if (currentSha != null && sha.equals(currentSha, true)) return@withContext false
+        if (currentBytes != null && scriptBytesEquivalent(bytes, currentBytes)) return@withContext false
         val script = String(bytes, Charsets.UTF_8)
         val validated = validateLocalScript(record, script)
         replaceLocalScript(record.id, script, sha, record.packageUrl, validated.version, validated.cacheJson)
@@ -911,15 +916,14 @@ class SourceRegistry(
 
     suspend fun checkJsUpdate(record: SourceRecord): Boolean = withContext(Dispatchers.IO) {
         if (record.kind != SourceKind.LOCAL_JS || record.packageUrl.isEmpty()) return@withContext false
-        val currentSha = currentScriptSha(record)
+        val currentBytes = currentScriptBytes(record)
         val announcedSha = fetchSidecarSha(record.packageUrl)
         if (announcedSha != null) {
-            return@withContext currentSha == null || !announcedSha.equals(currentSha, true)
+            return@withContext currentBytes == null || !scriptSha256Matches(currentBytes, announcedSha)
         }
         runCatching {
             val bytes = download(record.packageUrl)
-            val hash = sha256(bytes)
-            currentSha == null || !hash.equals(currentSha, true)
+            currentBytes == null || !scriptBytesEquivalent(bytes, currentBytes)
         }.getOrDefault(false)
     }
 
@@ -1039,6 +1043,56 @@ internal fun parseSha256Sidecar(text: String): String? =
     SHA256_SIDECAR.find(text)?.value?.lowercase()
 
 private val SHA256_SIDECAR = Regex("(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+private val SHA256_HEX_FULL = Regex("[0-9a-fA-F]{64}")
+
+/**
+ * Sidecars are hashes of the Git blob (LF), while static hosts may serve the
+ * same script with CRLF line endings. Accept either the deployed bytes or the
+ * LF-normalized form so content verification cannot fail on line endings alone.
+ */
+internal fun scriptSha256Matches(bytes: ByteArray, expected: String): Boolean {
+    val wanted = expected.trim()
+    if (!SHA256_HEX_FULL.matches(wanted)) return false
+    if (sha256HexBytes(bytes).equals(wanted, ignoreCase = true)) return true
+    if (sha256HexBytes(lfNormalizedBytes(bytes)).equals(wanted, ignoreCase = true)) return true
+    return sha256HexBytes(crlfNormalizedBytes(bytes)).equals(wanted, ignoreCase = true)
+}
+
+internal fun scriptBytesEquivalent(left: ByteArray, right: ByteArray): Boolean =
+    left.contentEquals(right) ||
+        sha256HexBytes(lfNormalizedBytes(left)) == sha256HexBytes(lfNormalizedBytes(right))
+
+private fun crlfNormalizedBytes(bytes: ByteArray): ByteArray {
+    val out = java.io.ByteArrayOutputStream(bytes.size + 16)
+    for (index in bytes.indices) {
+        if (bytes[index] == '\n'.code.toByte() && (index == 0 || bytes[index - 1] != '\r'.code.toByte())) {
+            out.write('\r'.code)
+        }
+        out.write(bytes[index].toInt() and 0xff)
+    }
+    return out.toByteArray()
+}
+
+private fun lfNormalizedBytes(bytes: ByteArray): ByteArray {
+    if (bytes.none { it == '\r'.code.toByte() }) return bytes
+    val out = java.io.ByteArrayOutputStream(bytes.size)
+    var index = 0
+    while (index < bytes.size) {
+        if (bytes[index] == '\r'.code.toByte() && index + 1 < bytes.size && bytes[index + 1] == '\n'.code.toByte()) {
+            out.write('\n'.code)
+            index += 2
+        } else {
+            out.write(bytes[index].toInt() and 0xff)
+            index++
+        }
+    }
+    return out.toByteArray()
+}
+
+private fun sha256HexBytes(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") {
+        (it.toInt() and 0xff).toString(16).padStart(2, '0')
+    }
 
 internal fun isHongguoV2Recommendation(source: RecommendedSource): Boolean {
     if (source.kind.isNotBlank() && source.kind != "local-js") return false
