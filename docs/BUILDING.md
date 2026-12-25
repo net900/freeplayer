@@ -127,9 +127,9 @@ https://freeplayer.8a5.cn/sources/hongguo-v2.js
 | `FreePlayer-Setup.exe` | Windows 安装包 |
 | `FreePlayer-Android.apk` | Android 安装包 |
 | `FreePlayer-iOS-unsigned.ipa` | iOS 未签名 IPA（需自签） |
-| `version.txt` | 例如 `0.2.4` |
+| `version.txt` | 例如 `0.1.8` |
 | `sha256.txt` | Windows 安装包 SHA-256（小写十六进制） |
 | `apk-sha256.txt` | Android APK SHA-256（小写十六进制） |
 | `ios-sha256.txt` | iOS IPA SHA-256（小写十六进制） |
 
-Tag 示例：`v0.2.4`。`releases/latest/download/<文件名>` 始终指向最新正式版。
+Tag 示例：`v0.1.8`。`releases/latest/download/<文件名>` 始终指向最新正式版。
