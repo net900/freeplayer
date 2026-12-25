@@ -88,7 +88,6 @@ struct CookieSet {
 impl CookieSet {
     fn capture(&mut self, response: &Response) {
         let host = response.url().host_str().unwrap_or("").to_ascii_lowercase();
-        let default_key = domain_key(&host);
         for value in response.headers().get_all(SET_COOKIE).iter() {
             let Ok(raw) = value.to_str() else { continue };
             let first = raw.split(';').next().unwrap_or("");
@@ -100,31 +99,19 @@ impl CookieSet {
             if !valid_cookie_name(name) || !valid_header_token(val) {
                 continue;
             }
-            let mut key = default_key.clone();
+            let mut domain_attr: Option<&str> = None;
             for attr in raw.split(';').skip(1) {
                 let trimmed = attr.trim();
                 if trimmed
                     .get(..7)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("domain="))
                 {
-                    let domain = trimmed
-                        .get(7..)
-                        .unwrap_or("")
-                        .trim()
-                        .trim_start_matches('.')
-                        .to_ascii_lowercase();
-                    key = if domain == "hongguoduanju.com" || domain == "www.hongguoduanju.com" {
-                        "hongguoduanju.com".to_string()
-                    } else if domain == "security.snssdk.com" {
-                        "security.snssdk.com".to_string()
-                    } else {
-                        String::new()
-                    };
+                    domain_attr = Some(trimmed.get(7..).unwrap_or("").trim());
                 }
             }
-            if key.is_empty() {
+            let Some(key) = cookie_domain_key(&host, domain_attr) else {
                 continue;
-            }
+            };
             self.by_domain
                 .entry(key)
                 .or_default()
@@ -133,7 +120,7 @@ impl CookieSet {
     }
 
     fn header(&self, host: &str) -> String {
-        let key = domain_key(&host.to_ascii_lowercase());
+        let key = host_key(host);
         self.by_domain
             .get(&key)
             .map(|map| {
@@ -147,7 +134,7 @@ impl CookieSet {
 
     fn value(&self, host: &str, name: &str) -> String {
         self.by_domain
-            .get(&domain_key(&host.to_ascii_lowercase()))
+            .get(&host_key(host))
             .and_then(|map| map.get(name))
             .cloned()
             .unwrap_or_default()
@@ -166,18 +153,68 @@ impl CookieSet {
     }
 }
 
-fn domain_key(host: &str) -> String {
-    if host == "hongguoduanju.com" || host.ends_with(".hongguoduanju.com") {
+fn host_key(host: &str) -> String {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h == "hongguoduanju.com" || h.ends_with(".hongguoduanju.com") {
         "hongguoduanju.com".to_string()
+    } else if h == "security.snssdk.com" {
+        "security.snssdk.com".to_string()
     } else {
-        host.to_string()
+        h
     }
+}
+
+fn cookie_domain_key(host: &str, domain_attr: Option<&str>) -> Option<String> {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    let attr = domain_attr
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    if attr.is_empty() {
+        return Some(host_key(&h));
+    }
+    if h != attr && !h.ends_with(&format!(".{attr}")) {
+        return None;
+    }
+    Some(if attr == "hongguoduanju.com" || attr.ends_with(".hongguoduanju.com") {
+        "hongguoduanju.com".to_string()
+    } else if attr == "snssdk.com" || attr == "security.snssdk.com" {
+        "security.snssdk.com".to_string()
+    } else if attr.ends_with(".snssdk.com") {
+        attr
+    } else {
+        h
+    })
+}
+
+fn trusted_qr_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "hongguoduanju.com"
+        || h.ends_with(".hongguoduanju.com")
+        || h == "snssdk.com"
+        || h.ends_with(".snssdk.com")
+        || h == "fqnovel.com"
+        || h.ends_with(".fqnovel.com")
+}
+
+fn token_from_cookie(all: &BTreeMap<String, String>) -> String {
+    for name in ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"] {
+        if let Some(value) = all.get(name).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            return value.to_string();
+        }
+    }
+    String::new()
 }
 
 #[derive(Clone)]
 struct QrAttempt {
     token: String,
     cookies: CookieSet,
+    candidate: Option<V2AuthCandidate>,
 }
 
 struct State {
@@ -288,7 +325,7 @@ impl V2Auth {
         if let Ok(mut state) = self.state.lock() {
             state
                 .qr_attempts
-                .insert(id.clone(), QrAttempt { token, cookies });
+                .insert(id.clone(), QrAttempt { token, cookies, candidate: None });
             while state.qr_attempts.len() > 8 {
                 let Some(oldest) = state.qr_attempts.keys().next().cloned() else {
                     break;
@@ -341,7 +378,14 @@ impl V2Auth {
             }
             Err(error) => return Err(error),
         };
-        let status = str_at(&data, "status").to_ascii_lowercase();
+        // Persist cookies set while polling so the next request (and the
+        // confirmation redirect) uses the same session as a normal browser.
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(stored) = state.qr_attempts.get_mut(id) {
+                stored.cookies = cookies.clone();
+            }
+        }
+        let status = str_at(&data, "status").trim().to_ascii_lowercase();
         let poll = match status.as_str() {
             "1" | "new" => V2QrPoll {
                 status: "new".into(),
@@ -353,11 +397,21 @@ impl V2Auth {
                 description: "已扫码，请在手机上确认".into(),
                 candidate: None,
             },
-            "4" => V2QrPoll {
-                status: "expired".into(),
-                description: "二维码已刷新，请重新获取".into(),
-                candidate: None,
-            },
+            "4" => {
+                let next = str_at(&data, "token");
+                if !next.is_empty() {
+                    if let Ok(mut state) = self.state.lock() {
+                        if let Some(stored) = state.qr_attempts.get_mut(id) {
+                            stored.token = next;
+                        }
+                    }
+                }
+                V2QrPoll {
+                    status: "expired".into(),
+                    description: "二维码已刷新，请重新获取".into(),
+                    candidate: None,
+                }
+            }
             "5" | "expired" => {
                 if let Ok(mut state) = self.state.lock() {
                     state.qr_attempts.remove(id);
@@ -368,7 +422,7 @@ impl V2Auth {
                     candidate: None,
                 }
             }
-            "6" | "cancelled" | "rejected" => {
+            "6" | "cancelled" | "canceled" | "rejected" | "refused" | "refuse" => {
                 if let Ok(mut state) = self.state.lock() {
                     state.qr_attempts.remove(id);
                 }
@@ -380,11 +434,29 @@ impl V2Auth {
             }
             "3" | "confirmed" => {
                 if let Ok(mut state) = self.state.lock() {
-                    state.qr_attempts.remove(id);
+                    if let Some(cached) = state
+                        .qr_attempts
+                        .get(id)
+                        .and_then(|stored| stored.candidate.clone())
+                    {
+                        state.qr_attempts.remove(id);
+                        return Ok(V2QrPoll {
+                            status: "confirmed".into(),
+                            description: "登录成功".into(),
+                            candidate: Some(cached),
+                        });
+                    }
                 }
                 let candidate = self
-                    .collect_qr_credentials(&attempt, &str_at(&data, "redirect_url"), &mut cookies)
+                    .collect_qr_credentials(&mut cookies, &str_at(&data, "redirect_url"))
                     .await?;
+                if let Ok(mut state) = self.state.lock() {
+                    if let Some(stored) = state.qr_attempts.get_mut(id) {
+                        stored.candidate = Some(candidate.clone());
+                        stored.cookies = cookies.clone();
+                    }
+                    state.qr_attempts.remove(id);
+                }
                 V2QrPoll {
                     status: "confirmed".into(),
                     description: "登录成功".into(),
@@ -393,7 +465,11 @@ impl V2Auth {
             }
             _ => V2QrPoll {
                 status: "failed".into(),
-                description: "扫码登录状态异常，请刷新二维码".into(),
+                description: if status.is_empty() {
+                    "扫码登录状态异常，请刷新二维码".into()
+                } else {
+                    format!("扫码登录状态异常（{status}），请刷新二维码")
+                },
                 candidate: None,
             },
         };
@@ -402,59 +478,86 @@ impl V2Auth {
 
     async fn collect_qr_credentials(
         &self,
-        attempt: &QrAttempt,
-        redirect: &str,
         cookies: &mut CookieSet,
+        redirect: &str,
     ) -> Result<V2AuthCandidate, String> {
         let mut x_token = String::new();
+        let mut redirect_error = String::new();
         if !redirect.trim().is_empty() {
-            let base = Url::parse(&format!("{PASSPORT_BASE}/"))
-                .map_err(|_| "扫码登录的授权地址无效".to_string())?;
-            let mut target = trusted_qr_url(&base, redirect.trim())
-                .ok_or_else(|| "扫码登录的授权地址无效".to_string())?;
-            for _ in 0..5 {
-                let mut headers = HeaderMap::new();
-                headers.insert(USER_AGENT, header(PASSPORT_UA));
-                headers.insert(REFERER, header(&format!("{PASSPORT_BASE}/")));
-                headers.insert(ACCEPT, header("application/json, text/javascript, */*"));
-                let cookie = attempt.cookies.header(target.host_str().unwrap_or(""));
-                if !cookie.is_empty() {
-                    headers.insert(reqwest::header::COOKIE, header(&cookie));
-                }
-                let response = self
-                    .client
-                    .get(target.clone())
-                    .headers(headers)
-                    .send()
-                    .await
-                    .map_err(|_| "暂时无法连接红果扫码登录服务，请稍后重试".to_string())?;
-                cookies.capture(&response);
-                if let Some(value) = response
-                    .headers()
-                    .get("x-tt-token")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    if valid_header_token(value) {
-                        x_token = value.to_string();
+            match Url::parse(&format!("{PASSPORT_BASE}/")) {
+                Ok(base) => match trusted_qr_url(&base, redirect.trim()) {
+                    None => redirect_error = "扫码登录的授权地址无效".into(),
+                    Some(mut target) => {
+                        let mut hops = 0;
+                        loop {
+                            if hops >= 6 {
+                                redirect_error = "登录确认跳转次数过多".into();
+                                break;
+                            }
+                            hops += 1;
+                            let mut headers = HeaderMap::new();
+                            headers.insert(USER_AGENT, header(PASSPORT_UA));
+                            headers.insert(REFERER, header(&format!("{PASSPORT_BASE}/")));
+                            headers.insert(ACCEPT, header("application/json, text/javascript, */*"));
+                            let cookie = cookies.header(target.host_str().unwrap_or(""));
+                            if !cookie.is_empty() {
+                                headers.insert(reqwest::header::COOKIE, header(&cookie));
+                            }
+                            let response = match self
+                                .client
+                                .get(target.clone())
+                                .headers(headers)
+                                .send()
+                                .await
+                            {
+                                Ok(response) => response,
+                                Err(_) => {
+                                    redirect_error = "暂时无法连接红果扫码登录服务，请稍后重试".into();
+                                    break;
+                                }
+                            };
+                            cookies.capture(&response);
+                            if let Some(value) = response
+                                .headers()
+                                .get("x-tt-token")
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                if valid_header_token(value) {
+                                    x_token = value.to_string();
+                                }
+                            }
+                            let code = response.status();
+                            if code.is_redirection() {
+                                let location = response
+                                    .headers()
+                                    .get(reqwest::header::LOCATION)
+                                    .and_then(|v| v.to_str().ok());
+                                match location.and_then(|l| trusted_qr_url(&target, l)) {
+                                    Some(next) => target = next,
+                                    None => {
+                                        redirect_error = "登录确认跳转无效".into();
+                                        break;
+                                    }
+                                }
+                            } else if code == StatusCode::OK {
+                                break;
+                            } else {
+                                redirect_error = format!("登录确认失败（HTTP {}）", code.as_u16());
+                                break;
+                            }
+                        }
                     }
-                }
-                let code = response.status();
-                if code.is_redirection() {
-                    let location = response
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or_else(|| "登录确认跳转无效".to_string())?;
-                    target = trusted_qr_url(&target, location)
-                        .ok_or_else(|| "登录确认跳转无效".to_string())?;
-                } else if code == StatusCode::OK {
-                    break;
-                } else {
-                    return Err(format!("登录确认失败（HTTP {}）", code.as_u16()));
-                }
+                },
+                Err(_) => redirect_error = "扫码登录的授权地址无效".into(),
             }
         }
-        build_qr_candidate(cookies, &x_token)
+        build_qr_candidate(cookies, &x_token).map_err(|error| {
+            if redirect_error.is_empty() {
+                error
+            } else {
+                redirect_error
+            }
+        })
     }
 
     async fn passport_get(
@@ -892,7 +995,12 @@ fn build_qr_candidate(cookies: &CookieSet, x_token: &str) -> Result<V2AuthCandid
         .filter(|name| all.get(*name).is_some_and(|v| valid_header_token(v)))
         .collect();
     let has_session = names.iter().any(|name| SESSION_COOKIE_NAMES.contains(name));
-    if x_token.is_empty() && !has_session {
+    let token = if x_token.is_empty() {
+        token_from_cookie(&all)
+    } else {
+        x_token.to_string()
+    };
+    if token.is_empty() && !has_session {
         return Err("官网尚未下发登录态，请重新登录".into());
     }
     let cookie = names
@@ -902,26 +1010,25 @@ fn build_qr_candidate(cookies: &CookieSet, x_token: &str) -> Result<V2AuthCandid
         .join("; ");
     Ok(V2AuthCandidate {
         cookie,
-        token: x_token.to_string(),
+        token,
         ..Default::default()
     })
 }
 
 fn trusted_qr_url(base: &Url, raw: &str) -> Option<Url> {
+    if raw.trim().is_empty() {
+        return None;
+    }
     let url = base.join(raw.trim()).ok()?;
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|port| port != 443)
+    {
         return None;
     }
     let host = url.host_str()?.to_ascii_lowercase();
-    let trusted = matches!(
-        host.as_str(),
-        "hongguoduanju.com" | "www.hongguoduanju.com" | "security.snssdk.com"
-    );
-    if !trusted {
-        return None;
-    }
-    let path = url.path();
-    if path != "/" && !path.starts_with("/passport/") {
+    if !trusted_qr_host(&host) {
         return None;
     }
     Some(url)
@@ -1062,4 +1169,97 @@ fn url_encode_segment(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie_set(entries: &[(&str, &str, &str)]) -> CookieSet {
+        let mut set = CookieSet::default();
+        for (key, name, value) in entries {
+            set.by_domain
+                .entry((*key).to_string())
+                .or_default()
+                .insert((*name).to_string(), (*value).to_string());
+        }
+        set
+    }
+
+    #[test]
+    fn cookie_domains_accept_passport_and_snssdk_subdomains() {
+        assert_eq!(cookie_domain_key("www.hongguoduanju.com", None), Some("hongguoduanju.com".into()));
+        assert_eq!(
+            cookie_domain_key("hongguoduanju.com", Some(".hongguoduanju.com")),
+            Some("hongguoduanju.com".into())
+        );
+        assert_eq!(
+            cookie_domain_key("security.snssdk.com", None),
+            Some("security.snssdk.com".into())
+        );
+        assert_eq!(
+            cookie_domain_key("security.snssdk.com", Some(".snssdk.com")),
+            Some("security.snssdk.com".into())
+        );
+        assert_eq!(cookie_domain_key("hongguoduanju.com", Some(".evil.example")), None);
+        assert_eq!(
+            cookie_domain_key("api5-normal-lq.fqnovel.com", None),
+            Some("api5-normal-lq.fqnovel.com".into())
+        );
+    }
+
+    #[test]
+    fn trusted_redirects_allow_service_paths_but_reject_foreign_or_insecure_urls() {
+        let base = Url::parse("https://hongguoduanju.com/").unwrap();
+        for raw in [
+            "/passport/sso/finish?ticket=t",
+            "https://www.hongguoduanju.com/confirm/result",
+            "https://security.snssdk.com/passport/landing",
+            "https://api5-normal-lq.fqnovel.com/reading/user/info",
+        ] {
+            assert!(trusted_qr_url(&base, raw).is_some(), "{raw}");
+        }
+        for raw in [
+            "https://evil.example/passport/steal",
+            "https://hongguoduanju.com.evil.example/",
+            "http://hongguoduanju.com/passport/sso/finish",
+            "https://hongguoduanju.com:8443/passport/sso/finish",
+            "https://user:pw@hongguoduanju.com/",
+            "",
+        ] {
+            assert!(trusted_qr_url(&base, raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn qr_candidate_falls_back_to_session_cookie_token() {
+        let set = cookie_set(&[
+            ("hongguoduanju.com", "passport_csrf_token", "csrf"),
+            ("hongguoduanju.com", "sid_tt", "sid-token"),
+            ("hongguoduanju.com", "sessionid_ss", "session-token"),
+            ("hongguoduanju.com", "tracking", "drop-me"),
+        ]);
+        let candidate = build_qr_candidate(&set, "").unwrap();
+        assert_eq!(candidate.token, "session-token");
+        assert_eq!(
+            candidate.cookie,
+            "sessionid_ss=session-token; sid_tt=sid-token; passport_csrf_token=csrf"
+        );
+        assert!(!candidate.cookie.contains("tracking"));
+    }
+
+    #[test]
+    fn qr_candidate_requires_login_material() {
+        let set = cookie_set(&[("hongguoduanju.com", "passport_csrf_token", "csrf")]);
+        assert!(build_qr_candidate(&set, "").is_err());
+        let token_only = build_qr_candidate(&set, "redirect-token").unwrap();
+        assert_eq!(token_only.token, "redirect-token");
+    }
+
+    #[test]
+    fn numeric_status_and_redirect_fields_are_read_as_text() {
+        let data = serde_json::json!({"status": 3, "token": 12345, "redirect_url": "/passport/sso"});
+        assert_eq!(str_at(&data, "status"), "3");
+        assert_eq!(str_at(&data, "token"), "12345");
+    }
 }

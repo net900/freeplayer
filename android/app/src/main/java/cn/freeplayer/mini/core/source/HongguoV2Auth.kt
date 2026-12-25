@@ -77,7 +77,6 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
 
         fun capture(response: Response) {
             val host = response.request.url.host.lowercase()
-            val defaultKey = domainKey(host)
             for (raw in response.headers("Set-Cookie")) {
                 val first = raw.substringBefore(';')
                 val eq = first.indexOf('=')
@@ -87,36 +86,32 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
                 if (!validCookieToken(name) || !validHeaderToken(value)) continue
                 val domainAttr = raw.split(';').drop(1)
                     .firstOrNull { it.trim().startsWith("domain=", ignoreCase = true) }
-                    ?.substringAfter('=')?.trim()?.trimStart('.')?.lowercase()
-                val key = when {
-                    domainAttr.isNullOrEmpty() -> defaultKey
-                    domainAttr == "hongguoduanju.com" || domainAttr == "www.hongguoduanju.com" -> "hongguoduanju.com"
-                    domainAttr == "security.snssdk.com" -> "security.snssdk.com"
-                    else -> continue
-                }
+                    ?.substringAfter('=')?.trim()?.lowercase()
+                val key = HongguoQrPolicy.cookieDomainKey(host, domainAttr) ?: continue
                 byDomain.getOrPut(key) { LinkedHashMap() }[name] = value
             }
         }
 
         fun header(host: String): String {
-            val map = byDomain[domainKey(host.lowercase())] ?: return ""
+            val map = byDomain[HongguoQrPolicy.hostKey(host)] ?: return ""
             return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
         }
 
         fun value(host: String, name: String): String =
-            byDomain[domainKey(host.lowercase())]?.get(name).orEmpty()
+            byDomain[HongguoQrPolicy.hostKey(host)]?.get(name).orEmpty()
 
         fun all(): Map<String, String> {
             val out = LinkedHashMap<String, String>()
             for (map in byDomain.values) for ((k, v) in map) if (out[k].isNullOrEmpty()) out[k] = v
             return out
         }
-
-        private fun domainKey(host: String): String =
-            if (host == "hongguoduanju.com" || host.endsWith(".hongguoduanju.com")) "hongguoduanju.com" else host
     }
 
-    private class QrAttempt(var token: String, val cookies: CookieSet)
+    private class QrAttempt(
+        var token: String,
+        val cookies: CookieSet,
+        var candidate: V2AuthCandidate? = null,
+    )
 
     private class QrExpired : Exception("二维码已失效")
 
@@ -187,7 +182,8 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
         } catch (e: Exception) {
             throw authError(e.message ?: "扫码登录服务连接失败，请稍后重试")
         }
-        when (str(data, "status").lowercase()) {
+        val status = HongguoQrPolicy.normalizeStatus(str(data, "status"))
+        when (status) {
             "1", "new" -> V2QrPoll("new", "等待扫码…")
             "2", "scanned" -> V2QrPoll("scanned", "已扫码，请在手机上确认")
             "4" -> {
@@ -199,69 +195,105 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
                 synchronized(lock) { qrAttempts.remove(token) }
                 V2QrPoll("expired", "二维码已过期")
             }
-            "6", "cancelled", "rejected" -> {
+            "6", "cancelled", "canceled", "rejected", "refused", "refuse" -> {
                 synchronized(lock) { qrAttempts.remove(token) }
                 V2QrPoll("cancelled", "已取消登录")
             }
             "3", "confirmed" -> {
+                attempt.candidate?.let { cached ->
+                    synchronized(lock) { qrAttempts.remove(token) }
+                    return@withContext V2QrPoll("confirmed", "登录成功", cached)
+                }
+                val candidate = try {
+                    collectQrCredentials(attempt, str(data, "redirect_url"))
+                } catch (e: Exception) {
+                    synchronized(lock) { qrAttempts.remove(token) }
+                    return@withContext V2QrPoll("failed", e.message ?: "登录确认失败，请刷新二维码")
+                }
+                attempt.candidate = candidate
                 synchronized(lock) { qrAttempts.remove(token) }
-                val candidate = collectQrCredentials(attempt, str(data, "redirect_url"))
                 V2QrPoll("confirmed", "登录成功", candidate)
             }
-            else -> V2QrPoll("failed", "扫码登录状态异常，请刷新二维码")
+            else -> {
+                val detail = status.takeIf { it.isNotEmpty() }?.let { "（$it）" }.orEmpty()
+                V2QrPoll("failed", "扫码登录状态异常$detail，请刷新二维码")
+            }
         }
     }
 
     private fun collectQrCredentials(attempt: QrAttempt, redirect: String): V2AuthCandidate {
         var xToken = ""
+        var redirectError = ""
         if (redirect.isNotBlank()) {
-            var target = resolveTrustedQrUrl(redirect) ?: throw authError("扫码登录的授权地址无效")
-            var hops = 0
-            while (true) {
-                if (hops++ >= 5) throw authError("登录确认跳转次数过多")
-                val host = target.host
-                val request = Request.Builder().url(target)
-                    .header("User-Agent", PASSPORT_UA)
-                    .header("Referer", PASSPORT_BASE + "/")
-                    .header("Accept", "application/json, text/javascript, */*")
-                    .apply { val cookie = attempt.cookies.header(host); if (cookie.isNotEmpty()) header("Cookie", cookie) }
-                    .get().build()
-                http.newCall(request).execute().use { response ->
-                    attempt.cookies.capture(response)
-                    response.header("x-tt-token")?.takeIf(::validHeaderToken)?.let { xToken = it }
-                    val code = response.code
-                    if (code in 300..399) {
-                        val location = response.header("Location") ?: throw authError("登录确认跳转无效")
-                        target = resolveTrustedQrUrl(location, target) ?: throw authError("登录确认跳转无效")
+            val resolved = resolveTrustedQrUrl(redirect)
+            if (resolved == null) {
+                redirectError = "扫码登录的授权地址无效"
+            } else {
+                var target: okhttp3.HttpUrl = resolved
+                var hops = 0
+                while (true) {
+                    if (hops++ >= 6) {
+                        redirectError = "登录确认跳转次数过多"
+                        break
+                    }
+                    val host = target.host
+                    val request = Request.Builder().url(target)
+                        .header("User-Agent", PASSPORT_UA)
+                        .header("Referer", PASSPORT_BASE + "/")
+                        .header("Accept", "application/json, text/javascript, */*")
+                        .apply { val cookie = attempt.cookies.header(host); if (cookie.isNotEmpty()) header("Cookie", cookie) }
+                        .get().build()
+                    var location: String? = null
+                    try {
+                        http.newCall(request).execute().use { response ->
+                            attempt.cookies.capture(response)
+                            response.header("x-tt-token")?.takeIf(::validHeaderToken)?.let { xToken = it }
+                            val code = response.code
+                            if (code in 300..399) {
+                                location = response.header("Location")
+                            } else if (code != 200) {
+                                redirectError = "登录确认失败（HTTP $code）"
+                            }
+                        }
+                    } catch (_: Exception) {
+                        redirectError = "暂时无法连接扫码登录服务，请稍后重试"
+                        break
+                    }
+                    if (redirectError.isNotEmpty()) break
+                    if (location != null) {
+                        val next = resolveTrustedQrUrl(location, target)
+                        if (next == null) {
+                            redirectError = "登录确认跳转无效"
+                            break
+                        }
+                        target = next
                     } else {
-                        if (code != 200) throw authError("登录确认失败（HTTP $code）")
-                        return@use
+                        break
                     }
                 }
             }
         }
-        return buildQrCandidate(attempt.cookies, xToken)
+        return runCatching { buildQrCandidate(attempt.cookies, xToken) }.getOrElse { error ->
+            throw authError(redirectError.ifEmpty { error.message ?: "官网尚未下发登录态，请重新登录" })
+        }
     }
 
     private fun buildQrCandidate(cookies: CookieSet, xToken: String): V2AuthCandidate {
         val all = cookies.all()
         val names = AUTH_COOKIE_NAMES.filter { all[it]?.let(::validHeaderToken) == true }.sorted()
         val hasSession = names.any { it in SESSION_COOKIE_NAMES }
-        if (xToken.isEmpty() && !hasSession) throw authError("官网尚未下发登录态，请重新登录")
+        val token = xToken.ifBlank { HongguoQrPolicy.tokenFromCookie(all) }
+        if (token.isEmpty() && !hasSession) throw authError("官网尚未下发登录态，请重新登录")
         val header = names.joinToString("; ") { "$it=${all[it]}" }
-        return V2AuthCandidate(header, xToken)
+        return V2AuthCandidate(header, token)
     }
 
     private fun resolveTrustedQrUrl(raw: String, base: okhttp3.HttpUrl? = null): okhttp3.HttpUrl? {
         val baseUrl = base ?: (PASSPORT_BASE + "/").toHttpUrlOrNull() ?: return null
         val candidate = baseUrl.resolve(raw.trim()) ?: return null
-        val host = candidate.host.lowercase()
-        val own = host == "hongguoduanju.com" || host == "www.hongguoduanju.com"
-        val trusted = host in TRUSTED_QR_HOSTS || own
         if (candidate.scheme != "https" || candidate.port != 443 ||
-            candidate.username.isNotEmpty() || candidate.password.isNotEmpty() || !trusted) return null
-        val path = candidate.encodedPath
-        if (path != "/" && !path.startsWith("/passport/")) return null
+            candidate.username.isNotEmpty() || candidate.password.isNotEmpty()) return null
+        if (!HongguoQrPolicy.isTrustedHost(candidate.host)) return null
         return candidate
     }
 
@@ -552,7 +584,6 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
         const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val JSON_MEDIA = "application/json".toMediaType()
         val CONTROL = Regex("[\\r\\n\\u0000-\\u001f\\u007f]")
-        val TRUSTED_QR_HOSTS = setOf("hongguoduanju.com", "www.hongguoduanju.com", "security.snssdk.com")
         val SESSION_COOKIE_NAMES = setOf(
             "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "sid_ucp_v1", "ssid_ucp_v1", "tt_sessionid",
         )
@@ -561,7 +592,7 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
             "uid_tt", "uid_tt_ss", "passport_csrf_token", "passport_auth_status", "passport_auth_status_ss",
         )
 
-        fun str(obj: JSONObject, key: String): String = obj.opt(key) as? String ?: ""
+        fun str(obj: JSONObject, key: String): String = HongguoQrPolicy.text(obj, key)
         fun longOf(obj: JSONObject, key: String): Long = when (val v = obj.opt(key)) {
             is Number -> v.toLong()
             is String -> v.toLongOrNull() ?: 0L
@@ -577,5 +608,55 @@ class HongguoV2Auth(context: Context, shared: OkHttpClient) {
             v.isNotEmpty() && v.length <= 8192 && v.all { it > ' ' && it <= '~' && it != ';' }
         fun validCookieToken(name: String): Boolean =
             name.isNotEmpty() && name.length <= 128 && name.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+    }
+}
+
+/** Pure QR-login rules shared by the host auth transport and unit tests. */
+internal object HongguoQrPolicy {
+    fun text(obj: JSONObject, key: String): String = when (val value = obj.opt(key)) {
+        is String -> value
+        is Number, is Boolean -> value.toString()
+        else -> ""
+    }
+
+    fun normalizeStatus(raw: String): String = raw.trim().lowercase()
+
+    fun isTrustedHost(host: String): Boolean {
+        val h = host.trim().trimEnd('.').lowercase()
+        return h == "hongguoduanju.com" || h.endsWith(".hongguoduanju.com") ||
+            h == "snssdk.com" || h.endsWith(".snssdk.com") ||
+            h == "fqnovel.com" || h.endsWith(".fqnovel.com")
+    }
+
+    fun hostKey(host: String): String {
+        val h = host.trim().trimEnd('.').lowercase()
+        return when {
+            h == "hongguoduanju.com" || h.endsWith(".hongguoduanju.com") -> "hongguoduanju.com"
+            h == "security.snssdk.com" -> "security.snssdk.com"
+            else -> h
+        }
+    }
+
+    fun cookieDomainKey(host: String, domainAttr: String?): String? {
+        val h = host.trim().trimEnd('.').lowercase()
+        if (h.isEmpty()) return null
+        val attr = domainAttr?.trim()?.trimStart('.')?.trimEnd('.')?.lowercase().orEmpty()
+        if (attr.isEmpty()) return hostKey(h)
+        val hostMatches = h == attr || h.endsWith(".$attr")
+        if (!hostMatches) return null
+        return when {
+            attr == "hongguoduanju.com" || attr.endsWith(".hongguoduanju.com") -> "hongguoduanju.com"
+            attr == "snssdk.com" || attr == "security.snssdk.com" -> "security.snssdk.com"
+            attr.endsWith(".snssdk.com") -> attr
+            else -> h
+        }
+    }
+
+    fun tokenFromCookie(all: Map<String, String>): String {
+        for (name in listOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard")) {
+            val value = all[name]?.trim().orEmpty()
+            if (value.isNotEmpty()) return value
+        }
+        return ""
     }
 }
