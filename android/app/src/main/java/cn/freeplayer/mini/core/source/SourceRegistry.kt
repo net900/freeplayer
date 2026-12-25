@@ -312,6 +312,29 @@ class SourceRegistry(
         val previousNeedsChoice: Boolean,
     )
 
+    /** Generic V2 plugin for any user-installed script without a host entry. */
+    private fun newGenericV2Plugin(): LocalJsV2Plugin = LocalJsV2Plugin(
+        loadScript = { throw SourceException("V2 源脚本需从本地文件读取") },
+        allowedOrigins = emptySet(),
+        allowedHeaders = emptySet(),
+        transport = OkHttpLocalJsV2Transport(
+            http,
+            java.io.File(context.filesDir, "ech_cookies.json"),
+            EchChallengeVerifier { client, host, path ->
+                EchChallengeGate.verify(context, client, host, path)
+            },
+        ),
+        allowAll = true,
+    )
+
+    private fun pluginForV2Script(script: String): LocalJsV2Plugin? {
+        if (!script.contains("__FP_SOURCE_V2")) return null
+        if (isHongguoV2Script(script)) {
+            return localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull() ?: newGenericV2Plugin()
+        }
+        return v2PluginForScript(script, localJsV2Plugins)?.second ?: newGenericV2Plugin()
+    }
+
     private suspend fun createAdapter(record: SourceRecord, ownerGeneration: Int): SourceAdapter? {
         return when (record.kind) {
             SourceKind.GATEWAY -> throw SourceException("红果完整版（本地核心）已停用，请使用本地 JS 源")
@@ -330,12 +353,7 @@ class SourceRegistry(
                     LocalJsV2Source(record, knownV2, loadScript = { loadScript(record) })
                 } else {
                     val script = loadScript(record)
-                    val plugin = knownV2
-                        ?: if (isHongguoV2Script(script)) {
-                            localJsV2Plugins["hongguo-v2"] ?: localJsV2Plugins.values.firstOrNull()
-                        } else {
-                            v2PluginForScript(script, localJsV2Plugins)?.second
-                        }
+                    val plugin = knownV2 ?: pluginForV2Script(script)
                     if (plugin != null) {
                         LocalJsV2Source(record, plugin, loadScript = { script })
                     } else {
@@ -599,8 +617,11 @@ class SourceRegistry(
                 probe.close()
             }
         } else if (script.contains("__FP_SOURCE_V2")) {
-            val (pluginId, plugin) = v2PluginForScript(script, localJsV2Plugins)
-                ?: throw SourceException("该 V2 源不可用")
+            val resolved = v2PluginForScript(script, localJsV2Plugins)
+            val pluginId = resolved?.first
+                ?: Regex("SOURCE_ID\\s*=\\s*['\"]([A-Za-z0-9._-]+)['\"]").find(script)?.groupValues?.get(1)
+                ?: "probe"
+            val plugin = resolved?.second ?: newGenericV2Plugin()
             val v2ProbeRecord = probeRecord.copy(id = pluginId, packageSha256 = scriptSha)
             val probe = LocalJsV2Source(v2ProbeRecord, plugin, loadScript = { script })
             try {
@@ -712,7 +733,7 @@ class SourceRegistry(
             val plugin = localJsV2Plugins[record.id]
                 ?: v2PluginForScript(script, localJsV2Plugins)?.second
                 ?: localJsV2Plugins.values.firstOrNull()
-                ?: throw SourceException("该 V2 源不可用")
+                ?: newGenericV2Plugin()
             val probe = LocalJsV2Source(probeRecord, plugin, loadScript = { script })
             try {
                 probe.init().getOrThrow()

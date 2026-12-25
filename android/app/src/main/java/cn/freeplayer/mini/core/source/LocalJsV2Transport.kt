@@ -51,6 +51,7 @@ internal class LocalJsV2HttpPolicy(
     allowedHeaders: Set<String> = DEFAULT_HEADERS,
     mediaDomains: Set<String> = emptySet(),
     requestDomains: Set<String> = emptySet(),
+    private val allowAll: Boolean = false,
 ) {
     private val origins = allowedOrigins.mapTo(hashSetOf()) { origin ->
         val url = parseHttps(origin) ?: throw IllegalArgumentException("Invalid V2 HTTPS origin")
@@ -71,7 +72,7 @@ internal class LocalJsV2HttpPolicy(
         val rawUrl = json.opt("url") as? String ?: invalidV2("Missing V2 HTTP URL")
         if (rawUrl.length > remainingBytes) requestTooLarge()
         val url = parseHttps(rawUrl) ?: denied("V2 requires an HTTPS URL without credentials or fragments")
-        if (url.origin() !in origins && !hostIn(url, requestSuffixes)) {
+        if (!allowAll && url.origin() !in origins && !hostIn(url, requestSuffixes)) {
             denied("V2 URL origin is not allowed for this plugin")
         }
         var bytes = method.length + url.toString().length
@@ -82,7 +83,7 @@ internal class LocalJsV2HttpPolicy(
             while (keys.hasNext()) {
                 val name = keys.next()
                 val key = name.lowercase(Locale.ROOT)
-                if (key !in this.headers || key in headers) denied("Disallowed or duplicate V2 HTTP header")
+                if ((!allowAll && key !in this.headers) || key in headers) denied("Disallowed or duplicate V2 HTTP header")
                 val value = requested.opt(name) as? String ?: invalidV2("V2 HTTP header must be text")
                 if (value.any { it !in ' '..'~' }) denied("Invalid V2 HTTP header value")
                 bytes += key.length + value.length
@@ -114,6 +115,7 @@ internal class LocalJsV2HttpPolicy(
 
     /** Manifest ECH domains must already be granted by this host policy. */
     fun hostAllowed(domain: String): Boolean {
+        if (allowAll) return true
         val wanted = domain.trim().lowercase(Locale.ROOT).trimEnd('.')
         if (wanted.isEmpty()) return false
         if (origins.any { it.first == wanted }) return true
@@ -122,7 +124,7 @@ internal class LocalJsV2HttpPolicy(
 
     fun directMediaUrl(raw: String): HttpUrl {
         val url = parseHttps(raw)?.takeIf { candidate ->
-            candidate.origin() in origins || mediaSuffixes.any { suffix ->
+            allowAll || candidate.origin() in origins || mediaSuffixes.any { suffix ->
                 val host = candidate.host.lowercase(Locale.ROOT).trimEnd('.')
                 host == suffix || host.endsWith(".$suffix")
             }
@@ -153,8 +155,59 @@ internal class LocalJsV2HttpPolicy(
     private fun denied(message: String): Nothing = throw SourceException(message, kind = SourceException.Kind.HTTP)
     private fun requestTooLarge(): Nothing = invalidV2("V2 request byte budget exceeded")
 
-    private companion object {
-        val DEFAULT_HEADERS = setOf("accept", "content-type")
+    data class ParsedManifestPolicy(
+        val policy: LocalJsV2HttpPolicy,
+        val mediaHeaders: Map<String, String>,
+    )
+
+    companion object {
+        private val DEFAULT_HEADERS = setOf("accept", "content-type")
+        private val HEADER_NAME = Regex("^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")
+
+        /** Builds a scoped policy from a manifest's optional `policy` object. */
+        fun fromManifest(json: JSONObject): ParsedManifestPolicy {
+            fun strings(key: String, max: Int): List<String> {
+                val array = json.optJSONArray(key) ?: return emptyList()
+                if (array.length() > max) invalidV2("V2 manifest policy.$key has too many entries")
+                val out = ArrayList<String>(array.length())
+                for (index in 0 until array.length()) {
+                    val text = (array.opt(index) as? String)?.trim().orEmpty()
+                    if (text.isEmpty() || text.length > 512) invalidV2("V2 manifest policy.$key entry is invalid")
+                    out.add(text)
+                }
+                return out
+            }
+            val origins = strings("origins", 32).toMutableSet()
+            origins.addAll(strings("media_origins", 32))
+            val headers = DEFAULT_HEADERS + strings("headers", 64)
+            val mediaDomains = strings("media_domains", 32) + strings("request_domains", 32)
+            val metadataDomains = strings("metadata_domains", 32)
+            val policy = try {
+                LocalJsV2HttpPolicy(
+                    allowedOrigins = origins,
+                    allowedHeaders = headers,
+                    mediaDomains = mediaDomains.toSet(),
+                    requestDomains = (strings("request_domains", 32) + metadataDomains).toSet(),
+                )
+            } catch (e: IllegalArgumentException) {
+                invalidV2(e.message ?: "Invalid V2 manifest policy")
+            }
+            val mediaHeaders = LinkedHashMap<String, String>()
+            json.optJSONObject("media_headers")?.let { map ->
+                if (map.length() > 16) invalidV2("V2 manifest policy.media_headers has too many entries")
+                val keys = map.keys()
+                while (keys.hasNext()) {
+                    val name = keys.next()
+                    if (!HEADER_NAME.matches(name)) invalidV2("V2 manifest media_headers name is invalid")
+                    val value = map.opt(name) as? String ?: invalidV2("V2 manifest media_headers value must be text")
+                    if (value.length > 2048 || value.any { it < ' ' || it == '\u007f' }) {
+                        invalidV2("V2 manifest media_headers value is invalid")
+                    }
+                    mediaHeaders[name] = value
+                }
+            }
+            return ParsedManifestPolicy(policy, mediaHeaders)
+        }
     }
 }
 

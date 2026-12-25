@@ -1428,6 +1428,17 @@ function resumeInner(state, response) {
 return {
     manifest: {
         id: SOURCE_ID, name: 'ThisAv2', protocol: '2', version: '1.0.1',
+        policy: {
+            origins: ['https://thisav2.com'],
+            headers: ['user-agent', 'accept', 'accept-language', 'referer', 'origin', 'content-type', 'accept-encoding'],
+            media_domains: ['surrit.com'],
+            metadata_domains: ['surrit.com'],
+            media_headers: {
+                'Referer': 'https://thisav2.com/',
+                'Origin': 'https://thisav2.com',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }
+        },
         ech: { enabled: true, domains: ['thisav2.com'] },
         ui: {
             default_page: 'home.feed',

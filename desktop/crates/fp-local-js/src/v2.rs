@@ -120,10 +120,12 @@ impl fmt::Display for V2Error {
 
 impl std::error::Error for V2Error {}
 
-/// Host configuration, not part of the plugin manifest. Exact HTTPS origins
-/// are tied to one plugin id; no wildcards, subdomain inheritance or implicit hosts.
+/// HTTP policy for a V2 plugin. The host can configure a scoped policy, or a
+/// manifest can declare `policy` (origins/headers/media domains/media headers).
+/// When neither is present the policy is unrestricted over public HTTPS hosts.
 pub struct V2HttpPolicy {
     plugin_id: String,
+    allow_all: bool,
     origins: HashSet<Origin>,
     media_origins: HashSet<Origin>,
     media_domains: HashSet<String>,
@@ -142,6 +144,7 @@ impl V2HttpPolicy {
     pub fn new(plugin_id: impl Into<String>, origins: &[&str]) -> Result<Self, V2Error> {
         Ok(Self {
             plugin_id: plugin_id.into(),
+            allow_all: false,
             origins: exact_origins(origins)?,
             media_origins: HashSet::new(),
             media_domains: HashSet::new(),
@@ -150,6 +153,102 @@ impl V2HttpPolicy {
             media_headers: BTreeMap::new(),
             ech_domains: HashSet::new(),
         })
+    }
+
+    /// Permissive policy for user-installed V2 scripts: any public HTTPS
+    /// origin/header/media host is allowed unless the manifest narrows it.
+    pub fn unrestricted(plugin_id: impl Into<String>) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            allow_all: true,
+            origins: HashSet::new(),
+            media_origins: HashSet::new(),
+            media_domains: HashSet::new(),
+            metadata_domains: HashSet::new(),
+            headers: HashSet::new(),
+            media_headers: BTreeMap::new(),
+            ech_domains: HashSet::new(),
+        }
+    }
+
+    /// Builds a policy from a manifest's optional `policy` object. The manifest
+    /// can only choose its own HTTPS allowlists; all values are validated.
+    pub fn from_manifest(plugin_id: impl Into<String>, value: &Value) -> Result<Self, V2Error> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| V2Error::host("V2 manifest policy must be an object"))?;
+        fn strings(
+            obj: &serde_json::Map<String, Value>,
+            key: &str,
+            max: usize,
+        ) -> Result<Vec<String>, V2Error> {
+            let Some(value) = obj.get(key) else {
+                return Ok(Vec::new());
+            };
+            let Some(array) = value.as_array() else {
+                return Err(V2Error::host(format!("V2 manifest policy.{key} must be an array")));
+            };
+            if array.len() > max {
+                return Err(V2Error::host(format!("V2 manifest policy.{key} has too many entries")));
+            }
+            let mut out = Vec::with_capacity(array.len());
+            for item in array {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| V2Error::host(format!("V2 manifest policy.{key} entries must be strings")))?
+                    .trim();
+                if text.is_empty() || text.len() > 512 {
+                    return Err(V2Error::host(format!("V2 manifest policy.{key} entry is invalid")));
+                }
+                out.push(text.to_string());
+            }
+            Ok(out)
+        }
+        fn refs(values: &[String]) -> Vec<&str> {
+            values.iter().map(String::as_str).collect()
+        }
+        let origins = strings(obj, "origins", 32)?;
+        let headers = strings(obj, "headers", 64)?;
+        let media_origins = strings(obj, "media_origins", 32)?;
+        let media_domains = strings(obj, "media_domains", 32)?;
+        let metadata_domains = strings(obj, "metadata_domains", 32)?;
+        let mut policy = Self::new(plugin_id, &refs(&origins))?;
+        if !headers.is_empty() {
+            policy = policy.with_headers(&refs(&headers))?;
+        }
+        if !media_origins.is_empty() {
+            policy = policy.with_media_origins(&refs(&media_origins))?;
+        }
+        if !media_domains.is_empty() {
+            policy = policy.with_media_domains(&refs(&media_domains))?;
+        }
+        if !metadata_domains.is_empty() {
+            policy = policy.with_metadata_domains(&refs(&metadata_domains))?;
+        }
+        if let Some(raw) = obj.get("media_headers") {
+            let map = raw
+                .as_object()
+                .ok_or_else(|| V2Error::host("V2 manifest policy.media_headers must be an object"))?;
+            if map.len() > 16 {
+                return Err(V2Error::host("V2 manifest policy.media_headers has too many entries"));
+            }
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(map.len());
+            for (name, value) in map {
+                let text = value.as_str().ok_or_else(|| {
+                    V2Error::host("V2 manifest policy.media_headers values must be strings")
+                })?;
+                if text.len() > 2048 {
+                    return Err(V2Error::host("V2 manifest policy.media_headers value is too long"));
+                }
+                pairs.push((name.clone(), text.to_string()));
+            }
+            let refs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            policy = policy.with_media_headers(&refs)?;
+        }
+        Ok(policy)
     }
 
     pub fn with_media_origins(mut self, origins: &[&str]) -> Result<Self, V2Error> {
@@ -207,6 +306,9 @@ impl V2HttpPolicy {
     }
 
     fn host_allowed(&self, host: &str) -> bool {
+        if self.allow_all {
+            return true;
+        }
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         self.origins
             .iter()
@@ -241,6 +343,9 @@ impl V2HttpPolicy {
     }
 
     fn metadata_allowed(&self, url: &Url) -> bool {
+        if self.allow_all {
+            return true;
+        }
         let Some(host) = url.host_str() else {
             return false;
         };
@@ -254,7 +359,7 @@ impl V2HttpPolicy {
     }
 
     pub(super) fn media_allowed(&self, url: &Url) -> bool {
-        if self.media_origins.contains(&url.origin()) {
+        if self.allow_all || self.media_origins.contains(&url.origin()) {
             return true;
         }
         let Some(host) = url.host_str() else {
@@ -302,14 +407,17 @@ impl V2HttpPolicy {
             return Err(V2Error::host("V2 HTTP request exceeds size limit"));
         }
         let url = https_url(&wire.url)?;
-        if !self.origins.contains(&url.origin()) && !self.metadata_allowed(&url) {
+        if !self.allow_all
+            && !self.origins.contains(&url.origin())
+            && !self.metadata_allowed(&url)
+        {
             return Err(V2Error::host("V2 HTTP origin is not allowlisted"));
         }
         let mut headers = HeaderMap::new();
         for (name, value) in wire.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| V2Error::host("invalid V2 HTTP header name"))?;
-            if !self.headers.contains(&name) {
+            if !self.allow_all && !self.headers.contains(&name) {
                 return Err(V2Error::host("forbidden V2 HTTP header"));
             }
             let value = HeaderValue::from_str(&value)
@@ -764,6 +872,8 @@ struct Manifest {
     #[serde(default)]
     ui: Option<Value>,
     #[serde(default)]
+    policy: Option<Value>,
+    #[serde(default)]
     ech: Option<EchDeclaration>,
 }
 
@@ -857,6 +967,15 @@ impl LocalV2Source {
         Self::load_with_policies(source, vec![policy], transport, limits).await
     }
 
+    /// Loads a V2 script using only its manifest-declared policy (or the
+    /// permissive fallback when the manifest does not declare one).
+    pub async fn load_source_auto(
+        source: &str,
+        transport: Arc<dyn V2HttpTransport>,
+    ) -> Result<Self, V2Error> {
+        Self::load_with_policies(source, Vec::new(), transport, Limits::default()).await
+    }
+
     /// The fixture identities and origins are fixed in host code.
     pub async fn load_fixture(
         path: impl AsRef<Path>,
@@ -915,11 +1034,23 @@ impl LocalV2Source {
         {
             return Err(V2Error::host("invalid V2 manifest"));
         }
-        let mut policy = policies
+        let auto_policy = policies.is_empty();
+        let mut policy = if let Some(declared) = m.policy.as_ref() {
+            V2HttpPolicy::from_manifest(m.id.clone(), declared)?
+        } else if let Some(host_policy) = policies
             .into_iter()
             .find(|policy| policy.plugin_id == m.id)
-            .ok_or_else(|| V2Error::host("V2 HTTP policy is not configured for this plugin id"))?;
+        {
+            host_policy
+        } else if auto_policy {
+            V2HttpPolicy::unrestricted(m.id.clone())
+        } else {
+            return Err(V2Error::host(
+                "V2 HTTP policy is not configured for this plugin id",
+            ));
+        };
         if capabilities.contains("play")
+            && !policy.allow_all
             && policy.media_origins.is_empty()
             && policy.media_domains.is_empty()
         {
