@@ -185,6 +185,14 @@ xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
 
 ---
 
+## 致谢与友链
+
+- 界面交互与工程实现参考了 [MyDouyin](https://github.com/margbug01/MyDouyin) 的公开设计经验。
+
+<img src="assets/linuxdo.png" width="20" height="20" alt="linux.do Logo"> [linux.do](https://linux.do) —— 真诚、友善、团结、专业，共建你我引以为荣之社区。
+
+---
+
 ## 协议与合规
 
 Free Player 只提供播放器、协议宿主和通用界面，**不内置、不托管、不分发任何影视内容**。所有内容均由用户自行添加的网关或本地 JS 源提供；请遵守当地法律法规与源站条款。
