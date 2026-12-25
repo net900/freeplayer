@@ -76,8 +76,8 @@ Windows 安装到当前用户目录（`%LOCALAPPDATA%\Programs\FreePlayer`），
 
 ### 发布信息
 
-- Windows 0.2.0：`FreePlayer-Setup.exe`，SHA-256 `9c0e541966391dacb30879a40d545a935bb26c4c1a7380b42f30e9128483fb3e`
-- Android 0.2.0（versionCode 19）：`FreePlayer-Android.apk`，SHA-256 `2b8f8d6f8dceff837da78e039eeebab244c041f969f7e919d4394016789ba00c`
+- Windows 0.2.0：`FreePlayer-Setup.exe`，SHA-256 `2124ceb2109738433b2d2f6f4f6ed40cc585ad76fd09b24dbf7882642efd32db`
+- Android 0.2.0（versionCode 19）：`FreePlayer-Android.apk`，SHA-256 `17cf7bb9a94d5a584b96a0a19422495e6632d7a63c816524b0863d6a813936ec`
 - iOS 源码版本 0.2.0（build 19），推送 tag 后由 Actions 构建未签名 IPA 并附加到 Release。
 
 ---

@@ -887,6 +887,13 @@ impl LocalV2Source {
                 "V2 ECH transport is not configured for this plugin",
             ));
         }
+        let mut limits = limits;
+        if !ech_domains.is_empty() {
+            // Cloudflare's interactive verification opens a browser/WebView
+            // window; allow the operator enough time to finish it.
+            limits.total = limits.total.max(std::time::Duration::from_secs(210));
+            limits.request = limits.request.max(std::time::Duration::from_secs(200));
+        }
         policy.ech_domains = ech_domains;
         Ok(Self {
             worker,

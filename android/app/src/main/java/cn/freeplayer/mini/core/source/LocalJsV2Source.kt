@@ -1172,8 +1172,9 @@ internal class LocalJsV2Source(
     }
 
     private suspend fun <T : Any> bounded(block: suspend (LocalJsV2Runtime, Job, Long) -> T): T {
-        val deadline = System.nanoTime() + limits.totalMillis * 1_000_000L
-        return withTimeoutOrNull(limits.totalMillis) {
+        val totalMillis = if (echDomains.isNotEmpty()) maxOf(limits.totalMillis, 210_000L) else limits.totalMillis
+        val deadline = System.nanoTime() + totalMillis * 1_000_000L
+        return withTimeoutOrNull(totalMillis) {
             withContext(Dispatchers.Default) {
                 val job = checkNotNull(coroutineContext[Job])
                 block(
