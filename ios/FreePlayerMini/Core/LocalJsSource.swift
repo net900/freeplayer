@@ -174,8 +174,8 @@ final class JsRuntime {
         let meta: JsMeta
 
         init(script: String, label: String) throws {
-            let vm = JSVirtualMachine()
-            guard let ctx = JSContext(virtualMachine: vm) else {
+            guard let vm = JSVirtualMachine(),
+                  let ctx = JSContext(virtualMachine: vm) else {
                 throw SourceError("无法创建 JS 运行时", kind: .js)
             }
             self.vm = vm
