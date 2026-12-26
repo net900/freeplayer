@@ -35,7 +35,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 ---
 
-<a id="preview"></a>
+<a name="preview"></a>
 
 ## 🖼️ 界面预览
 
@@ -49,7 +49,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 </div>
 
-<a id="features"></a>
+<a name="features"></a>
 
 ## ✨ 核心特性
 
@@ -132,7 +132,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 | 手机 / 平板 / TV 布局 | ✅ | ✅ | ✅ |
 | 未签名 IPA 手动构建 | — | — | ✅ GitHub Actions |
 
-<a id="download"></a>
+<a name="download"></a>
 
 ## 📦 下载
 
@@ -166,7 +166,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 </details>
 
-<a id="architecture"></a>
+<a name="architecture"></a>
 
 ## 🏗️ 技术架构
 
@@ -224,7 +224,7 @@ Free Player 只提供**播放器、协议宿主与通用界面**，不内置、�
 - **更新校验**：客户端更新前对多个下载线路做 Range 测速，下载后校验 SHA-256；失败自动回退。
 - **性能优化**：页面结果按参数缓存、协议并行步骤、预取下一集与预热播放计划、列表视图复用、封面按需缓存与按窗口尺寸动态缩放。
 
-<a id="build"></a>
+<a name="build"></a>
 
 ## 🛠️ 构建
 
@@ -285,7 +285,7 @@ xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
 - 界面交互与工程实现参考了 [MyDouyin](https://github.com/margbug01/MyDouyin) 的公开设计经验。
 - <img src="assets/linuxdo.png" width="18" height="18" alt="linux.do"> [linux.do](https://linux.do) —— 真诚、友善、团结、专业，共建你我引以为荣之社区。
 
-<a id="compliance"></a>
+<a name="compliance"></a>
 
 ## 📄 协议与合规
 
