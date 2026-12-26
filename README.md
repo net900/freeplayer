@@ -37,7 +37,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 <a name="preview"></a>
 
-## 🖼️ 界面预览
+## 界面预览
 
 <div align="center">
 
@@ -51,13 +51,13 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 <a name="features"></a>
 
-## ✨ 核心特性
+## 核心特性
 
 <table>
 <tr>
 <td width="33%" valign="top">
 
-### 🎬 原生播放
+### 原生播放
 
 - HLS / MP4 / DASH 播放
 - 清晰度切换、倍速、字幕与音轨
@@ -68,7 +68,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 </td>
 <td width="33%" valign="top">
 
-### 📱 多端一致
+### 多端一致
 
 - Windows：Rust + egui 原生桌面端
 - Android：手机、平板、Android TV 共用安装包
@@ -78,7 +78,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 </td>
 <td width="33%" valign="top">
 
-### 🧩 可扩展内容协议
+### 可扩展内容协议
 
 - 单文件 JavaScript 协议，无本地 DLL / 网关 / 外部进程
 - manifest 驱动导航、首页频道与展示样式
@@ -90,7 +90,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 <tr>
 <td width="33%" valign="top">
 
-### 🔐 安全与隐私
+### 安全与隐私
 
 - 权限边界由宿主统一控制
 - 支持 ECH（TLS 1.3）加密连接
@@ -100,7 +100,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 </td>
 <td width="33%" valign="top">
 
-### 📥 下载与资料库
+### 下载与资料库
 
 - HLS 分片与直链下载、并发与断点续传
 - 暂停 / 继续 / 重试 / 取消 / 队列管理
@@ -110,7 +110,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 </td>
 <td width="33%" valign="top">
 
-### ⚡ 体验与性能
+### 体验与性能
 
 - 页面级内存缓存，返回不重复请求
 - 并行请求与详情预加载
@@ -134,7 +134,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 <a name="download"></a>
 
-## 📦 下载
+## 下载
 
 <div align="center">
 
@@ -168,7 +168,7 @@ Windows（Rust + egui） · Android（Kotlin + Media3） · iOS（SwiftUI + AVPl
 
 <a name="architecture"></a>
 
-## 🏗️ 技术架构
+## 技术架构
 
 Free Player 只提供**播放器、协议宿主与通用界面**，不内置、不托管、不分发任何影视内容。播放内容与页面结构由用户自行添加的内容协议脚本提供。
 
@@ -226,7 +226,7 @@ Free Player 只提供**播放器、协议宿主与通用界面**，不内置、�
 
 <a name="build"></a>
 
-## 🛠️ 构建
+## 构建
 
 完整步骤、环境要求与发布清单见 [`docs/BUILDING.md`](docs/BUILDING.md)。
 
@@ -280,27 +280,27 @@ xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
 
 ---
 
-## 🤝 致谢与友链
+## 致谢与友链
 
 - 界面交互与工程实现参考了 [MyDouyin](https://github.com/margbug01/MyDouyin) 的公开设计经验。
 - <img src="assets/linuxdo.png" width="18" height="18" alt="linux.do"> [linux.do](https://linux.do) —— 真诚、友善、团结、专业，共建你我引以为荣之社区。
 
 <a name="compliance"></a>
 
-## 📄 协议与合规
+## 协议与合规
 
 > [!IMPORTANT]
 > Free Player **不内置、不托管、不分发任何影视内容**。所有内容均由用户自行添加的内容协议脚本提供；请遵守当地法律法规与相关站点条款。
 
 `gateway/` 中的协议脚本仅实现客户端与上游之间的协议适配，不包含媒体内容。协议字段、操作列表、宿主限制与部署方式见 [`gateway/README.md`](gateway/README.md)。
 
-## 📜 License
+## License
 
 本项目基于 [MIT License](LICENSE) 开源。
 
 <div align="center">
 
-**如果 Free Player 对你有帮助，欢迎点一个 ⭐ Star 支持一下！**
+**如果 Free Player 对你有帮助，欢迎点一个 Star 支持一下！**
 
 <a href="https://github.com/net900/freeplayer/stargazers"><img src="https://img.shields.io/github/stars/net900/freeplayer?style=social" alt="GitHub stars"></a>
 
