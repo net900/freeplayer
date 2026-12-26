@@ -31611,6 +31611,262 @@ async fn download_direct(
     Ok(done)
 }
 
+const MAX_DOWNLOAD_KEY_BYTES: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct HlsSegmentKey {
+    uri: String,
+    iv: [u8; 16],
+}
+
+#[derive(Clone, Debug)]
+struct HlsSegment {
+    url: url::Url,
+    key: Option<HlsSegmentKey>,
+}
+
+struct HlsKeySpec {
+    uri: String,
+    iv: Option<[u8; 16]>,
+}
+
+/// Parses `KEY=VALUE` pairs from an HLS attribute list, respecting quoted
+/// values and commas inside them.
+fn parse_hls_attributes(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        while let Some(first) = rest.chars().next() {
+            if first == ',' || first.is_whitespace() {
+                rest = &rest[first.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        let name = rest[..eq].trim().to_ascii_uppercase();
+        rest = &rest[eq + 1..];
+        rest = rest.trim_start();
+        let mut value = String::new();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut escaped = false;
+            let mut end = None;
+            for (index, ch) in quoted.char_indices() {
+                if escaped {
+                    value.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end = Some(index + 1);
+                    break;
+                } else {
+                    value.push(ch);
+                }
+            }
+            if let Some(end) = end {
+                rest = &quoted[end..];
+                if rest.starts_with(',') {
+                    rest = &rest[1..];
+                }
+            } else {
+                rest = "";
+            }
+        } else if let Some(comma) = rest.find(',') {
+            value = rest[..comma].trim().to_string();
+            rest = &rest[comma + 1..];
+        } else {
+            value = rest.trim().to_string();
+            rest = "";
+        }
+        if !name.is_empty() {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+fn parse_hls_iv(raw: &str) -> Result<[u8; 16], String> {
+    let value = raw.trim();
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if hex.is_empty() || hex.len() > 32 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("无效的 HLS IV".to_string());
+    }
+    let padded = format!("{hex:0>32}");
+    let mut iv = [0u8; 16];
+    for (index, byte) in iv.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&padded[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "无效的 HLS IV".to_string())?;
+    }
+    Ok(iv)
+}
+
+fn hls_sequence_iv(sequence: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[8..].copy_from_slice(&sequence.to_be_bytes());
+    iv
+}
+
+fn parse_hls_playlist(playlist: &str, base: &url::Url) -> Result<Vec<HlsSegment>, String> {
+    let mut media_sequence = 0u64;
+    let mut current_key: Option<HlsKeySpec> = None;
+    let mut segments = Vec::new();
+    let mut expect_segment = false;
+    let mut segment_index = 0u64;
+
+    for raw_line in playlist.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = value.trim().parse::<u64>().unwrap_or(0);
+            continue;
+        }
+        if let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") {
+            let attrs = parse_hls_attributes(attributes);
+            let attr = |name: &str| {
+                attrs
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+            };
+            let method = attr("METHOD").unwrap_or("NONE").to_ascii_uppercase();
+            if method == "NONE" {
+                current_key = None;
+            } else if method == "AES-128" {
+                if let Some(format) = attr("KEYFORMAT") {
+                    if !format.eq_ignore_ascii_case("identity") {
+                        return Err(format!("不支持的 HLS 密钥格式：{format}"));
+                    }
+                }
+                let uri_text = attr("URI").ok_or_else(|| "HLS AES-128 缺少 KEY URI".to_string())?;
+                let uri = base
+                    .join(uri_text)
+                    .map_err(|_| "无效的 HLS KEY URI".to_string())?;
+                if !matches!(uri.scheme(), "http" | "https") || !uri.has_host() {
+                    return Err("无效的 HLS KEY 地址".to_string());
+                }
+                let iv = match attr("IV") {
+                    Some(text) => Some(parse_hls_iv(text)?),
+                    None => None,
+                };
+                current_key = Some(HlsKeySpec {
+                    uri: uri.to_string(),
+                    iv,
+                });
+            } else {
+                return Err(format!("不支持的 HLS 加密方式：{method}"));
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP") {
+            return Err("暂不支持 fMP4 (EXT-X-MAP) 形式的 HLS 下载".to_string());
+        }
+        if line.starts_with("#EXT-X-BYTERANGE") {
+            return Err("暂不支持字节范围的 HLS 分片下载".to_string());
+        }
+        if expect_segment {
+            if !line.starts_with('#') {
+                expect_segment = false;
+                if let Ok(url) = base.join(line) {
+                    if matches!(url.scheme(), "http" | "https") && url.has_host() {
+                        let key = current_key.as_ref().map(|spec| HlsSegmentKey {
+                            uri: spec.uri.clone(),
+                            iv: spec.iv.unwrap_or_else(|| {
+                                hls_sequence_iv(media_sequence.saturating_add(segment_index))
+                            }),
+                        });
+                        segments.push(HlsSegment { url, key });
+                        segment_index = segment_index.saturating_add(1);
+                    }
+                }
+            }
+        } else if line.starts_with("#EXTINF") {
+            expect_segment = true;
+        }
+    }
+    Ok(segments)
+}
+
+fn decrypt_hls_aes128(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockDecrypt, KeyInit};
+    if data.is_empty() {
+        return Err("加密分片为空".to_string());
+    }
+    if data.len() % 16 != 0 {
+        return Err("加密分片长度不是 16 的倍数".to_string());
+    }
+    let cipher = aes::Aes128::new_from_slice(key).map_err(|_| "无效的 HLS 密钥".to_string())?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut previous = *iv;
+    for chunk in data.chunks_exact(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for index in 0..16 {
+            out.push(block[index] ^ previous[index]);
+        }
+        previous.copy_from_slice(chunk);
+    }
+    let pad = *out.last().ok_or_else(|| "加密分片为空".to_string())? as usize;
+    if pad == 0
+        || pad > 16
+        || pad > out.len()
+        || out[out.len() - pad..].iter().any(|byte| *byte as usize != pad)
+    {
+        return Err("HLS 分片解密失败".to_string());
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+async fn fetch_hls_key(
+    http: &reqwest::Client,
+    uri: &str,
+    cancel: &AtomicU8,
+) -> Result<[u8; 16], String> {
+    let response = match await_or_cancel(
+        http.get(uri)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send(),
+        cancel,
+    )
+    .await
+    {
+        Some(Ok(response)) => response,
+        Some(Err(error)) => return Err(format!("密钥请求失败：{error}")),
+        None => return Err("已取消".to_string()),
+    };
+    if !response.status().is_success() {
+        return Err(format!("密钥返回 {}", response.status()));
+    }
+    let bytes = match await_or_cancel(
+        read_limited_response(response, MAX_DOWNLOAD_KEY_BYTES),
+        cancel,
+    )
+    .await
+    {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(error)) => return Err(format!("读取密钥失败：{error}")),
+        None => return Err("已取消".to_string()),
+    };
+    if bytes.len() != 16 {
+        return Err(format!("HLS 密钥长度无效：{}", bytes.len()));
+    }
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_hls(
     http: &reqwest::Client,
@@ -31671,38 +31927,20 @@ async fn download_hls(
         // URL, not the original master playlist URL.
         base = variant_url;
     }
-    for line in playlist.lines() {
-        let line = line.trim();
-        if line.starts_with("#EXT-X-MAP") {
-            return Err("暂不支持 fMP4 (EXT-X-MAP) 形式的 HLS 下载".to_string());
-        }
-        if line.starts_with("#EXT-X-BYTERANGE") {
-            return Err("暂不支持字节范围的 HLS 分片下载".to_string());
-        }
-        if line.starts_with("#EXT-X-KEY") && !line.contains("METHOD=NONE") {
-            return Err("暂不支持加密的 HLS 下载".to_string());
-        }
-    }
-    let mut segments = Vec::new();
-    let mut expect_segment = false;
-    for line in playlist.lines() {
-        let line = line.trim();
-        if expect_segment {
-            if !line.is_empty() && !line.starts_with('#') {
-                if let Ok(segment) = base.join(line) {
-                    if matches!(segment.scheme(), "http" | "https") && segment.has_host() {
-                        segments.push(segment);
-                    }
-                }
-                expect_segment = false;
-            }
-        } else if line.starts_with("#EXTINF") {
-            expect_segment = true;
-        }
-    }
+    let segments = parse_hls_playlist(&playlist, &base)?;
     if segments.is_empty() {
         return Err("播放列表没有分片".to_string());
     }
+    let mut key_map: HashMap<String, [u8; 16]> = HashMap::new();
+    for segment in &segments {
+        if let Some(key) = &segment.key {
+            if !key_map.contains_key(&key.uri) {
+                let bytes = fetch_hls_key(http, &key.uri, cancel).await?;
+                key_map.insert(key.uri.clone(), bytes);
+            }
+        }
+    }
+    let keys = Arc::new(key_map);
     // A paused HLS download leaves whole segments in the .part file. Resume by
     // appending from the recorded segment count/byte offset instead of starting
     // over; any bytes past the committed offset are truncated so a crash
@@ -31741,9 +31979,10 @@ async fn download_hls(
         for (index, segment) in segments.iter().enumerate().take(end).skip(next) {
             let http = http.clone();
             let segment = segment.clone();
+            let keys = keys.clone();
             tasks.spawn(async move {
                 let response = http
-                    .get(segment)
+                    .get(segment.url.clone())
                     .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .send()
                     .await
@@ -31752,6 +31991,15 @@ async fn download_hls(
                     return Err(format!("分片返回 {}", response.status()));
                 }
                 let bytes = read_limited_response(response, MAX_DOWNLOAD_SEGMENT_BYTES).await?;
+                let bytes = match &segment.key {
+                    Some(key_use) => {
+                        let key = keys
+                            .get(&key_use.uri)
+                            .ok_or_else(|| "缺少 HLS 解密密钥".to_string())?;
+                        decrypt_hls_aes128(&bytes, key, &key_use.iv)?
+                    }
+                    None => bytes,
+                };
                 Ok::<(usize, Vec<u8>), String>((index, bytes))
             });
         }
@@ -37073,6 +37321,59 @@ mod download_lifecycle_tests {
         }));
         assert!(!stream_is_hls(&mp4, "https://cdn.test/file?sig=1"));
         assert!(stream_is_hls(&mp4, "https://cdn.test/list.M3U8?token=1"));
+    }
+
+    #[test]
+    fn hls_aes128_playlist_parses_keys_and_default_iv() {
+        let base = url::Url::parse("https://cdn.test/path/index.m3u8").unwrap();
+        let playlist = "#EXTM3U\n\
+            #EXT-X-MEDIA-SEQUENCE:5\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n\
+            #EXTINF:4,\nseg0.ts\n\
+            #EXTINF:4,\nseg1.ts\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.test/other.key\"\n\
+            #EXTINF:4,\nseg2.ts\n\
+            #EXT-X-KEY:METHOD=NONE\n\
+            #EXTINF:4,\nseg3.ts\n";
+        let segments = parse_hls_playlist(playlist, &base).unwrap();
+        assert_eq!(segments.len(), 4);
+        let first = segments[0].key.as_ref().unwrap();
+        assert_eq!(first.uri, "https://cdn.test/path/key.bin");
+        assert_eq!(first.iv, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(segments[1].key.as_ref().unwrap().iv, first.iv);
+        let second = segments[2].key.as_ref().unwrap();
+        assert_eq!(second.uri, "https://keys.test/other.key");
+        // No IV means the media sequence number (5 + 2 = 7) as a 128-bit BE value.
+        assert_eq!(second.iv, hls_sequence_iv(7));
+        assert!(segments[3].key.is_none());
+    }
+
+    #[test]
+    fn hls_decrypts_aes128_cbc_pkcs7() {
+        let key: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let iv: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        ];
+        let ciphertext = [
+            0x8c, 0x47, 0xdf, 0x71, 0x39, 0x58, 0x7c, 0x54,
+            0x08, 0x0e, 0xf9, 0xd8, 0xae, 0x3d, 0x98, 0x4e,
+        ];
+        assert_eq!(decrypt_hls_aes128(&ciphertext, &key, &iv).unwrap(), b"0123456789abcde");
+        assert!(decrypt_hls_aes128(&ciphertext[..15], &key, &iv).is_err());
+        assert!(decrypt_hls_aes128(&[0u8; 16], &key, &iv).is_err());
+    }
+
+    #[test]
+    fn hls_playlist_rejects_unsupported_encryption() {
+        let base = url::Url::parse("https://cdn.test/index.m3u8").unwrap();
+        let sample = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:4,\nseg.ts\n";
+        assert!(parse_hls_playlist(sample, &base).unwrap_err().contains("不支持的 HLS 加密方式"));
+        let map = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg.m4s\n";
+        assert!(parse_hls_playlist(map, &base).unwrap_err().contains("EXT-X-MAP"));
     }
 
     #[test]
