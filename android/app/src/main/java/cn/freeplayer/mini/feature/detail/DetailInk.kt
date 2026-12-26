@@ -20,22 +20,26 @@ internal class DetailInk(context: Context) {
     val sand = colors.accent
     val onSand = colors.onAccent
 
-    private fun shape(context: Context, fill: Int, stroke: Int? = null, primary: Boolean = false) = GradientDrawable().apply {
+    private fun shape(
+        context: Context, fill: Int, stroke: Int? = null, primary: Boolean = false, radiusDp: Int? = null,
+    ) = GradientDrawable().apply {
         setColor(fill)
-        cornerRadius = Ui.dp(context, if (primary) 12 else 7).toFloat()
+        cornerRadius = Ui.dp(context, radiusDp ?: if (primary) 12 else 7).toFloat()
         if (stroke != null) setStroke(Ui.dp(context, 3), stroke)
     }
 
-    fun focus(view: View, primary: Boolean = false, surfaceAtRest: Boolean = false) {
+    fun focus(
+        view: View, primary: Boolean = false, surfaceAtRest: Boolean = false, radiusDp: Int? = null,
+    ) {
         val context = view.context
         val fill = if (primary) sand else if (surfaceAtRest) surface else 0
         view.background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed),
-                shape(context, if (primary) colors.accentPressed else colors.surface3, primary = primary))
+                shape(context, if (primary) colors.accentPressed else colors.surface3, primary = primary, radiusDp = radiusDp))
             addState(intArrayOf(android.R.attr.state_focused),
-                shape(context, if (primary) colors.accentPressed else surface, if (primary) text else sand, primary))
-            addState(intArrayOf(android.R.attr.state_selected), shape(context, colors.accentSoft))
-            addState(intArrayOf(), shape(context, fill, primary = primary))
+                shape(context, if (primary) colors.accentPressed else surface, if (primary) text else sand, primary, radiusDp))
+            addState(intArrayOf(android.R.attr.state_selected), shape(context, colors.accentSoft, radiusDp = radiusDp))
+            addState(intArrayOf(), shape(context, fill, primary = primary, radiusDp = radiusDp))
         }
         if (android.os.Build.VERSION.SDK_INT >= 26) view.defaultFocusHighlightEnabled = false
     }

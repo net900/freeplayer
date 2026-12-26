@@ -33,10 +33,28 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.Proxy
 import java.net.UnknownHostException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** The CDN expects the Hongguo client shape, not the app's own User-Agent. */
 internal const val MEDIA_USER_AGENT = "com.phoenix.read/74532 (Linux; U; Android 10; zh_CN; MI 8 SE; Build/QKQ1.190828.002;tt-ok/3.12.13.20)"
+
+/** Host-owned framing headers; a manifest's media_headers cannot override them. */
+private val FIXED_MEDIA_HEADERS = setOf(
+    "host", "connection", "content-length", "accept-encoding", "range",
+    "transfer-encoding", "expect",
+)
+
+/** Applies manifest-declared media headers, then keeps Range/encoding under host control. */
+internal fun Request.Builder.applyMediaHeaders(mediaHeaders: Map<String, String>): Request.Builder = apply {
+    header("User-Agent", MEDIA_USER_AGENT)
+    header("Accept-Encoding", "identity")
+    for ((name, value) in mediaHeaders) {
+        if (name.lowercase(Locale.ROOT) in FIXED_MEDIA_HEADERS) continue
+        if (value.length > 2048 || value.any { it < ' ' || it == '\u007f' }) continue
+        header(name, value)
+    }
+}
 
 /** A progressive source bound to one validated plan/stream. No generic URI or header input. */
 internal class DirectMedia(
@@ -52,7 +70,10 @@ internal class DirectMedia(
         if (stream.container.equals("hls", true) ||
             stream.mimeType.equals("application/vnd.apple.mpegurl", true)) {
             val headers = HashMap(plan.mediaHeaders)
+            val manifestUserAgent = plan.mediaHeaders.entries
+                .firstOrNull { it.key.equals("User-Agent", true) }?.value
             val factory = DefaultHttpDataSource.Factory()
+                .setUserAgent(manifestUserAgent ?: MEDIA_USER_AGENT)
                 .setDefaultRequestProperties(headers)
                 .setConnectTimeoutMs(12_000)
                 .setReadTimeoutMs(30_000)
@@ -75,12 +96,12 @@ internal class DirectMedia(
                 !Regex("^[0-9a-fA-F]{32}$").matches(decryption.keyHex)) {
                 throw DirectMediaRejected("V2 media CENC key is invalid")
             }
-            return CencMediaDataSource(stream.url, validUntil, calls, now, decryption.keyHex)
+            return CencMediaDataSource(stream.url, validUntil, calls, now, decryption.keyHex, plan.mediaHeaders)
         }
         if (!decryption.algorithm.equals("none", true) || decryption.location == "client") {
             throw DirectMediaRejected("V2 media protection is unsupported")
         }
-        return DirectMediaDataSource(stream.url, validUntil, calls, now)
+        return DirectMediaDataSource(stream.url, validUntil, calls, now, plan.mediaHeaders)
     }
 
     private object DirectLoadPolicy : DefaultLoadErrorHandlingPolicy() {
@@ -145,6 +166,7 @@ internal fun sensitiveDataSpecHeaders(headers: Map<String, String>): Boolean =
 /** Media3 drives range reads and seeks; only the host's fixed GET headers are ever put on the wire. */
 internal class DirectMediaDataSource(
     private val url: String, private val validUntil: Long, private val calls: Call.Factory, private val now: () -> Long,
+    private val mediaHeaders: Map<String, String> = emptyMap(),
 ) : BaseDataSource(true) {
     private var response: Response? = null
     private var input: InputStream? = null
@@ -169,10 +191,9 @@ internal class DirectMediaDataSource(
         currentSpec = dataSpec
         closeResponse()
         val range = HttpUtil.buildRangeRequestHeader(dataSpec.position, dataSpec.length)
-        val wire = Request.Builder().url(url).get().header("Accept-Encoding", "identity")
-            .header("User-Agent", MEDIA_USER_AGENT).apply {
-                if (range != null) header("Range", range)
-            }.build()
+        val wire = Request.Builder().url(url).get().applyMediaHeaders(mediaHeaders).apply {
+            if (range != null) header("Range", range)
+        }.build()
         val opened = calls.newCall(wire).execute()
         try {
             if (opened.request.url != wire.url) throw DirectMediaRejected("V2 media redirects are forbidden")
@@ -295,8 +316,8 @@ internal class DirectMediaDataSource(
         }
         val end = if (requestedEnd >= start) requestedEnd else -1L
         val range = if (end >= 0L) "bytes=$start-$end" else "bytes=$start-"
-        val wire = Request.Builder().url(url).get().header("Accept-Encoding", "identity")
-            .header("User-Agent", MEDIA_USER_AGENT).header("Range", range).build()
+        val wire = Request.Builder().url(url).get().applyMediaHeaders(mediaHeaders)
+            .header("Range", range).build()
         val opened = calls.newCall(wire).execute()
         try {
             if (opened.request.url != wire.url) throw DirectMediaRejected("V2 media redirects are forbidden")

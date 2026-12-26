@@ -2075,35 +2075,113 @@ async fn load_cloud_v2() -> Result<Catalog, String> {
     Err(cloud_error)
 }
 
+/// Minimal built-in source used only when every real source fails to load.
+/// It lets the user enter the app, open Settings/Sources and pick another
+/// source instead of being trapped on the startup error screen.
+const FALLBACK_OFFLINE_V2_JS: &str = r##"var __FP_SOURCE_V2 = {
+  manifest: {
+    id: 'offline-fallback', name: '离线模式', protocol: '2', version: '1.0.0',
+    capabilities: ['feed'],
+    ui: {
+      default_page: 'home.feed',
+      home_tabs: [{ key: 'recommend', title: '推荐', channel: '' }]
+    }
+  },
+  start: function (operation) {
+    if (operation === 'feed') {
+      return { type: 'result', data: { items: [], has_more: false, total: 0 } };
+    }
+    return { type: 'error', code: 'unsupported', message: 'offline fallback' };
+  },
+  resume: function () {
+    return { type: 'error', code: 'unsupported', message: 'offline fallback' };
+  }
+};"##;
+
+async fn load_offline_fallback_catalog() -> Option<Catalog> {
+    load_live_v2_script(FALLBACK_OFFLINE_V2_JS).await.ok()
+}
+
+fn empty_source_home(catalog: Catalog) -> SourceHome {
+    SourceHome {
+        channels: home_channels(catalog.ui()),
+        catalog,
+        feed: ItemPage::default(),
+        hero: Vec::new(),
+        emoji_map: Arc::new(HashMap::new()),
+    }
+}
+
 /// A stale cached script or a first home request can fail after an app update.
-/// For the default cloud source, refresh the script once and retry, then fall
-/// back to a local JS source before showing the startup failure screen.
+/// Refresh the script once when possible, fall back to other usable sources,
+/// and finally enter the app with an empty home instead of blocking startup
+/// behind a "加载失败，重试" screen. The home page retries once in the
+/// background and the user can still switch sources from the sidebar.
 async fn prepare_startup_home(args: &Args) -> Result<SourceHome, String> {
+    let strict_fixture = args.local_v2.is_some() || args.local_v2_config.is_some();
     let had_cached_script = read_cloud_v2_cache().is_some();
-    let catalog = build_catalog(args).await?;
+    let catalog = match build_catalog(args).await {
+        Ok(catalog) => catalog,
+        Err(error) if strict_fixture => return Err(error),
+        Err(error) => {
+            switch_log(&format!(
+                "startup catalog_failed error={}",
+                clamp_chars(&error.replace(['\r', '\n'], " "), 240)
+            ));
+            let mut fallback = load_local_js_fallback().await;
+            if fallback.is_none() {
+                fallback = load_cloud_v2().await.ok();
+            }
+            if fallback.is_none() {
+                fallback = load_offline_fallback_catalog().await;
+            }
+            match fallback {
+                Some(catalog) => catalog,
+                None => return Err(error),
+            }
+        }
+    };
+    let fallback_catalog = catalog.clone();
     let first_error = match prepare_home(catalog).await {
         Ok(home) => return Ok(home),
         Err(error) => error,
     };
-    if !args.uses_cloud_v2() {
-        return Err(first_error);
-    }
-    if had_cached_script {
-        if let Ok(script) = fetch_cloud_v2_network().await {
-            if let Ok(catalog) = load_live_v2_script(&script).await {
-                if let Ok(home) = prepare_home(catalog).await {
-                    write_cloud_v2_cache(&script);
-                    return Ok(home);
+    if args.uses_cloud_v2() {
+        if had_cached_script {
+            if let Ok(script) = fetch_cloud_v2_network().await {
+                if let Ok(catalog) = load_live_v2_script(&script).await {
+                    if let Ok(home) = prepare_home(catalog).await {
+                        write_cloud_v2_cache(&script);
+                        return Ok(home);
+                    }
                 }
             }
         }
-    }
-    if let Some(catalog) = load_local_js_fallback().await {
-        if let Ok(home) = prepare_home(catalog).await {
-            return Ok(home);
+        if let Some(catalog) = load_local_js_fallback().await {
+            if let Ok(home) = prepare_home(catalog).await {
+                return Ok(home);
+            }
+        }
+    } else if !strict_fixture {
+        if let Ok(catalog) = load_cloud_v2().await {
+            if let Ok(home) = prepare_home(catalog).await {
+                return Ok(home);
+            }
+        }
+        if let Some(catalog) = load_local_js_fallback().await {
+            if let Ok(home) = prepare_home(catalog).await {
+                return Ok(home);
+            }
         }
     }
-    Err(first_error)
+    if strict_fixture {
+        return Err(first_error);
+    }
+    switch_log(&format!(
+        "startup home_failed_enter_empty error={}",
+        clamp_chars(&first_error.replace(['\r', '\n'], " "), 240)
+    ));
+    Ok(empty_source_home(fallback_catalog))
 }
 
 fn v2_script_usable(text: &str) -> bool {
@@ -3730,6 +3808,9 @@ struct App {
     list_cache: HashMap<ListKind, ListPageState>,
     feed_cache: HashMap<String, FeedSnapshot>,
     feed_loading: bool,
+    /// Suppress the error toast for one background retry after entering with
+    /// an empty fallback home.
+    silent_feed_error: bool,
     feed_next: String,
     feed_seen_cursors: HashSet<String>,
     feed_epoch: u64,
@@ -4376,6 +4457,7 @@ impl App {
             list_cache: HashMap::new(),
             feed_cache: HashMap::new(),
             feed_loading: false,
+            silent_feed_error: false,
             feed_next: feed.next.clone(),
             feed_seen_cursors: HashSet::new(),
             feed_epoch: 0,
@@ -4746,6 +4828,10 @@ impl App {
             }
         }
         app.start_local_source_updates();
+        if app.feed.is_empty() && app.screen == Screen::Home {
+            app.silent_feed_error = true;
+            app.refresh_feed();
+        }
         if let Some((session, status)) = startup_login {
             app.handle_login_return(session, status);
         } else if let Some(file) = startup_file {
@@ -5367,10 +5453,13 @@ impl App {
                                 .collect();
                             self.feed_next = page.next;
                             self.feed_seen_cursors.clear();
+                            self.silent_feed_error = false;
                         }
                         Err(error) => {
                             self.feed_next.clear();
-                            if self.account.is_none()
+                            if self.silent_feed_error {
+                                self.silent_feed_error = false;
+                            } else if self.account.is_none()
                                 && is_login_required_error(&error)
                                 && self.supports_account()
                             {
@@ -13022,12 +13111,60 @@ impl App {
                 self.library_tab = 3;
                 self.go(Screen::Library);
             }
-            _ => {
+            "list.category" | "list.rank" | "list.new" | "list.search" => {
                 let req = Self::nav_item_request(item);
-                if !req.page.is_empty() {
+                if !self.open_legacy_list_page(&req.page, &req.params) {
                     self.open_v2_page(req);
                 }
             }
+            _ => {
+                let req = Self::nav_item_request(item);
+                if !req.page.is_empty() && !self.open_legacy_list_page(&req.page, &req.params) {
+                    self.open_v2_page(req);
+                }
+            }
+        }
+    }
+
+    /// Legacy V1 (`ui_manifest`) navigation uses `list.*` pages. Route those to
+    /// the native list screens instead of asking the source for a V2 custom page.
+    fn open_legacy_list_page(&mut self, page: &str, params: &BTreeMap<String, String>) -> bool {
+        match page {
+            "list.category" => {
+                let tag = params
+                    .get("tags")
+                    .or_else(|| params.get("tag"))
+                    .cloned()
+                    .unwrap_or_default();
+                if !tag.is_empty() {
+                    self.list_cache.remove(&ListKind::Category);
+                    self.list = ListPageState {
+                        kind: ListKind::Category,
+                        ..Default::default()
+                    };
+                    self.list.category.tag = tag;
+                    self.go(Screen::List);
+                    self.list.category.meta_loading = true;
+                    self.load_category_meta();
+                    self.reload_list();
+                } else {
+                    self.start_list(ListKind::Category);
+                }
+                true
+            }
+            "list.rank" => {
+                self.start_list(ListKind::Rank);
+                true
+            }
+            "list.new" => {
+                self.start_list(ListKind::New);
+                true
+            }
+            "list.search" => {
+                self.go(Screen::Search);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -13614,7 +13751,9 @@ impl App {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let req = Self::ui_request_from_value(&page, target.get("args"), fallback);
-                self.open_v2_page(req);
+                if !self.open_legacy_list_page(&req.page, &req.params) {
+                    self.open_v2_page(req);
+                }
             }
             "search" => {
                 let query = target
@@ -23357,6 +23496,7 @@ impl App {
                     .max_rect(menu.shrink2(egui::vec2(4.0, 4.0)))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             for (label, id) in rows {
                 let (row, response) = child.allocate_exact_size(
                     egui::vec2(child.available_width(), row_h),
@@ -26906,12 +27046,13 @@ impl App {
                 let cache_hint = cache.clone();
                 let ffmpeg = ffmpeg.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
-                    if let Some(image) = decode_cover_image(&for_decode, 1600) {
-                        return Some((image, for_decode));
+                    let plain = image_bytes_for_decode(&for_decode);
+                    if let Some(image) = decode_cover_image(plain.as_ref(), 1600) {
+                        return Some((image, plain.into_owned()));
                     }
-                    if is_heic(&for_decode) {
+                    if is_heic(plain.as_ref()) {
                         let ffmpeg = ffmpeg.as_deref()?;
-                        let jpeg = convert_heic_via_ffmpeg(ffmpeg, &for_decode, &cache_hint)?;
+                        let jpeg = convert_heic_via_ffmpeg(ffmpeg, plain.as_ref(), &cache_hint)?;
                         return decode_cover_image(&jpeg, 1600).map(|image| (image, jpeg));
                     }
                     None
@@ -34155,7 +34296,63 @@ fn convert_heic_via_ffmpeg(ffmpeg: &Path, bytes: &[u8], cache_hint: &Path) -> Op
     result
 }
 
+fn image_bytes_have_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || (bytes.len() >= 8
+            && bytes[0] == 0x89
+            && bytes[1] == b'P'
+            && bytes[2] == b'N'
+            && bytes[3] == b'G')
+        || (bytes.len() >= 6
+            && bytes[0] == b'G'
+            && bytes[1] == b'I'
+            && bytes[2] == b'F'
+            && bytes[3] == b'8')
+        || (bytes.len() >= 12
+            && &bytes[0..4] == b"RIFF"
+            && &bytes[8..12] == b"WEBP")
+        || (bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M')
+        || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
+}
+
+fn decrypt_huangguo_image(bytes: &[u8]) -> Option<Vec<u8>> {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockDecrypt, KeyInit};
+    if bytes.is_empty() || bytes.len() % 16 != 0 {
+        return None;
+    }
+    let cipher = aes::Aes128::new_from_slice(b"f5d965df75336270").ok()?;
+    let mut prev = *b"97b60394abc2fbe1";
+    let mut out = Vec::with_capacity(bytes.len());
+    for chunk in bytes.chunks_exact(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            out.push(block[i] ^ prev[i]);
+        }
+        prev.copy_from_slice(chunk);
+    }
+    if image_bytes_have_magic(&out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn image_bytes_for_decode(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    if image_bytes_have_magic(bytes) {
+        return Cow::Borrowed(bytes);
+    }
+    match decrypt_huangguo_image(bytes) {
+        Some(plain) => Cow::Owned(plain),
+        None => Cow::Borrowed(bytes),
+    }
+}
+
 fn decode_cover_image(bytes: &[u8], max_width: u32) -> Option<egui::ColorImage> {
+    let plain = image_bytes_for_decode(bytes);
+    let bytes = plain.as_ref();
     if is_heic(bytes) {
         if let Some((rgba, width, height)) = convert_heic(bytes.to_vec()) {
             let image = image::RgbaImage::from_raw(width, height, rgba)?;
@@ -34212,7 +34409,10 @@ fn backdrop_from_image(image: image::DynamicImage) -> egui::ColorImage {
 }
 
 fn decode_backdrop_image(bytes: &[u8]) -> Option<egui::ColorImage> {
-    image::load_from_memory(bytes).ok().map(backdrop_from_image)
+    let plain = image_bytes_for_decode(bytes);
+    image::load_from_memory(plain.as_ref())
+        .ok()
+        .map(backdrop_from_image)
 }
 
 fn decode_backdrop_with_fallback(
@@ -34223,6 +34423,8 @@ fn decode_backdrop_with_fallback(
     if let Some(image) = decode_backdrop_image(bytes) {
         return Some(image);
     }
+    let plain = image_bytes_for_decode(bytes);
+    let bytes = plain.as_ref();
     if !is_heic(bytes) {
         return None;
     }
@@ -34249,17 +34451,18 @@ async fn send_decoded_image(
         None
     } else {
         tokio::task::spawn_blocking(move || {
+            let plain = image_bytes_for_decode(bytes.as_ref());
             if backdrop {
                 let hint = cover_cache_path(&hint_url);
-                return decode_backdrop_with_fallback(bytes.as_ref(), &hint, ffmpeg.as_deref());
+                return decode_backdrop_with_fallback(plain.as_ref(), &hint, ffmpeg.as_deref());
             }
-            if let Some(image) = decode_cover_image(bytes.as_ref(), max_width) {
+            if let Some(image) = decode_cover_image(plain.as_ref(), max_width) {
                 return Some(image);
             }
-            if is_heic(bytes.as_ref()) {
+            if is_heic(plain.as_ref()) {
                 let ffmpeg = ffmpeg?;
                 let hint = cover_cache_path(&hint_url);
-                let jpeg = convert_heic_via_ffmpeg(&ffmpeg, bytes.as_ref(), &hint)?;
+                let jpeg = convert_heic_via_ffmpeg(&ffmpeg, plain.as_ref(), &hint)?;
                 return decode_cover_image(&jpeg, max_width);
             }
             None

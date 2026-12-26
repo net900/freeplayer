@@ -168,8 +168,36 @@ object Router {
         start(context, intent)
     }
 
+    /** Native pages used by legacy V1 manifests (`ui_manifest`) stay native. */
+    private fun openLegacyPage(context: Context, page: String, args: org.json.JSONObject, title: String): Boolean {
+        return when (page) {
+            "list.category" -> {
+                val tag = args.optString("tags").ifBlank { args.optString("tag") }
+                openCategory(context, title.ifBlank { "分类" }, tag)
+                true
+            }
+            "list.rank" -> {
+                val type = args.optString("type").ifBlank { args.optString("rank") }
+                openRank(context, title.ifBlank { "排行榜" }, type)
+                true
+            }
+            "list.new" -> {
+                openNew(context, title.ifBlank { "新上架" })
+                true
+            }
+            "list.search" -> {
+                openSearch(context, args.optString("q").ifBlank { args.optString("query") })
+                true
+            }
+            else -> false
+        }
+    }
+
     /** Opens a JS-defined page from a source navigation item. */
     fun openV2PageFromNav(context: Context, item: cn.freeplayer.mini.core.model.NavItem) {
+        val navParams = org.json.JSONObject()
+        item.params.forEach { (key, value) -> navParams.put(key, value) }
+        if (openLegacyPage(context, item.page, navParams, item.title)) return
         val page = if (item.page == "page" || item.page == "list") {
             item.params["page"].orEmpty().ifBlank { item.page }
         } else {
@@ -197,12 +225,10 @@ object Router {
             "page" -> {
                 val page = target.optString("page").trim()
                 if (page.isNotEmpty()) {
-                    openV2Page(
-                        context,
-                        page,
-                        target.optJSONObject("args") ?: org.json.JSONObject(),
-                        target.optString("title"),
-                    )
+                    val args = target.optJSONObject("args") ?: org.json.JSONObject()
+                    if (!openLegacyPage(context, page, args, target.optString("title"))) {
+                        openV2Page(context, page, args, target.optString("title"))
+                    }
                 }
             }
             "search" -> {

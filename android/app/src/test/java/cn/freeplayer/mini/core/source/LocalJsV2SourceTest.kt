@@ -321,6 +321,45 @@ class LocalJsV2SourceTest {
     }
 
     @Test
+    fun playWithoutManifestPolicyReusesSafeHeadersFromItsMediaProbe() = runBlocking {
+        val js = """
+            var __FP_SOURCE_V2 = {
+              manifest:{id:'unit',name:'Unit',protocol:'2',capabilities:['play']},
+              start:function(op,args){
+                if (op !== 'play') throw new Error('unexpected operation');
+                return {type:'http',request:{method:'GET',url:'$ORIGIN/media/playlist.m3u8',
+                  headers:{'User-Agent':'Browser/1.0','Referer':'$ORIGIN/','Origin':'$ORIGIN',
+                    'Accept':'*/*','X-Trace':'only-for-api'}},state:{}};
+              },
+              resume:function(state,response){
+                if (response.status !== 200) throw new Error('playlist failed');
+                return {type:'result',data:{
+                  source:'unit',item_id:'item',episode_id:'ep',expires_at:4102444800,
+                  decryption:{location:'none',scheme:'none',required:false},
+                  streams:[{id:'hls-720',protocol:'hls',container:'hls',codec:'h264',
+                    mime_type:'application/vnd.apple.mpegurl',url:'$ORIGIN/media/720p/video.m3u8',
+                    quality:'720p',width:1280.0,height:720,
+                    decryption:{location:'none',scheme:'none',required:false}}]
+                }};
+              }
+            };
+        """.trimIndent()
+        val plugin = LocalJsV2Plugin(
+            loadScript = { js },
+            allowedOrigins = emptySet(),
+            transport = LocalJsV2Transport { _, _, _ -> LocalJsV2Response(200, "#EXTM3U") },
+            allowAll = true,
+        )
+        val adapter = LocalJsV2Source(record, plugin).also { it.init().getOrThrow() }
+        val plan = adapter.play(PlayRequest("item", "ep"))
+        assertEquals("Browser/1.0", plan.mediaHeaders["User-Agent"])
+        assertEquals("$ORIGIN/", plan.mediaHeaders["Referer"])
+        assertEquals(ORIGIN, plan.mediaHeaders["Origin"])
+        assertEquals("*/*", plan.mediaHeaders["Accept"])
+        assertFalse(plan.mediaHeaders.keys.any { it.equals("X-Trace", ignoreCase = true) })
+    }
+
+    @Test
     fun rejectsProtectedNonDirectAndHeaderBasedPlansBeforePlayerHandoff() = runBlocking {
         val rejected = listOf<(JSONObject, JSONObject) -> Unit>(
             { plan, _ -> plan.getJSONObject("decryption").put("required", true) },

@@ -307,6 +307,7 @@ internal class CencMediaDataSource(
     private val calls: okhttp3.Call.Factory,
     private val now: () -> Long,
     private val keyHex: String,
+    private val mediaHeaders: Map<String, String> = emptyMap(),
 ) : androidx.media3.datasource.BaseDataSource(true) {
     private var index: CencIndex? = null
     private var fileSize = -1L
@@ -455,8 +456,7 @@ internal class CencMediaDataSource(
             if (cursor > limitEnd) break
             if (++rounds > 512) throw DirectMediaRejected("V2 media range is too large")
             val request = okhttp3.Request.Builder().url(url).get()
-                .header("User-Agent", MEDIA_USER_AGENT)
-                .header("Accept-Encoding", "identity")
+                .applyMediaHeaders(mediaHeaders)
                 .header("Range", "bytes=$cursor-$limitEnd")
                 .build()
             var nextCursor = -1L
@@ -584,8 +584,7 @@ internal class CencMediaDataSource(
             return m.total ?: (m.end + 1)
         }
         val head = okhttp3.Request.Builder().url(target).head()
-            .header("User-Agent", MEDIA_USER_AGENT)
-            .header("Accept-Encoding", "identity")
+            .applyMediaHeaders(mediaHeaders)
             .build()
         if (now() >= validUntil) throw DirectMediaExpired()
         runCatching {
@@ -598,8 +597,7 @@ internal class CencMediaDataSource(
         }
         if (now() >= validUntil) throw DirectMediaExpired()
         val probe = okhttp3.Request.Builder().url(target).get()
-            .header("User-Agent", MEDIA_USER_AGENT)
-            .header("Accept-Encoding", "identity")
+            .applyMediaHeaders(mediaHeaders)
             .header("Range", "bytes=0-4294967295")
             .build()
         return runCatching {
