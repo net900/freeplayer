@@ -29,6 +29,38 @@ use super::{
 };
 
 const GLOBAL: &str = "__FP_SOURCE_V2";
+
+tokio::task_local! {
+    /// Safe host-fixed headers observed during one play operation. Older
+    /// scripts may predate `manifest.policy`; their play steps already send
+    /// the CDN-required Referer/Origin/User-Agent for playlist probes.
+    static PLAY_MEDIA_HEADERS: Arc<std::sync::Mutex<BTreeMap<String, String>>>;
+}
+
+fn capture_play_headers(request: &V2HttpRequest) {
+    let Ok(capture) = PLAY_MEDIA_HEADERS.try_with(Arc::clone) else {
+        return;
+    };
+    let Ok(mut map) = capture.lock() else {
+        return;
+    };
+    for (name, value) in request.headers() {
+        let key = name.as_str().to_ascii_lowercase();
+        if !matches!(
+            key.as_str(),
+            "user-agent" | "accept" | "accept-language" | "referer" | "origin"
+        ) {
+            continue;
+        }
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        if value.is_empty() || value.len() > 2048 || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        map.insert(key, value.to_string());
+    }
+}
 const OPERATIONS: &[&str] = &[
     "search",
     "detail",
@@ -1892,15 +1924,33 @@ impl LocalV2Source {
                 );
             }
         }
-        let data = self.run("play", args).await?;
+        let captured = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let data = PLAY_MEDIA_HEADERS
+            .scope(captured.clone(), async { self.run("play", args).await })
+            .await?;
         let plan = play::direct_plan(data, request, &self.policy)?;
         if !plan.is_hls() {
             return Ok(plan);
         }
-        self.register_hls_plan(plan).await
+        let headers = {
+            let declared = self.policy.media_headers();
+            if declared.is_empty() {
+                captured
+                    .lock()
+                    .map(|captured| captured.clone())
+                    .unwrap_or_default()
+            } else {
+                declared
+            }
+        };
+        self.register_hls_plan(plan, headers).await
     }
 
-    async fn register_hls_plan(&self, plan: V2DirectPlan) -> Result<V2DirectPlan, V2Error> {
+    async fn register_hls_plan(
+        &self,
+        plan: V2DirectPlan,
+        headers: BTreeMap<String, String>,
+    ) -> Result<V2DirectPlan, V2Error> {
         let Some(hls) = plan.clone().hls_plan() else {
             return Ok(plan);
         };
@@ -1916,7 +1966,6 @@ impl LocalV2Source {
                 proxy
             }
         };
-        let headers = self.policy.media_headers();
         let mut streams = Vec::with_capacity(hls.streams.len());
         for mut stream in hls.streams {
             let upstream = stream.url.clone();
@@ -2057,6 +2106,7 @@ impl LocalV2Source {
                         return Err(V2Error::host("V2 HTTP request count limit exceeded"));
                     }
                     let request = self.policy.validate(request)?;
+                    capture_play_headers(&request);
                     let now = Instant::now();
                     let at = expires_at.min(now + self.limits.request);
                     if at <= now {
@@ -2097,7 +2147,9 @@ impl LocalV2Source {
                     }
                     let mut prepared = Vec::with_capacity(batch);
                     for request in requests {
-                        prepared.push(self.policy.validate(request)?);
+                        let request = self.policy.validate(request)?;
+                        capture_play_headers(&request);
+                        prepared.push(request);
                     }
                     let now = Instant::now();
                     let at = expires_at.min(now + self.limits.request);

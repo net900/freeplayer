@@ -23,7 +23,7 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::redirect::{Action, Attempt, Policy};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use url::Url;
+use url::{Host, Url};
 
 const MAX_STREAMS: usize = 24;
 const MAX_TOKENS: usize = 6_000;
@@ -34,6 +34,17 @@ const MAX_RESPONSE_BYTES: usize = 64 << 20;
 const MAX_REDIRECTS: usize = 5;
 const PREFETCH_AHEAD: usize = 8;
 const PREFETCH_CONCURRENCY: usize = 3;
+
+fn same_media_site(previous: &Url, next: &Url) -> bool {
+    let (Some(Host::Domain(left)), Some(Host::Domain(right))) = (previous.host(), next.host()) else {
+        return false;
+    };
+    let left = left.trim_end_matches('.').to_ascii_lowercase();
+    let right = right.trim_end_matches('.').to_ascii_lowercase();
+    left == right
+        || (left.contains('.') && right.ends_with(&format!(".{left}")))
+        || (right.contains('.') && left.ends_with(&format!(".{right}")))
+}
 
 fn redirect_action(attempt: Attempt<'_>) -> Action {
     if attempt.previous().len() >= MAX_REDIRECTS {
@@ -50,11 +61,7 @@ fn redirect_action(attempt: Attempt<'_>) -> Action {
     {
         return attempt.error("unsafe redirect target");
     }
-    let same_host = previous
-        .host_str()
-        .zip(next.host_str())
-        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
-    if !same_host || (previous.scheme() == "https" && next.scheme() == "http") {
+    if !same_media_site(previous, next) || (previous.scheme() == "https" && next.scheme() == "http") {
         return attempt.error("cross-origin redirect is not allowed");
     }
     let previous_port = previous.port_or_known_default();
@@ -112,6 +119,9 @@ impl HlsProxy {
         let port = listener.local_addr()?.port();
         let state = Arc::new(ProxyState {
             client: reqwest::Client::builder()
+                // The app's V2 transport bypasses system proxies; the proxy must
+                // reach the same CDN edge directly even if the OS has a proxy note.
+                .no_proxy()
                 .connect_timeout(Duration::from_secs(15))
                 .pool_idle_timeout(Some(Duration::from_secs(20)))
                 .redirect(Policy::custom(redirect_action))
@@ -287,13 +297,44 @@ impl ProxyState {
         range: Option<&str>,
         limit: usize,
     ) -> Result<Fetched, HlsError> {
+        // Transient CDN/network failures are common on mobile-style edges; a
+        // short retry keeps the local proxy from turning them into a fatal 502.
+        let mut attempt = 0u8;
+        loop {
+            let result = self.fetch_once(url, headers, range, limit).await;
+            let retry = match &result {
+                Ok(fetched) => fetched.status == 408 || fetched.status == 429 || fetched.status >= 500,
+                Err(_) => true,
+            };
+            if !retry || attempt >= 2 {
+                return result;
+            }
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(120 * attempt as u64)).await;
+        }
+    }
+
+    async fn fetch_once(
+        &self,
+        url: &Url,
+        headers: &BTreeMap<String, String>,
+        range: Option<&str>,
+        limit: usize,
+    ) -> Result<Fetched, HlsError> {
         let mut request = self
             .client
             .get(url.clone())
             .header(ACCEPT_ENCODING, "identity")
             .timeout(Duration::from_secs(30));
+        let mut has_accept = false;
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            }
             request = request.header(name, value);
+        }
+        if !has_accept {
+            request = request.header(reqwest::header::ACCEPT, "*/*");
         }
         if let Some(range) = range.filter(|range| !range.is_empty()) {
             request = request.header(RANGE, range);

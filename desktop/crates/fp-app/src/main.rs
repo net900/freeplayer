@@ -22392,9 +22392,13 @@ impl App {
         }
 
         let progress_changed = (position - self.last_progress_pos).abs() >= 0.5;
+        let first_progress = self.last_progress_pos <= 0.0 && position > 0.5;
+        // HLS plans may briefly report an unknown duration; position alone is
+        // enough to record what the viewer is watching. Save the first real
+        // position immediately instead of waiting for the next 5 s tick.
         if self.settings.remember_progress
-            && duration > 0.5
-            && self.last_progress_at.elapsed() >= Duration::from_secs(5)
+            && (duration > 0.5 || position > 0.5)
+            && (first_progress || self.last_progress_at.elapsed() >= Duration::from_secs(5))
             && (progress_changed || !paused)
         {
             if local_playback {
@@ -28650,7 +28654,6 @@ impl App {
             .filter(|row| row.source_id == source_id)
             .cloned()
             .collect::<Vec<_>>();
-        rows.retain(|row| !row.cover.trim().is_empty());
         rows.sort_by(|a, b| {
             history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at))
         });
@@ -28765,23 +28768,44 @@ impl App {
                         egui::vec2(80.0, 104.0),
                     );
                     if ui.is_rect_visible(thumb) {
-                        if let Some((texture, size, alpha)) = self.cover_texture_at(&row.cover, 160)
-                        {
-                            design::paint_cover(
-                                ui.painter(),
-                                texture,
-                                thumb,
-                                design::cover_uv(size, thumb),
-                                4.0,
-                                image_tint(alpha),
-                            );
+                        let cover = row.cover.trim();
+                        if !cover.is_empty() {
+                            if let Some((texture, size, alpha)) = self.cover_texture_at(cover, 160) {
+                                design::paint_cover(
+                                    ui.painter(),
+                                    texture,
+                                    thumb,
+                                    design::cover_uv(size, thumb),
+                                    4.0,
+                                    image_tint(alpha),
+                                );
+                            } else {
+                                design::paint_skeleton(
+                                    ui.painter(),
+                                    thumb,
+                                    4.0,
+                                    ui.input(|input| input.time),
+                                    palette,
+                                );
+                            }
                         } else {
-                            design::paint_skeleton(
-                                ui.painter(),
+                            ui.painter().rect_filled(
                                 thumb,
                                 4.0,
-                                ui.input(|input| input.time),
-                                palette,
+                                design::with_alpha(palette.text, 0.06),
+                            );
+                            let initial = row
+                                .title
+                                .chars()
+                                .find(|ch| !ch.is_whitespace())
+                                .map(|ch| ch.to_uppercase().collect::<String>())
+                                .unwrap_or_else(|| "?".to_string());
+                            ui.painter().text(
+                                thumb.center(),
+                                egui::Align2::CENTER_CENTER,
+                                initial,
+                                egui::FontId::proportional(24.0),
+                                palette.accent,
                             );
                         }
                     }

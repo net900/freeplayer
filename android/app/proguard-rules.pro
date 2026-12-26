@@ -29,3 +29,7 @@
 -keepclasseswithmembernames class * { native <methods>; }
 -keep class androidx.media3.container.** { *; }
 -dontwarn androidx.media3.**
+
+# Conscrypt reads the trust manager policy reflectively; R8 must keep it for ECH.
+-keep class cn.freeplayer.mini.core.source.EchPolicy { *; }
+-keep class cn.freeplayer.mini.core.source.EchTrustManager { *; }

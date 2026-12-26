@@ -40,6 +40,9 @@ pub(crate) struct Fetcher {
 impl Fetcher {
     pub fn new(cancel: Arc<AtomicBool>) -> Self {
         let agent = ureq::Agent::config_builder()
+            // HLS URLs, including the loopback proxy, must never be routed
+            // through an ambient HTTP proxy configured by the OS/environment.
+            .proxy(None)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(15)))
             .timeout_recv_body(Some(Duration::from_secs(60)))
