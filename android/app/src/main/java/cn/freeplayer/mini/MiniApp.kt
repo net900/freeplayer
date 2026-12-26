@@ -8,7 +8,9 @@ import coil.memory.MemoryCache
 import cn.freeplayer.mini.core.CrashLogger
 import cn.freeplayer.mini.core.StartupTrace
 import cn.freeplayer.mini.core.source.RhinoSnapshotCache
+import cn.freeplayer.mini.core.net.EncryptedImageInterceptor
 import coil.request.CachePolicy
+import okhttp3.OkHttpClient
 import java.io.File
 
 class MiniApp : Application(), ImageLoaderFactory {
@@ -27,6 +29,11 @@ class MiniApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
+            .okHttpClient(
+                OkHttpClient.Builder()
+                    .addInterceptor(EncryptedImageInterceptor())
+                    .build(),
+            )
             // Opt in on small browse covers, never animate every image by default.
             .crossfade(false)
             .allowRgb565(true)
@@ -39,7 +46,7 @@ class MiniApp : Application(), ImageLoaderFactory {
             // cache instead of being re-downloaded on every cold start.
             .diskCache(
                 DiskCache.Builder()
-                    .directory(File(cacheDir, "image_cache"))
+                    .directory(File(cacheDir, "image_cache_v2"))
                     .maxSizeBytes(160L * 1024 * 1024)
                     .build(),
             )

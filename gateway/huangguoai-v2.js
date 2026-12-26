@@ -88,6 +88,14 @@ function shortText(s, max) {
     if (!max || s.length <= max) return s;
     return s.slice(0, max) + '…';
 }
+function compactHot(n) {
+    n = Number(n);
+    if (!isFinite(n) || n <= 0) return '';
+    if (n >= 100000000) return (n / 100000000).toFixed(1).replace(/\.0$/, '') + '亿';
+    if (n >= 10000000) return String(Math.round(n / 10000)) + '万';
+    if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
+    return String(Math.round(n));
+}
 function randomHex(n) {
     var out = '', chars = '0123456789abcdef', i;
     var x = (((new Date()).getTime() & 0xffffffff) ^ Math.floor(Math.random() * 4294967296)) >>> 0;
@@ -124,12 +132,72 @@ function authorName(v) {
     return trim(txt(v));
 }
 function badgesFor(v) {
-    var out = [], seen = {}, id, i;
+    var out = [], seen = {}, i;
     function add(b) { if (b && !seen[b]) { seen[b] = 1; out.push(b); } }
     if (Number(v && v.is_original) === 1) add('原创');
     if (Number(v && v.is_hot) === 1) add('热播');
     var newAt = Number(v && v.new_at) || 0;
     if (newAt > 0 && nowSec() - newAt < 7 * 86400) add('新片');
+    return out;
+}
+function truthy(v) { return v === true || v === 1 || v === '1' || v === 'true'; }
+function episodeCountOf(v) {
+    var finished = truthy(v && v.is_finished);
+    var cur = parseInt(v && v.episode_count, 10);
+    if (!isFinite(cur) || cur < 0) cur = 0;
+    var total = parseInt(v && v.total_episodes, 10);
+    if (!isFinite(total) || total < 0) total = 0;
+    if (finished && total > 0) return total;
+    return cur > 0 ? cur : total;
+}
+function episodeLabelOf(v, count) {
+    if (!(count > 0)) return '';
+    return truthy(v && v.is_finished) ? ('全' + count + '集') : ('更新至' + count + '集');
+}
+function scoreTextOf(score) {
+    score = Number(score);
+    return isFinite(score) && score > 0 ? score.toFixed(1) : '';
+}
+function hotOf(v) {
+    var hot = Number(v && v.hot);
+    if (!isFinite(hot) || hot <= 0) hot = Number(v && v.play_count);
+    if (!isFinite(hot) || hot < 0) hot = 0;
+    return hot;
+}
+function cateNameOf(v) {
+    var cateId = txt(v && v.cate_id);
+    return CATE_NAMES[cateId] || trim(txt(v && v.cate_name)) || '';
+}
+function displayTagsOf(v, cateName) {
+    var out = [], seen = {}, i, src;
+    function add(x) {
+        x = trim(txt(x));
+        if (x && !seen[x]) { seen[x] = 1; out.push(x); }
+    }
+    if (cateName) add(cateName);
+    if (Number(v && v.is_original) === 1) add('原创');
+    src = tagsOf(v && v.tags);
+    for (i = 0; i < src.length; i++) add(src[i]);
+    return out;
+}
+function cardBadgesOf(v, epCount, score, hot) {
+    var out = [], seen = {};
+    function add(b) {
+        b = trim(txt(b));
+        if (b && !seen[b]) { seen[b] = 1; out.push(b); }
+    }
+    var ep = episodeLabelOf(v, epCount);
+    if (ep) add(ep);
+    var scoreText = scoreTextOf(score);
+    if (scoreText) add(scoreText + '分');
+    if (hot > 0) add(compactHot(hot) + '热度');
+    if (out.length < 3) {
+        if (Number(v && v.is_original) === 1) add('原创');
+        if (Number(v && v.is_hot) === 1) add('热播');
+        var newAt = Number(v && v.new_at) || 0;
+        if (newAt > 0 && nowSec() - newAt < 7 * 86400) add('新片');
+        if (out.length < 3 && truthy(v && v.is_finished)) add('完结');
+    }
     return out;
 }
 
@@ -395,14 +463,15 @@ function seqIv(seq) {
 /* -------------------------------------------------------------- item mapping */
 
 function itemExtraBase(id, v, epCount, duration) {
-    var tags = tagsOf(v && v.tags);
     var cateId = txt(v && v.cate_id);
-    var cateName = CATE_NAMES[cateId] || '';
-    var score = Number(v && v.score);
-    if (!isFinite(score)) score = 0;
+    var cateName = cateNameOf(v);
+    var finished = truthy(v && v.is_finished);
+    var scoreText = scoreTextOf(v && v.score);
+    var hot = hotOf(v);
+    var displayTags = displayTagsOf(v, cateName);
     var author = authorName(v && v.author);
-    var hot = Number(v && v.hot);
-    if (!isFinite(hot)) hot = 0;
+    var favorite = Number(v && v.favorite_count);
+    if (!isFinite(favorite)) favorite = Number(v && v.collect_count) || 0;
     var extra = {
         page_url: ORIGIN + '/video/' + id + '/',
         duration_sec: duration || 0,
@@ -410,19 +479,26 @@ function itemExtraBase(id, v, epCount, duration) {
         episode_id: '1',
         cover_large: cleanCover(v && v.cover),
         backdrop: cleanCover(v && v.cover),
-        score: score,
+        score: scoreText || 0,
         hot: hot,
+        heat: hot,
+        play_count: hot,
         collect_count: Number(v && v.collect_count) || 0,
+        favorite_count: favorite,
         like_count: Number(v && v.like_count) || 0,
         comment_count: Number(v && v.comment_count) || 0,
-        is_finished: !!((v && v.is_finished)),
+        episode_cnt: epCount || 0,
+        finished: finished ? 'true' : 'false',
+        status: finished ? 1 : 0,
+        is_finished: finished,
         is_original: Number(v && v.is_original) || 0,
         is_hot: Number(v && v.is_hot) || 0,
         author: author,
         author_id: v && v.author && v.author.id ? txt(v.author.id) : '',
         cate_id: cateId,
         cate_name: cateName,
-        tags: tags
+        category: cateName,
+        tags: displayTags
     };
     if (v && v.new_at) extra.new_at = Number(v.new_at) || 0;
     if (v && v.publish_at) extra.publish_at = txt(v.publish_at);
@@ -435,16 +511,20 @@ function itemFromApi(v) {
     var title = trim(txt(v.title)) || ('短剧 ' + id);
     var cover = cleanCover(v.cover);
     var description = txt(v.description);
-    var epCount = parseInt(v.episode_count, 10);
-    if (!isFinite(epCount) || epCount < 0) epCount = parseInt(v.total_episodes, 10) || 0;
+    var epCount = episodeCountOf(v);
     var duration = parseInt(v.duration, 10);
     if (!isFinite(duration) || duration < 0) duration = 0;
-    var tags = tagsOf(v.tags);
+    var cateName = cateNameOf(v);
+    var tags = displayTagsOf(v, cateName);
+    var score = Number(v.score);
+    var hot = hotOf(v);
+    var subtitle = tags.slice(0, 3).join(' · ');
+    if (!subtitle) subtitle = txt(v.created_at || v.play_at || '');
     return {
         source: SOURCE_ID, id: id, item_id: id, type: 'video',
         title: title, cover: cover, description: description,
-        episode_count: epCount, updated_at: txt(v.created_at || v.play_at || ''),
-        badges: badgesFor(v), tags: tags,
+        episode_count: epCount, updated_at: subtitle,
+        badges: cardBadgesOf(v, epCount, score, hot), tags: tags,
         extra: itemExtraBase(id, v, epCount, duration)
     };
 }
@@ -454,7 +534,6 @@ function itemFromRank(v) {
     if (!id) return null;
     var title = trim(txt(v.title)) || ('短剧 ' + id);
     var cover = cleanCover(v.cover);
-    var tags = tagsOf(v.tags);
     var metrics = isObj(v.metrics) ? v.metrics : {};
     var metricLabel = trim(txt(v.metric_label)) || '热度';
     var metricValue = Number(v.metric_value);
@@ -464,25 +543,37 @@ function itemFromRank(v) {
     var cateName = trim(txt(v.cate_name));
     var score = Number(v.score);
     if (!isFinite(score)) score = 0;
-    var badges = rank > 0 ? ['TOP' + rank] : [];
+    var epCount = parseInt(v.episode_count, 10) || 0;
+    var finished = truthy(v.is_finished);
+    var hot = Number(metrics.play) || 0;
+    var meta = {
+        episode_count: epCount, is_finished: finished, is_original: 0, is_hot: 0,
+        hot: hot, cate_name: cateName, tags: tagsOf(v.tags), new_at: 0
+    };
+    var tags = displayTagsOf(meta, cateName);
+    var metaBadges = cardBadgesOf(meta, epCount, score, hot);
+    var badges = rank > 0 ? ['TOP' + rank].concat(metaBadges).slice(0, 3) : metaBadges;
     var description = metricLabel + ' ' + (formatCount(metricValue) || String(metricValue));
     if (cateName) description += ' · ' + cateName;
     if (tags.length) description += ' · ' + tags.join(' / ');
+    var scoreText = scoreTextOf(score);
     return {
         source: SOURCE_ID, id: id, item_id: id, type: 'video',
         title: title, cover: cover, description: description,
-        episode_count: parseInt(v.episode_count, 10) || 0, updated_at: '',
+        episode_count: epCount, updated_at: tags.slice(0, 3).join(' · '),
         badges: badges, tags: tags,
         extra: {
             page_url: ORIGIN + '/video/' + id + '/',
             duration_sec: 0, vid: '1', episode_id: '1',
             cover_large: cover, backdrop: cover,
-            score: score, rank: rank, metric_label: metricLabel, metric_value: metricValue,
-            hot: Number(metrics.play) || 0,
+            score: scoreText || 0, rank: rank, metric_label: metricLabel, metric_value: metricValue,
+            hot: hot, heat: hot, play_count: hot,
             collect_count: Number(metrics.collect) || 0,
+            favorite_count: Number(metrics.collect) || 0,
             like_count: Number(metrics.like) || 0,
             comment_count: Number(metrics.comment) || 0,
-            is_finished: !!(v.is_finished), cate_name: cateName,
+            episode_cnt: epCount, finished: finished ? 'true' : 'false', status: finished ? 1 : 0,
+            is_finished: finished, cate_name: cateName, category: cateName,
             tags: tags, metrics: metrics
         }
     };
@@ -498,9 +589,31 @@ function mapItems(rows, mapper) {
     }
     return out;
 }
-function listResult(data, page) {
+function applyCategoryContext(items, cateId, cateName) {
+    if ((!cateId && !cateName) || !items) return items;
+    for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (!it) continue;
+        if (!it.extra) it.extra = {};
+        if (cateId && !it.extra.cate_id) it.extra.cate_id = cateId;
+        if (cateName) {
+            if (!it.extra.cate_name) it.extra.cate_name = cateName;
+            if (!it.extra.category) it.extra.category = cateName;
+            var hasCate = false, j;
+            for (j = 0; j < it.tags.length; j++) if (it.tags[j] === cateName) { hasCate = true; break; }
+            if (!hasCate) {
+                it.tags = [cateName].concat(it.tags);
+                it.extra.tags = it.tags;
+                it.updated_at = it.tags.slice(0, 3).join(' · ');
+            }
+        }
+    }
+    return items;
+}
+function listResult(data, page, cateId, cateName) {
     var rows = data && data.items && typeof data.items.length === 'number' ? data.items : [];
     var items = mapItems(rows, itemFromApi);
+    applyCategoryContext(items, cateId, cateName);
     var pg = data && isObj(data.pagination) ? data.pagination : {};
     var cur = parseInt(pg.page, 10) || page;
     var pages = parseInt(pg.pages, 10) || 0;
@@ -701,6 +814,23 @@ function detailItem(data, itemId) {
     var duration = parseInt(data.duration, 10);
     if (!isFinite(duration) || duration < 0) duration = 0;
     var ex = item.extra;
+    var tv = isObj(data.tracking_video) ? data.tracking_video : {};
+    var counts = isObj(data.counts) ? data.counts : {};
+    var finished = truthy(data.is_finished);
+    var epCount = Number(item.episode_count) || episodeCountOf(data);
+    if (epCount <= 0 && data.episodes && typeof data.episodes.length === 'number') epCount = data.episodes.length;
+    var hot = Number(counts.hot) || Number(data.hot) || 0;
+    var score = Number(data.score) || 0;
+    var cateId = txt(data.cate_id) || txt(tv.video_type_id) || ex.cate_id || '';
+    var cateName = CATE_NAMES[cateId] || trim(txt(tv.video_type_name)) || ex.cate_name || '';
+    var dtags = displayTagsOf(data, cateName);
+    item.episode_count = epCount;
+    item.tags = dtags;
+    item.updated_at = dtags.slice(0, 3).join(' · ') || txt(data.created_at || '');
+    item.badges = cardBadgesOf({
+        episode_count: epCount, is_finished: data.is_finished,
+        is_original: data.is_original, is_hot: data.is_hot, new_at: 0
+    }, epCount, score, hot);
     ex.page_url = ORIGIN + '/video/' + id + '/';
     ex.duration_sec = duration;
     ex.vid = '1';
@@ -708,20 +838,26 @@ function detailItem(data, itemId) {
     ex.cover_large = item.cover;
     ex.backdrop = item.cover;
     ex.description = item.description;
-    var counts = isObj(data.counts) ? data.counts : {};
-    ex.hot = Number(counts.hot) || 0;
+    ex.hot = hot;
+    ex.heat = hot;
+    ex.play_count = hot;
     ex.collect_count = Number(counts.collect) || 0;
+    ex.favorite_count = Number(counts.collect) || 0;
     ex.like_count = Number(counts.like) || 0;
     ex.comment_count = Number(counts.comment) || 0;
-    ex.score = Number(data.score) || 0;
-    ex.is_finished = !!data.is_finished;
+    ex.score = scoreTextOf(score) || 0;
+    ex.episode_cnt = epCount;
+    ex.finished = finished ? 'true' : 'false';
+    ex.status = finished ? 1 : 0;
+    ex.is_finished = finished;
     ex.is_original = Number(data.is_original) || 0;
     ex.is_hot = Number(data.is_hot) || 0;
     ex.author = authorName(data.author) || ex.author || '';
     ex.author_id = data.author && data.author.id ? txt(data.author.id) : ex.author_id || '';
-    ex.cate_id = txt(data.cate_id) || ex.cate_id || '';
-    ex.cate_name = CATE_NAMES[ex.cate_id] || ex.cate_name || '';
-    ex.tags = tagsOf(data.tags);
+    ex.cate_id = cateId;
+    ex.cate_name = cateName;
+    ex.category = cateName;
+    ex.tags = dtags;
     if (data.tag_links && typeof data.tag_links.length === 'number') ex.tag_links = data.tag_links;
     if (data.breadcrumb && typeof data.breadcrumb.length === 'number') ex.breadcrumb = data.breadcrumb;
     ex.meta_fields = buildMetaFields(data, item);
@@ -729,13 +865,14 @@ function detailItem(data, itemId) {
 }
 function attachRelated(item, data) {
     if (!item || !item.extra) return item;
-    var list = mapItems(data && data.items, itemFromApi);
+    var raw = data && data.items && typeof data.items.length === 'number' ? data.items : (data && typeof data.length === 'number' ? data : []);
+    var list = mapItems(raw, itemFromApi);
     var out = [], i;
     for (i = 0; i < list.length && out.length < 12; i++) {
         if (list[i].id === item.id) continue;
         out.push(list[i]);
     }
-    item.extra.related_groups = out.length ? [{ title: '相关推荐', items: out }] : [];
+    item.extra.related_groups = out.length ? [{ title: '猜你喜欢', items: out }] : [];
     item.extra.related = out;
     item.extra.recommendations = out;
     return item;
@@ -839,22 +976,32 @@ function uiPageStart(args) {
         if (oTab === 'duanju') oQuery += '&cate_id=24';
         else if (oTab === 'manju') oQuery += '&cate_id=25';
         oQuery += '&sort=' + oSort;
+        var oCateId = oTab === 'duanju' ? '24' : (oTab === 'manju' ? '25' : '');
         var os = {
             op: 'ui_page', kind: 'original', pageNum: cursor,
             title: title || '黄果原创', tabs: ORIGINAL_TABS, active_tab: oTab,
-            sorts: SORT_ALL, active_sort: oSort
+            sorts: SORT_ALL, active_sort: oSort,
+            cateId: oCateId, cateName: oCateId ? CATE_NAMES[oCateId] : ''
         };
         return getStep(os, api('/api/videos?' + oQuery + '&page=' + cursor + '&size=' + PAGE_SIZE), apiHeaders());
     }
 
-    if (pageName === 'channel') {
+    if (pageName === 'channel' || pageName === 'duanju' || pageName === 'manju') {
         var route = trim(txt(args.route) || txt(params.route));
         var cateId = trim(txt(args.cate_id) || txt(params.cate_id));
-        if (!cateId) {
-            if (route === 'ai-duanju') cateId = '24';
-            else if (route === 'ai-manju') cateId = '25';
+        if (pageName === 'duanju') {
+            if (!cateId) cateId = '24';
+            if (!route) route = 'ai-duanju';
+        } else if (pageName === 'manju') {
+            if (!cateId) cateId = '25';
+            if (!route) route = 'ai-manju';
+        } else {
+            if (!cateId) {
+                if (route === 'ai-duanju') cateId = '24';
+                else if (route === 'ai-manju') cateId = '25';
+            }
+            if (!route) route = CATE_ROUTES[cateId] || '';
         }
-        if (!route) route = CATE_ROUTES[cateId] || '';
         var chTab = pickFrom(CHANNEL_TABS, tab || sortArg, 'id');
         var chTitle = title || (cateId === '25' || route === 'ai-manju' ? 'AI漫剧' : 'AI短剧');
         var chQuery = cateId ? ('cate_id=' + encodeURIComponent(cateId)) : ('cate_id=' + (route === 'ai-manju' ? '25' : '24'));
@@ -862,7 +1009,8 @@ function uiPageStart(args) {
         var cs = {
             op: 'ui_page', kind: 'channel', pageNum: cursor,
             title: chTitle, tabs: CHANNEL_TABS, active_tab: chTab,
-            sorts: [], active_sort: ''
+            sorts: [], active_sort: '',
+            cateId: cateId, cateName: CATE_NAMES[cateId] || chTitle
         };
         return getStep(cs, api('/api/videos?' + chQuery + '&page=' + cursor + '&size=' + PAGE_SIZE), apiHeaders());
     }
@@ -922,7 +1070,7 @@ function uiPageResume(state, res) {
         return ok(sout);
     }
     if (kind === 'original' || kind === 'channel' || kind === 'tag') {
-        var lr = listResult(data, page);
+        var lr = listResult(data, page, state.cateId, state.cateName);
         var out = uiListStateOut(state, lr, { empty_text: '暂无内容' });
         return ok(out);
     }
@@ -1006,7 +1154,11 @@ function startInner(operation, args) {
         var channel = trim(txt(args.channel)).toLowerCase();
         var base = has(FEED_QUERIES, channel) ? FEED_QUERIES[channel] : FEED_QUERIES[''];
         var fpage = clampInt(args.cursor, 1, 100000, 1);
-        var fstate = { op: 'feed', page: fpage, base: base, channel: channel };
+        var fCateId = channel === 'duanju' ? '24' : (channel === 'manju' ? '25' : '');
+        var fstate = {
+            op: 'feed', page: fpage, base: base, channel: channel,
+            cateId: fCateId, cateName: fCateId ? CATE_NAMES[fCateId] : ''
+        };
         return getStep(fstate, api('/api/videos?' + base + '&page=' + fpage + '&size=' + PAGE_SIZE), apiHeaders());
     }
 
@@ -1062,15 +1214,37 @@ function startInner(operation, args) {
         var pid = validId(args.item_id || args.id);
         if (!pid) return fail('bad_request', 'invalid item_id');
         var pep = validEpisode(args.episode_id, pid);
-        var pstate = {
-            op: 'play', stage: 'hello', itemId: pid, ep: pep,
-            visitor: randomHex(32),
+        var pmeta = {
+            itemId: pid, ep: pep,
             preview: !!args.preview,
             maxHeight: clampInt(args.max_height, 0, 100000, 0),
             quality: trim(txt(args.quality))
         };
-        var helloBody = JSON.stringify({ v: 1, type: 'hello', client_pub: G_PUB_B64 });
-        return postStep(pstate, api('/api/playback/request'), edgeHeaders(), helloBody);
+        return edgeStart('play', 'playback', 'POST',
+            '/api/videos/' + pid + '/episodes/' + pep + '/playback',
+            '{}', 'application/json', pmeta);
+    }
+
+    if (operation === 'comments' || operation === 'comments_reply') {
+        var cidItem = validId(args.item_id || args.id);
+        if (!cidItem) return fail('bad_request', 'invalid item_id');
+        var cep = validEpisode(args.episode_id, cidItem);
+        var cpage = clampInt(args.cursor, 1, 100000, 1);
+        var climit = clampInt(args.limit, 1, 50, 20);
+        var cmeta = {
+            itemId: cidItem, ep: cep, page: cpage, limit: climit,
+            reply: operation === 'comments_reply', kind: trim(txt(args.kind))
+        };
+        if (operation === 'comments_reply') {
+            var parentId = validId(args.comment_id);
+            if (!parentId) return fail('bad_request', 'invalid comment_id');
+            return edgeStart('comments_reply', 'dynamic', 'GET',
+                '/api/videos/' + cidItem + '/comments/' + parentId + '/replies?page=' + cpage + '&size=' + climit,
+                '', '', cmeta);
+        }
+        return edgeStart('comments', 'dynamic', 'GET',
+            '/api/videos/' + cidItem + '/comments?ep=' + cep + '&page=' + cpage + '&size=' + climit,
+            '', '', cmeta);
     }
 
     if (operation === 'rank_meta') {
@@ -1109,7 +1283,15 @@ function startInner(operation, args) {
         if (!cat && atag && (atag === 'original' || atag === 'duanju' || atag === 'manju' || atag === 'ai-duanju' || atag === 'ai-manju'))
             cat = atag;
         if (!tag && atag && atag !== cat && atag !== 'all') tag = atag;
-        var cstate = { op: 'category', page: page };
+        var cCateId = '';
+        if (!tag) {
+            if (cat === 'duanju' || cat === 'ai-duanju') cCateId = '24';
+            else if (cat === 'manju' || cat === 'ai-manju') cCateId = '25';
+        }
+        var cstate = {
+            op: 'category', page: page,
+            cateId: cCateId, cateName: cCateId ? CATE_NAMES[cCateId] : ''
+        };
         var curl;
         if (tag) {
             curl = api('/api/videos/tag/' + encodeURIComponent(tag) + '?page=' + page + '&size=' + PAGE_SIZE + '&sort=' + sort);
@@ -1131,6 +1313,159 @@ function startInner(operation, args) {
     return fail('unsupported', 'operation is not supported');
 }
 
+function edgeStart(flow, scope, method, path, body, contentType, meta) {
+    var st = {
+        op: 'edge', flow: flow, stage: 'hello', scope: scope,
+        method: method, path: path, body: body || '', contentType: contentType || '',
+        meta: meta || {}, visitor: randomHex(32)
+    };
+    var helloBody = JSON.stringify({ v: 1, type: 'hello', client_pub: G_PUB_B64 });
+    return postStep(st, api('/api/' + scope + '/request'), edgeHeaders(), helloBody);
+}
+function parseSiteTime(v) {
+    var m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(trim(txt(v)));
+    if (!m) return 0;
+    var y = parseInt(m[1], 10), mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+    var h = parseInt(m[4] || '0', 10), mi = parseInt(m[5] || '0', 10), sec = parseInt(m[6] || '0', 10);
+    return Math.floor(Date.UTC(y, mo - 1, d, h - 8, mi, sec) / 1000);
+}
+function mapCommentItem(c, isReply) {
+    if (!isObj(c)) return null;
+    var id = trim(txt(c.id));
+    if (!id) return null;
+    var name = trim(txt(c.nickname || c.author || c.user_name)) || '匿名用户';
+    var images = [], rawImages = c.images;
+    if (rawImages && typeof rawImages.length === 'number') {
+        for (var i = 0; i < rawImages.length; i++) {
+            var im = rawImages[i];
+            var url = typeof im === 'string' ? im : (isObj(im) ? txt(im.url || im.src) : '');
+            if (!url) continue;
+            images.push({
+                url: url,
+                thumb_url: isObj(im) ? txt(im.thumb_url || im.thumb) : '',
+                width: isObj(im) ? (parseInt(im.width, 10) || 0) : 0,
+                height: isObj(im) ? (parseInt(im.height, 10) || 0) : 0
+            });
+        }
+    }
+    return {
+        id: id,
+        text: txt(c.text || c.content),
+        user_name: name,
+        avatar: txt(c.avatar),
+        created_at: parseSiteTime(c.created_at),
+        like_count: parseInt(c.like_count, 10) || 0,
+        reply_count: parseInt(c.reply_count, 10) || 0,
+        liked: !!c.liked,
+        is_mine: false,
+        score: '',
+        reply_to: isReply ? trim(txt(c.reply_to_nickname || '')) : '',
+        is_reply: !!isReply,
+        images: images
+    };
+}
+function commentsFromEdge(meta, data) {
+    var rows = data && data.items && typeof data.items.length === 'number' ? data.items : [];
+    var items = [], seen = {}, i;
+    for (i = 0; i < rows.length; i++) {
+        var it = mapCommentItem(rows[i], !!(meta && meta.reply));
+        if (!it || seen[it.id]) continue;
+        seen[it.id] = 1;
+        items.push(it);
+    }
+    var pg = data && isObj(data.pagination) ? data.pagination : {};
+    var page = parseInt(pg.page, 10) || (meta && meta.page) || 1;
+    var pages = parseInt(pg.pages, 10) || 1;
+    var total = parseInt(pg.total, 10);
+    if (!isFinite(total)) total = Number(data && data.total) || items.length;
+    var more = pages > page && items.length > 0;
+    return ok({
+        items: items,
+        total: total,
+        next: more ? String(page + 1) : '',
+        has_more: more,
+        source: SOURCE_ID,
+        score: '',
+        score_count: 0
+    });
+}
+function edgeResume(st, res) {
+    if (st.stage === 'hello') {
+        if (res.status !== 200) return fail('upstream', '接口握手 HTTP ' + res.status);
+        var hello = parseJson(res.body);
+        if (!isObj(hello) || Number(hello.v) !== 1 || hello.type !== 'hello' || !hello.kid || !hello.sid || !hello.site || !hello.server_pub || !hello.salt || !isFinite(Number(hello.server_time)))
+            return fail('upstream', '接口握手响应无效');
+        var serverPub = b64Dec(hello.server_pub);
+        if (serverPub.length !== 65 || serverPub[0] !== 4) return fail('upstream', '接口握手公钥无效');
+        var shared = serverPub.slice(1, 33);
+        var salt = b64Dec(hello.salt);
+        if (!salt.length) return fail('upstream', '接口握手盐值无效');
+        var scope = st.scope || 'playback';
+        var info = ['dx150-edge-v1', scope, hello.site, hello.kid, hello.sid].join('\n');
+        var reqKey = hkdfSha256(shared, salt, utf8Bytes(info + '\nreq'));
+        var resKey = hkdfSha256(shared, salt, utf8Bytes(info + '\nres'));
+        var seq = 1;
+        var ts = Number(hello.server_time);
+        var iv = seqIv(seq);
+        var packet = {
+            request: {
+                method: st.method || 'GET',
+                path: st.path || '',
+                body: st.body ? b64Enc(utf8Bytes(st.body)) : '',
+                content_type: st.contentType || '',
+                visitor_id: st.visitor || '0123456789abcdef0123456789abcdef',
+                channel_code: ''
+            }
+        };
+        var plain = utf8Bytes(JSON.stringify(packet));
+        var reqAad = utf8Bytes([info, 'req', seq, ts].join('\n'));
+        var ct = aesGcmEncrypt(reqKey, iv, reqAad, plain);
+        var callBody = JSON.stringify({
+            v: 1, type: 'call', kid: hello.kid, sid: hello.sid,
+            seq: seq, ts: ts, ciphertext: b64EncUrl(ct)
+        });
+        var next = {
+            op: 'edge', flow: st.flow, stage: 'call', scope: scope, meta: st.meta || {},
+            info: info, resKey: b64Enc(resKey), iv: b64Enc(iv),
+            seq: seq, ts: ts, kid: hello.kid, sid: hello.sid,
+            visitor: st.visitor
+        };
+        return postStep(next, api('/api/' + scope + '/request'), edgeHeaders(), callBody);
+    }
+    if (st.stage === 'call') {
+        if (res.status !== 200) return fail('upstream', '接口 HTTP ' + res.status);
+        var call = parseJson(res.body);
+        if (!isObj(call) || call.type !== 'result' || call.sid !== st.sid || call.kid !== st.kid ||
+            Number(call.seq) !== Number(st.seq) || Number(call.ts) !== Number(st.ts) || !call.ciphertext)
+            return fail('upstream', '接口响应不匹配');
+        var inner;
+        try {
+            var resKey2 = b64Dec(st.resKey);
+            var iv2 = b64Dec(st.iv);
+            var resAad = utf8Bytes([st.info, 'res', st.seq, st.ts].join('\n'));
+            inner = parseJson(utf8Str(aesGcmDecrypt(resKey2, iv2, resAad, b64Dec(call.ciphertext))));
+        } catch (e) {
+            return fail('upstream', '接口凭据解密失败');
+        }
+        if (!isObj(inner)) return fail('upstream', '接口响应无效');
+        var innerStatus = Number(inner.status) || 0;
+        var innerBody = txt(inner.body);
+        var payload = null;
+        if (innerBody) {
+            try { payload = parseJson(utf8Str(b64Dec(innerBody))); } catch (e2) { payload = null; }
+        }
+        if (innerStatus < 200 || innerStatus >= 300) {
+            var emsg = payload && (payload.error || payload.msg) ? txt(payload.error || payload.msg) : '接口请求失败';
+            return fail('upstream', emsg);
+        }
+        if (!isObj(payload) || Number(payload.status) !== 1 || !isObj(payload.data))
+            return fail('upstream', (payload && trim(txt(payload.msg))) || '接口参数无效');
+        if (st.flow === 'play') return playBuildPlan(st.meta || {}, payload.data);
+        if (st.flow === 'comments' || st.flow === 'comments_reply') return commentsFromEdge(st.meta || {}, payload.data);
+        return fail('bad_request', 'unknown edge flow');
+    }
+    return fail('bad_request', 'unknown edge stage');
+}
 function playBuildPlan(state, data) {
     if (!isObj(data) || !isObj(data.streams)) return fail('upstream', '播放参数无效');
     var mainUrl = trim(txt(data.streams.main));
@@ -1183,7 +1518,7 @@ function resumeInner(state, response) {
     if (st.op === 'feed' || st.op === 'new') {
         var fenv = envelopeData(res);
         if (fenv.error) return fail(fenv.code, fenv.error);
-        return ok(listResult(fenv.data, st.page));
+        return ok(listResult(fenv.data, st.page, st.cateId, st.cateName));
     }
     if (st.op === 'hero') {
         var henv = envelopeData(res);
@@ -1207,7 +1542,7 @@ function resumeInner(state, response) {
     if (st.op === 'category') {
         var cenv = envelopeData(res);
         if (cenv.error) return fail(cenv.code, cenv.error);
-        return ok(listResult(cenv.data, st.page));
+        return ok(listResult(cenv.data, st.page, st.cateId, st.cateName));
     }
     if (st.op === 'category_meta') {
         var menv = envelopeData(res);
@@ -1277,79 +1612,8 @@ function resumeInner(state, response) {
         rememberDetail(st.itemId, null, eplist);
         return ok({ item_id: st.itemId, has_more: false, items: eplist, total: eplist.length });
     }
-    if (st.op === 'play') {
-        if (st.stage === 'hello') {
-            if (res.status !== 200) return fail('upstream', '播放握手 HTTP ' + res.status);
-            var hello = parseJson(res.body);
-            if (!isObj(hello) || Number(hello.v) !== 1 || hello.type !== 'hello' || !hello.kid || !hello.sid || !hello.site || !hello.server_pub || !hello.salt || !isFinite(Number(hello.server_time)))
-                return fail('upstream', '播放握手响应无效');
-            var serverPub = b64Dec(hello.server_pub);
-            if (serverPub.length !== 65 || serverPub[0] !== 4) return fail('upstream', '播放握手公钥无效');
-            var shared = serverPub.slice(1, 33);
-            var salt = b64Dec(hello.salt);
-            if (!salt.length) return fail('upstream', '播放握手盐值无效');
-            var info = ['dx150-edge-v1', 'playback', hello.site, hello.kid, hello.sid].join('\n');
-            var reqKey = hkdfSha256(shared, salt, utf8Bytes(info + '\nreq'));
-            var resKey = hkdfSha256(shared, salt, utf8Bytes(info + '\nres'));
-            var seq = 1;
-            var ts = Number(hello.server_time);
-            var iv = seqIv(seq);
-            var packet = {
-                request: {
-                    method: 'POST',
-                    path: '/api/videos/' + st.itemId + '/episodes/' + st.ep + '/playback',
-                    body: b64Enc(utf8Bytes('{}')),
-                    content_type: 'application/json',
-                    visitor_id: st.visitor || '0123456789abcdef0123456789abcdef',
-                    channel_code: ''
-                }
-            };
-            var plain = utf8Bytes(JSON.stringify(packet));
-            var reqAad = utf8Bytes([info, 'req', seq, ts].join('\n'));
-            var ct = aesGcmEncrypt(reqKey, iv, reqAad, plain);
-            var callBody = JSON.stringify({
-                v: 1, type: 'call', kid: hello.kid, sid: hello.sid,
-                seq: seq, ts: ts, ciphertext: b64EncUrl(ct)
-            });
-            var next = {
-                op: 'play', stage: 'call', itemId: st.itemId, ep: st.ep,
-                info: info, resKey: b64Enc(resKey), iv: b64Enc(iv),
-                seq: seq, ts: ts, kid: hello.kid, sid: hello.sid,
-                visitor: st.visitor, preview: st.preview, maxHeight: st.maxHeight, quality: st.quality
-            };
-            return postStep(next, api('/api/playback/request'), edgeHeaders(), callBody);
-        }
-        if (st.stage === 'call') {
-            if (res.status !== 200) return fail('upstream', '播放接口 HTTP ' + res.status);
-            var call = parseJson(res.body);
-            if (!isObj(call) || call.type !== 'result' || call.sid !== st.sid || call.kid !== st.kid ||
-                Number(call.seq) !== Number(st.seq) || Number(call.ts) !== Number(st.ts) || !call.ciphertext)
-                return fail('upstream', '播放接口响应不匹配');
-            var inner;
-            try {
-                var resKey2 = b64Dec(st.resKey);
-                var iv2 = b64Dec(st.iv);
-                var resAad = utf8Bytes([st.info, 'res', st.seq, st.ts].join('\n'));
-                inner = parseJson(utf8Str(aesGcmDecrypt(resKey2, iv2, resAad, b64Dec(call.ciphertext))));
-            } catch (e) {
-                return fail('upstream', '播放凭据解密失败');
-            }
-            if (!isObj(inner)) return fail('upstream', '播放接口响应无效');
-            var innerStatus = Number(inner.status) || 0;
-            var innerBody = txt(inner.body);
-            var payload = null;
-            if (innerBody) {
-                try { payload = parseJson(utf8Str(b64Dec(innerBody))); } catch (e2) { payload = null; }
-            }
-            if (innerStatus < 200 || innerStatus >= 300) {
-                var emsg = payload && (payload.error || payload.msg) ? txt(payload.error || payload.msg) : '播放请求失败';
-                return fail('upstream', emsg);
-            }
-            if (!isObj(payload) || Number(payload.status) !== 1 || !isObj(payload.data))
-                return fail('upstream', (payload && trim(txt(payload.msg))) || '播放参数无效');
-            return playBuildPlan(st, payload.data);
-        }
-        return fail('bad_request', 'unknown play stage');
+    if (st.op === 'edge') {
+        return edgeResume(st, res);
     }
     if (st.op === 'ui_page') {
         return uiPageResume(st, res);
@@ -1359,7 +1623,9 @@ function resumeInner(state, response) {
 
 return {
     manifest: {
-        id: SOURCE_ID, name: '黄果短剧', protocol: '2', version: '1.0.0',
+        id: SOURCE_ID, name: '黄果短剧', protocol: '2', version: '1.0.2',
+        short_drama: true,
+        extra: { short_drama: true },
         policy: {
             origins: ['https://d2f1636icqru0f.cloudfront.net', 'https://d2prlw64zv3q3a.cloudfront.net'],
             media_domains: ['bustvg.cn', 'bnghgs.cn']
@@ -1383,8 +1649,8 @@ return {
                 {
                     title: '浏览', items: [
                         { title: '黄果原创', icon: 'new', page: 'page', params: { page: 'original', title: '黄果原创' } },
-                        { title: 'AI短剧', icon: 'category', page: 'page', params: { page: 'channel', route: 'ai-duanju', cate_id: '24', title: 'AI短剧' } },
-                        { title: 'AI漫剧', icon: 'category', page: 'page', params: { page: 'channel', route: 'ai-manju', cate_id: '25', title: 'AI漫剧' } },
+                        { title: 'AI短剧', icon: 'category', page: 'page', params: { page: 'duanju', route: 'ai-duanju', cate_id: '24', title: 'AI短剧' } },
+                        { title: 'AI漫剧', icon: 'category', page: 'page', params: { page: 'manju', route: 'ai-manju', cate_id: '25', title: 'AI漫剧' } },
                         { title: '专题', icon: 'category', page: 'page', params: { page: 'topics', title: '专题' } },
                         { title: '排行榜', icon: 'leaderboard', page: 'page', params: { page: 'ranking', title: '排行榜' } }
                     ]
@@ -1409,6 +1675,7 @@ return {
         },
         capabilities: [
             'feed', 'hero', 'search', 'detail', 'episodes', 'play', 'download',
+            'comments', 'comments_reply',
             'rank', 'rank_meta', 'new', 'category', 'category_meta', 'ui_page'
         ]
     },

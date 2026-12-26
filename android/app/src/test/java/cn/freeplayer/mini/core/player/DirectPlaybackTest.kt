@@ -249,6 +249,55 @@ class DirectPlaybackTest {
         assertEquals(listOf(null, "bytes=4-9"), calls.map { it.header("Range") })
     }
 
+    @Test fun manifestMediaHeadersRideEveryRangeRequestAndHostFramingWins() {
+        val headers = linkedMapOf(
+            "Referer" to "https://source-fixture.invalid/",
+            "Origin" to "https://source-fixture.invalid",
+            "User-Agent" to "Browser/1.0",
+            "Accept" to "*/*",
+            "Range" to "bytes=0-0",
+            "Accept-Encoding" to "gzip",
+            "Host" to "wrong.invalid",
+        )
+        val decoded = decodeDirectPlay(JSONObject("""
+            {"source":"v2","item_id":"item","episode_id":"ep","expires_at":4102444800,
+             "decryption":{"location":"none","scheme":"none","required":false},
+             "streams":[{"id":"low","url":"$LOW","quality":"480p","width":854,"height":480,
+              "codec":"h264","container":"mp4","protocol":"http","mime_type":"video/mp4"}]}
+        """), "v2", PlayRequest("item", "ep"), LocalJsV2HttpPolicy(setOf(ORIGIN)), NOW, mediaHeaders = headers)
+        val total = ByteArray(10) { (it + 1).toByte() }
+        val calls = mutableListOf<Request>()
+        val media = DirectMedia(decoded, decoded.streams.first(), "item", fake(calls) { request ->
+            when (request.header("Range")) {
+                null -> reply(request, 206, total.copyOfRange(0, 4)).header("Content-Range", "bytes 0-3/10")
+                "bytes=4-9" -> reply(request, 206, total.copyOfRange(4, 10)).header("Content-Range", "bytes 4-9/10")
+                else -> error("Unexpected Range")
+            }
+        }) { NOW }
+        val data = media.dataSource()
+        try {
+            assertEquals(10L, data.open(DataSpec(media.item.localConfiguration!!.uri)))
+            val out = ByteArray(10)
+            var offset = 0
+            while (offset < out.size) {
+                val read = data.read(out, offset, out.size - offset)
+                if (read == C.RESULT_END_OF_INPUT) break
+                offset += read
+            }
+            assertEquals(10, offset)
+        } finally { data.close() }
+        assertEquals(2, calls.size)
+        calls.forEach { request ->
+            assertEquals("https://source-fixture.invalid/", request.header("Referer"))
+            assertEquals("https://source-fixture.invalid", request.header("Origin"))
+            assertEquals("Browser/1.0", request.header("User-Agent"))
+            assertEquals("*/*", request.header("Accept"))
+            assertEquals("identity", request.header("Accept-Encoding"))
+            assertFalse(request.header("Host") == "wrong.invalid")
+        }
+        assertEquals(listOf(null, "bytes=4-9"), calls.map { it.header("Range") })
+    }
+
     @Test fun streamLevelDecryptionUsesTheSelectedStreamSpec() {
         val keyA = "00112233445566778899aabbccddeeff"
         val keyB = "ffeeddccbbaa99887766554433221100"

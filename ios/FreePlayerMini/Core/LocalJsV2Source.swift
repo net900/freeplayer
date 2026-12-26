@@ -74,8 +74,12 @@ final class LocalJsV2Source: SourceAdapter {
         }
         // Never feed plugin-provided auth, endpoints, icons, or other UI metadata
         // into legacy model readers that might trigger additional network I/O.
-        let manifest = SourceManifest.from(["id": record.id, "name": name, "protocol": "2",
-                                            "capabilities": visible.sorted()])
+        var manifestJSON: [String: Any] = ["id": record.id, "name": name, "protocol": "2",
+                                           "capabilities": visible.sorted()]
+        if raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true {
+            manifestJSON["short_drama"] = true
+        }
+        let manifest = SourceManifest.from(manifestJSON)
         try locked {
             guard !closed else { throw CancellationError() }
             loaded = (manifest, declared)

@@ -881,8 +881,34 @@ internal class LocalJsV2Source(
             .put("quality", request.quality).put("max_height", request.maxHeight)
             .put("prewarm", request.prewarm).put("skip_warm", request.skipWarm).put("preview", request.preview)
         if (request.contentType.isNotBlank()) args.put("content_type", request.contentType)
-        return operate(Cap.PLAY, args) {
-            decodeDirectPlay(it, record.id, request, plugin.policy, mediaHeaders = plugin.mediaHeaders)
+        if (Cap.PLAY !in capabilities) {
+            throw SourceException("V2 operation is unavailable: play", kind = SourceException.Kind.UNSUPPORTED)
+        }
+        ensureCompiled()
+        // Older scripts may predate manifest.policy. The play steps already send the
+        // CDN-required headers for their playlist/media probes; reuse those safe
+        // host-fixed headers when the manifest does not declare media_headers.
+        val captured = LinkedHashMap<String, String>()
+        val execute: suspend () -> MediaPlan = {
+            bounded { runtime, job, deadline ->
+                val data = runOperation(runtime, "play", args, job, deadline, onRequest = { req ->
+                    mergeMediaHeaders(captured, req)
+                })
+                decodeDirectPlay(
+                    data, record.id, request, plugin.policy,
+                    mediaHeaders = plugin.mediaHeaders.ifEmpty { captured.toMap() },
+                )
+            }
+        }
+        return if (cachedDevice == null) deviceRegisterMutex.withLock { execute() } else execute()
+    }
+
+    private fun mergeMediaHeaders(into: MutableMap<String, String>, request: LocalJsV2Request) {
+        for ((name, value) in request.headers) {
+            val canonical = FALLBACK_MEDIA_HEADERS[name.lowercase(Locale.ROOT)] ?: continue
+            if (value.isNotBlank() && value.length <= 2048 && value.all { it in ' '..'~' }) {
+                into[canonical] = value
+            }
         }
     }
 
@@ -1034,6 +1060,7 @@ internal class LocalJsV2Source(
     private suspend fun runOperation(
         runtime: LocalJsV2Runtime, operation: String, args: JSONObject, job: Job, deadline: Long,
         authOverride: JSONObject? = null,
+        onRequest: ((LocalJsV2Request) -> Unit)? = null,
     ): JSONObject {
         val argsJson = args.toString()
         if (utf8Length(argsJson) > limits.requestBytes) invalidV2("V2 arguments exceed the input limit")
@@ -1074,6 +1101,7 @@ internal class LocalJsV2Source(
                     val (validated, bytes) = plugin.policy.validate(rawRequest, requestBytes)
                     requestBytes -= bytes
                     val request = withEch(validated)
+                    onRequest?.invoke(request)
                     val response = plugin.transport.execute(request, remaining(deadline), responseBytes)
                     job.ensureActive()
                     remaining(deadline)
@@ -1099,7 +1127,9 @@ internal class LocalJsV2Source(
                             ?: invalidV2("V2 parallel step has an invalid request")
                         val (validated, bytes) = plugin.policy.validate(rawRequest, requestBytes)
                         requestBytes -= bytes
-                        prepared.add(withEch(validated))
+                        val request = withEch(validated)
+                        onRequest?.invoke(request)
+                        prepared.add(request)
                     }
                     val timeoutNanos = remaining(deadline)
                     // Give every request a fair share of the remaining response
@@ -1280,6 +1310,9 @@ internal class LocalJsV2Source(
             .put("protocol", "2").put("capabilities", caps)
         if (echJson != null) raw.put("ech", echJson)
         if (policyJson != null) raw.put("policy", policyJson)
+        val shortDrama = json.optBoolean("short_drama", false) ||
+            json.optJSONObject("extra")?.optBoolean("short_drama", false) == true
+        if (shortDrama) raw.put("short_drama", true)
         return SourceManifest.from(raw)
     }
 
@@ -1314,6 +1347,15 @@ internal class LocalJsV2Source(
     private class CompiledCacheEntry(val compiled: LocalJsV2Compiled, val manifestJson: String)
 
     companion object {
+        /** Safe request headers a legacy play step sent for its own media probes. */
+        private val FALLBACK_MEDIA_HEADERS = mapOf(
+            "user-agent" to "User-Agent",
+            "accept" to "Accept",
+            "accept-language" to "Accept-Language",
+            "referer" to "Referer",
+            "origin" to "Origin",
+        )
+
         /** Cheap check used to defer reading the script file on cached cold starts. */
         internal fun recordHasManifestCache(record: SourceRecord): Boolean {
             if (record.manifestJson.isBlank() || record.packageSha256.isBlank()) return false

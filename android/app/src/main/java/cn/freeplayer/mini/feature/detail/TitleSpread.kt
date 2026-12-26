@@ -43,6 +43,13 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
         scaleType = ImageView.ScaleType.CENTER_CROP
         background = Ui.rounded(context, ink.surface, 12f)
         clipToOutline = true
+        elevation = dp(8).toFloat()
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    internal val ambient = ImageView(context).apply {
+        visibility = GONE
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        alpha = 0.34f
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     internal val title = Ui.display(context, "", if (tv) 30f else 24f, ink.text).also {
@@ -74,7 +81,11 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
     private var failedCover = ""
     private var artworkRevision = 0
     private val hasStill get() = stillUrl.isNotEmpty() && stillUrl != failedStill
+    private val hasCover get() = coverUrl.isNotEmpty() && coverUrl != failedCover
     private var inset = 0
+    private var compact = false
+    private var stageHeight = 0
+    private var compactCopyTop = 0
     private var playBelowPoster = false
     private var copyHeight = 0
     private val factsGap get() = if (facts.visibility == VISIBLE) dp(7) else 0
@@ -84,6 +95,7 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
     init {
         background = ColorDrawable(android.graphics.Color.TRANSPARENT)
         addView(backdrop)
+        addView(ambient)
         addView(scrim)
         // Keep the title in programme coordinates for the collapsing toolbar.
         addView(title)
@@ -108,8 +120,18 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
+        val nowCompact = !tv && width < dp(600)
+        if (nowCompact != compact) {
+            compact = nowCompact
+            applyArtworkVisibility()
+        }
         inset = dp(programmeInsetDp(tv, width >= dp(600)))
         val inner = (width - 2 * inset).coerceAtLeast(0)
+        if (compact) {
+            measureCompact(width, inner, heightMeasureSpec)
+            return
+        }
+        stageHeight = 0
         val posterWidth = if (poster.visibility == VISIBLE) {
             if (landscapeCover) {
                 minOf(inner * 46 / 100, dp(if (tv) 260 else 220))
@@ -133,6 +155,9 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
             else -> 32f
         }
         title.textSize = typeSize
+        title.setLineSpacing(0f, 1.06f)
+        facts.maxLines = 2
+        facts.setLineSpacing(dp(3).toFloat(), 1f)
         title.measure(exact(copyWidth), unbounded)
         if (facts.visibility == VISIBLE) facts.measure(exact(copyWidth), unbounded)
         val hasPlay = playButton.visibility == VISIBLE
@@ -151,6 +176,7 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
             else -> dp(16) + copyHeight
         }
         val height = resolveSize(desiredHeight, heightMeasureSpec)
+        scrim.visibility = if (hasStill) VISIBLE else GONE
         if (hasStill) {
             backdrop.measure(exact(width), exact(height))
             scrim.measure(exact(width), exact(height))
@@ -158,7 +184,80 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
         setMeasuredDimension(width, height)
     }
 
+    private fun measureCompact(width: Int, inner: Int, heightMeasureSpec: Int) {
+        val still = hasStill
+        val cover = hasCover
+        val fullBleed = still || (landscapeCover && cover)
+        val portraitStage = !fullBleed && cover
+        val posterWidth: Int
+        val posterHeight: Int
+        if (portraitStage) {
+            posterWidth = minOf(inner * 34 / 100, dp(124)).coerceAtLeast(dp(84))
+            posterHeight = posterWidth * 3 / 2
+            stageHeight = dp(60) + posterHeight + dp(24)
+            poster.measure(exact(posterWidth), exact(posterHeight))
+        } else if (fullBleed) {
+            stageHeight = (width * 9 / 16).coerceIn(dp(168), dp(300))
+            posterWidth = 0
+            posterHeight = 0
+        } else {
+            stageHeight = 0
+            posterWidth = 0
+            posterHeight = 0
+        }
+        if (stageHeight > 0) {
+            backdrop.measure(exact(width), exact(stageHeight))
+            ambient.measure(exact(width), exact(stageHeight))
+            scrim.measure(exact(width), exact(stageHeight))
+        }
+        scrim.visibility = if (stageHeight > 0 && (still || landscapeCover || portraitStage)) VISIBLE else GONE
+        val unbounded = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        val fontScale = resources.configuration.fontScale.coerceAtLeast(1f)
+        title.textSize = when {
+            fontScale >= 1.6f -> 21f
+            inner < dp(250) -> 21f
+            width < dp(380) -> 23f
+            else -> 26f
+        }
+        title.setLineSpacing(dp(2).toFloat(), 1.14f)
+        facts.maxLines = 3
+        facts.setLineSpacing(dp(3).toFloat(), 1.1f)
+        title.measure(exact(inner), unbounded)
+        if (facts.visibility == VISIBLE) facts.measure(exact(inner), unbounded)
+        val hasPlay = playButton.visibility == VISIBLE
+        if (hasPlay) playButton.measure(exact(inner), unbounded)
+        compactCopyTop = stageHeight + dp(if (stageHeight > 0) 14 else 8)
+        copyHeight = title.measuredHeight + factsGap +
+            (if (facts.visibility == VISIBLE) facts.measuredHeight else 0) +
+            (if (hasPlay) playGap + playButton.measuredHeight else 0)
+        val desiredHeight = compactCopyTop + copyHeight + dp(18)
+        setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec))
+    }
+
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        if (compact) {
+            if (stageHeight > 0) {
+                backdrop.layout(0, 0, width, stageHeight)
+                ambient.layout(0, 0, width, stageHeight)
+                scrim.layout(0, 0, width, stageHeight)
+                scrim.place(width, stageHeight, stageHeight / 3, layoutDirection == LAYOUT_DIRECTION_RTL)
+            }
+            if (poster.visibility == VISIBLE && stageHeight > 0) {
+                val pLeft = (width - poster.measuredWidth) / 2
+                val pTop = dp(60)
+                poster.layout(pLeft, pTop, pLeft + poster.measuredWidth, pTop + poster.measuredHeight)
+            }
+            var y = compactCopyTop
+            place(title, inset, y)
+            y += title.measuredHeight
+            if (facts.visibility == VISIBLE) {
+                y += factsGap
+                place(facts, inset, y)
+                y += facts.measuredHeight
+            }
+            if (playButton.visibility == VISIBLE) place(playButton, inset, y + playGap)
+            return
+        }
         val copyTop = when {
             hasStill -> (height - stageFoot - copyHeight).coerceAtLeast(0)
             poster.visibility == VISIBLE -> dp(12) + (poster.measuredHeight - copyHeight).coerceAtLeast(0) / 2
@@ -240,42 +339,75 @@ internal class TitleSpread(context: Context, private val tv: Boolean, play: () -
 
     private fun usable(value: String): String = value.trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
 
-    private fun bindArtwork() {
-        val showPoster = !hasStill && coverUrl.isNotEmpty() && coverUrl != failedCover
-        backdrop.visibility = if (hasStill) VISIBLE else GONE
-        scrim.visibility = backdrop.visibility
+    private fun applyArtworkVisibility() {
+        val still = hasStill
+        val cover = hasCover
+        val showBackdrop = still || (compact && landscapeCover && cover)
+        val showAmbient = compact && !still && !landscapeCover && cover
+        val showPoster = cover && !still && (!compact || !landscapeCover)
+        backdrop.visibility = if (showBackdrop) VISIBLE else GONE
+        ambient.visibility = if (showAmbient) VISIBLE else GONE
         poster.visibility = if (showPoster) VISIBLE else GONE
+        if (!compact) scrim.visibility = if (still) VISIBLE else GONE
+    }
+
+    private fun bindArtwork() {
         val revision = artworkRevision
-        if (hasStill) {
-            poster.dispose()
-            poster.setImageDrawable(null)
-            val url = stillUrl
-            backdrop.load(url) {
+        val still = hasStill
+        val cover = hasCover
+        val backdropUrl = when {
+            still -> stillUrl
+            landscapeCover && cover -> coverUrl
+            else -> ""
+        }
+        if (backdropUrl.isNotEmpty()) {
+            backdrop.dispose()
+            backdrop.load(backdropUrl) {
                 scale(Scale.FILL)
                 crossfade(false)
-                listener(onError = { _, _ -> rejectArtwork(revision, url, still = true) }, onSuccess = { _, result ->
-                    val image = result.drawable
-                    if (image.intrinsicHeight <= 0 || image.intrinsicWidth <= image.intrinsicHeight) {
-                        if (artworkRevision == revision) backdrop.setImageDrawable(null)
-                        rejectArtwork(revision, url, still = true)
-                    }
-                })
+                listener(
+                    onError = { _, _ -> rejectArtwork(revision, backdropUrl, still = backdropUrl == stillUrl) },
+                    onSuccess = { _, result ->
+                        if (backdropUrl == stillUrl) {
+                            val image = result.drawable
+                            if (image.intrinsicHeight <= 0 || image.intrinsicWidth <= image.intrinsicHeight) {
+                                if (artworkRevision == revision) backdrop.setImageDrawable(null)
+                                rejectArtwork(revision, backdropUrl, still = true)
+                            }
+                        }
+                    },
+                )
             }
         } else {
             backdrop.dispose()
             backdrop.setImageDrawable(null)
-            if (showPoster) {
-                val url = coverUrl
-                poster.load(url) {
+        }
+        if (cover) {
+            val url = coverUrl
+            poster.dispose()
+            poster.load(url) {
+                scale(Scale.FILL)
+                crossfade(false)
+                listener(onError = { _, _ -> rejectArtwork(revision, url, still = false) })
+            }
+            if (!landscapeCover) {
+                ambient.dispose()
+                ambient.load(url) {
                     scale(Scale.FILL)
                     crossfade(false)
                     listener(onError = { _, _ -> rejectArtwork(revision, url, still = false) })
                 }
             } else {
-                poster.dispose()
-                poster.setImageDrawable(null)
+                ambient.dispose()
+                ambient.setImageDrawable(null)
             }
+        } else {
+            poster.dispose()
+            poster.setImageDrawable(null)
+            ambient.dispose()
+            ambient.setImageDrawable(null)
         }
+        applyArtworkVisibility()
     }
 
     private fun rejectArtwork(revision: Int, url: String, still: Boolean) {

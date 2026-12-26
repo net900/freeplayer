@@ -18,8 +18,8 @@ android {
         applicationId = "cn.freeplayer.mini"
         minSdk = 24
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.2.3"
+        versionCode = 24
+        versionName = "0.2.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resourceConfigurations += listOf("zh", "en")
         vectorDrawables.useSupportLibrary = false

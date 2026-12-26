@@ -54,11 +54,69 @@ class DetailLayoutTest {
             R.id.detail_synopsis_slot, R.id.detail_shelf_slot), (0 until body.childCount).map { body.getChildAt(it).id })
     }
 
-    @Test fun posterSitsAdjacentToTheTitleAndResumeAtPhoneTabletAndTvWidths() {
+    @Test fun phoneStacksFullWidthTitleAndResumeBelowTheCoverStage() {
         val film = Item.minimal("film", "When the winter sun comes back over the mountains",
             "android.resource://android/${android.R.drawable.ic_media_play}")
         val history = LibraryEntry("source", film.id, film.title, "", "e14", 14, 91000, 180000)
-        for (width in listOf(320, 600, 960)) {
+        var played = false
+        val titleSpread = TitleSpread(context, false) { played = true }
+        titleSpread.bind(film, null, "", "", "")
+        titleSpread.playback(true, history)
+        titleSpread.measureAt(320)
+        val stageH = 60 + 97 * 3 / 2 + 24
+        val art = titleSpread.boundsOf(titleSpread.poster)
+        val title = titleSpread.boundsOf(titleSpread.title)
+        val play = titleSpread.boundsOf(titleSpread.playButton)
+        val bounds = "art=$art title=$title play=$play"
+        assertEquals(View.VISIBLE, titleSpread.poster.visibility)
+        assertEquals(View.VISIBLE, titleSpread.ambient.visibility)
+        assertEquals(View.GONE, titleSpread.backdrop.visibility)
+        assertTrue(bounds, art.height() == art.width() * 3 / 2)
+        assertTrue(bounds, art.top >= 60 && art.bottom <= stageH - 20)
+        assertEquals((320 - art.width()) / 2, art.left)
+        assertTrue(bounds, title.top >= stageH)
+        assertEquals(16, title.left)
+        assertEquals(304, title.right)
+        assertEquals(16, play.left)
+        assertEquals(304, play.right)
+        assertTrue(bounds, title.bottom < play.top && play.height() >= 48)
+        assertTrue(bounds, play.bottom <= titleSpread.height)
+        assertTrue(titleSpread.playButton.contentDescription.toString().contains("01:31"))
+        assertTrue(titleSpread.playButton.isFocusable && titleSpread.playButton.performClick() && played)
+        titleSpread.playback(false, history)
+        assertEquals(View.GONE, titleSpread.playButton.visibility)
+    }
+
+    @Test fun landscapeCoverPhoneUsesFullBleedStageAndFullWidthTitle() {
+        val film = Item.minimal("film", "When the winter sun comes back over the mountains and the city wakes up again",
+            "android.resource://android/${android.R.drawable.ic_media_play}")
+        val spread = TitleSpread(context, false) {}
+        spread.landscapeCover = true
+        spread.bind(film, null, "", "", "")
+        spread.playback(true, null)
+        spread.measureAt(320)
+        val art = spread.boundsOf(spread.backdrop)
+        val title = spread.boundsOf(spread.title)
+        val play = spread.boundsOf(spread.playButton)
+        assertEquals(View.VISIBLE, spread.backdrop.visibility)
+        assertEquals(View.GONE, spread.poster.visibility)
+        assertEquals(View.GONE, spread.ambient.visibility)
+        assertEquals(Rect(0, 0, 320, 180), art)
+        assertEquals(16, title.left)
+        assertEquals(304, title.right)
+        assertTrue(title.top >= art.bottom)
+        assertTrue(title.bottom < play.top)
+        assertEquals(16, play.left)
+        assertEquals(304, play.right)
+        assertTrue(spread.title.layout.lineCount <= 2)
+        assertEquals(film.title.length, spread.title.layout.getLineEnd(spread.title.layout.lineCount - 1))
+    }
+
+    @Test fun wideProgrammeKeepsPosterAdjacentToTheTitleAndResume() {
+        val film = Item.minimal("film", "When the winter sun comes back over the mountains",
+            "android.resource://android/${android.R.drawable.ic_media_play}")
+        val history = LibraryEntry("source", film.id, film.title, "", "e14", 14, 91000, 180000)
+        for (width in listOf(600, 960)) {
             var played = false
             val titleSpread = TitleSpread(context, width == 960) { played = true }
             titleSpread.bind(film, null, "", "", "")
@@ -141,9 +199,10 @@ class DetailLayoutTest {
         spread.measureAt(320)
         assertEquals(View.GONE, spread.poster.visibility)
         assertEquals(View.GONE, spread.backdrop.visibility)
+        assertEquals(View.GONE, spread.ambient.visibility)
         assertEquals(View.GONE, spread.facts.visibility)
         assertEquals(16, spread.boundsOf(spread.title).left)
-        assertEquals(4, spread.boundsOf(spread.title).top)
+        assertEquals(8, spread.boundsOf(spread.title).top)
         assertEquals(context.getString(R.string.action_play), spread.playButton.contentDescription)
     }
 
@@ -161,12 +220,21 @@ class DetailLayoutTest {
             val play = spread.boundsOf(spread.playButton)
             assertEquals(View.GONE, spread.poster.visibility)
             assertEquals(ImageView.ScaleType.CENTER_CROP, spread.backdrop.scaleType)
-            assertEquals(Rect(0, 0, width, spread.height), art)
             assertEquals(inset, title.left)
             assertEquals(inset, play.left)
-            assertTrue(art.contains(title) && art.contains(play) && title.top > 0 && title.bottom < play.top)
-            assertTrue(play.bottom in (art.height() * 3 / 4) until art.bottom)
             assertEquals(spread, spread.title.parent) // Keeps the scrolling toolbar threshold in stage coordinates.
+            if (width == 320) {
+                // Phone: the still is a full-bleed stage and the copy reads below it at full width.
+                assertEquals(Rect(0, 0, width, 180), art)
+                assertTrue(title.top >= art.bottom && title.bottom < play.top)
+                assertEquals(304, title.right)
+                assertEquals(304, play.right)
+                assertFalse(art.contains(title))
+            } else {
+                assertEquals(Rect(0, 0, width, spread.height), art)
+                assertTrue(art.contains(title) && art.contains(play) && title.top > 0 && title.bottom < play.top)
+                assertTrue(play.bottom in (art.height() * 3 / 4) until art.bottom)
+            }
             for (field in listOf("2024", "中国", "8.3", "悬疑")) assertTrue(field in spread.facts.text)
         }
     }
@@ -179,7 +247,12 @@ class DetailLayoutTest {
         spread.measureAt(320)
         assertEquals(View.GONE, spread.backdrop.visibility)
         assertEquals(View.VISIBLE, spread.poster.visibility)
-        assertTrue(spread.boundsOf(spread.title).right < spread.boundsOf(spread.poster).left)
+        assertEquals(View.VISIBLE, spread.ambient.visibility)
+        val poster = spread.boundsOf(spread.poster)
+        val title = spread.boundsOf(spread.title)
+        assertTrue(title.top >= poster.bottom)
+        assertEquals(16, title.left)
+        assertEquals(304, title.right)
     }
 
     @Test fun narrowProgrammeAllowsLongTitlesAndLargeTextWithoutClippingControls() {
@@ -198,7 +271,7 @@ class DetailLayoutTest {
             assertTrue((0 until spread.title.lineCount).all { spread.title.layout.getEllipsisCount(it) == 0 })
             assertTrue(title.bottom < play.top && play.left >= 16 && play.right <= 304 && play.height() >= 48)
             assertTrue(play.bottom <= spread.height)
-            if (item === still) assertTrue(spread.boundsOf(spread.backdrop).contains(play))
+            if (item === still) assertTrue(title.top >= spread.boundsOf(spread.backdrop).bottom)
         }
 
         val page = EpisodePages(large, false) {}
@@ -229,40 +302,55 @@ class DetailLayoutTest {
         assertEquals(tv.findViewWithTag<View>("source-21"), tv.focusSearch(tv.control("21–40"), View.FOCUS_DOWN))
     }
 
-    @Test fun actionGridWrapsAllActionsByWidthAndFontScaleWithoutHorizontalClipping() {
-        data class Case(val width: Int, val fontScale: Float, val expectedColumns: Int)
-        for (case in listOf(
-            Case(320, 1f, 4),
-            Case(620, 1f, 6),
-            Case(320, 1.4f, 3),
-            Case(280, 1f, 3),
-        )) {
+    @Test fun phoneActionChipsWrapByNaturalWidthWithoutClipping() {
+        data class Case(val width: Int, val fontScale: Float)
+        for (case in listOf(Case(320, 1f), Case(320, 1.4f), Case(280, 1f))) {
             val ctx = if (case.fontScale == 1f) context else context.createConfigurationContext(
                 Configuration(context.resources.configuration).apply { fontScale = case.fontScale },
             )
             val grid = DetailActionGrid(ctx).apply { setPadding(4, 4, 4, 4) }
-            val actions = (0 until 7).map { index ->
+            val labels = listOf("OK", "Longer action label", "A", "Another action", "Download", "Share", "Save")
+            val naturalWidths = listOf(80, 150, 60, 130, 96, 70, 60)
+            val actions = labels.mapIndexed { index, label ->
                 TextView(ctx).apply {
-                    text = "Action $index"
-                    minimumHeight = 78
+                    text = label
+                    minimumHeight = 46
+                    minimumWidth = naturalWidths[index]
                     gravity = Gravity.CENTER
                 }
             }
             actions.forEach { grid.addAction(it) }
             grid.measureAt(case.width)
             val label = "case=$case"
-            assertTrue(label, actions.all { it.width > 0 && it.height >= 78 })
-            assertTrue(label, actions.all { it.left >= 0 && it.right <= case.width && it.bottom <= grid.height })
-            val columns = case.expectedColumns
-            val firstRow = actions.take(columns)
-            val equalWidth = firstRow.maxOf { it.width } - firstRow.minOf { it.width } <= 6
-            assertTrue("$label widths=${firstRow.map { it.width }}", equalWidth)
-            if (actions.size > columns) {
-                val second = actions[columns]
-                assertTrue("$label first.bottom=${firstRow[0].bottom} second.top=${second.top}",
-                    second.top > firstRow[0].bottom)
+            assertTrue(label, actions.all { it.width > 0 && it.height >= 46 })
+            assertTrue(label, actions.all { it.left >= 4 && it.right <= case.width - 4 && it.bottom <= grid.height })
+            assertTrue("$label should wrap seven varied chips: " + actions.joinToString { "${it.text}:w=${it.width},l=${it.left},t=${it.top}" },
+                actions.any { it.top > actions.first().top })
+            for (index in 0 until actions.size - 1) {
+                if (actions[index].top == actions[index + 1].top) {
+                    assertTrue("$label overlap at $index", actions[index].right <= actions[index + 1].left)
+                }
+            }
+            assertTrue("$label chips should keep natural widths", actions.map { it.width }.distinct().size > 1)
+        }
+    }
+
+    @Test fun wideActionGridKeepsEqualColumns() {
+        val grid = DetailActionGrid(context).apply { setPadding(4, 4, 4, 4) }
+        val actions = (0 until 7).map { index ->
+            TextView(context).apply {
+                text = "Action $index"
+                minimumHeight = 78
+                gravity = Gravity.CENTER
             }
         }
+        actions.forEach { grid.addAction(it) }
+        grid.measureAt(620)
+        assertTrue(actions.all { it.width > 0 && it.height >= 78 })
+        assertTrue(actions.all { it.left >= 0 && it.right <= 620 && it.bottom <= grid.height })
+        val firstRow = actions.take(6)
+        assertTrue(firstRow.maxOf { it.width } - firstRow.minOf { it.width } <= 6)
+        assertTrue(actions[6].top > firstRow[0].bottom)
     }
 
     @Test fun actionGridFollowsRtlReadingOrder() {

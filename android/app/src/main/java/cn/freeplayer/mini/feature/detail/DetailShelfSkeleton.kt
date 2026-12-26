@@ -17,14 +17,20 @@ import cn.freeplayer.mini.core.ui.Ui
  * adaptations and recommendations can take several seconds; showing this
  * immediately avoids the false impression that the page has no shelves.
  */
-internal class DetailShelfSkeleton(context: Context, tv: Boolean, hpad: Int) : LinearLayout(context) {
+internal class DetailShelfSkeleton(
+    context: Context,
+    tv: Boolean,
+    hpad: Int,
+    landscape: Boolean = false,
+    cardWidthDp: Int? = null,
+) : LinearLayout(context) {
     private val row: LinearLayout
     private val pulse: ObjectAnimator
 
     init {
         val ink = DetailInk(context)
         orientation = VERTICAL
-        setPaddingRelative(Ui.dp(context, hpad), Ui.dp(context, 24), Ui.dp(context, hpad), 0)
+        setPaddingRelative(Ui.dp(context, hpad), Ui.dp(context, if (tv) 24 else 22), Ui.dp(context, hpad), 0)
         addView(
             Ui.text(
                 context,
@@ -39,9 +45,9 @@ internal class DetailShelfSkeleton(context: Context, tv: Boolean, hpad: Int) : L
             clipToPadding = false
         }
         row = Ui.row(context, Gravity.TOP)
-        val cardWidth = Ui.dp(context, if (tv) 156 else 118)
+        val cardWidth = Ui.dp(context, cardWidthDp ?: if (tv) 156 else 118)
         val pad = Ui.dp(context, 4)
-        val coverHeight = (cardWidth - pad * 2) * 3 / 2
+        val coverHeight = if (landscape) (cardWidth - pad * 2) * 9 / 16 else (cardWidth - pad * 2) * 3 / 2
         repeat(5) {
             val card = Ui.column(context).apply { setPadding(pad, pad, pad, pad) }
             card.addView(

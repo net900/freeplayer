@@ -350,13 +350,15 @@ class DetailActivity : BaseActivity() {
 
     private fun buildSocialPanel(): View {
         val wrapper = FrameLayout(this).apply {
-            setPaddingRelative(dp(hpad()), dp(6), dp(hpad()), dp(4))
+            setPaddingRelative(dp(hpad()), if (isTv) dp(6) else dp(10), dp(hpad()), dp(4))
         }
         socialRow = DetailActionGrid(this).apply {
-            background = Ui.rounded(this@DetailActivity, ink.surface, 16f).apply {
-                setStroke(dp(1), ink.line)
+            if (isTv) {
+                background = Ui.rounded(this@DetailActivity, ink.surface, 16f).apply {
+                    setStroke(dp(1), ink.line)
+                }
+                setPaddingRelative(dp(4), dp(4), dp(4), dp(4))
             }
-            setPaddingRelative(dp(4), dp(4), dp(4), dp(4))
         }
         wrapper.addView(socialRow, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -369,30 +371,41 @@ class DetailActivity : BaseActivity() {
         socialRow.addAction(action, if (at < 0) socialRow.actionCount else at)
     }
 
-    private fun sectionTitle(text: Int) = Ui.display(this, getString(text), if (isTv) 25f else 20f,
-        ink.text).apply { androidx.core.view.ViewCompat.setAccessibilityHeading(this, true) }
+    private fun sectionHeader(text: CharSequence): View {
+        val row = Ui.row(this)
+        val bar = View(this).apply {
+            background = Ui.rounded(this@DetailActivity, ink.sand, 2f)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        row.addView(bar, Ui.lp(dp(3), dp(if (isTv) 20 else 15)).apply { marginEnd = dp(if (isTv) 10 else 8) })
+        row.addView(Ui.display(this, text, if (isTv) 25f else 16.5f, ink.text).apply {
+            androidx.core.view.ViewCompat.setAccessibilityHeading(this, true)
+        })
+        return row
+    }
 
-    private fun sectionTitleText(text: String) = Ui.display(this, text, if (isTv) 25f else 20f,
-        ink.text).apply { androidx.core.view.ViewCompat.setAccessibilityHeading(this, true) }
+    private fun sectionTitle(text: Int): View = sectionHeader(getString(text))
+
+    private fun sectionTitleText(text: String): View = sectionHeader(text)
 
     private fun bindDescription(column: LinearLayout) {
         synopsis = column
-        synopsis.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 20), dp(hpad()), 0)
+        synopsis.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
         val heading = Ui.row(this)
         heading.addView(sectionTitle(R.string.detail_synopsis_heading), Ui.lp(0, weight = 1f))
-        synopsis.addView(heading, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { bottomMargin = dp(8) })
-        descView = Ui.text(this, "", if (isTv) 19f else 15f, ink.quiet, maxLines = 3)
+        synopsis.addView(heading, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { bottomMargin = dp(10) })
+        descView = Ui.text(this, "", if (isTv) 19f else 14.5f, ink.quiet, maxLines = 3)
         descView.maxWidth = dp(if (isTv) 760 else 624)
-        descView.setLineSpacing(Ui.dp(this, 4).toFloat(), 1.12f)
+        descView.setLineSpacing(Ui.dp(this, 4).toFloat(), 1.3f)
         synopsis.addView(descView, Ui.lp())
-        expandButton = Ui.text(this, getString(R.string.detail_expand), if (isTv) 16f else 14f, ink.sand, bold = true).apply {
-            minimumHeight = dp(if (isTv) 54 else 48)
+        expandButton = Ui.text(this, getString(R.string.detail_expand), if (isTv) 16f else 13.5f, ink.sand, bold = true).apply {
+            minimumHeight = dp(if (isTv) 54 else 44)
             minimumWidth = dp(48)
             gravity = Gravity.CENTER
             setPadding(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
             isFocusable = true
             visibility = View.GONE
-            ink.focus(this)
+            ink.focus(this, radiusDp = 10)
             setOnClickListener {
                 descriptionExpanded = !descriptionExpanded
                 Ui.reveal(descView, 4)
@@ -449,16 +462,28 @@ class DetailActivity : BaseActivity() {
     }
 
     private fun shelfSlot(): LinearLayout = Ui.column(this).apply {
-        setPadding(dp(hpad()), dp(24), dp(hpad()), 0)
+        setPadding(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
         visibility = View.GONE
         extraSections.addView(this, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    /** Wide landscape cards need more width than portrait posters to stay readable on a phone. */
+    private fun shelfCardWidth(adapter: SourceAdapter, large: Boolean = false): Int {
+        val landscape = adapter.uiManifest.display.landscape()
+        return when {
+            isTv && landscape -> if (large) 220 else 190
+            isTv -> if (large) 156 else 132
+            landscape -> if (large) 164 else 148
+            large -> 118
+            else -> 104
+        }
     }
 
     private fun showShelf(column: LinearLayout, title: Int, items: List<Item>, cardWidth: Int, adapter: SourceAdapter) {
         showShelfTitle(column, sectionTitle(title), items, cardWidth, adapter)
     }
 
-    private fun showShelfTitle(column: LinearLayout, titleView: TextView, items: List<Item>, cardWidth: Int, adapter: SourceAdapter) {
+    private fun showShelfTitle(column: LinearLayout, titleView: View, items: List<Item>, cardWidth: Int, adapter: SourceAdapter) {
         val open: ((Item) -> Unit)? = if (adapter.supports(Cap.DETAIL)) ({
             if (isCurrentDetail(adapter)) Router.openDetail(this, it, adapter.record.id)
         }) else null
@@ -491,7 +516,11 @@ class DetailActivity : BaseActivity() {
 
     private suspend fun loadRelatedWorks(adapter: SourceAdapter, detail: Item) {
         val placeholder = if (isCurrentDetail(adapter)) {
-            DetailShelfSkeleton(this, isTv, hpad()).also {
+            DetailShelfSkeleton(
+                this, isTv, hpad(),
+                landscape = adapter.uiManifest.display.landscape(),
+                cardWidthDp = shelfCardWidth(adapter),
+            ).also {
                 extraSections.addView(it, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
             }
         } else null
@@ -534,7 +563,7 @@ class DetailActivity : BaseActivity() {
         val recommends = works.recommends.filter { it.id.isNotBlank() && shown.add(it.id) }.distinctBy { it.id }
         if (seasons.isNotEmpty()) {
             val slot = shelfSlot()
-            showShelf(slot, R.string.detail_seasons, seasons, if (isTv) 156 else 118, adapter)
+            showShelf(slot, R.string.detail_seasons, seasons, shelfCardWidth(adapter, large = true), adapter)
         }
         if (adaptations.isNotEmpty()) {
             val slot = shelfSlot()
@@ -542,17 +571,17 @@ class DetailActivity : BaseActivity() {
                 slot,
                 if (works.novel != null) R.string.detail_adaptations else R.string.detail_works,
                 adaptations,
-                if (isTv) 156 else 118,
+                shelfCardWidth(adapter, large = true),
                 adapter,
             )
         }
         if (comics.isNotEmpty()) {
             val slot = shelfSlot()
-            showShelf(slot, R.string.detail_comic_recs, comics, if (isTv) 132 else 104, adapter)
+            showShelf(slot, R.string.detail_comic_recs, comics, shelfCardWidth(adapter), adapter)
         }
         if (recommends.isNotEmpty()) {
             val slot = shelfSlot()
-            showShelf(slot, R.string.detail_related, recommends, if (isTv) 132 else 104, adapter)
+            showShelf(slot, R.string.detail_related, recommends, shelfCardWidth(adapter), adapter)
         }
     }
 
@@ -595,25 +624,25 @@ class DetailActivity : BaseActivity() {
         metaSection = null
         val rows = item.extra?.optJSONArray("meta_fields") ?: return
         if (rows.length() == 0) return
-        val column = Ui.column(this)
-        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 18), dp(hpad()), 0)
-        column.addView(
-            Ui.display(this, "详细信息", if (isTv) 21f else 17f, ink.text, maxLines = 1),
-            Ui.lp().apply { bottomMargin = dp(6) },
-        )
+        val panel = Ui.column(this).apply {
+            background = Ui.rounded(this@DetailActivity, ink.surface, 14f).apply {
+                setStroke(dp(1), Ui.withAlpha(ink.line, 96))
+            }
+            setPaddingRelative(dp(if (isTv) 18 else 14), dp(4), dp(if (isTv) 18 else 14), dp(4))
+        }
+        var addedRows = 0
         for (index in 0 until rows.length()) {
             val row = rows.optJSONObject(index) ?: continue
             val label = row.optString("label").trim()
             val values = row.optJSONArray("values") ?: continue
             if (label.isEmpty()) continue
             val builder = SpannableStringBuilder()
-            builder.append(label).append("：")
             var added = false
             for (vi in 0 until values.length()) {
                 val value = values.optJSONObject(vi) ?: continue
                 val text = value.optString("text").trim()
                 if (text.isEmpty()) continue
-                if (added) builder.append("  ")
+                if (added) builder.append("   ")
                 val start = builder.length
                 builder.append(text)
                 val target = value.optJSONObject("target")
@@ -637,16 +666,42 @@ class DetailActivity : BaseActivity() {
                 added = true
             }
             if (!added) continue
-            val line = Ui.text(this, "", if (isTv) 17f else 14f, ink.text, maxLines = 8).apply {
-                text = builder
-                movementMethod = LinkMovementMethod.getInstance()
-                highlightColor = Color.TRANSPARENT
-                setLineSpacing(dp(3).toFloat(), 1.05f)
+            if (addedRows > 0) {
+                panel.addView(
+                    View(this).apply { setBackgroundColor(Ui.withAlpha(ink.line, 86)) },
+                    Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)),
+                )
             }
-            column.addView(line, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                topMargin = dp(4)
-            })
+            val metaRow = Ui.row(this).apply {
+                gravity = Gravity.TOP
+                setPaddingRelative(0, dp(if (isTv) 11 else 10), 0, dp(if (isTv) 11 else 10))
+            }
+            metaRow.addView(
+                Ui.text(this, label, if (isTv) 15f else 12.5f, ink.quiet, maxLines = 2).apply {
+                    setLineSpacing(dp(2).toFloat(), 1.12f)
+                    setPadding(0, dp(1), 0, 0)
+                },
+                Ui.lp(dp(if (isTv) 104 else 66), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(if (isTv) 16 else 10)
+                },
+            )
+            metaRow.addView(
+                Ui.text(this, "", if (isTv) 17f else 14f, ink.text).apply {
+                    text = builder
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                    setLineSpacing(dp(2).toFloat(), 1.18f)
+                },
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            panel.addView(metaRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addedRows++
         }
+        if (addedRows == 0) return
+        val column = Ui.column(this)
+        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
+        column.addView(sectionTitleText("详细信息"), Ui.lp().apply { bottomMargin = dp(10) })
+        column.addView(panel, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         extraSections.addView(column, 0, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
         metaSection = column
     }
@@ -679,10 +734,10 @@ class DetailActivity : BaseActivity() {
         val wrapper = Ui.column(this)
         for ((title, entries) in groups) {
             val column = Ui.column(this).apply {
-                setPadding(dp(hpad()), dp(if (isTv) 24 else 20), dp(hpad()), 0)
+                setPadding(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
             }
             wrapper.addView(column, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
-            showShelfTitle(column, sectionTitleText(title), entries, if (isTv) 156 else 118, adapter)
+            showShelfTitle(column, sectionTitleText(title), entries, shelfCardWidth(adapter, large = true), adapter)
         }
         extraSections.addView(wrapper, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
         extraRelatedSection = wrapper
@@ -698,17 +753,32 @@ class DetailActivity : BaseActivity() {
                 array.optString(index).trim().takeIf { it.isNotEmpty() }
             }.distinct()
         }
-        val actors = names("actors")
+        // The dossier table already lists performers as clickable metadata; do
+        // not repeat the same names in a second credit row above it.
+        val metaNames = HashSet<String>()
+        item.extra?.optJSONArray("meta_fields")?.let { rows ->
+            for (ri in 0 until rows.length()) {
+                val row = rows.optJSONObject(ri) ?: continue
+                val values = row.optJSONArray("values") ?: continue
+                for (vi in 0 until values.length()) {
+                    values.optJSONObject(vi)?.optString("text")?.trim()
+                        ?.takeIf { it.isNotEmpty() }?.let(metaNames::add)
+                }
+            }
+        }
+        val actors = names("actors").filter { it !in metaNames }
         val roles = names("roles")
         if (actors.isEmpty() && roles.isEmpty()) return
         val column = Ui.column(this)
-        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 20), dp(hpad()), 0)
+        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
         fun addRow(title: Int, values: List<String>) {
             if (values.isEmpty()) return
-            val credits = Ui.row(this)
-            credits.addView(Ui.text(this, getString(title), if (isTv) 17f else 14f, ink.quiet).apply {
-                maxWidth = dp(96)
-            }, Ui.lp().apply { marginEnd = dp(12) })
+            val credits = Ui.row(this).apply { gravity = Gravity.TOP }
+            credits.addView(Ui.text(this, getString(title), if (isTv) 15f else 12.5f, ink.quiet, maxLines = 2).apply {
+                setPadding(0, dp(13), 0, 0)
+            }, Ui.lp(dp(if (isTv) 104 else 66), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(if (isTv) 16 else 10)
+            })
             val scroll = HorizontalScrollView(this).apply {
                 isFocusable = false
                 isHorizontalScrollBarEnabled = false
@@ -716,13 +786,13 @@ class DetailActivity : BaseActivity() {
             }
             val row = Ui.row(this)
             for (name in values) {
-                val chip = Ui.text(this, name, if (isTv) 18f else 15f, ink.text, bold = true).apply {
-                    minimumHeight = dp(if (isTv) 54 else 48)
+                val chip = Ui.text(this, name, if (isTv) 18f else 14f, ink.text, bold = true).apply {
+                    minimumHeight = dp(if (isTv) 54 else 44)
                     minimumWidth = dp(48)
                     gravity = Gravity.CENTER
-                    setPaddingRelative(dp(8), 0, dp(8), 0)
+                    setPaddingRelative(dp(if (isTv) 12 else 10), 0, dp(if (isTv) 12 else 10), 0)
                     isFocusable = true
-                    ink.focus(this)
+                    ink.focus(this, surfaceAtRest = true, radiusDp = 12)
                     setOnClickListener { Router.openPerson(this@DetailActivity, "", name, "") }
                 }
                 row.addView(chip, Ui.lp().apply { marginEnd = dp(8) })
@@ -731,7 +801,7 @@ class DetailActivity : BaseActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ))
             credits.addView(scroll, Ui.lp(0, weight = 1f))
-            column.addView(credits, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+            column.addView(credits, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { bottomMargin = dp(6) })
         }
         addRow(R.string.detail_actors, actors)
         addRow(R.string.detail_roles, roles)
@@ -746,9 +816,9 @@ class DetailActivity : BaseActivity() {
         val title = novel.optString("title").ifBlank { novel.optString("short_title") }
         if (title.isBlank()) return
         val column = Ui.column(this)
-        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 20), dp(hpad()), 0)
-        column.addView(sectionTitle(R.string.detail_original_novel), Ui.lp().apply { bottomMargin = dp(8) })
-        column.addView(Ui.text(this, title, if (isTv) 19f else 16f, ink.text, bold = true))
+        column.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
+        column.addView(sectionTitle(R.string.detail_original_novel), Ui.lp().apply { bottomMargin = dp(10) })
+        column.addView(Ui.text(this, title, if (isTv) 19f else 15.5f, ink.text, bold = true))
         val meta = ArrayList<String>()
         val reads = novel.optLong("reads", 0L)
         if (reads > 0) meta.add(getString(R.string.detail_original_reads, reads))
@@ -971,11 +1041,11 @@ class DetailActivity : BaseActivity() {
                 val albumId = albumHint(detail)
                 if (adapter.canLoadWorkShelf(Cap.ALBUM)) {
                     val slot = shelfSlot()
-                    launch { loadShelf(slot, R.string.detail_seasons, if (isTv) 156 else 118, adapter) { adapter.album(itemId, albumId) } }
+                    launch { loadShelf(slot, R.string.detail_seasons, shelfCardWidth(adapter, large = true), adapter) { adapter.album(itemId, albumId) } }
                 }
                 if (adapter.canLoadWorkShelf(Cap.RELATED)) {
                     val slot = shelfSlot()
-                    launch { loadShelf(slot, R.string.detail_related, if (isTv) 132 else 104, adapter) { adapter.related(itemId) } }
+                    launch { loadShelf(slot, R.string.detail_related, shelfCardWidth(adapter), adapter) { adapter.related(itemId) } }
                 }
             }
             val episodeResult = if (adapter.supports(Cap.EPISODES)) {
@@ -1875,31 +1945,47 @@ private class DetailAction(context: android.content.Context, private val iconCod
     private val ink = DetailInk(context)
     private val tv = Tokens.isTv(context)
     private val iconView = FpIconView(context).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-    private val labelView = Ui.text(context, label, if (tv) 16f else 12.5f, ink.text, maxLines = 2).apply {
+    private val labelView = Ui.text(context, label, if (tv) 16f else 13.5f, ink.text, maxLines = 2).apply {
         gravity = Gravity.CENTER
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
-    private val countView = Ui.text(context, "", if (tv) 14f else 11f, ink.quiet, maxLines = 1).apply {
+    private val countView = Ui.text(context, "", if (tv) 14f else 11.5f, ink.quiet, maxLines = 1).apply {
         gravity = Gravity.CENTER
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private var count = count
 
     init {
-        orientation = VERTICAL
-        gravity = Gravity.CENTER
         isFocusable = true
         isClickable = true
-        setPaddingRelative(Ui.dp(context, 4), Ui.dp(context, 8), Ui.dp(context, 4), Ui.dp(context, 8))
-        minimumHeight = Ui.dp(context, if (tv) 88 else 78)
-        ink.focus(this)
-        addView(iconView, Ui.lp(Ui.dp(context, if (tv) 26 else 24), Ui.dp(context, if (tv) 26 else 24), gravity = Gravity.CENTER))
-        addView(labelView, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = Ui.dp(context, 4)
-        })
-        addView(countView, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = Ui.dp(context, 1)
-        })
+        if (tv) {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            setPaddingRelative(Ui.dp(context, 4), Ui.dp(context, 8), Ui.dp(context, 4), Ui.dp(context, 8))
+            minimumHeight = Ui.dp(context, 88)
+            ink.focus(this)
+            addView(iconView, Ui.lp(Ui.dp(context, 26), Ui.dp(context, 26), gravity = Gravity.CENTER))
+            addView(labelView, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = Ui.dp(context, 4)
+            })
+            addView(countView, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = Ui.dp(context, 1)
+            })
+        } else {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            setPaddingRelative(Ui.dp(context, 14), Ui.dp(context, 8), Ui.dp(context, 14), Ui.dp(context, 8))
+            minimumHeight = Ui.dp(context, 46)
+            ink.focus(this, surfaceAtRest = true, radiusDp = 12)
+            addView(iconView, Ui.lp(Ui.dp(context, 20), Ui.dp(context, 20), gravity = Gravity.CENTER).apply {
+                marginEnd = Ui.dp(context, 6)
+            })
+            addView(labelView, Ui.lp().apply { gravity = Gravity.CENTER })
+            addView(countView, Ui.lp().apply {
+                gravity = Gravity.CENTER
+                marginStart = Ui.dp(context, 5)
+            })
+        }
         syncLabel()
     }
 
@@ -1929,17 +2015,23 @@ private class DetailAction(context: android.content.Context, private val iconCod
         val inkColor = if (isSelected) ink.sand else ink.text
         val actionLabel = if (isSelected && selectedLabel != null) context.getString(selectedLabel) else label
         val compact = if (count > 0) context.compactCount(count) else ""
-        iconView.setIcon(if (isSelected) selectedIcon else iconCode, if (tv) 25 else 22, inkColor)
+        iconView.setIcon(if (isSelected) selectedIcon else iconCode, if (tv) 25 else 20, inkColor)
         labelView.text = actionLabel
         labelView.setTextColor(inkColor)
-        // Keep the count line in layout (invisible when empty) so every tile
-        // in a row shares the same internal rhythm.
-        countView.text = compact.ifEmpty { " " }
-        countView.visibility = if (compact.isNotEmpty()) View.VISIBLE else View.INVISIBLE
+        if (tv) {
+            // Keep the count line in layout (invisible when empty) so every tile
+            // in a row shares the same internal rhythm.
+            countView.text = compact.ifEmpty { " " }
+            countView.visibility = if (compact.isNotEmpty()) View.VISIBLE else View.INVISIBLE
+        } else {
+            countView.text = compact
+            countView.visibility = if (compact.isNotEmpty()) View.VISIBLE else View.GONE
+        }
         countView.setTextColor(if (isSelected) ink.sand else ink.quiet)
         val combined = if (compact.isNotEmpty()) "$actionLabel  $compact" else actionLabel
         contentDescription = combined
         if (Build.VERSION.SDK_INT >= 26) tooltipText = combined
+        if (!tv) requestLayout()
     }
 }
 private fun android.content.Context.compactCount(value: Long): String {
