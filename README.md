@@ -209,6 +209,7 @@ Windows 和 Android 支持应用内检查更新，下载前会做多线路测速
 ## 致谢与友链
 
 - 界面交互与工程实现参考了 [MyDouyin](https://github.com/margbug01/MyDouyin) 的公开设计经验。
+- AI 辅助开发：[DeepSeek](https://github.com/deepseek-ai)。
 - <img src="assets/linuxdo.png" width="18" height="18" alt="linux.do"> [linux.do](https://linux.do) —— 真诚、友善、团结、专业，共建你我引以为荣之社区。
 
 ---
