@@ -22392,13 +22392,9 @@ impl App {
         }
 
         let progress_changed = (position - self.last_progress_pos).abs() >= 0.5;
-        let first_progress = self.last_progress_pos <= 0.0 && position > 0.5;
-        // HLS plans may briefly report an unknown duration; position alone is
-        // enough to record what the viewer is watching. Save the first real
-        // position immediately instead of waiting for the next 5 s tick.
         if self.settings.remember_progress
-            && (duration > 0.5 || position > 0.5)
-            && (first_progress || self.last_progress_at.elapsed() >= Duration::from_secs(5))
+            && duration > 0.5
+            && self.last_progress_at.elapsed() >= Duration::from_secs(5)
             && (progress_changed || !paused)
         {
             if local_playback {
@@ -28654,6 +28650,7 @@ impl App {
             .filter(|row| row.source_id == source_id)
             .cloned()
             .collect::<Vec<_>>();
+        rows.retain(|row| !row.cover.trim().is_empty());
         rows.sort_by(|a, b| {
             history_timestamp(&b.updated_at).cmp(&history_timestamp(&a.updated_at))
         });
@@ -28768,44 +28765,23 @@ impl App {
                         egui::vec2(80.0, 104.0),
                     );
                     if ui.is_rect_visible(thumb) {
-                        let cover = row.cover.trim();
-                        if !cover.is_empty() {
-                            if let Some((texture, size, alpha)) = self.cover_texture_at(cover, 160) {
-                                design::paint_cover(
-                                    ui.painter(),
-                                    texture,
-                                    thumb,
-                                    design::cover_uv(size, thumb),
-                                    4.0,
-                                    image_tint(alpha),
-                                );
-                            } else {
-                                design::paint_skeleton(
-                                    ui.painter(),
-                                    thumb,
-                                    4.0,
-                                    ui.input(|input| input.time),
-                                    palette,
-                                );
-                            }
+                        if let Some((texture, size, alpha)) = self.cover_texture_at(&row.cover, 160)
+                        {
+                            design::paint_cover(
+                                ui.painter(),
+                                texture,
+                                thumb,
+                                design::cover_uv(size, thumb),
+                                4.0,
+                                image_tint(alpha),
+                            );
                         } else {
-                            ui.painter().rect_filled(
+                            design::paint_skeleton(
+                                ui.painter(),
                                 thumb,
                                 4.0,
-                                design::with_alpha(palette.text, 0.06),
-                            );
-                            let initial = row
-                                .title
-                                .chars()
-                                .find(|ch| !ch.is_whitespace())
-                                .map(|ch| ch.to_uppercase().collect::<String>())
-                                .unwrap_or_else(|| "?".to_string());
-                            ui.painter().text(
-                                thumb.center(),
-                                egui::Align2::CENTER_CENTER,
-                                initial,
-                                egui::FontId::proportional(24.0),
-                                palette.accent,
+                                ui.input(|input| input.time),
+                                palette,
                             );
                         }
                     }
@@ -31190,6 +31166,16 @@ fn content_range_total(value: &str) -> Option<u64> {
 
 /// Classifies HLS from the chosen stream's metadata and URL rather than only a
 /// `.m3u8` suffix (signed CDN URLs often carry m3u8 only in a query or mime).
+/// Whether a media URL points at the app's own loopback HLS/decrypt proxy.
+fn media_url_is_loopback(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).ok().is_some_and(|parsed| match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    })
+}
+
 fn stream_is_hls(stream: &Stream, source_url: &str) -> bool {
     let mime = stream.mime_type.to_ascii_lowercase();
     let container = stream.container.to_ascii_lowercase();
@@ -31387,10 +31373,17 @@ async fn download_episode(
         extension,
     );
     let partial = path.with_extension(format!("{extension}.part"));
-    let http = match reqwest::Client::builder()
+    // A V2 HLS plan or CENC stream can point at 127.0.0.1 (the app's local
+    // HLS/decrypt proxy). Never send loopback requests through a system or
+    // environment HTTP proxy; on machines with a proxy/VPN enabled that shows
+    // up as "error sending request for url (http://127.0.0.1:.../r/...)".
+    let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()
+        .read_timeout(Duration::from_secs(30));
+    if media_url_is_loopback(&url) {
+        client_builder = client_builder.no_proxy();
+    }
+    let http = match client_builder.build()
     {
         Ok(client) => client,
         Err(error) => {
@@ -37398,6 +37391,16 @@ mod download_lifecycle_tests {
         assert!(parse_hls_playlist(sample, &base).unwrap_err().contains("不支持的 HLS 加密方式"));
         let map = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg.m4s\n";
         assert!(parse_hls_playlist(map, &base).unwrap_err().contains("EXT-X-MAP"));
+    }
+
+    #[test]
+    fn media_url_loopback_detection() {
+        assert!(media_url_is_loopback("http://127.0.0.1:64517/p/h14/key.m3u8"));
+        assert!(media_url_is_loopback("http://127.0.0.1:64517/r/h14/token"));
+        assert!(media_url_is_loopback("http://localhost:8080/v/abc"));
+        assert!(media_url_is_loopback("http://[::1]:8080/r/h1/x"));
+        assert!(!media_url_is_loopback("https://cdn.test/video.m3u8"));
+        assert!(!media_url_is_loopback("not a url"));
     }
 
     #[test]
