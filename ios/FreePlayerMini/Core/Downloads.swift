@@ -91,15 +91,19 @@ final class DownloadStore: ObservableObject {
                 value.status = "paused"
                 value.error = "下载已中断，可继续"
                 if value.container == "hls" {
-                    if !value.relativePath.isEmpty {
-                        let dir = AppPaths.downloadsDirectory
-                            .appendingPathComponent(value.relativePath).deletingLastPathComponent()
-                        try? fm.removeItem(at: dir)
-                    }
+                    let base = value.partialFile ?? ""
+                    var isDirectory: ObjCBool = false
+                    let exists = !base.isEmpty && fm.fileExists(
+                        atPath: AppPaths.downloadsDirectory.appendingPathComponent(base).path,
+                        isDirectory: &isDirectory
+                    ) && isDirectory.boolValue
                     value.relativePath = ""
-                    value.progress = 0
-                    value.bytes = 0
-                    value.totalBytes = 0
+                    if !exists {
+                        value.partialFile = nil
+                        value.progress = 0
+                        value.bytes = 0
+                        value.totalBytes = 0
+                    }
                 }
                 if let part = value.partialFile {
                     let partURL = AppPaths.downloadsDirectory.appendingPathComponent(part)
@@ -195,17 +199,25 @@ final class DownloadStore: ObservableObject {
         pendingInputs[id] = nil
         drainQueue()
         finishBackgroundTaskIfIdle()
-        removeFiles(existing)
-        let keepPartial = existing.container == "mp4"
-            && existing.partialFile != nil
-            && FileManager.default.fileExists(
-                atPath: AppPaths.downloadsDirectory.appendingPathComponent(existing.partialFile ?? "").path
-            )
-        if !keepPartial { removePartial(existing) }
+        let keepPartial: Bool = {
+            guard let partial = existing.partialFile, !partial.isEmpty else { return false }
+            let target = AppPaths.downloadsDirectory.appendingPathComponent(partial)
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory) else {
+                return false
+            }
+            return existing.container == "hls" ? isDirectory.boolValue : !isDirectory.boolValue
+        }()
+        if !keepPartial {
+            removeFiles(existing)
+            removePartial(existing)
+        } else if existing.container == "mp4" {
+            removeFiles(existing)
+        }
         update(id) { record in
             record.status = "paused"
             record.relativePath = ""
-            record.error = keepPartial ? "已暂停，可继续下载" : "已暂停，可继续下载"
+            record.error = "已暂停，可继续下载"
             if !keepPartial {
                 record.partialFile = nil
                 record.progress = 0
@@ -336,14 +348,37 @@ final class DownloadStore: ObservableObject {
             let container = Self.isHLS(stream: picked, url: mediaURL) ? "hls" : "mp4"
             var headers = MediaRequestPolicy.shared.headers(for: mediaURL)
             for (key, value) in plan.mediaHeaders { headers[key] = value }
-            let plannedRelative = container == "hls" ? "\(fileBase)/index.m3u8" : "\(fileBase).mp4"
-            let partialRelative = container == "mp4"
-                ? (initial.partialFile ?? "\(fileBase).part") : nil
-            if container == "hls", let stale = initial.partialFile {
-                try? FileManager.default.removeItem(
-                    at: AppPaths.downloadsDirectory.appendingPathComponent(stale))
+            let fm = FileManager.default
+            let previousPartial = initial.partialFile ?? ""
+            var previousIsDirectory = false
+            if !previousPartial.isEmpty {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: AppPaths.downloadsDirectory
+                    .appendingPathComponent(previousPartial).path, isDirectory: &isDir) {
+                    previousIsDirectory = isDir.boolValue
+                }
             }
-            let partialURL = partialRelative.map {
+            var hlsBase = fileBase
+            var directPartial = "\(fileBase).part"
+            if container == "hls" {
+                if !previousPartial.isEmpty, previousIsDirectory {
+                    hlsBase = previousPartial
+                } else if !previousPartial.isEmpty {
+                    try? fm.removeItem(at: AppPaths.downloadsDirectory
+                        .appendingPathComponent(previousPartial))
+                }
+            } else if !previousPartial.isEmpty, !previousIsDirectory {
+                if fm.fileExists(atPath: AppPaths.downloadsDirectory
+                    .appendingPathComponent(previousPartial).path) {
+                    directPartial = previousPartial
+                }
+            } else if !previousPartial.isEmpty, previousIsDirectory {
+                try? fm.removeItem(at: AppPaths.downloadsDirectory
+                    .appendingPathComponent(previousPartial))
+            }
+            let plannedRelative = container == "hls" ? "\(hlsBase)/index.m3u8" : "\(fileBase).mp4"
+            let partialRelative: String? = container == "mp4" ? directPartial : hlsBase
+            let partialURL: URL? = partialRelative.map {
                 AppPaths.downloadsDirectory.appendingPathComponent($0)
             }
             let resumeOffset: Int64 = {
@@ -366,7 +401,7 @@ final class DownloadStore: ObservableObject {
             let finalURL: URL
             var bytes: Int64 = 0
             if container == "hls" {
-                let directory = AppPaths.downloadsDirectory.appendingPathComponent(fileBase, isDirectory: true)
+                let directory = AppPaths.downloadsDirectory.appendingPathComponent(hlsBase, isDirectory: true)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 bytes = try await Self.downloadHLS(
                     playlistURL: mediaURL, headers: headers, directory: directory,
@@ -620,11 +655,17 @@ final class DownloadStore: ObservableObject {
                       let safe = validMediaURL(mapURL) else {
                     throw SourceError("HLS 初始化分片地址无效", kind: .parse)
                 }
-                let data = try await fetchData(safe, headers: headers, maxBytes: 128 * 1024 * 1024)
                 let ext = safe.pathExtension.isEmpty ? "mp4" : safe.pathExtension
                 let name = String(format: "map-%05d.%@", mapCount, ext)
                 mapCount += 1
-                try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+                let target = directory.appendingPathComponent(name)
+                if let existing = try? Data(contentsOf: target), !existing.isEmpty {
+                    totalBytes += Int64(existing.count)
+                    output.append("#EXT-X-MAP:URI=\"\(name)\"")
+                    continue
+                }
+                let data = try await fetchData(safe, headers: headers, maxBytes: 128 * 1024 * 1024)
+                try data.write(to: target, options: .atomic)
                 totalBytes += Int64(data.count)
                 let rewritten = "#EXT-X-MAP:URI=\"\(name)\""
                 output.append(rewritten)
@@ -648,6 +689,16 @@ final class DownloadStore: ObservableObject {
                 rangeHeader = "bytes=\(start)-\(end)"
                 lastRangeEnd[keyURL] = start + range.length
             }
+            let ext = safe.pathExtension.isEmpty ? "ts" : safe.pathExtension
+            let name = String(format: "seg-%05d.%@", ordinal, ext)
+            let target = directory.appendingPathComponent(name)
+            if let existing = try? Data(contentsOf: target), !existing.isEmpty {
+                totalBytes += Int64(existing.count)
+                output.append(name)
+                ordinal += 1
+                progress(Double(ordinal) / Double(max(1, segmentCount)), totalBytes, 0)
+                continue
+            }
             var data = try await fetchData(safe, headers: headers, maxBytes: 256 * 1024 * 1024,
                                            range: rangeHeader)
             if let range {
@@ -662,9 +713,7 @@ final class DownloadStore: ObservableObject {
                 let iv = key.explicitIV ?? sequenceIV(sequence + ordinal)
                 data = try DownloadMediaDecoder.decryptAES128(data, key: key.data, iv: iv)
             }
-            let ext = safe.pathExtension.isEmpty ? "ts" : safe.pathExtension
-            let name = String(format: "seg-%05d.%@", ordinal, ext)
-            try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+            try data.write(to: target, options: .atomic)
             totalBytes += Int64(data.count)
             output.append(name)
             ordinal += 1
@@ -994,12 +1043,12 @@ final class DownloadTaskRunner: NSObject, URLSessionDownloadDelegate, @unchecked
         guard value.lowercased().hasPrefix("bytes ") else { return nil }
         let body = value.dropFirst(6)
         let pieces = body.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let range = pieces.first?.trimmingCharacters(in: .whitespaces),
-              let startText = range.split(separator: "-", maxSplits: 1).first,
-              let start = Int64(startText) else { return nil }
+        guard let rawRange = pieces.first.map({ String($0).trimmingCharacters(in: .whitespaces) }),
+              let startPart = rawRange.split(separator: "-", maxSplits: 1).first,
+              let start = Int64(String(startPart)) else { return nil }
         var total: Int64?
         if pieces.count > 1 {
-            let rawTotal = pieces[1].trimmingCharacters(in: .whitespaces)
+            let rawTotal = String(pieces[1]).trimmingCharacters(in: .whitespaces)
             total = rawTotal == "*" ? nil : Int64(rawTotal)
         }
         return (start, total)
@@ -1007,7 +1056,8 @@ final class DownloadTaskRunner: NSObject, URLSessionDownloadDelegate, @unchecked
 
     private static func totalFromContentRange(_ raw: String) -> Int64? {
         guard let slash = raw.lastIndex(of: "/") else { return nil }
-        let value = raw[raw.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(raw[raw.index(after: slash)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return Int64(value)
     }
 

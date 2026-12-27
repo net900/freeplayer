@@ -41,6 +41,7 @@ struct PlayerScreen: View {
     @State private var pendingTogetherSeekMs: Int64 = -1
     @State private var lastTogetherSeekAt = Date.distantPast
     @State private var togetherStateInitialized = false
+    @State private var togetherContentSyncPending = false
     @State private var togetherMismatchAt = Date.distantPast
     @State private var showLogin = false
     @State private var pendingLike: EpisodeReference?
@@ -67,6 +68,7 @@ struct PlayerScreen: View {
     @State private var resumeAfterComments = false
     @State private var seekScrub: Double?
     @GestureState private var boosting = false
+    @State private var speedLocked = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private let saveTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
@@ -365,11 +367,21 @@ struct PlayerScreen: View {
             if held && vm.isPlaying && !vm.isTogetherGuest {
                 hideTask?.cancel()
                 vm.setTemporaryRate(2)
-                showHUD("2× 快进中", icon: FpIcons.speed)
+                showHUD(speedLocked ? "2× 已锁定" : "2× 快进中", icon: FpIcons.speed)
+            } else if speedLocked, !vm.isTogetherGuest {
+                vm.setTemporaryRate(2)
+                hideHUDSoon()
+                if vm.chromeVisible { bumpChrome() }
             } else {
                 vm.setTemporaryRate(nil)
                 hideHUDSoon()
                 if vm.chromeVisible { bumpChrome() }
+            }
+        }
+        .onChange(of: vm.currentEpisode?.id) { _ in
+            if speedLocked {
+                speedLocked = false
+                vm.setTemporaryRate(nil)
             }
         }
         .onChange(of: vm.state) { state in
@@ -666,10 +678,21 @@ struct PlayerScreen: View {
 
     private var options: some View {
         HStack(spacing: 8) {
-            Button { sheet = .speed } label: {
-                Text(String(format: "%.3g×", vm.rate)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            Button {
+                if speedLocked {
+                    speedLocked = false
+                    vm.setTemporaryRate(nil)
+                    toast.show("已解除倍速锁定")
+                } else {
+                    sheet = .speed
+                }
+            } label: {
+                Text(String(format: "%.3g×", vm.playbackSpeed))
+                    .foregroundStyle(speedLocked ? FpColor.cinemaAccent : .white)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
-            .accessibilityLabel("倍速")
+            .accessibilityLabel(speedLocked ? "倍速已锁定，轻点解锁" : "倍速")
+            .accessibilityValue(String(format: "%.3g 倍", vm.playbackSpeed))
             if vm.canChangeQuality {
                 Button { sheet = .quality } label: {
                     Text(vm.renderedResolution.isEmpty ? "清晰度" : vm.renderedResolution)
@@ -779,10 +802,40 @@ struct PlayerScreen: View {
                     }
             )
             .simultaneousGesture(
+                MagnificationGesture()
+                    .onEnded { scale in
+                        guard !locked, sheet == nil else { return }
+                        let next: String
+                        if scale > 1.15 {
+                            next = settings.settings.playerAspect == "zoom" ? "fill" : "zoom"
+                        } else if scale < 0.85 {
+                            next = "fit"
+                        } else {
+                            return
+                        }
+                        settings.update { $0.playerAspect = next }
+                        showHUD(aspectTitle(next), icon: FpIcons.fullscreen)
+                        hideHUDSoon()
+                    }
+            )
+            .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.35, maximumDistance: 18)
                     .sequenced(before: DragGesture(minimumDistance: 0))
                     .updating($boosting) { value, state, _ in
                         if case .second(true, _) = value { state = true }
+                    }
+                    .onEnded { value in
+                        guard !vm.isTogetherGuest, vm.isPlaying,
+                              case .second(true, let drag) = value,
+                              abs(drag.translation.height) > 36 else { return }
+                        speedLocked.toggle()
+                        if speedLocked {
+                            vm.setTemporaryRate(2)
+                            toast.show("已锁定 2× 倍速，上下滑动可解锁")
+                        } else {
+                            vm.setTemporaryRate(nil)
+                            toast.show("已解除倍速锁定")
+                        }
                     }
             )
     }
@@ -1175,13 +1228,22 @@ struct PlayerScreen: View {
                 canQuality: vm.canChangeQuality,
                 canEpisodes: canOpenEpisodePicker,
                 canDanmaku: source.supports(Cap.danmaku),
-                rate: vm.rate,
+                rate: vm.playbackSpeed,
                 qualityLabel: vm.renderedResolution.isEmpty ? "" : "当前 " + vm.renderedResolution,
                 aspectLabel: aspectLabel(settings.settings.playerAspect),
                 episodeLabel: vm.currentEpisode?.displayTitle ?? "",
                 onQuality: { sheet = .quality },
                 onAspect: { sheet = .aspect },
-                onSpeed: { sheet = .speed },
+                onSpeed: {
+                    if speedLocked {
+                        speedLocked = false
+                        vm.setTemporaryRate(nil)
+                        toast.show("已解除倍速锁定")
+                        closeSheet()
+                    } else {
+                        sheet = .speed
+                    }
+                },
                 onEpisodes: { sheet = .episodes },
                 onDanmaku: { sheet = .danmaku },
                 onSettings: { sheet = .settings },
@@ -1401,15 +1463,41 @@ struct PlayerScreen: View {
         toast.show(message)
     }
 
+    private func followHostContentChange(_ state: TogetherRemoteState, targetSourceId: String) {
+        guard !togetherContentSyncPending, !state.itemId.isEmpty else { return }
+        if targetSourceId != source.record.id {
+            guard registry.sources.contains(where: { $0.id == targetSourceId && $0.enabled }) else {
+                showTogetherMismatch("房主使用的播放源未安装")
+                return
+            }
+        }
+        togetherContentSyncPending = true
+        toast.show("房主切换了内容，正在同步…")
+        vm.pause()
+        Task { @MainActor in
+            if targetSourceId != source.record.id {
+                await registry.select(targetSourceId)
+                guard registry.activeRecord?.id == targetSourceId, registry.status == .ready else {
+                    togetherContentSyncPending = false
+                    showTogetherMismatch("切换房主播放源失败")
+                    return
+                }
+            }
+            coordinator.replace(PlaybackRequest(
+                sourceId: targetSourceId, itemId: state.itemId,
+                title: state.title, cover: state.cover,
+                episodeId: state.episodeId, startPositionMs: state.positionMs
+            ))
+            togetherContentSyncPending = false
+        }
+    }
+
     private func applyTogetherState(_ state: TogetherRemoteState) {
         guard together.isActive, !together.isHost else { return }
         vm.isTogetherGuest = true
-        if !state.sourceId.isEmpty, state.sourceId != source.record.id {
-            showTogetherMismatch("请先切换到和房主相同的播放源")
-            return
-        }
-        if !state.itemId.isEmpty, state.itemId != request.itemId {
-            showTogetherMismatch("房主正在看其他内容")
+        let targetSourceId = state.sourceId.isEmpty ? source.record.id : state.sourceId
+        if targetSourceId != source.record.id || (!state.itemId.isEmpty && state.itemId != request.itemId) {
+            followHostContentChange(state, targetSourceId: targetSourceId)
             return
         }
         let first = !togetherStateInitialized
@@ -1510,6 +1598,14 @@ struct PlayerScreen: View {
             vm.hideChrome()
         } else {
             bumpChrome()
+        }
+    }
+
+    private func aspectTitle(_ value: String) -> String {
+        switch value {
+        case "zoom": return "画面：铺满"
+        case "fill": return "画面：拉伸"
+        default: return "画面：适应"
         }
     }
 

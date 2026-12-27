@@ -298,7 +298,10 @@ enum PlaybackEngine {
               scheme == "http" || scheme == "https" else {
             return makeItem(url: URL(string: "about:blank")!, preview: preview)
         }
-        let headers = plan?.mediaHeaders ?? [:]
+        var headers = MediaRequestPolicy.shared.headers(for: url)
+        if let planHeaders = plan?.mediaHeaders {
+            for (key, value) in planHeaders { headers[key] = value }
+        }
         let decryption = stream.decryption ?? plan?.decryption ?? .none
         let container = stream.container.lowercased()
         let mime = stream.mimeType.lowercased()
@@ -318,6 +321,16 @@ enum PlaybackEngine {
             asset.resourceLoader.setDelegate(resource, queue: resource.queue)
             let item = AVPlayerItem(asset: asset)
             CencResourceRegistry.retain(resource, for: item)
+            configure(item, preview: preview)
+            return item
+        }
+        if isHLS, !headers.isEmpty,
+           let customURL = HLSHeaderResource.customURL(for: url) {
+            let resource = HLSHeaderResource(headers: headers, expires: plan?.expiresAt ?? "")
+            let asset = AVURLAsset(url: customURL)
+            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
+            let item = AVPlayerItem(asset: asset)
+            HLSHeaderResourceRegistry.retain(resource, for: item)
             configure(item, preview: preview)
             return item
         }

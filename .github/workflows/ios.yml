@@ -66,8 +66,8 @@ jobs:
           SIM_DERIVED="build/ios-sim"
           if ! xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
             -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$SIM_DERIVED" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" -skipMacroValidation build > xcodebuild-sim.log 2>&1; then
+            -derivedDataPath "$SIM_DERIVED" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="-" -skipMacroValidation build > xcodebuild-sim.log 2>&1; then
             echo "=== Simulator Xcode errors ==="
             grep -nE "error:|fatal error|BUILD FAILED" xcodebuild-sim.log | head -100 || true
             tail -n 80 xcodebuild-sim.log
@@ -144,6 +144,7 @@ jobs:
           grep -q '^PASS player_model_smoke$' selftest_result.txt
           grep -q '^PASS download_range_resume$' selftest_result.txt
           grep -q '^PASS together_cross_source_join$' selftest_result.txt
+          grep -q '^PASS proxy_ech_helpers$' selftest_result.txt
           if grep -qE '^(FAIL|ERROR)' selftest_result.txt; then exit 1; fi
           xcrun simctl io "$UDID" screenshot sim-selftest.png || true
 

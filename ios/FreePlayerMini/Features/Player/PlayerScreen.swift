@@ -135,6 +135,7 @@ final class PlayerViewModel: ObservableObject {
     private var preloadTask: Task<Void, Never>?
     private var skippedOutroRevision = -1
     private var skippedSegments = Set<String>()
+    private var failedStreamURLs = Set<String>()
     private var preferredAudioTrackID = ""
     private var preferredSubtitleTrackID = ""
     private var effectiveSkipEnabled: Bool {
@@ -399,10 +400,14 @@ final class PlayerViewModel: ObservableObject {
         let itemId = request.itemId
         let contentType = request.contentType
         let maxHeight = settings.settings.defaultMaxHeight
-        preloadTask = Task {
-            _ = try? await resolver.resolve(itemId: itemId, episodeId: next.id,
-                                            maxHeight: maxHeight, preview: false,
-                                            contentType: contentType)
+        preloadTask = Task { [weak self] in
+            guard let self else { return }
+            guard let resolved = try? await resolver.resolve(
+                itemId: itemId, episodeId: next.id,
+                maxHeight: maxHeight, preview: false, contentType: contentType
+            ) else { return }
+            guard !Task.isCancelled else { return }
+            await self.prefetchNextDanmaku(episodeId: next.id, plan: resolved.plan)
         }
     }
 
@@ -560,6 +565,7 @@ final class PlayerViewModel: ObservableObject {
         let revision = loadRevision
         skippedOutroRevision = -1
         skippedSegments.removeAll()
+        failedStreamURLs.removeAll()
         qualityTask?.cancel()
         pendingQuality = nil
         renderedSize = nil
@@ -1029,6 +1035,23 @@ final class PlayerViewModel: ObservableObject {
             }
             return
         }
+        if let currentURL = selectedStream?.url, !currentURL.isEmpty {
+            failedStreamURLs.insert(currentURL)
+        }
+        if let fallback = streams
+            .filter({ !failedStreamURLs.contains($0.url) && !$0.url.isEmpty })
+            .sorted(by: { $0.height > $1.height })
+            .first {
+            state = .opening
+            error = nil
+            pendingSeek = resume > 0 ? resume : nil
+            do {
+                try loadStream(fallback, preference: fallback.height > 0 ? "\(fallback.height)p" : "auto")
+                return
+            } catch {
+                // Fall through to the user-visible error below.
+            }
+        }
         wantsPlayback = false
         backgroundAudioActive = false
         episodeTransitionActive = false
@@ -1315,6 +1338,7 @@ final class PlayerViewModel: ObservableObject {
             await self?.prepareSubtitleTracks(plan: self?.plan, stream: current)
         }
         qualityTask?.cancel()
+        failedStreamURLs.remove(current.url)
         let preference = current.height > 0 ? "\(current.height)p" : nil
         if current.url == selectedStream?.url, let item = player?.currentItem, state != .error {
             if let preference {
@@ -2001,6 +2025,33 @@ final class PlayerViewModel: ObservableObject {
     }
 
     // MARK: - danmaku
+
+    private func prefetchNextDanmaku(episodeId: String, plan: MediaPlan) async {
+        guard !episodeId.isEmpty, source.supports(Cap.danmaku) else { return }
+        let sourceId = source.record.id
+        if let cached = try? await library.cachedDanmaku(sourceId: sourceId, episodeId: episodeId),
+           !cached.isEmpty {
+            return
+        }
+        let seconds = Int(max(0, plan.durationMs) / 1000)
+        guard let page = try? await source.danmaku(
+            itemId: request.itemId, episodeId: episodeId,
+            durationSec: seconds, offsetSec: 0, cursor: ""
+        ), !Task.isCancelled, !page.items.isEmpty else { return }
+        let lines = page.items.sorted { $0.time < $1.time }
+        let payload: JSONObject = [
+            "items": lines.map { line -> JSONObject in
+                ["id": line.id, "t": line.time, "text": line.text, "color": line.color,
+                 "mode": line.mode, "like_count": line.likeCount, "liked": line.liked,
+                 "user_name": line.userName]
+            },
+            "next": page.next, "has_more": page.hasMore,
+            "source": page.source.isEmpty ? "v2" : page.source, "notice": page.notice,
+        ]
+        if let json = jsonStringify(payload) {
+            try? await library.cacheDanmaku(sourceId: sourceId, episodeId: episodeId, payload: json)
+        }
+    }
 
     func loadDanmaku() async {
         let episodeId = plan?.episodeId ?? playbackEpisodeID

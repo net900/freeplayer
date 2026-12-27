@@ -103,7 +103,11 @@ final class V2EchClient: @unchecked Sendable {
                     let parsed = try Self.parseRawResponse(raw)
                     if Self.isChallenge(parsed) {
                         clearCloudflareCookies(host: host)
-                        throw SourceError("V2 ECH 需要人工安全验证，请完成验证后重试", kind: .network)
+                        let challengeURL = request.url.absoluteString
+                        await MainActor.run {
+                            EchChallengeCenter.shared.present(host: host, urlString: challengeURL)
+                        }
+                        throw SourceError("V2 ECH 需要人工安全验证，请在验证页面完成后重试", code: 428, kind: .network)
                     }
                     captureCookies(parsed.setCookies, host: host)
                     if parsed.body.count > maxResponseBytes {
@@ -374,6 +378,21 @@ final class V2EchClient: @unchecked Sendable {
             let name = first[..<equals].trimmingCharacters(in: .whitespacesAndNewlines)
             let value = first[first.index(after: equals)...].trimmingCharacters(in: .whitespacesAndNewlines)
             guard Self.validCookieName(name), Self.validHeaderToken(value) else { continue }
+            current[name] = value
+        }
+        cookies[key] = current
+        lock.unlock()
+        persistCookies()
+    }
+
+    /// Merge cookies produced by the interactive WKWebView verification page
+    /// into the ECH cookie jar used by subsequent raw TLS requests.
+    func importCookies(host: String, values: [String: String]) {
+        let key = host.lowercased()
+        lock.lock()
+        var current = cookies[key] ?? [:]
+        for (name, value) in values
+        where Self.validCookieName(name) && Self.validHeaderToken(value) {
             current[name] = value
         }
         cookies[key] = current

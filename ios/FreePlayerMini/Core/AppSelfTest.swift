@@ -34,6 +34,7 @@ enum AppSelfTest {
         lines.append(await run("player_model_smoke") { try await testPlayerModel() })
         lines.append(await run("download_range_resume") { try await testDownloadResume() })
         lines.append(await run("together_cross_source_join") { try await testTogetherJoin() })
+        lines.append(await run("proxy_ech_helpers") { try await testProxyEchHelpers() })
         let output = lines.joined(separator: "\n") + "\n"
         if let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -84,8 +85,9 @@ enum AppSelfTest {
         ]
       };
       function page(list, cursor) {
-        if (cursor === 'p2') return { items: list.slice(1), next: '', total: list.length };
-        return { items: [list[0]], next: list.length > 1 ? 'p2' : '', total: list.length };
+        if (cursor === 'p2') return { items: list.slice(1), has_more: false, next_cursor: '', total: list.length };
+        var more = list.length > 1;
+        return { items: [list[0]], has_more: more, next_cursor: more ? 'p2' : '', total: list.length };
       }
       function ok(data) { return { type: 'result', data: data }; }
       return {
@@ -115,7 +117,7 @@ enum AppSelfTest {
             return ok({ episodes: [
               { id: 'ep1', index: 1, title: '第 1 集', duration_sec: 60 },
               { id: 'ep2', index: 2, title: '第 2 集', duration_sec: 60 }
-            ], next: '' });
+            ], has_more: false, next_cursor: '', total: 2 });
           }
           if (operation === 'detail') {
             return ok({ id: args.item_id || 'show1', title: 'Show One', cover: '',
@@ -286,6 +288,38 @@ enum AppSelfTest {
         try require(freshData == full, "fresh download content mismatch")
     }
 
+    private static func testProxyEchHelpers() async throws {
+        let remote = URL(string: "https://example.com/a/master.m3u8?token=1")!
+        let custom = HLSHeaderResource.customURL(for: remote)
+        try require(custom?.scheme == "fp-hls" && custom?.host == "example.com" &&
+                    custom?.path == "/a/master.m3u8" && custom?.query == "token=1",
+                    "HLS header proxy URL mapping")
+        let playlist = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+        #EXT-X-MAP:URI="init.mp4"
+        #EXT-X-STREAM-INF:BANDWIDTH=1000
+        seg.ts
+        """
+        let hlsResource = HLSHeaderResource(headers: [:], expires: "")
+        let rewritten = hlsResource.rewritePlaylist(
+            playlist, base: URL(string: "https://example.com/a/master.m3u8")!
+        )
+        try require(rewritten.contains("URI=\"fp-hls://example.com/a/key.bin\""),
+                    "HLS key URI rewrite")
+        try require(rewritten.contains("URI=\"fp-hls://example.com/a/init.mp4\""),
+                    "HLS map URI rewrite")
+        try require(rewritten.contains("fp-hls://example.com/a/seg.ts"),
+                    "HLS segment URI rewrite")
+        EchChallengeCenter.shared.dismiss()
+        EchChallengeCenter.shared.present(host: "example.com",
+                                          urlString: "https://example.com/challenge")
+        try require(EchChallengeCenter.shared.challenge?.host == "example.com",
+                    "ECH challenge presentation")
+        EchChallengeCenter.shared.dismiss()
+        try require(EchChallengeCenter.shared.challenge == nil, "ECH challenge dismiss")
+    }
+
     // MARK: - Together cross-source join
 
     private static func makeProtocolRecord(id: String, name: String) -> SourceRecord {
@@ -338,6 +372,14 @@ enum AppSelfTest {
         let rejected = await TogetherJoinRouter.open(missing, fallbackSourceId: first.id,
                                                      registry: registry, coordinator: coordinator)
         try require(!rejected && coordinator.request == nil, "missing source rejected")
+        let firstRequest = PlaybackRequest(sourceId: second.id, itemId: "item-one",
+                                           title: "One", cover: "", episodeId: "ep-one")
+        coordinator.open(firstRequest)
+        let replacement = PlaybackRequest(sourceId: second.id, itemId: "item-two",
+                                          title: "Two", cover: "", episodeId: "ep-two")
+        coordinator.replace(replacement)
+        try require(coordinator.request?.id == replacement.id &&
+                    coordinator.request?.itemId == "item-two", "coordinator replace request")
         registry.closeActive()
     }
 }

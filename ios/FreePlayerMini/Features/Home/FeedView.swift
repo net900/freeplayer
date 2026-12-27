@@ -63,7 +63,7 @@ struct FeedView: View {
 
     private var preloadWindow: Int {
         guard preloadAllowed else { return 0 }
-        return min(2, settings.settings.preloadCount)
+        return min(3, settings.settings.preloadCount)
     }
 
     private var dataSaverBlocking: Bool {

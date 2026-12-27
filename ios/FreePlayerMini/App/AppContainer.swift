@@ -171,6 +171,12 @@ final class PlayerCoordinator: ObservableObject {
         self.request = request
     }
 
+    /// Replace the active playback request (used when a Together host switches
+    /// work/source and the player must rebuild for the new request).
+    func replace(_ request: PlaybackRequest) {
+        self.request = request
+    }
+
     func close() {
         request = nil
     }

@@ -11,6 +11,7 @@ struct RootView: View {
     @EnvironmentObject private var switcher: SourceSwitcher
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var together: TogetherSession
+    @ObservedObject private var echChallenge = EchChallengeCenter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var discoverSelectionRevision: UInt64 = 0
     @State private var showStartupChooser = false
@@ -51,6 +52,11 @@ struct RootView: View {
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [navigation.selectedTab]
         }
+        .sheet(item: $echChallenge.challenge) { _ in
+            EchVerifyView(center: echChallenge)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
         .sheet(isPresented: $showStartupChooser) {
             AddSourceView(initialMode: 2)
                 .environmentObject(registry)
@@ -88,6 +94,7 @@ struct RootView: View {
         .fullScreenCover(item: $player.request) { request in
             if let source = registry.active {
                 PlayerScreen(source: source, library: library, settings: settings, request: request)
+                    .id(request.id)
                     .environmentObject(registry)
                     .environmentObject(settings)
                     .environmentObject(library)
