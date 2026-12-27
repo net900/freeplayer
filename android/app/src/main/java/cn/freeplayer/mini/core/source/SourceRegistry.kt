@@ -553,15 +553,16 @@ class SourceRegistry(
                 when (source.kind) {
                     "local-js" -> {
                         if (source.packageUrl.isEmpty()) throw SourceException("推荐源没有下载地址")
-                        val pinned = source.packageSha256.trim()
-                        if (!BuildConfig.DEBUG && !SHA256_HEX.matches(pinned)) {
-                            throw SourceException("推荐源缺少有效的 SHA-256 校验信息")
-                        }
                         val bytes = download(source.packageUrl)
-                        val actual = sha256(bytes)
-                        if (pinned.isNotEmpty() && !scriptSha256Matches(bytes, pinned)) {
-                            throw SourceException("源包 SHA-256 校验失败")
+                        if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) throw SourceException("JS 源过大")
+                        // Verify against the script's own .sha256 sidecar, not
+                        // the recommendation API's package_sha256 field (which
+                        // can lag behind an in-place script update).
+                        val sidecar = fetchSidecarSha(source.packageUrl)
+                        if (sidecar != null && !scriptSha256Matches(bytes, sidecar)) {
+                            throw SourceException("源包 SHA-256 与校验文件不匹配")
                         }
+                        val actual = sha256(bytes)
                         installLocalScript(
                             sourceName = source.name,
                             script = String(bytes, Charsets.UTF_8),

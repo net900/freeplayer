@@ -3773,7 +3773,7 @@ struct App {
     launch_v2: Option<Catalog>,
     catalog_epoch: u64,
     switching: Option<(SwitchOrigin, source_job::Job<SourceHome>)>,
-    package_job: Option<(RecommendedSource, source_job::Job<Vec<u8>>)>,
+    package_job: Option<(RecommendedSource, source_job::Job<(Vec<u8>, Option<String>)>)>,
     source_js_job: Option<source_job::Job<(String, Vec<u8>, Option<String>)>>,
     screen: Screen,
     back_stack: Vec<Screen>,
@@ -12428,7 +12428,7 @@ impl App {
         if let Some(result) = self.package_job.as_mut().and_then(|(_, job)| job.poll()) {
             if let Some((entry, _)) = self.package_job.take() {
                 match result {
-                    Ok(bytes) => self.finish_local_package(entry, bytes),
+                    Ok((bytes, sidecar)) => self.finish_local_package(entry, bytes, sidecar),
                     Err(error) => {
                         self.error = Some(error.clone());
                         self.push_toast(ToastKind::Error, error, None);
@@ -17740,7 +17740,12 @@ impl App {
                 let response = response
                     .error_for_status()
                     .map_err(|error| error.to_string())?;
-                read_limited_response(response, 2 * 1024 * 1024).await
+                let bytes = read_limited_response(response, 2 * 1024 * 1024).await?;
+                // Verify against the script's own .sha256 sidecar, not the
+                // recommendation API's package_sha256 field (which can lag
+                // behind an in-place script update).
+                let sidecar = fetch_source_sha256(&http, &url, Duration::from_secs(8)).await;
+                Ok((bytes, sidecar))
             },
         );
         self.package_job = Some((entry, job));
@@ -17857,7 +17862,12 @@ impl App {
         );
     }
 
-    fn finish_local_package(&mut self, entry: RecommendedSource, bytes: Vec<u8>) {
+    fn finish_local_package(
+        &mut self,
+        entry: RecommendedSource,
+        bytes: Vec<u8>,
+        sidecar_sha: Option<String>,
+    ) {
         let dir = data_dir().join("sources");
         if let Err(error) = std::fs::create_dir_all(&dir) {
             self.error = Some(format!("无法创建本地源目录：{error}"));
@@ -17875,26 +17885,12 @@ impl App {
         };
         let path = dir.join(format!("{stem}.js"));
         let url = entry.url.clone();
-        let expected_sha = entry.package_sha256.trim().to_ascii_lowercase();
-        if expected_sha.len() != 64 || !expected_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            self.error = Some(format!("「{}」缺少有效的 SHA-256 校验值", entry.name));
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            self.error = Some(format!("「{}」下载内容过大或为空", entry.name));
             return;
         }
-        if bytes.len() > 2 * 1024 * 1024 {
-            self.error = Some(format!("「{}」下载内容过大", entry.name));
-            return;
-        }
-        if !source_sha256_matches(&bytes, &expected_sha) {
-            self.error = Some(format!("「{}」校验失败：云端 SHA-256 不匹配", entry.name));
-            return;
-        }
-        if entry.package_size > 0 && !source_size_matches(&bytes, entry.package_size as u64) {
-            self.error = Some(format!(
-                "「{}」下载不完整：{} / {} 字节",
-                entry.name,
-                bytes.len(),
-                entry.package_size
-            ));
+        if !recommended_source_sidecar_ok(&bytes, sidecar_sha.as_deref()) {
+            self.error = Some(format!("「{}」校验失败：SHA-256 校验文件不匹配", entry.name));
             return;
         }
         let part = path.with_extension("js.part");
@@ -31200,6 +31196,19 @@ fn media_url_is_loopback(raw: &str) -> bool {
     })
 }
 
+/// Recommended packages are verified against their adjacent `.sha256` sidecar
+/// when one is available. The recommendation API's package_sha256 is ignored
+/// because it can remain stale after a script is updated in place.
+fn recommended_source_sidecar_ok(bytes: &[u8], sidecar: Option<&str>) -> bool {
+    let Some(expected) = sidecar.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return true;
+    }
+    source_sha256_matches(bytes, expected)
+}
+
 fn stream_is_hls(stream: &Stream, source_url: &str) -> bool {
     let mime = stream.mime_type.to_ascii_lowercase();
     let container = stream.container.to_ascii_lowercase();
@@ -37415,6 +37424,17 @@ mod download_lifecycle_tests {
         assert!(parse_hls_playlist(sample, &base).unwrap_err().contains("不支持的 HLS 加密方式"));
         let map = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg.m4s\n";
         assert!(parse_hls_playlist(map, &base).unwrap_err().contains("EXT-X-MAP"));
+    }
+
+    #[test]
+    fn recommended_source_uses_sidecar_only() {
+        let bytes = b"var __FP_SOURCE_V2 = {};";
+        let actual = hash_util::sha256_hex(bytes);
+        assert!(recommended_source_sidecar_ok(bytes, Some(&actual)));
+        assert!(!recommended_source_sidecar_ok(bytes, Some(&"1".repeat(64))));
+        assert!(recommended_source_sidecar_ok(bytes, None));
+        assert!(recommended_source_sidecar_ok(bytes, Some("")));
+        assert!(recommended_source_sidecar_ok(bytes, Some("not-a-sha")));
     }
 
     #[test]
