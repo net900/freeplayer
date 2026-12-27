@@ -403,9 +403,9 @@ final class V2EchClient: @unchecked Sendable {
                             config.withUnsafeBytes { configPtr in
                                 fp_ech_https_request(
                                     ipPtr, 443, hostPtr,
-                                    requestPtr.bindMemory(to: UInt8.self).baseAddress,
+                                    requestPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                     requestPtr.count,
-                                    configPtr.bindMemory(to: UInt8.self).baseAddress,
+                                    configPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                     configPtr.count,
                                     Int32(timeoutMs), maxBytes, &out
                                 )

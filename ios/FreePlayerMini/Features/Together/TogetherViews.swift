@@ -4,6 +4,7 @@ import UIKit
 /// Shared room controls for the player sheet and Discover join sheet.
 struct TogetherRoomPanel: View {
     @ObservedObject var together: TogetherSession
+    var onLeave: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var codeInput = ""
 
@@ -74,7 +75,7 @@ struct TogetherRoomPanel: View {
             }
             Button("离开房间") {
                 together.stop()
-                dismiss()
+                if let onLeave { onLeave() } else { dismiss() }
             }
             .buttonStyle(FpSecondaryButtonStyle())
             .padding(.top, FpSpacing.x2)

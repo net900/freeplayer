@@ -188,7 +188,7 @@ struct PlayerScreen: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             vm.isTogetherGuest = together.isActive && !together.isHost
-            vm.onUserSeek = { hostSeekAt = Int64(Date().timeIntervalSince1970 * 1000) }
+            vm.onUserSeek = { self.hostSeekAt = Int64(Date().timeIntervalSince1970 * 1000) }
             if let state = together.remoteState { applyTogetherState(state) }
         }
         .onChange(of: together.isActive) { active in
@@ -1124,7 +1124,7 @@ struct PlayerScreen: View {
             VStack(spacing: 0) {
                 FpSheetHeader(title: "一起看", subtitle: together.isActive ? "房间 \(together.roomCode)" : "跨网络同步观看",
                               onClose: closeSheet)
-                TogetherRoomPanel(together: together)
+                TogetherRoomPanel(together: together, onLeave: closeSheet)
             }
         case .more:
             MoreSheet(
