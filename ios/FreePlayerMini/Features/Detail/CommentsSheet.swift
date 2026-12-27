@@ -854,21 +854,21 @@ private struct ReplyThreadContent: View {
                             CommentRowView(
                                 comment: reply,
                                 sourceId: vm.source.record.id,
-                                onLike: vm.source.supports(Cap.commentsLike) && !reply.id.isEmpty ? {
-                                    _ = Task { @MainActor in await vm.toggleLike(reply) }
-                                } : nil,
-                                onDelete: reply.isMine && vm.source.supports(Cap.commentsDelete) && !reply.id.isEmpty ? {
-                                    _ = Task { @MainActor in
+                                onLike: vm.source.supports(Cap.commentsLike) && !reply.id.isEmpty ? perform({
+                                    Task { await vm.toggleLike(reply) }
+                                }) : nil,
+                                onDelete: reply.isMine && vm.source.supports(Cap.commentsDelete) && !reply.id.isEmpty ? perform({
+                                    Task {
                                         await vm.delete(reply)
                                         toast.show("已删除")
                                     }
-                                } : nil,
-                                onReport: !reply.isMine && vm.source.supports(Cap.report) && !reply.id.isEmpty ? {
-                                    _ = Task { @MainActor in
+                                }) : nil,
+                                onReport: !reply.isMine && vm.source.supports(Cap.report) && !reply.id.isEmpty ? perform({
+                                    Task {
                                         await vm.report(reply)
                                         toast.show("已提交举报")
                                     }
-                                } : nil
+                                }) : nil
                             )
                             .padding(.horizontal, FpSpacing.x4)
                         }
@@ -906,8 +906,8 @@ private struct ReplyThreadContent: View {
                             if value.count > 300 { vm.draft = String(value.prefix(300)) }
                         }
                     Button("发送") {
-                        let action: () -> Void = {
-                            _ = Task { @MainActor in
+                        let action = perform({
+                            Task {
                                 let ok = await vm.send()
                                 if ok {
                                     inputFocused = false
@@ -916,7 +916,7 @@ private struct ReplyThreadContent: View {
                                     toast.show(failure)
                                 }
                             }
-                        }
+                        })
                         if vm.source.supports(Cap.auth), !registry.account.loggedIn {
                             auth.require(vm.source, action: action)
                         } else {
@@ -938,6 +938,9 @@ private struct ReplyThreadContent: View {
         }
     }
 
+    private func perform(_ body: @escaping () -> Void) -> () -> Void {
+        body
+    }
 }
 
 struct EmoticonPickerSheet: View {
