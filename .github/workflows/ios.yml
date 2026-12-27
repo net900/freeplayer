@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 jobs:
-  pure-parity:
+  build-ios:
     runs-on: xcode-27
     steps:
       - name: Checkout
@@ -28,12 +28,6 @@ jobs:
             ios/Tests/IosParityPureChecks.swift \
             -o "$build_dir/ios-parity-checks"
           "$build_dir/ios-parity-checks"
-
-  build-ios:
-    runs-on: xcode-27
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
 
       - name: Build unsigned IPA
         shell: bash
