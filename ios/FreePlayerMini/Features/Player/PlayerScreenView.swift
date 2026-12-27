@@ -827,7 +827,7 @@ struct PlayerScreen: View {
                     .onEnded { value in
                         guard !vm.isTogetherGuest, vm.isPlaying,
                               case .second(true, let drag) = value,
-                              abs(drag.translation.height) > 36 else { return }
+                              let drag, abs(drag.translation.height) > 36 else { return }
                         speedLocked.toggle()
                         if speedLocked {
                             vm.setTemporaryRate(2)
