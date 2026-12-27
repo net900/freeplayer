@@ -306,6 +306,8 @@ struct SourceManifest {
         if capability == Cap.like { return caps.contains(Cap.likes) }
         if capability == Cap.likes { return caps.contains(Cap.like) }
         if capability == Cap.favorites { return caps.contains(Cap.favorite) }
+        if capability == Cap.subtitle { return caps.contains(Cap.subtitles) || caps.contains(Cap.subtitle) }
+        if capability == Cap.subtitles { return caps.contains(Cap.subtitle) || caps.contains(Cap.subtitles) }
         if capability == Cap.follow {
             return caps.contains(Cap.follows) || caps.contains(Cap.subscribe)
         }
