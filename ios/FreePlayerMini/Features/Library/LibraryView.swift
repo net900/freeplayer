@@ -84,7 +84,7 @@ struct LibraryView: View {
     private var source: (any SourceAdapter)? { registry.active }
     private var sourceId: String { source?.record.id ?? "" }
     private var sourceDownloads: [DownloadItem] {
-        downloadStore.items.filter { $0.sourceId == sourceId }
+        downloadStore.items
     }
     private var cloudCollections: Bool { source?.usesCloudCollections == true }
     private var visibleFavorites: [LibraryEntry] {
@@ -858,7 +858,6 @@ struct LibraryView: View {
     }
 
     private func openDownload(_ entry: DownloadItem, source: any SourceAdapter) {
-        guard entry.sourceId == source.record.id else { return }
         coordinator.open(entry.playbackRequest())
     }
 

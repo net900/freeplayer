@@ -249,13 +249,13 @@ struct PlayerScreen: View {
             bumpChrome()
         }
         .task(id: vm.request.itemId) {
-            guard registry.active === source, source.supports(Cap.album) else { return }
+            guard request.offlineItem == nil, registry.active === source, source.supports(Cap.album) else { return }
             // Let the episode resolve first; switching episodes should not cancel a series lookup.
             do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
             await vm.loadSeries()
         }
         .task(id: "\(vm.item.id)|\(registry.account.loggedIn)|\(registry.account.userId)") {
-            if source.usesCloudCollections && registry.account.loggedIn {
+            if request.offlineItem == nil, source.usesCloudCollections, registry.account.loggedIn {
                 await registry.refreshCloudFavorite(source: source, itemId: vm.item.id)
             }
         }

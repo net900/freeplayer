@@ -293,8 +293,10 @@ final class PlayerViewModel: ObservableObject {
         self.settings = settings
         self.request = request
         self.item = Item.minimal(id: request.itemId, title: request.title, cover: request.cover)
-        self.rate = SeriesSpeedStore.load(sourceId: source.record.id, itemId: request.itemId)
-            ?? settings.settings.defaultSpeed
+        self.rate = SeriesSpeedStore.load(
+            sourceId: request.offlineItem?.sourceId ?? source.record.id,
+            itemId: request.itemId
+        ) ?? settings.settings.defaultSpeed
         self.danmakuEnabled = settings.settings.danmakuEnabled && source.supports(Cap.danmaku)
     }
 
@@ -315,6 +317,10 @@ final class PlayerViewModel: ObservableObject {
         )
     }
 
+    private var effectiveSourceId: String {
+        request.offlineItem?.sourceId ?? source.record.id
+    }
+
     var title: String { item.title.isEmpty ? request.title : item.title }
     var episodeIndex: Int { currentEpisode?.index ?? 0 }
     var canGoNext: Bool {
@@ -331,7 +337,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     var episodeReference: EpisodeReference? {
-        guard plan != nil, !item.id.isEmpty else { return nil }
+        guard plan != nil, !item.id.isEmpty, request.offlineItem == nil else { return nil }
         let id = playbackEpisodeID
         guard !id.isEmpty || !source.supports(Cap.episodes) else { return nil }
         return EpisodeReference(itemId: item.id, episodeId: id)
@@ -365,7 +371,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func loadProgressCache() async {
-        guard let rows = try? await library.episodeProgress(sourceId: source.record.id, itemId: request.itemId) else { return }
+        guard let rows = try? await library.episodeProgress(sourceId: effectiveSourceId, itemId: request.itemId) else { return }
         var map = episodeProgress
         for row in rows where !row.episodeId.isEmpty {
             if let existing = map[row.episodeId], existing.updatedAt > row.updatedAt { continue }
@@ -609,9 +615,8 @@ final class PlayerViewModel: ObservableObject {
         let episodeId = episode?.id ?? fallbackEpisodeId
         requestedEpisodeID = episodeId
         requestedPosition = fallbackPosition
-        skipOverride = SeriesSkipStore.load(sourceId: source.record.id, itemId: item.id)
+        skipOverride = SeriesSkipStore.load(sourceId: effectiveSourceId, itemId: item.id)
         if let offline = request.offlineItem,
-           offline.sourceId == source.record.id,
            episodeId.isEmpty || offline.episodeId.isEmpty || episodeId == offline.episodeId
                || episodeId == "offline" {
             let stream = offline.offlineStream
@@ -659,7 +664,7 @@ final class PlayerViewModel: ObservableObject {
                 if let saved = savedProgress(for: ids), saved.resumePositionMs > 0 {
                     resume = max(resume, Double(saved.resumePositionMs) / 1000)
                 }
-                if let entry = try? await library.historyEntry(sourceId: source.record.id, itemId: item.id),
+                if let entry = try? await library.historyEntry(sourceId: effectiveSourceId, itemId: item.id),
                    ids.contains(entry.episodeId),
                    entry.positionMs >= 5_000, entry.progress < 0.98 {
                     resume = max(resume, Double(entry.positionMs) / 1000)
@@ -1265,7 +1270,7 @@ final class PlayerViewModel: ObservableObject {
         if request.itemId.isEmpty {
             settings.update { $0.defaultSpeed = rate }
         } else {
-            SeriesSpeedStore.save(rate, sourceId: source.record.id, itemId: request.itemId)
+            SeriesSpeedStore.save(rate, sourceId: effectiveSourceId, itemId: request.itemId)
         }
     }
 
@@ -1511,7 +1516,7 @@ final class PlayerViewModel: ObservableObject {
         let durationMs = fpMillis(dur)
         let index = currentEpisode?.index ?? matchingEpisode(episodeID)?.index ?? episodeIndex
         let entry = LibraryEntry(
-            sourceId: source.record.id, itemId: item.id, title: title, cover: item.cover,
+            sourceId: effectiveSourceId, itemId: item.id, title: title, cover: item.cover,
             episodeId: episodeID, episodeIndex: index,
             // A finished episode keeps its end position so history marks it watched;
             // resume paths treat progress >= 98% as a restart from zero.
@@ -1525,7 +1530,7 @@ final class PlayerViewModel: ObservableObject {
             let ended = completed || EpisodeProgress.isDone(positionMs: positionMs, durationMs: durationMs, ended: false)
             let stickyDone = ended || (episodeProgress[episodeID]?.done ?? false)
             let progress = EpisodeProgress(
-                sourceId: source.record.id, itemId: item.id, episodeId: episodeID,
+                sourceId: effectiveSourceId, itemId: item.id, episodeId: episodeID,
                 episodeIndex: index, positionMs: positionMs, durationMs: durationMs,
                 done: stickyDone, updatedAt: now
             )
@@ -1542,7 +1547,7 @@ final class PlayerViewModel: ObservableObject {
             if let progressEntry { try? await library.upsertEpisodeProgress(progressEntry) }
             backgroundTask?.end()
         }
-        if source.supports(Cap.progress), source.account.loggedIn, !episodeID.isEmpty {
+        if request.offlineItem == nil, source.supports(Cap.progress), source.account.loggedIn, !episodeID.isEmpty {
             let source = self.source
             let itemId = item.id
             let index = max(0, index)
