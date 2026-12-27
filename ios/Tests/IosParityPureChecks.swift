@@ -60,6 +60,13 @@ struct IosParityPureChecks {
         try check(abs(srtCues[0].start - 2.25) < 0.001, "srt comma timing")
         try check(srtCues[0].text == "Line one\nLine two", "srt multiline")
 
+        // ASS/SSA dialogue lines.
+        let ass = "[Events]" + "\n" + "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Hello {\\pos(1,2)}world\\Nline2"
+        let assCues = SubtitleSupport.parse(ass)
+        try check(assCues.count == 1, "ass cue count")
+        try check(abs(assCues[0].start - 1) < 0.001 && abs(assCues[0].end - 3.5) < 0.001, "ass cue timing")
+        try check(assCues[0].text == "Hello world\nline2", "ass override and newline cleanup")
+
         // Skip segments from source metadata plus global fallback seconds.
         let plan = MediaPlan(
             itemId: "item", episodeId: "ep", streams: [], decryption: .none,
@@ -122,6 +129,17 @@ struct IosParityPureChecks {
         try check(SeriesSpeedStore.load(sourceId: "pure", itemId: "series") == 1.75, "series speed load")
         SeriesSpeedStore.clear(sourceId: "pure", itemId: "series")
         try check(SeriesSpeedStore.load(sourceId: "pure", itemId: "series") == nil, "series speed clear")
+
+        // Playback diagnostics snapshot round trip.
+        let snapshot = PlaybackDiagnosticSnapshot(
+            sourceId: "s", sourceName: "Source", itemId: "i", title: "Title",
+            episode: "第 1 集", quality: "1280 × 720", rate: 1.25, state: "playing",
+            buffered: 0.5, nextEpisodeId: "e2", error: "", updatedAt: 123
+        )
+        PlaybackDiagnosticsStore.save(snapshot)
+        try check(PlaybackDiagnosticsStore.load() == snapshot, "playback diagnostics roundtrip")
+        PlaybackDiagnosticsStore.clear()
+        try check(PlaybackDiagnosticsStore.load() == nil, "playback diagnostics clear")
 
         print("iOS pure parity checks passed")
     }

@@ -293,7 +293,7 @@ struct PlayerScreen: View {
                 vm.setTemporaryRate(nil)
                 vm.flushProgress()
                 if !pip.isActive {
-                    if settings.settings.autoPip, vm.hasPlaybackIntent, pip.isPossible {
+                    if settings.settings.autoPip, !locked, !vm.isTogetherGuest, vm.hasPlaybackIntent, pip.isPossible {
                         pip.start()
                         backgroundPauseTask?.cancel()
                         backgroundPauseTask = Task { @MainActor in
@@ -362,7 +362,7 @@ struct PlayerScreen: View {
             }
         }
         .onChange(of: boosting) { held in
-            if held && vm.isPlaying {
+            if held && vm.isPlaying && !vm.isTogetherGuest {
                 hideTask?.cancel()
                 vm.setTemporaryRate(2)
                 showHUD("2× 快进中", icon: FpIcons.speed)
@@ -552,7 +552,7 @@ struct PlayerScreen: View {
                 FpAirPlayRouteButton()
                     .frame(width: 44, height: 44)
                     .accessibilityLabel("隔空播放")
-                if pip.isPossible || pip.isActive {
+                if (pip.isPossible || pip.isActive) && !vm.isTogetherGuest {
                     Button {
                         if pip.isActive { pip.stop() } else { pip.start() }
                         bumpChrome()
@@ -1284,6 +1284,7 @@ struct PlayerScreen: View {
                         Button("保存") {
                             SeriesSkipStore.save(draft, sourceId: source.record.id, itemId: vm.item.id)
                             vm.updateSkipOverride(draft)
+                            vm.applySkipNow()
                             toast.show("已保存本剧跳过规则")
                             closeSheet()
                         }

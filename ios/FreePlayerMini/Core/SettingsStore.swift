@@ -196,6 +196,7 @@ final class SettingsStore: ObservableObject {
         next.sourceChosen = keepChosen
         settings = next
         persist(next)
+        PlaybackDiagnosticsStore.clear()
     }
 
     func resetDanmakuSettings() {

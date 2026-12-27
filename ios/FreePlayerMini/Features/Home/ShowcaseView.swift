@@ -222,6 +222,7 @@ struct ShowcaseView: View {
                         if !vm.hero.isEmpty {
                             stage(width: width, height: height, safeTop: safeTop)
                         }
+                        channelStrip
                         if !continuing.isEmpty && source.supports(Cap.play) { continueShelf(width: width) }
                         if let error = vm.error {
                             FpInlineError(message: error) { navigation.homeReloadToken = UUID() }
@@ -288,6 +289,48 @@ struct ShowcaseView: View {
             }
         }
         .padding(.horizontal, FpSpacing.x4).padding(.vertical, FpSpacing.x1)
+    }
+
+    private var categoryShortcuts: [HomeTab] {
+        var seen = Set<String>()
+        return source.uiManifest.homeTabs.filter { tab in
+            !tab.categoryTag.isEmpty && seen.insert(tab.categoryTag).inserted
+        }
+    }
+
+    @ViewBuilder
+    private var channelStrip: some View {
+        if source.supports(Cap.category) || source.supports(Cap.calendar) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: FpSpacing.x4) {
+                    if source.supports(Cap.category) {
+                        ForEach(categoryShortcuts) { tab in
+                            channelButton(tab.title.isEmpty ? tab.categoryTag : tab.title) {
+                                navigation.open(.category(tag: tab.categoryTag))
+                            }
+                        }
+                        channelButton("分类") { navigation.open(.category(tag: "")) }
+                    }
+                    if source.supports(Cap.calendar) {
+                        channelButton("日历") { navigation.open(.calendar) }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+            }
+        }
+    }
+
+    private func channelButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .fpFont(.body).fontWeight(.semibold)
+                .foregroundStyle(FpColor.text)
+                .lineLimit(1)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
     }
 
     private var rotationKey: String? {

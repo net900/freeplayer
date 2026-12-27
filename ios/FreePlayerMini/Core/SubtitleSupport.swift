@@ -70,6 +70,9 @@ enum SubtitleSupport {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
+        if normalized.contains("[Events]") || normalized.contains("Dialogue:") {
+            return parseASS(lines)
+        }
         var cues: [SubtitleCue] = []
         var index = 0
         while index < lines.count && cues.count < 20_000 {
@@ -96,6 +99,33 @@ enum SubtitleSupport {
                 }
             }
             index += 1
+        }
+        return cues.sorted { $0.start < $1.start }
+    }
+
+    private static func parseASS(_ lines: [String]) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        for raw in lines where raw.contains("Dialogue:") {
+            guard cues.count < 20_000 else { break }
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let range = line.range(of: "Dialogue:") else { continue }
+            let body = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            let parts = body.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false)
+            guard parts.count >= 10,
+                  let start = parseTime(String(parts[1])),
+                  let end = parseTime(String(parts[2])),
+                  end > start else { continue }
+            var text = String(parts[9])
+                .replacingOccurrences(of: "\\N", with: "\n")
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\h", with: " ")
+            text = text.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+            let cleaned = text.components(separatedBy: "\n")
+                .map { clean($0) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            guard !cleaned.isEmpty else { continue }
+            cues.append(SubtitleCue(start: start, end: end, text: cleaned))
         }
         return cues.sorted { $0.start < $1.start }
     }

@@ -25,7 +25,7 @@ final class PersonViewModel: ObservableObject {
         self.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var usesSearchFallback: Bool {
+    var usesSearchFallback: Bool {
         !source.supports(Cap.personWorks) && source.supports(Cap.search) && !displayName.isEmpty
     }
 
@@ -226,7 +226,7 @@ struct PersonView: View {
 
     @ViewBuilder
     private var worksSection: some View {
-        if source.supports(Cap.personWorks) {
+        if source.supports(Cap.personWorks) || vm.usesSearchFallback {
             VStack(alignment: .leading, spacing: FpSpacing.x3) {
                 FpSectionHeader(title: "作品")
                 if vm.loadingWorks && vm.works.isEmpty {

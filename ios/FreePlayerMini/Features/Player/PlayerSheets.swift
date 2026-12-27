@@ -412,18 +412,24 @@ struct DanmakuPanel: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(vm.danmakuLines) { line in
-                            HStack(alignment: .top, spacing: FpSpacing.x2) {
-                                Text(fpDuration(fpMillis(line.time)))
-                                    .fpFont(.micro).foregroundStyle(FpColor.text3)
-                                    
-                                    .frame(width: 44, alignment: .leading)
-                                Text(line.text)
-                                    .fpFont(.body).foregroundStyle(FpColor.text)
-                                Spacer(minLength: 0)
+                            Button {
+                                vm.seek(to: line.time)
+                            } label: {
+                                HStack(alignment: .top, spacing: FpSpacing.x2) {
+                                    Text(fpDuration(fpMillis(line.time)))
+                                        .fpFont(.micro).foregroundStyle(FpColor.text3)
+                                        .frame(width: 44, alignment: .leading)
+                                    Text(line.text)
+                                        .fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, FpSpacing.x4)
+                                .padding(.vertical, 6)
+                                .fontWeight(abs(line.time - clock.position) < 15 ? .bold : .regular)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, FpSpacing.x4)
-                            .padding(.vertical, 6)
-                            .fontWeight(abs(line.time - clock.position) < 15 ? .bold : .regular)
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel("跳转到弹幕 \(fpDuration(fpMillis(line.time)))")
                         }
                     }
                     .padding(.vertical, FpSpacing.x2)
@@ -456,6 +462,42 @@ struct DanmakuPanel: View {
                           suffix: "%") { value in
                     settings.update { $0.danmakuDensity = Int(value) }
                 }
+                sliderRow("显示区域", value: Double(settings.settings.danmakuArea), range: 25...100, step: 5,
+                          suffix: "%") { value in
+                    settings.update { $0.danmakuArea = Int(value) }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("弹幕颜色").fpFont(.body).foregroundStyle(FpColor.text2)
+                    HStack(spacing: FpSpacing.x2) {
+                        ForEach(danmakuColors, id: \.self) { value in
+                            let selected = settings.settings.danmakuColor.caseInsensitiveCompare(value) == .orderedSame
+                            Button {
+                                settings.update { $0.danmakuColor = value }
+                            } label: {
+                                Circle()
+                                    .fill(swatchColor(value))
+                                    .frame(width: 28, height: 28)
+                                    .overlay {
+                                        Circle().strokeBorder(selected ? FpColor.accent : FpColor.divider,
+                                                              lineWidth: selected ? 2 : 1)
+                                    }
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel("弹幕颜色 \(value)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                FpSettingRow(title: "显示发送者", subtitle: "弹幕前显示用户名") {
+                    FpToggle(title: "显示发送者", isOn: Binding(
+                        get: { settings.settings.danmakuShowUser },
+                        set: { value in settings.update { $0.danmakuShowUser = value } }
+                    ))
+                }
+                .padding(.horizontal, FpSpacing.x4)
                 FpSettingRow(title: "隐藏重复", subtitle: "20 秒内相同内容只显示一次") {
                     FpToggle(title: "隐藏重复", isOn: Binding(
                         get: { settings.settings.danmakuDedupe },
@@ -492,6 +534,19 @@ struct DanmakuPanel: View {
             .padding(.bottom, FpSpacing.x4)
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var danmakuColors: [String] {
+        ["#FFFFFF", "#FF6B6B", "#FFD166", "#6BCB77", "#4D96FF", "#E066FF"]
+    }
+
+    private func swatchColor(_ raw: String) -> Color {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6, let number = UInt32(value, radix: 16) else { return .white }
+        return Color(red: Double((number >> 16) & 0xFF) / 255,
+                     green: Double((number >> 8) & 0xFF) / 255,
+                     blue: Double(number & 0xFF) / 255)
     }
 
     private func sliderRow(_ title: String, value: Double, range: ClosedRange<Double>, step: Double,

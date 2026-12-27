@@ -7,6 +7,7 @@ struct AboutView: View {
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
     @State private var showUpdate = false
+    @State private var showLicenses = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,6 +56,42 @@ struct AboutView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
+                    infoCard {
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text("链接与许可").fpFont(.title).foregroundStyle(FpColor.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Button {
+                                AppFeedback.openURL(URL(string: "https://github.com/net900/freeplayer")!)
+                            } label: {
+                                HStack {
+                                    Text("项目主页").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                    Image(systemName: FpIcons.external)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(FpColor.text3)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            Button {
+                                showLicenses = true
+                            } label: {
+                                HStack {
+                                    Text("开源许可").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                    Image(systemName: FpIcons.chevronRight)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(FpColor.text3)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
                     Button {
                         showUpdate = true
                     } label: {
@@ -85,6 +122,26 @@ struct AboutView: View {
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showLicenses) {
+            VStack(spacing: 0) {
+                FpSheetHeader(title: "开源许可", onClose: { showLicenses = false })
+                ScrollView {
+                    VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                        Text("FreePlayer Mini 使用以下开源组件，并按各自许可证分发：")
+                            .fpFont(.body).foregroundStyle(FpColor.text2)
+                        licenseRow("OpenUI Intelligent UI", "MIT License")
+                        licenseRow("SwiftNIO SSL / BoringSSL", "Apache License 2.0 / OpenSSL License")
+                        licenseRow("SQLite3", "Public Domain")
+                        licenseRow("CoreImage / AVFoundation / JavaScriptCore", "Apple 系统框架")
+                        Text("完整许可证文本可在项目主页查看随仓库分发的许可文件。")
+                            .fpFont(.micro).foregroundStyle(FpColor.text3)
+                    }
+                    .padding(FpSpacing.x4)
+                }
+            }
+            .background(FpCanvas())
+            .presentationDetents([.medium, .large])
+        }
         .alert("应用更新", isPresented: $showUpdate) {
             Button("打开 App Store") { AppFeedback.openURL(AppInfo.appStoreURL) }
             Button("取消", role: .cancel) {}
@@ -99,6 +156,15 @@ struct AboutView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fpSurfaceCard(padding: FpSpacing.x4)
+    }
+
+    private func licenseRow(_ name: String, _ license: String) -> some View {
+        HStack {
+            Text(name).fpFont(.body).foregroundStyle(FpColor.text)
+            Spacer(minLength: FpSpacing.x2)
+            Text(license).fpFont(.micro).foregroundStyle(FpColor.text3)
+                .multilineTextAlignment(.trailing)
+        }
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {

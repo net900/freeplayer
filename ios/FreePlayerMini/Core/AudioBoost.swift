@@ -25,65 +25,70 @@ enum AudioBoostProcessor {
             return
         }
         let tracks = item.asset.tracks(withMediaType: .audio)
-        guard let track = tracks.first else { return }
+        guard !tracks.isEmpty else { return }
         let box = AudioBoostBox()
         box.gainDb = gainDb
-        let clientInfo = Unmanaged.passRetained(box).toOpaque()
-        var callbacks = MTAudioProcessingTapCallbacks(
-            version: kMTAudioProcessingTapCallbacksVersion_0,
-            clientInfo: clientInfo,
-            init: { _, info, storageOut in
-                storageOut.pointee = info
-            },
-            finalize: { tap in
-                let storage = MTAudioProcessingTapGetStorage(tap)
-                Unmanaged<AudioBoostBox>.fromOpaque(storage).release()
-            },
-            prepare: { tap, _, format in
-                let storage = MTAudioProcessingTapGetStorage(tap)
-                let box = Unmanaged<AudioBoostBox>.fromOpaque(storage).takeUnretainedValue()
-                let f = format.pointee
-                box.isFloat = f.mFormatID == kAudioFormatLinearPCM
-                    && (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-                    && f.mBitsPerChannel == 32
-            },
-            unprepare: { _ in },
-            process: { tap, frames, _, bufferList, framesOut, flagsOut in
-                let storage = MTAudioProcessingTapGetStorage(tap)
-                let box = Unmanaged<AudioBoostBox>.fromOpaque(storage).takeUnretainedValue()
-                let status = MTAudioProcessingTapGetSourceAudio(
-                    tap, frames, bufferList, flagsOut, nil, framesOut
-                )
-                guard status == noErr, box.isFloat, box.gainDb > 0 else { return }
-                let gain = Float(pow(10.0, Double(box.gainDb) / 20.0))
-                guard gain > 1.0001 else { return }
-                let list = UnsafeMutableAudioBufferListPointer(bufferList)
-                for buffer in list {
-                    guard let data = buffer.mData else { continue }
-                    let count = Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size
-                    guard count > 0 else { continue }
-                    let samples = data.bindMemory(to: Float32.self, capacity: count)
-                    for index in 0..<count {
-                        let boosted = samples[index] * gain
-                        samples[index] = max(-1, min(1, boosted))
+        var parameters: [AVMutableAudioMixInputParameters] = []
+        for track in tracks {
+            let clientInfo = Unmanaged.passRetained(box).toOpaque()
+            var callbacks = MTAudioProcessingTapCallbacks(
+                version: kMTAudioProcessingTapCallbacksVersion_0,
+                clientInfo: clientInfo,
+                init: { _, info, storageOut in
+                    storageOut.pointee = info
+                },
+                finalize: { tap in
+                    let storage = MTAudioProcessingTapGetStorage(tap)
+                    Unmanaged<AudioBoostBox>.fromOpaque(storage).release()
+                },
+                prepare: { tap, _, format in
+                    let storage = MTAudioProcessingTapGetStorage(tap)
+                    let box = Unmanaged<AudioBoostBox>.fromOpaque(storage).takeUnretainedValue()
+                    let f = format.pointee
+                    box.isFloat = f.mFormatID == kAudioFormatLinearPCM
+                        && (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+                        && f.mBitsPerChannel == 32
+                },
+                unprepare: { _ in },
+                process: { tap, frames, _, bufferList, framesOut, flagsOut in
+                    let storage = MTAudioProcessingTapGetStorage(tap)
+                    let box = Unmanaged<AudioBoostBox>.fromOpaque(storage).takeUnretainedValue()
+                    let status = MTAudioProcessingTapGetSourceAudio(
+                        tap, frames, bufferList, flagsOut, nil, framesOut
+                    )
+                    guard status == noErr, box.isFloat, box.gainDb > 0 else { return }
+                    let gain = Float(pow(10.0, Double(box.gainDb) / 20.0))
+                    guard gain > 1.0001 else { return }
+                    let list = UnsafeMutableAudioBufferListPointer(bufferList)
+                    for buffer in list {
+                        guard let data = buffer.mData else { continue }
+                        let count = Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size
+                        guard count > 0 else { continue }
+                        let samples = data.bindMemory(to: Float32.self, capacity: count)
+                        for index in 0..<count {
+                            let boosted = samples[index] * gain
+                            samples[index] = max(-1, min(1, boosted))
+                        }
                     }
                 }
+            )
+            var created: MTAudioProcessingTap?
+            let status = MTAudioProcessingTapCreate(
+                kCFAllocatorDefault, &callbacks,
+                kMTAudioProcessingTapCreationFlag_PostEffects, &created
+            )
+            guard status == noErr, let tap = created else {
+                Unmanaged<AudioBoostBox>.fromOpaque(clientInfo).release()
+                continue
             }
-        )
-        var created: MTAudioProcessingTap?
-        let status = MTAudioProcessingTapCreate(
-            kCFAllocatorDefault, &callbacks,
-            kMTAudioProcessingTapCreationFlag_PostEffects, &created
-        )
-        guard status == noErr, let tap = created else {
-            Unmanaged<AudioBoostBox>.fromOpaque(clientInfo).release()
-            return
+            if box.tap == nil { box.tap = tap }
+            let input = AVMutableAudioMixInputParameters(track: track)
+            input.audioTapProcessor = tap
+            parameters.append(input)
         }
-        box.tap = tap
-        let parameters = AVMutableAudioMixInputParameters(track: track)
-        parameters.audioTapProcessor = tap
+        guard !parameters.isEmpty else { return }
         let mix = AVMutableAudioMix()
-        mix.inputParameters = [parameters]
+        mix.inputParameters = parameters
         boxes.setObject(box, forKey: item)
         item.audioMix = mix
     }

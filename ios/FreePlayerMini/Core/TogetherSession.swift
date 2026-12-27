@@ -609,8 +609,14 @@ final class TogetherSession: ObservableObject {
     private func handleWanGuestState(_ payload: String) {
         guard !lanJoined, !isHost,
               let json = parseJSONObject(Data(payload.utf8)),
-              json.str("type") == "state", json.str("room") == roomCode,
-              json.str("from") != localId else { return }
+              json.str("room") == roomCode, json.str("from") != localId else { return }
+        let type = json.str("type")
+        if type == "bye" {
+            reportError("房主已结束房间")
+            stopInternal(notify: false)
+            return
+        }
+        guard type == "state" else { return }
         let state = remoteState(from: json, viaRelay: true)
         guard validHost(state) else { return }
         lastRemoteStateAt = Date()

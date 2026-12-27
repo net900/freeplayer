@@ -134,7 +134,13 @@ final class PlayerViewModel: ObservableObject {
     private var preloadedNextEpisodeID = ""
     private var preloadTask: Task<Void, Never>?
     private var skippedOutroRevision = -1
-    private var effectiveSkipEnabled: Bool { skipOverride?.enabled ?? settings.settings.skipIntroOutro }
+    private var skippedSegments = Set<String>()
+    private var preferredAudioTrackID = ""
+    private var preferredSubtitleTrackID = ""
+    private var effectiveSkipEnabled: Bool {
+        guard !isTogetherGuest, !source.presentsShortDramaFeed else { return false }
+        return skipOverride?.enabled ?? settings.settings.skipIntroOutro
+    }
     private var effectiveIntroSec: Int { skipOverride?.introSec ?? settings.settings.skipIntroSec }
     private var effectiveOutroSec: Int { skipOverride?.outroSec ?? settings.settings.skipOutroSec }
 
@@ -547,6 +553,7 @@ final class PlayerViewModel: ObservableObject {
         loadRevision += 1
         let revision = loadRevision
         skippedOutroRevision = -1
+        skippedSegments.removeAll()
         qualityTask?.cancel()
         pendingQuality = nil
         renderedSize = nil
@@ -666,10 +673,25 @@ final class PlayerViewModel: ObservableObject {
                 enabled: effectiveSkipEnabled, introSec: effectiveIntroSec
             )) / 1000
             var skippedIntro = false
-            if introEnd > 0, resume < introEnd, resume < 2 {
-                resume = introEnd
-                skippedIntro = true
-                toast?.show("已跳过片头")
+            if effectiveSkipEnabled {
+                if introEnd > 0, resume < introEnd {
+                    resume = introEnd
+                    skippedIntro = true
+                    toast?.show("已跳过片头")
+                } else {
+                    let resumeMs = fpMillis(resume)
+                    let segments = SkipSegment.list(plan: resolved.plan, stream: resolved.stream)
+                    if let segment = segments.first(where: {
+                        ($0.isOpening || $0.type == "middle") && !$0.isToEnd && $0.contains(resumeMs)
+                    }) {
+                        let target = Double(segment.endMs) / 1000
+                        if target > resume {
+                            resume = target
+                            skippedIntro = true
+                            toast?.show(segment.isOpening ? "已跳过片头" : "已跳过片段")
+                        }
+                    }
+                }
             }
             pendingSeek = (feedHandoff ? resume > 0 : resume >= 5) ? resume : nil
             if !feedHandoff && resume >= 5 && !skippedIntro {
@@ -694,6 +716,17 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    private func applyPreferredResolution(to item: AVPlayerItem, preference: String?) {
+        let quality = preference ?? settings.settings.defaultQuality
+        let height = AppSettings.qualityHeight(quality) ?? 0
+        if height > 0 {
+            item.preferredMaximumResolution = CGSize(width: CGFloat(height * 16 / 9),
+                                                      height: CGFloat(height))
+        } else {
+            item.preferredMaximumResolution = .zero
+        }
+    }
+
     private func loadStream(_ stream: Stream, preference: String? = nil) throws {
         let offline = stream.extraString("offline") == "1"
         if offline {
@@ -714,6 +747,7 @@ final class PlayerViewModel: ObservableObject {
         guard let player else { return }
         removeItemObservers()
         let newItem = PlaybackEngine.makeItem(stream: stream, plan: plan, preview: false)
+        applyPreferredResolution(to: newItem, preference: preference)
         AudioBoostProcessor.apply(to: newItem, gainDb: audioBoostGainDb)
         renderedSize = nil
         pendingQuality = preference.map { (item: newItem, preference: $0) }
@@ -742,7 +776,7 @@ final class PlayerViewModel: ObservableObject {
                 guard let self, self.player === player, let item = player.currentItem, self.state != .error else { return }
                 self.isPlaying = player.timeControlStatus == .playing
                 self.isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-                if self.pipActive {
+                if self.pipActive, !self.isTogetherGuest {
                     // PiP/lock-screen play/pause acts on AVPlayer directly; keep the
                     // user's intent in sync so returning inline does not desync.
                     if player.timeControlStatus == .paused {
@@ -785,19 +819,45 @@ final class PlayerViewModel: ObservableObject {
                     }
                 }
                 let positionMs = fpMillis(seconds)
-                if self.skippedOutroRevision != self.loadRevision,
-                   self.effectiveSkipEnabled,
-                   self.wantsPlayback, self.state == .playing,
-                   let outro = SkipSegment.outroStartMs(
-                       plan: self.plan, stream: self.selectedStream,
-                       durationMs: fpMillis(self.duration),
-                       enabled: self.effectiveSkipEnabled, outroSec: self.effectiveOutroSec
-                   ), positionMs >= outro {
-                    if self.canGoNext, self.settings.settings.autoNext {
-                        self.skippedOutroRevision = self.loadRevision
-                        Task { await self.nextEpisode(manual: false) }
+                if self.effectiveSkipEnabled, self.wantsPlayback, self.state == .playing {
+                    let segments = SkipSegment.list(plan: self.plan, stream: self.selectedStream)
+                    let ending = segments.first { $0.isEnding && $0.contains(positionMs) }
+                    if let ending, !ending.isToEnd, ending.endMs < fpMillis(self.duration) - 300 {
+                        let key = "ending:\(ending.startMs):\(ending.endMs)"
+                        if self.skippedSegments.insert(key).inserted {
+                            let target = Double(ending.endMs) / 1000
+                            if target > seconds {
+                                self.seek(to: target)
+                                self.toast?.show("已跳过片尾")
+                            }
+                        }
                     } else {
-                        self.skippedOutroRevision = self.loadRevision
+                        let outro = SkipSegment.outroStartMs(
+                            plan: self.plan, stream: self.selectedStream,
+                            durationMs: fpMillis(self.duration),
+                            enabled: self.effectiveSkipEnabled, outroSec: self.effectiveOutroSec
+                        )
+                        if let outro, positionMs >= outro {
+                            if self.skippedOutroRevision != self.loadRevision {
+                                self.skippedOutroRevision = self.loadRevision
+                                if self.canGoNext, self.settings.settings.autoNext, !self.dataSaverActive {
+                                    Task { await self.nextEpisode(manual: false) }
+                                } else {
+                                    self.seek(to: self.duration)
+                                }
+                            }
+                        } else if let segment = segments.first(where: {
+                            ($0.isOpening || $0.type == "middle") && !$0.isToEnd && $0.contains(positionMs)
+                        }) {
+                            let key = "\(segment.type):\(segment.startMs):\(segment.endMs)"
+                            if self.skippedSegments.insert(key).inserted {
+                                let target = Double(segment.endMs) / 1000
+                                if target > seconds {
+                                    self.seek(to: target)
+                                    self.toast?.show(segment.isOpening ? "已跳过片头" : "已跳过片段")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -813,6 +873,7 @@ final class PlayerViewModel: ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.updateRenderedSize(item)
+                    self.recordDiagnostics()
                     AudioBoostProcessor.apply(to: item, gainDb: self.audioBoostGainDb)
                     self.refreshTrackChoices(for: item)
                     if let change = self.pendingQuality, change.item === item {
@@ -914,6 +975,31 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    private func recordDiagnostics(errorMessage: String = "") {
+        guard settings.settings.diagnostics else { return }
+        let stateName: String
+        switch state {
+        case .opening: stateName = "opening"
+        case .ready: stateName = "ready"
+        case .playing: stateName = "playing"
+        case .paused: stateName = "paused"
+        case .buffering: stateName = "buffering"
+        case .ended: stateName = "ended"
+        case .error: stateName = "error"
+        }
+        let snapshot = PlaybackDiagnosticSnapshot(
+            sourceId: source.record.id, sourceName: source.record.name,
+            itemId: item.id, title: title,
+            episode: currentEpisode?.displayTitle ?? playbackEpisodeID,
+            quality: renderedResolution.isEmpty ? (selectedStream?.label ?? "") : renderedResolution,
+            rate: playbackSpeed, state: stateName, buffered: buffered,
+            nextEpisodeId: plan?.nextEpisodeId ?? "",
+            error: errorMessage.isEmpty ? (error ?? "") : errorMessage,
+            updatedAt: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        PlaybackDiagnosticsStore.save(snapshot)
+    }
+
     private func failPlayback(_ message: String) {
         pendingQuality = nil
         renderedSize = nil
@@ -943,6 +1029,7 @@ final class PlayerViewModel: ObservableObject {
         episodeTransitionActive = false
         state = .error
         error = message
+        recordDiagnostics(errorMessage: message)
         PlaybackEngine.deactivateAudioSession(owner: audioOwner)
         showChrome()
     }
@@ -1005,6 +1092,26 @@ final class PlayerViewModel: ObservableObject {
     func updateSkipOverride(_ value: SeriesSkipOverride?) {
         skipOverride = value
         skippedOutroRevision = -1
+        skippedSegments.removeAll()
+    }
+
+    /// Seek immediately when the viewer changes the per-series skip rule.
+    func applySkipNow() {
+        guard effectiveSkipEnabled, state == .playing || state == .paused || state == .ready else { return }
+        let positionMs = fpMillis(position)
+        let segments = SkipSegment.list(plan: plan, stream: selectedStream)
+        if let segment = segments.first(where: {
+            ($0.isOpening || $0.type == "middle") && !$0.isToEnd && $0.contains(positionMs)
+        }) {
+            let target = Double(segment.endMs) / 1000
+            if target > position { seek(to: target) }
+            return
+        }
+        let intro = Double(SkipSegment.introEndMs(plan: plan, stream: selectedStream,
+                                                  enabled: true, introSec: effectiveIntroSec)) / 1000
+        if intro > 0, position < intro {
+            seek(to: intro)
+        }
     }
 
     func pause() {
@@ -1134,6 +1241,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func setRate(_ value: Double) {
+        guard !isTogetherGuest else { return }
         let next = min(5, max(0.25, value))
         guard next != rate else { return }
         rate = next
@@ -1163,6 +1271,7 @@ final class PlayerViewModel: ObservableObject {
 
     func setTemporaryRate(_ value: Double?) {
         if let value {
+            guard !isTogetherGuest else { return }
             temporaryRate = Float(value)
             if isPlaying { player?.rate = Float(value) }
         } else {
@@ -1249,6 +1358,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func commitQuality(_ preference: String) {
+        if let item = player?.currentItem {
+            applyPreferredResolution(to: item, preference: preference)
+        }
         if settings.settings.defaultQuality != preference {
             settings.update { $0.defaultQuality = preference }
             _ = playbackResolver(quality: preference) // Invalidate plans made for the previous preference.
@@ -1269,6 +1381,11 @@ final class PlayerViewModel: ObservableObject {
             stop()
             request = selection
             item = Item.minimal(id: selection.itemId, title: selection.title, cover: selection.cover)
+            rate = min(5, max(0.25,
+                SeriesSpeedStore.load(sourceId: source.record.id, itemId: selection.itemId)
+                    ?? settings.settings.defaultSpeed))
+            preferredAudioTrackID = ""
+            preferredSubtitleTrackID = ""
             plan = nil
             streams = []
             selectedStream = nil
@@ -1724,10 +1841,13 @@ final class PlayerViewModel: ObservableObject {
             }
         }
         audioTrackChoices = audio
-        if !audio.contains(where: { $0.id == selectedAudioTrackID }) {
+        if !preferredAudioTrackID.isEmpty, let entry = audioTrackMap[preferredAudioTrackID] {
+            item.select(entry.1, in: entry.0)
+            selectedAudioTrackID = preferredAudioTrackID
+        } else if !audio.contains(where: { $0.id == selectedAudioTrackID }) {
             selectedAudioTrackID = audio.first?.id ?? ""
         }
-        var subtitleSelected = selectedSubtitleTrackID
+        var subtitleSelected = preferredSubtitleTrackID.isEmpty ? selectedSubtitleTrackID : preferredSubtitleTrackID
         if let group = asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
             let current = item.currentMediaSelection.selectedMediaOption(in: group)
             for (index, option) in group.options.enumerated() {
@@ -1738,6 +1858,10 @@ final class PlayerViewModel: ObservableObject {
             }
         }
         rebuildSubtitleChoices(preferred: subtitleSelected)
+        if !preferredSubtitleTrackID.isEmpty,
+           subtitleTrackChoices.contains(where: { $0.id == preferredSubtitleTrackID }) {
+            selectSubtitleTrack(preferredSubtitleTrackID)
+        }
     }
 
     private func rebuildSubtitleChoices(preferred: String? = nil) {
@@ -1756,7 +1880,7 @@ final class PlayerViewModel: ObservableObject {
             choices.append(PlayerTrackChoice(id: "sidecar-\(index)", label: label))
         }
         subtitleTrackChoices = choices
-        let candidate = preferred ?? selectedSubtitleTrackID
+        let candidate = preferred ?? (preferredSubtitleTrackID.isEmpty ? selectedSubtitleTrackID : preferredSubtitleTrackID)
         if choices.contains(where: { $0.id == candidate }) {
             selectedSubtitleTrackID = candidate
         } else if let sidecar = sidecarSubtitleIndex, sidecarSubtitleTracks.indices.contains(sidecar) {
@@ -1772,10 +1896,13 @@ final class PlayerViewModel: ObservableObject {
         guard let (group, option) = audioTrackMap[id], let item = player?.currentItem else { return }
         item.select(option, in: group)
         selectedAudioTrackID = id
+        preferredAudioTrackID = id
+        applyAudioBoost()
     }
 
     func selectSubtitleTrack(_ id: String) {
         guard let item = player?.currentItem else { return }
+        preferredSubtitleTrackID = id
         if id == "subtitle-off" {
             sidecarSubtitleEnabled = false
             selectedSubtitleTrackID = id
@@ -1817,14 +1944,35 @@ final class PlayerViewModel: ObservableObject {
             rebuildSubtitleChoices()
             return
         }
-        let index = tracks.firstIndex(where: { $0.isDefault }) ?? 0
-        sidecarSubtitleIndex = index
+        let defaultIndex = tracks.firstIndex(where: { $0.isDefault }) ?? 0
+        sidecarSubtitleIndex = defaultIndex
+        if !preferredSubtitleTrackID.isEmpty {
+            rebuildSubtitleChoices(preferred: preferredSubtitleTrackID)
+            if preferredSubtitleTrackID == "subtitle-off" {
+                selectedSubtitleTrackID = "subtitle-off"
+                sidecarSubtitleEnabled = false
+                return
+            }
+            if preferredSubtitleTrackID.hasPrefix("sidecar-"),
+               let index = Int(preferredSubtitleTrackID.replacingOccurrences(of: "sidecar-", with: "")),
+               tracks.indices.contains(index) {
+                sidecarSubtitleIndex = index
+                selectedSubtitleTrackID = preferredSubtitleTrackID
+                sidecarSubtitleEnabled = true
+                await loadSidecarSubtitle(track: tracks[index])
+                return
+            }
+            if embeddedSubtitleMap[preferredSubtitleTrackID] != nil {
+                selectSubtitleTrack(preferredSubtitleTrackID)
+                return
+            }
+        }
         if selectedSubtitleTrackID.isEmpty || selectedSubtitleTrackID == "subtitle-off" {
-            selectedSubtitleTrackID = "sidecar-\(index)"
+            selectedSubtitleTrackID = "sidecar-\(defaultIndex)"
             sidecarSubtitleEnabled = true
         }
         rebuildSubtitleChoices()
-        await loadSidecarSubtitle(track: tracks[index])
+        await loadSidecarSubtitle(track: tracks[defaultIndex])
     }
 
     private func loadSidecarSubtitle(track: SubtitleTrack) async {
@@ -1909,7 +2057,8 @@ final class PlayerViewModel: ObservableObject {
         let payload: JSONObject = [
             "items": lines.map { line -> JSONObject in
                 ["id": line.id, "t": line.time, "text": line.text, "color": line.color,
-                 "mode": line.mode, "like_count": line.likeCount, "liked": line.liked]
+                 "mode": line.mode, "like_count": line.likeCount, "liked": line.liked,
+                 "user_name": line.userName]
             },
             "next": cursor, "has_more": hasMore && !cursor.isEmpty,
             "source": "v2", "notice": notice,

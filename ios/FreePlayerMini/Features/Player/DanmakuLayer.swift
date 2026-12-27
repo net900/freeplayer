@@ -45,7 +45,8 @@ struct DanmakuLayer: View {
         let speed = min(2.5, max(0.5, Double(settings.danmakuSpeed) / 100))
         let playbackRate = min(5.0, max(0.25, rate))
         let travel = 8 / speed * playbackRate
-        let start = now - travel
+        let fixedLifetime = 4.0 * playbackRate
+        let start = now - max(travel, fixedLifetime)
         let top: CGFloat = settings.danmakuAvoidOverlay ? 70 : 8
         let bottom: CGFloat = settings.danmakuAvoidOverlay ? 182 : 24
         let areaFactor = CGFloat(min(100, max(25, settings.danmakuArea))) / 100
@@ -68,6 +69,11 @@ struct DanmakuLayer: View {
             let run = prepared[index]
             if run.time > now || drawn >= limit || scanned >= maxScan { break }
             scanned += 1
+            if run.fixed {
+                if now - run.time > fixedLifetime { continue }
+            } else if now - run.time > travel {
+                continue
+            }
             if settings.danmakuDedupe && run.previous >= now - 20 { continue }
             let lane = CGFloat(reduceMotion ? drawn : index % lanes) * laneHeight
             let y = run.bottom ? size.height - bottom - laneHeight - lane : top + lane
@@ -178,10 +184,12 @@ private struct DanmakuInput: Equatable {
             guard !pieces.isEmpty else { continue }
             let width = pieces.reduce(CGFloat(0)) { $0 + $1.width }
             let mode = line.mode.lowercased()
-            result.append(DanmakuRun(time: line.time, previous: last[text] ?? -.infinity,
+            let isLocal = line.id.hasPrefix("local-")
+            result.append(DanmakuRun(time: line.time,
+                                     previous: isLocal ? -.infinity : (last[text] ?? -.infinity),
                                      fixed: mode == "top" || mode == "bottom", bottom: mode == "bottom",
                                      pieces: pieces, width: width))
-            last[text] = line.time
+            if !isLocal { last[text] = line.time }
         }
         return result
     }

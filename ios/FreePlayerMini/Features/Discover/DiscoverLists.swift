@@ -151,7 +151,10 @@ struct CalendarContent: View {
     @State private var selected = ""
     @State private var items: [Item] = []
     @State private var loading = true
+    @State private var loadingMore = false
     @State private var error: String?
+    @State private var next = ""
+    @State private var visitedCursors = Set<String>()
     @State private var dateRevision: UInt64 = 0
     @State private var loadRevision: UInt64 = 0
     @State private var reservedIds: Set<String> = []
@@ -219,7 +222,18 @@ struct CalendarContent: View {
                             FpStateView(icon: FpIcons.calendar, title: "这一天还没有内容")
                         } else {
                             DiscoverGrid(items: items, reservedIds: reservedIds,
-                                         onReserve: canReserve ? { item in Task { await toggleReservation(item) } } : nil)
+                                         onReserve: canReserve ? { item in Task { await toggleReservation(item) } } : nil,
+                                         onLast: {
+                                             guard !next.isEmpty, !loadingMore else { return }
+                                             Task { await loadMore(date: selected) }
+                                         })
+                            if loadingMore {
+                                FpLoadingView(text: "正在加载更多…")
+                            } else if !next.isEmpty {
+                                Button("加载更多") { Task { await loadMore(date: selected) } }
+                                    .buttonStyle(FpSecondaryButtonStyle())
+                                    .padding(.top, FpSpacing.x2)
+                            }
                         }
                     }
                     .padding(.top, FpSpacing.x2).padding(.bottom, FpSpacing.x8)
@@ -296,7 +310,10 @@ struct CalendarContent: View {
         loadRevision &+= 1
         let revision = loadRevision
         loading = true
+        loadingMore = false
         error = nil
+        next = ""
+        visitedCursors.removeAll()
         defer { if revision == loadRevision { loading = false } }
         do {
             let result = try await source.calendar(date: date, cursor: "")
@@ -307,17 +324,46 @@ struct CalendarContent: View {
                     ? (result.targetDate.isEmpty ? (dates.first ?? "") : result.targetDate)
                     : result.defaultDate
             }
+            let page: CalendarResult
             if date.isEmpty, !selected.isEmpty, result.targetDate != selected {
                 let second = try await source.calendar(date: selected, cursor: "")
                 guard revision == loadRevision, !Task.isCancelled else { return }
-                items = second.items
+                page = second
                 if dates.isEmpty { dates = second.dates }
             } else {
-                items = result.items
+                page = result
             }
+            var seen = Set<String>()
+            items = page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            let cursor = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            next = cursor.isEmpty ? "" : cursor
         } catch {
             guard revision == loadRevision, !Task.isCancelled else { return }
             self.error = (error as? SourceError)?.message ?? "日历加载失败"
+        }
+    }
+
+    private func loadMore(date: String) async {
+        guard !loading, !loadingMore, !next.isEmpty else { return }
+        let revision = loadRevision
+        let cursor = next
+        loadingMore = true
+        defer { if revision == loadRevision { loadingMore = false } }
+        do {
+            let result = try await source.calendar(date: date, cursor: cursor)
+            guard revision == loadRevision, !Task.isCancelled else { return }
+            visitedCursors.insert(cursor)
+            var seen = Set(items.map(\.id))
+            items.append(contentsOf: result.items.filter {
+                !$0.id.isEmpty && seen.insert($0.id).inserted
+            })
+            let nextCursor = result.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            next = nextCursor.isEmpty || nextCursor == cursor || visitedCursors.contains(nextCursor)
+                ? "" : nextCursor
+            error = nil
+        } catch {
+            guard revision == loadRevision, !Task.isCancelled else { return }
+            toast.show((error as? SourceError)?.message ?? "日历加载更多失败")
         }
     }
 

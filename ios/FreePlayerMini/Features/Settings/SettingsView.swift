@@ -208,6 +208,19 @@ struct SettingsView: View {
                     }
                 }
             }
+            toggleRow("预加载后续内容", subtitle: "提前解析下一集/下一部，减少起播等待",
+                      value: settings.settings.preload) { value in
+                settings.update { $0.preload = value }
+            }
+            if settings.settings.preload {
+                toggleRow("仅 Wi-Fi 预加载", value: settings.settings.wifiOnlyPreload) { value in
+                    settings.update { $0.wifiOnlyPreload = value }
+                }
+                settingMenu(title: "预加载数量", value: "\(min(3, max(1, settings.settings.preloadCount))) 部",
+                            options: [("1", "1 部"), ("2", "2 部"), ("3", "3 部")]) { value in
+                    if let count = Int(value) { settings.update { $0.preloadCount = count } }
+                }
+            }
             toggleRow("省流量模式", subtitle: "暂停预加载与预取；首次使用移动网络时默认开启",
                       value: settings.dataSaverActive(isWiFi: network.isWiFi)) { value in
                 settings.update {
@@ -232,18 +245,6 @@ struct SettingsView: View {
                 toggleRow("净屏时保留进度线",
                           value: settings.settings.feedKeepProgress) { value in
                     settings.update { $0.feedKeepProgress = value }
-                }
-            }
-            toggleRow("预加载后续短剧", value: settings.settings.preload) { value in
-                settings.update { $0.preload = value }
-            }
-            if settings.settings.preload {
-                toggleRow("仅 Wi-Fi 预加载", value: settings.settings.wifiOnlyPreload) { value in
-                    settings.update { $0.wifiOnlyPreload = value }
-                }
-                settingMenu(title: "预加载数量", value: "\(min(2, settings.settings.preloadCount)) 部",
-                            options: [("1", "1 部"), ("2", "2 部")]) { value in
-                    if let count = Int(value) { settings.update { $0.preloadCount = count } }
                 }
             }
         }
@@ -400,6 +401,27 @@ struct SettingsView: View {
 
     private var diagnostics: some View {
         section("诊断") {
+            toggleRow("记录播放诊断", subtitle: "仅在本机保存最近一次播放状态与错误，不收集遥测",
+                      value: settings.settings.diagnostics) { value in
+                settings.update { $0.diagnostics = value }
+                if !value { PlaybackDiagnosticsStore.clear() }
+            }
+            if settings.settings.diagnostics, let snapshot = PlaybackDiagnosticsStore.load() {
+                infoRow("最近播放", snapshot.title)
+                if !snapshot.episode.isEmpty { infoRow("剧集", snapshot.episode) }
+                infoRow("清晰度", snapshot.quality.isEmpty ? snapshot.state : snapshot.quality)
+                infoRow("倍速", String(format: "%.3g×", snapshot.rate))
+                infoRow("缓冲", String(format: "%.0f%%", snapshot.buffered * 100))
+                if !snapshot.error.isEmpty {
+                    infoRow("错误", snapshot.error)
+                }
+                Button("清除诊断记录") {
+                    PlaybackDiagnosticsStore.clear()
+                    toast.show("播放诊断记录已清除")
+                }
+                .buttonStyle(FpGhostButtonStyle())
+                .frame(minHeight: 48)
+            }
             infoRow("当前源", registry.activeRecord?.name ?? "—")
             infoRow("协议", "SourceProtocol V1 / V2 · JavaScriptCore")
             Button {

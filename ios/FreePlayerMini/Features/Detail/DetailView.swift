@@ -1220,10 +1220,11 @@ struct DetailView: View {
                         .padding(.horizontal, FpSpacing.x4)
                 }
             } else {
-                let start = vm.episodes.firstIndex { $0.id == vm.currentEpisode?.id } ?? 0
-                let first = min(start, max(0, vm.episodes.count - 3))
+                let ordered = Episode.ordered(vm.episodes)
+                let start = ordered.firstIndex { $0.id == vm.currentEpisode?.id } ?? 0
+                let first = min(start, max(0, ordered.count - 3))
                 VStack(spacing: 0) {
-                    ForEach(vm.episodes.dropFirst(first).prefix(3)) { episode in
+                    ForEach(ordered.dropFirst(first).prefix(3)) { episode in
                         programLine(episode)
                     }
                 }.padding(.horizontal, FpSpacing.x4)
@@ -1497,7 +1498,8 @@ struct EpisodeBrowser: View {
     private var scaledCellWidth: CGFloat { cellWidth * CGFloat(fontScale) }
 
     private var orderedEpisodes: [Episode] {
-        sortedDesc ? episodes.sorted { $0.index > $1.index } : episodes
+        let base = Episode.ordered(episodes)
+        return sortedDesc ? Array(base.reversed()) : base
     }
     private var groupCount: Int { (episodes.count + groupSize - 1) / groupSize }
     private var currentGroup: Int? {

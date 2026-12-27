@@ -19,9 +19,17 @@ struct DiscoverView: View {
     }
 }
 
+private struct CatalogTabRoute: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let kind: String
+    let param: String
+}
+
 private struct DiscoverCatalog: View {
     let source: any SourceAdapter
     let selectionRevision: UInt64
+    @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var together: TogetherSession
     @EnvironmentObject private var coordinator: PlayerCoordinator
@@ -53,20 +61,81 @@ private struct DiscoverCatalog: View {
         caps.has(Cap.category) && (source.presentsShortDramaFeed || !caps.has(Cap.new))
     }
 
+    private var catalogTabs: [CatalogTabRoute] {
+        var tabs: [CatalogTabRoute] = []
+        var channels: [CatalogTabRoute] = []
+        var seen = Set<String>()
+        let loggedIn = registry.account.loggedIn
+        for tab in source.uiManifest.homeTabs where !tab.title.isEmpty {
+            if tab.requiresAuth && !loggedIn { continue }
+            let route: CatalogTabRoute?
+            if tab.channel.isEmpty && !tab.categoryTag.isEmpty {
+                route = caps.has(Cap.category)
+                    ? CatalogTabRoute(id: "category|" + tab.categoryTag, title: tab.title,
+                                      kind: "category", param: tab.categoryTag)
+                    : nil
+            } else if caps.has(Cap.feed) {
+                route = CatalogTabRoute(id: "feed|" + tab.channel, title: tab.title,
+                                        kind: "feed", param: tab.channel)
+            } else {
+                route = nil
+            }
+            if let route, seen.insert(route.id).inserted { channels.append(route) }
+        }
+        if caps.has(Cap.rank) {
+            tabs.append(CatalogTabRoute(id: "rank", title: "排行榜", kind: "rank", param: ""))
+        }
+        let browse: CatalogTabRoute?
+        if caps.has(Cap.category) {
+            browse = CatalogTabRoute(id: "category|", title: "片库", kind: "category", param: "")
+        } else if let first = channels.first {
+            browse = CatalogTabRoute(id: first.id, title: "片库", kind: first.kind, param: first.param)
+        } else if caps.has(Cap.feed) {
+            browse = CatalogTabRoute(id: "feed|", title: "片库", kind: "feed", param: "")
+        } else {
+            browse = nil
+        }
+        if let browse { tabs.append(browse) }
+        if caps.has(Cap.new) {
+            tabs.append(CatalogTabRoute(id: "new", title: "新上", kind: "new", param: ""))
+        }
+        for route in channels where route.id != browse?.id {
+            tabs.append(route)
+        }
+        if tabs.isEmpty {
+            if caps.has(Cap.new) {
+                tabs.append(CatalogTabRoute(id: "new", title: "最近上新", kind: "new", param: ""))
+            } else if caps.has(Cap.feed) {
+                tabs.append(CatalogTabRoute(id: "feed|", title: "推荐", kind: "feed", param: ""))
+            } else if caps.has(Cap.category) {
+                tabs.append(CatalogTabRoute(id: "category|", title: "全部作品", kind: "category", param: ""))
+            }
+        }
+        return tabs
+    }
+
+    private var currentTab: CatalogTabRoute? {
+        let tabs = catalogTabs
+        guard !tabs.isEmpty else { return nil }
+        return tabs[min(max(section, 0), tabs.count - 1)]
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            if rankFirst && hasPosters {
-                FpTabRow(titles: ["排行榜", "片库"], selected: Binding(
-                    get: { section }, set: { value in
+            let tabs = catalogTabs
+            if tabs.count > 1 {
+                FpTabRow(titles: tabs.map(\.title), selected: Binding(
+                    get: { min(max(section, 0), tabs.count - 1) },
+                    set: { value in
                         section = value
                         sectionRevision &+= 1
                     }
                 ))
-            } else if rankFirst {
-                FpSectionHeader(title: "排行榜")
+            } else if let only = tabs.first, only.kind == "rank" {
+                FpSectionHeader(title: only.title)
             }
-            if rankFirst && section == 0 {
+            if let tab = currentTab, tab.kind == "rank" {
                 RankContent(source: source, embedded: true, model: rankModel, topRequest: topRequest)
             } else {
                 catalog
@@ -93,9 +162,8 @@ private struct DiscoverCatalog: View {
     private var catalog: some View {
         DiscoverScroll(topRequest: topRequest) {
             LazyVStack(alignment: .leading, spacing: FpSpacing.x4) {
-                shortcuts(includeRank: !rankFirst)
                 if hasPosters {
-                    FpSectionHeader(title: categoryFirst ? "全部作品" : caps.has(Cap.new) ? "最近上新" : "推荐")
+                    FpSectionHeader(title: currentTab?.title ?? (categoryFirst ? "全部作品" : caps.has(Cap.new) ? "最近上新" : "推荐"))
                     if items.isEmpty && (loading || (!loaded && error == nil)) {
                         DiscoverSkeleton()
                     } else if items.isEmpty && next.isEmpty && error == nil {
@@ -115,7 +183,14 @@ private struct DiscoverCatalog: View {
             .padding(.bottom, FpSpacing.x8)
         }
         .refreshable { await load(reset: true) }
-        .task { if !loaded { await load(reset: true) } }
+        .task(id: "\(selectionRevision)|\(section)") {
+            loaded = false
+            items = []
+            next = ""
+            visited = []
+            error = nil
+            await load(reset: true)
+        }
     }
 
     private var titleBar: some View {
@@ -203,12 +278,25 @@ private struct DiscoverCatalog: View {
         let cursor = reset ? "" : next
         do {
             let page: ItemPage
-            if categoryFirst {
-                page = try await source.category(params: [:], cursor: cursor, limit: 24)
-            } else if caps.has(Cap.new) {
+            let tab = currentTab
+            switch tab?.kind ?? "" {
+            case "category":
+                let tag = tab?.param ?? ""
+                page = try await source.category(params: tag.isEmpty ? [:] : ["tag": tag],
+                                                 cursor: cursor, limit: 24)
+            case "feed":
+                page = try await source.feed(channel: tab?.param ?? "", cursor: cursor, limit: 24,
+                                             refresh: reset && loaded)
+            case "new":
                 page = try await source.newItems(gender: "2", cursor: cursor, limit: 24)
-            } else {
-                page = try await source.feed(channel: "", cursor: cursor, limit: 24, refresh: reset && loaded)
+            default:
+                if categoryFirst {
+                    page = try await source.category(params: [:], cursor: cursor, limit: 24)
+                } else if caps.has(Cap.new) {
+                    page = try await source.newItems(gender: "2", cursor: cursor, limit: 24)
+                } else {
+                    page = try await source.feed(channel: "", cursor: cursor, limit: 24, refresh: reset && loaded)
+                }
             }
             try Task.checkCancellation()
             if reset { visited.removeAll() }

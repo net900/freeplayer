@@ -536,7 +536,9 @@ struct AddSourceView: View {
             .padding(.horizontal, FpSpacing.x4)
             ScrollView {
                 VStack(alignment: .leading, spacing: FpSpacing.x3) {
-                    if mode == 0 {
+                    if mode == 2 {
+                        recommendedContent
+                    } else if mode == 0 {
                         Text("填写 HTTPS SourceProtocol 网关地址，或直接填写以 .js 结尾的 V2/本地 JS 脚本地址；下载脚本时会校验同目录 .sha256 文件。")
                             .fpFont(.body).foregroundStyle(FpColor.text2)
                         TextField("https://example.com 或 https://…/source.js", text: $url)

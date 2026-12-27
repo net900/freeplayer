@@ -16,6 +16,7 @@ struct DownloadEpisodeSheet: View {
     @State private var pendingMobileSeries = false
     @State private var pendingMobileBatch: [Episode] = []
     @State private var pendingBatchHeight = 0
+    @State private var pendingMobileRetry: String?
     @State private var showPicker = false
     @State private var pickedIds: Set<String> = []
     @State private var pickedMaxHeight = 0
@@ -93,8 +94,18 @@ struct DownloadEpisodeSheet: View {
                             } else if let record, record.isCompleted {
                                 FpBadge(text: "已下载", color: FpColor.accent)
                             } else if let record {
-                                Button("重试") { store.retry(id: record.id, source: source) }
-                                    .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                                Button("重试") {
+                                    if settings.settings.downloadWifiOnly && !network.isWiFi {
+                                        toast.show("仅 Wi-Fi 下载已开启")
+                                        return
+                                    }
+                                    if !network.isWiFi && !settings.settings.mobileDownloadNoticeSeen {
+                                        pendingMobileRetry = record.id
+                                        return
+                                    }
+                                    store.retry(id: record.id, source: source)
+                                }
+                                .buttonStyle(FpPrimaryButtonStyle(compact: true))
                             } else {
                                 Button("下载") {
                                     if settings.settings.downloadWifiOnly && !network.isWiFi {
@@ -121,18 +132,23 @@ struct DownloadEpisodeSheet: View {
         .confirmationDialog("使用移动网络下载？", isPresented: Binding(
             get: {
                 pendingMobileEpisode != nil || pendingMobileSeries || !pendingMobileBatch.isEmpty
+                    || pendingMobileRetry != nil
             },
             set: {
                 if !$0 {
                     pendingMobileEpisode = nil
                     pendingMobileSeries = false
                     pendingMobileBatch = []
+                    pendingMobileRetry = nil
                 }
             }
         )) {
             Button("继续下载") {
                 settings.update { $0.mobileDownloadNoticeSeen = true }
-                if let episode = pendingMobileEpisode {
+                if let retryId = pendingMobileRetry {
+                    pendingMobileRetry = nil
+                    store.retry(id: retryId, source: source)
+                } else if let episode = pendingMobileEpisode {
                     pendingMobileEpisode = nil
                     enqueue(episode)
                 } else if !pendingMobileBatch.isEmpty {
@@ -149,6 +165,7 @@ struct DownloadEpisodeSheet: View {
                 pendingMobileEpisode = nil
                 pendingMobileSeries = false
                 pendingMobileBatch = []
+                pendingMobileRetry = nil
             }
         } message: {
             Text("当前未连接 Wi-Fi，下载会消耗移动数据流量。")
