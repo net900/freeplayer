@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Shared room controls for the player sheet and Discover join sheet.
 struct TogetherRoomPanel: View {
@@ -48,7 +49,8 @@ struct TogetherRoomPanel: View {
                 .fpFont(.body).foregroundStyle(FpColor.text2)
                 .fixedSize(horizontal: false, vertical: true)
             if !together.errorMessage.isEmpty {
-                FpInlineError(message: together.errorMessage) {}
+                Text(together.errorMessage).fpFont(.body).foregroundStyle(FpColor.danger)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if together.members.count > 1 || together.isHost {
                 VStack(alignment: .leading, spacing: 2) {
@@ -91,7 +93,8 @@ struct TogetherRoomPanel: View {
                 .fpFont(.body).foregroundStyle(FpColor.text2)
                 .fixedSize(horizontal: false, vertical: true)
             if !together.errorMessage.isEmpty {
-                FpInlineError(message: together.errorMessage) {}
+                Text(together.errorMessage).fpFont(.body).foregroundStyle(FpColor.danger)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Button("创建房间") {
                 _ = together.host()

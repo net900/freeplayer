@@ -23,8 +23,11 @@ struct IosParityPureChecks {
         try check(sealed.hasPrefix("v2:"), "together envelope prefix")
         try check(crypto.open(code: code, envelope: sealed) == payload, "together open roundtrip")
         try check(crypto.open(code: other, envelope: sealed) == nil, "together wrong room rejected")
-        var tampered = sealed
-        if let last = tampered.last, last != "A" { tampered.removeLast(); tampered.append("A") }
+        var chars = Array(sealed)
+        if chars.count > 4 {
+            chars[3] = chars[3] == "A" ? "B" : "A"
+        }
+        let tampered = String(chars)
         try check(crypto.open(code: code, envelope: tampered) == nil, "together tampered rejected")
         try check(crypto.stateTopic(code) != nil && crypto.presenceTopic(code) != nil, "together topics")
         try check(crypto.stateTopic(code) != crypto.stateTopic(other), "together topic isolation")
