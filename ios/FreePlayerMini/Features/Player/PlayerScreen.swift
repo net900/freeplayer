@@ -1018,7 +1018,20 @@ final class PlayerViewModel: ObservableObject {
     func togetherSetPlaying(_ playing: Bool) {
         allowingTogetherControl = true
         defer { allowingTogetherControl = false }
-        if playing { resumePlayback() } else { pause() }
+        if playing {
+            if state == .opening || (state == .ready && !wantsPlayback) {
+                wantsPlayback = true
+                PlaybackEngine.activateAudioSession(owner: audioOwner)
+                if state == .ready, let player, player.currentItem?.status == .readyToPlay {
+                    player.playImmediately(atRate: temporaryRate ?? Float(rate))
+                }
+                updateNowPlaying()
+            } else {
+                resumePlayback()
+            }
+        } else {
+            pause()
+        }
     }
 
     func togetherSeek(to seconds: Double) {
