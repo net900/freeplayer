@@ -894,10 +894,6 @@ private struct ReplyThreadContent: View {
                                         handleActionFeedback()
                                     }
                                 }) : nil,
-                                onReply: vm.source.supports(Cap.commentsReply) && !reply.id.isEmpty ? perform({
-                                    vm.replyTarget = reply
-                                    inputFocused = true
-                                }) : nil,
                                 onDelete: reply.isMine && vm.source.supports(Cap.commentsDelete) && !reply.id.isEmpty ? perform({
                                     Task { @MainActor in
                                         vm.clearActionFeedback()
@@ -905,6 +901,10 @@ private struct ReplyThreadContent: View {
                                         if vm.actionError == nil { toast.show("已删除") }
                                         handleActionFeedback()
                                     }
+                                }) : nil,
+                                onReply: vm.source.supports(Cap.commentsReply) && !reply.id.isEmpty ? perform({
+                                    vm.replyTarget = reply
+                                    inputFocused = true
                                 }) : nil,
                                 onReport: !reply.isMine && vm.source.supports(Cap.report) && !reply.id.isEmpty ? perform({
                                     Task { @MainActor in
