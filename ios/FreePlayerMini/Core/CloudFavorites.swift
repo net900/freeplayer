@@ -72,11 +72,11 @@ func groupFavoriteRows(_ rows: [Item]) -> [CloudFavoriteGroup] {
         }
         let combined = (identified + indexOnly).enumerated().map { ($0.offset, $0.element) }
         let sortedEpisodes = combined.sorted { lhs, rhs in
-            let left = lhs.element.index > 0 ? lhs.element.index : Int.max
-            let right = rhs.element.index > 0 ? rhs.element.index : Int.max
+            let left = lhs.1.index > 0 ? lhs.1.index : Int.max
+            let right = rhs.1.index > 0 ? rhs.1.index : Int.max
             if left != right { return left < right }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+            return lhs.0 < rhs.0
+        }.map { $0.1 }
         let titleItem = showRows.first { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             ?? items.first { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             ?? items[0]

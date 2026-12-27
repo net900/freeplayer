@@ -823,7 +823,7 @@ private struct ReplyThreadContent: View {
     @EnvironmentObject private var toast: ToastCenter
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var auth: AuthGate
-    @State private var inputFocused = false
+    @FocusState private var inputFocused: Bool
     let dismiss: () -> Void
 
     init(source: any SourceAdapter, item: Item, comment: Comment, kind: String, episodeId: String,
