@@ -18,7 +18,8 @@ jobs:
         run: |
           set -euo pipefail
           build_dir="$(mktemp -d)"
-          xcrun --sdk macosx swiftc -swift-version 5 -target "$(uname -m)-apple-macosx14.0" \
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -module-name FreePlayerMini \
+            -target "$(uname -m)-apple-macosx14.0" \
             ios/FreePlayerMini/Core/JSON.swift \
             ios/FreePlayerMini/Core/Models.swift \
             ios/FreePlayerMini/Core/SettingsStore.swift \
