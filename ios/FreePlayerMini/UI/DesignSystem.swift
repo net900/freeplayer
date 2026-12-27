@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 import ImageIO
-import OpenUIIntelligentUI
 
 extension Color {
     init(hex: UInt32, alpha: Double = 1) {
