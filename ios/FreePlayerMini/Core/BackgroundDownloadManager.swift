@@ -43,6 +43,7 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
     private var contexts: [Int: Context] = [:]
     private var pendingRecoveries: [Int: PendingRecovery] = [:]
     private var recoveryPending = 0
+    private var externalWork: Set<UUID> = []
     private var backgroundCompletionHandler: (() -> Void)?
     private var eventsFinished = true
     private let stagingDirectory: URL
@@ -308,10 +309,25 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         maybeCompleteBackgroundEvents()
     }
 
+    func beginExternalBackgroundWork() -> UUID {
+        let token = UUID()
+        lock.lock()
+        externalWork.insert(token)
+        lock.unlock()
+        return token
+    }
+
+    func endExternalBackgroundWork(_ token: UUID) {
+        lock.lock()
+        externalWork.remove(token)
+        lock.unlock()
+        maybeCompleteBackgroundEvents()
+    }
+
     private func maybeCompleteBackgroundEvents() {
         lock.lock()
         let hasHandler = backgroundCompletionHandler != nil
-        let active = contexts.count + pendingRecoveries.count + recoveryPending
+        let active = contexts.count + pendingRecoveries.count + recoveryPending + externalWork.count
         let eventsDone = eventsFinished
         lock.unlock()
         guard hasHandler, active == 0, eventsDone else { return }
@@ -325,7 +341,7 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         lock.lock()
         guard let handler = backgroundCompletionHandler,
               contexts.isEmpty, pendingRecoveries.isEmpty, recoveryPending == 0,
-              eventsFinished else {
+              externalWork.isEmpty, eventsFinished else {
             lock.unlock()
             return
         }

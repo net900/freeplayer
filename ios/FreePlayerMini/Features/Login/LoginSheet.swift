@@ -485,6 +485,7 @@ struct LoginSheet: View {
                     .accessibilityHidden(true)
                     fieldInput(field)
                         .accessibilityLabel(field.required ? "\(label)，必填" : label)
+                        .accessibilityIdentifier("login-field-\(field.key)")
                         .overlay(alignment: .bottom) { Rectangle().fill(FpColor.divider).frame(height: 1) }
                 }
             }
@@ -506,6 +507,7 @@ struct LoginSheet: View {
             }
             .loginPrimary()
             .disabled(customBusy)
+            .accessibilityIdentifier("login-submit")
         }
         .padding(.horizontal, FpSpacing.x4)
     }

@@ -90,13 +90,33 @@ jobs:
           xcrun simctl install "$UDID" "$APP"
           PORT_FILE="$RUNNER_TEMP/fp_range_port.txt"
           SERVER_SCRIPT="$RUNNER_TEMP/fp_range_server.py"
-          rm -f "$PORT_FILE"
+          SERVER_LOG="$PWD/fp_range_server.log"
+          rm -f "$PORT_FILE" "$SERVER_LOG"
+          : > "$SERVER_LOG"
           cat > "$SERVER_SCRIPT" <<'PY'
-          import http.server, socketserver, sys
+          import http.server, socketserver, sys, time, threading
           DATA = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+          LOG = sys.argv[2]
+          LOCK = threading.Lock()
+          def log_event(message):
+              with LOCK:
+                  with open(LOG, "a") as handle:
+                      handle.write("%.3f %s\n" % (time.time(), message))
+                      handle.flush()
           class Handler(http.server.BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
               def do_GET(self):
+                  path = self.path.split("?", 1)[0]
+                  delay = 0.0
+                  if path.startswith("/slow/"):
+                      try:
+                          delay = float(path[len("/slow/"):])
+                      except ValueError:
+                          delay = 0.0
                   raw = self.headers.get("Range", "")
+                  log_event("REQ path=%s range=%s" % (path, raw))
+                  if delay > 0:
+                      time.sleep(delay)
                   if raw.startswith("bytes="):
                       try:
                           start = int(raw[6:].split("-", 1)[0])
@@ -107,21 +127,36 @@ jobs:
                           self.send_response(206)
                           self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(DATA) - 1, len(DATA)))
                           self.send_header("Content-Length", str(len(body)))
+                          self.send_header("Accept-Ranges", "bytes")
                           self.end_headers()
-                          self.wfile.write(body)
+                          try:
+                              self.wfile.write(body)
+                          except (BrokenPipeError, ConnectionResetError):
+                              log_event("CLOSED path=%s" % path)
+                              return
+                          log_event("SERVED path=%s status=206 bytes=%d" % (path, len(body)))
                           return
                   self.send_response(200)
                   self.send_header("Content-Length", str(len(DATA)))
+                  self.send_header("Accept-Ranges", "bytes")
                   self.end_headers()
-                  self.wfile.write(DATA)
+                  try:
+                      self.wfile.write(DATA)
+                  except (BrokenPipeError, ConnectionResetError):
+                      log_event("CLOSED path=%s" % path)
+                      return
+                  log_event("SERVED path=%s status=200 bytes=%d" % (path, len(DATA)))
               def log_message(self, *args):
                   pass
-          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+          class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+          with Server(("127.0.0.1", 0), Handler) as server:
               with open(sys.argv[1], "w") as handle:
                   handle.write(str(server.server_address[1]))
               server.serve_forever()
           PY
-          python3 "$SERVER_SCRIPT" "$PORT_FILE" >/tmp/fp_range_server.log 2>&1 &
+          python3 "$SERVER_SCRIPT" "$PORT_FILE" "$SERVER_LOG" >/tmp/fp_range_server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true; xcrun simctl shutdown "$UDID" 2>/dev/null || true' EXIT
           for _ in $(seq 1 50); do [ -s "$PORT_FILE" ] && break; sleep 0.2; done
@@ -149,6 +184,106 @@ jobs:
           if grep -qE '^(FAIL|ERROR)' selftest_result.txt; then exit 1; fi
           xcrun simctl io "$UDID" screenshot sim-selftest.png || true
 
+          LIFECYCLE="lifecycle_results.txt"
+          : > "$LIFECYCLE"
+          DOCS="$DATA_DIR/Documents"
+          DOWNLOADS="$DATA_DIR/Library/Application Support/FreePlayerMini/downloads"
+          mkdir -p "$DOCS" "$DOWNLOADS"
+          printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' > "$RUNNER_TEMP/expected.bin"
+
+          # Real background suspension: launch a delayed ranged (offset 10)
+          # Background URLSession task, background the app by launching Settings,
+          # and require the task to resume/finalize while our app is suspended.
+          xcrun simctl terminate "$UDID" cn.freeplayer.mini 2>/dev/null || true
+          rm -f "$DOCS/bg_suspend_started.txt" "$DOCS/bg_suspend_result.txt" \
+            "$DOWNLOADS/selftest-suspend.mp4" "$DOWNLOADS/selftest-suspend.part" "$DOWNLOADS/downloads.json"
+          SIMCTL_CHILD_FP_BG_MODE=suspend SIMCTL_CHILD_FP_BG_ID=selftest-suspend \
+            SIMCTL_CHILD_FP_BG_URL="http://127.0.0.1:${PORT}/slow/7" \
+            xcrun simctl launch "$UDID" cn.freeplayer.mini -fp-bg-phase start > bg_suspend_launch.log 2>&1
+          for _ in $(seq 1 40); do
+            [ -f "$DOCS/bg_suspend_started.txt" ] && grep -q "REQ path=/slow/7" "$SERVER_LOG" && break
+            sleep 0.5
+          done
+          grep -q "REQ path=/slow/7" "$SERVER_LOG"
+          if ! xcrun simctl launch "$UDID" com.apple.Preferences > bg_settings_launch.log 2>&1; then
+            xcrun simctl launch "$UDID" com.apple.mobilesafari > bg_settings_launch.log 2>&1
+          fi
+          for _ in $(seq 1 40); do
+            grep -q "COMPLETED" "$DOCS/bg_suspend_result.txt" 2>/dev/null && break
+            [ -f "$DOWNLOADS/selftest-suspend.mp4" ] && cmp -s "$DOWNLOADS/selftest-suspend.mp4" "$RUNNER_TEMP/expected.bin" && break
+            sleep 0.5
+          done
+          if ! grep -q "COMPLETED" "$DOCS/bg_suspend_result.txt" 2>/dev/null; then
+            echo "Foregrounding app after real background suspension to finish verification"
+            xcrun simctl launch "$UDID" cn.freeplayer.mini > bg_resume_launch.log 2>&1 || true
+            for _ in $(seq 1 40); do
+              grep -q "COMPLETED" "$DOCS/bg_suspend_result.txt" 2>/dev/null && break
+              [ -f "$DOWNLOADS/selftest-suspend.mp4" ] && cmp -s "$DOWNLOADS/selftest-suspend.mp4" "$RUNNER_TEMP/expected.bin" && break
+              sleep 0.5
+            done
+          fi
+          if [ -f "$DOCS/bg_suspend_result.txt" ]; then
+            cat "$DOCS/bg_suspend_result.txt"
+            cp "$DOCS/bg_suspend_result.txt" bg_suspend_result.txt
+          fi
+          grep -q "SERVED path=/slow/7" "$SERVER_LOG"
+          cmp -s "$DOWNLOADS/selftest-suspend.mp4" "$RUNNER_TEMP/expected.bin"
+          echo "PASS background_suspend_download_resume" >> "$LIFECYCLE"
+          xcrun simctl terminate "$UDID" cn.freeplayer.mini 2>/dev/null || true
+
+          # Real termination + relaunch: kill our app while a delayed ranged
+          # Background URLSession task is in flight, then relaunch verify.
+          rm -f "$DOCS/bg_terminate_started.txt" "$DOCS/bg_terminate_result.txt" \
+            "$DOCS/bg_terminate_verify.txt" "$DOWNLOADS/selftest-terminate.mp4" \
+            "$DOWNLOADS/selftest-terminate.part"
+          SIMCTL_CHILD_FP_BG_MODE=terminate SIMCTL_CHILD_FP_BG_ID=selftest-terminate \
+            SIMCTL_CHILD_FP_BG_URL="http://127.0.0.1:${PORT}/slow/8" \
+            xcrun simctl launch "$UDID" cn.freeplayer.mini -fp-bg-phase start > bg_terminate_launch.log 2>&1
+          for _ in $(seq 1 40); do
+            [ -f "$DOCS/bg_terminate_started.txt" ] && grep -q "REQ path=/slow/8" "$SERVER_LOG" && break
+            sleep 0.5
+          done
+          grep -q "REQ path=/slow/8" "$SERVER_LOG"
+          if ! xcrun simctl launch "$UDID" com.apple.Preferences > bg_settings_launch2.log 2>&1; then
+            xcrun simctl launch "$UDID" com.apple.mobilesafari > bg_settings_launch2.log 2>&1
+          fi
+          sleep 1
+          xcrun simctl terminate "$UDID" cn.freeplayer.mini
+          sleep 10
+          xcrun simctl terminate "$UDID" cn.freeplayer.mini 2>/dev/null || true
+          SIMCTL_CHILD_FP_BG_MODE=terminate SIMCTL_CHILD_FP_BG_ID=selftest-terminate \
+            SIMCTL_CHILD_FP_BG_URL="http://127.0.0.1:${PORT}/file" \
+            xcrun simctl launch "$UDID" cn.freeplayer.mini -fp-bg-phase verify > bg_terminate_verify_launch.log 2>&1
+          for _ in $(seq 1 60); do [ -f "$DOCS/bg_terminate_verify.txt" ] && break; sleep 0.5; done
+          cat "$DOCS/bg_terminate_verify.txt"
+          grep -q '^PASS ' "$DOCS/bg_terminate_verify.txt"
+          cmp -s "$DOWNLOADS/selftest-terminate.mp4" "$RUNNER_TEMP/expected.bin"
+          echo "PASS background_terminate_restart_resume" >> "$LIFECYCLE"
+          cp "$DOCS/bg_terminate_verify.txt" bg_terminate_verify.txt
+
+          # Real simulator XCUITest interactions: V2 login/cloud favorites,
+          # player controls, and Together cross-source join.
+          xcrun simctl terminate "$UDID" cn.freeplayer.mini 2>/dev/null || true
+          xcrun simctl uninstall "$UDID" cn.freeplayer.mini 2>/dev/null || true
+          UI_RESULT="$PWD/ios-ui-tests.xcresult"
+          rm -rf "$UI_RESULT"
+          if ! xcodebuild test -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
+            -configuration Debug -sdk iphonesimulator -destination "id=$UDID" \
+            -derivedDataPath "$SIM_DERIVED" -resultBundlePath "$UI_RESULT" \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="-" \
+            -skipMacroValidation -only-testing:FreePlayerMiniUITests > xcodebuild-ui.log 2>&1; then
+            echo "=== UI test errors ==="
+            grep -nE "error:|failed|Test Case.*failed|BUILD FAILED" xcodebuild-ui.log | head -100 || true
+            tail -n 120 xcodebuild-ui.log
+            exit 1
+          fi
+          tail -n 80 xcodebuild-ui.log
+          grep -q "testV2LoginAndCloudFavoritesUI.*passed" xcodebuild-ui.log
+          grep -q "testPlayerControlsUI.*passed" xcodebuild-ui.log
+          grep -q "testTogetherCrossSourceJoinUI.*passed" xcodebuild-ui.log
+          echo "PASS ui_key_interactions" >> "$LIFECYCLE"
+          cat "$LIFECYCLE"
+
       - name: Upload simulator acceptance artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -160,6 +295,12 @@ jobs:
             sim-selftest.png
             xcodebuild-sim.log
             launch.log
+            lifecycle_results.txt
+            bg_suspend_result.txt
+            bg_terminate_verify.txt
+            fp_range_server.log
+            xcodebuild-ui.log
+            ios-ui-tests.xcresult
 
       - name: Attach IPA to GitHub release
         if: startsWith(github.ref, 'refs/tags/v')

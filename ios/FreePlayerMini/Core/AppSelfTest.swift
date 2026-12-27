@@ -27,8 +27,31 @@ enum AppSelfTest {
         }
     }
 
+    static var isSelfTestLaunch: Bool {
+        ProcessInfo.processInfo.arguments.contains("-fp-selftest")
+    }
+
+    static var isLifecycleLaunch: Bool {
+        ProcessInfo.processInfo.arguments.contains("-fp-bg-phase")
+    }
+
+    static var isUiFixtureLaunch: Bool {
+        ProcessInfo.processInfo.arguments.contains("-fp-ui-fixture")
+    }
+
     static func runIfRequested() async -> Int32? {
-        guard ProcessInfo.processInfo.arguments.contains("-fp-selftest") else { return nil }
+        let arguments = ProcessInfo.processInfo.arguments
+        if let index = arguments.firstIndex(of: "-fp-bg-phase"), index + 1 < arguments.count {
+            let phase = arguments[index + 1]
+            if phase == "start" {
+                await BackgroundLifecycleTest.start()
+                return nil
+            }
+            if phase == "verify" {
+                return await BackgroundLifecycleTest.verify()
+            }
+        }
+        guard arguments.contains("-fp-selftest") else { return nil }
         var lines: [String] = []
         lines.append(await run("v2_login_cloud_favorites_follows") { try await testV2Source() })
         lines.append(await run("player_model_smoke") { try await testPlayerModel() })

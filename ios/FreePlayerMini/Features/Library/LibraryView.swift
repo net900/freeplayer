@@ -268,6 +268,7 @@ struct LibraryView: View {
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel(logged ? "账号信息" : "登录账号")
+        .accessibilityIdentifier("library-account-button")
     }
 
     private var tabRow: some View {
@@ -1688,6 +1689,7 @@ struct LibraryPosterCell: View {
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel([entry.title, episodeCaption].compactMap { $0 }.joined(separator: "，"))
+        .accessibilityIdentifier("library-entry-\(entry.itemId)")
         .accessibilityValue(selecting ? (selected ? "已选中" : "未选中") : "")
         .accessibilityHint(selecting ? (selected ? "轻点取消选择" : "轻点选择") : "")
         .accessibilityAddTraits(selecting && selected ? .isSelected : [])

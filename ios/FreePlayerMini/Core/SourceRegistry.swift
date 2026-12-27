@@ -52,6 +52,7 @@ final class SourceRegistry: ObservableObject {
     private var activeV2Pilot: LocalJsV2Pilot?
     private var recommendedCache: [RecommendedSource] = []
     private var recommendedAt: TimeInterval = 0
+    private var uiTestAdapters: [String: any SourceAdapter] = [:]
     private static let recommendedEndpoint = URL(string: "https://freeplayer.8a5.cn/api/sources?featured=1")!
 
     init(store: SourceStore, settings: SettingsStore, library: LibraryStore, http: HTTPClient) {
@@ -166,6 +167,19 @@ final class SourceRegistry: ObservableObject {
         await activate(record, persist: persist, generation: myGeneration)
     }
 
+    /// UI acceptance fixture injection. Only called by `-fp-ui-fixture` launch
+    /// arguments in `UiTestFixture`; adapters are never persisted as scripts.
+    func installUiTestSources(active: any SourceAdapter, others: [any SourceAdapter]) async throws {
+        let all = others + [active]
+        for adapter in all {
+            uiTestAdapters[adapter.record.id] = adapter
+            try await store.upsert(adapter.record)
+        }
+        await refreshList()
+        await select(active.record.id, persist: false)
+        needsStartupChoice = false
+    }
+
     /// Explicit opt-in for trusted host-provided code. It is never seeded,
     /// written to SQLite, or reconstructed from an installed source record.
     func selectTrustedV2Pilot(_ pilot: LocalJsV2Pilot) async {
@@ -206,8 +220,13 @@ final class SourceRegistry: ObservableObject {
         status = .loading
         let adapter: any SourceAdapter
         do {
-            if let pilot { adapter = LocalJsV2Source(pilot: pilot) }
-            else { adapter = try await makeAdapter(record) }
+            if let fixture = uiTestAdapters[record.id] {
+                adapter = fixture
+            } else if let pilot {
+                adapter = LocalJsV2Source(pilot: pilot)
+            } else {
+                adapter = try await makeAdapter(record)
+            }
         } catch {
             if myGeneration == generation {
                 active = nil

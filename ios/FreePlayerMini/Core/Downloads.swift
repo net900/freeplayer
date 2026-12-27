@@ -144,6 +144,22 @@ final class DownloadStore: ObservableObject {
         persist()
     }
 
+    /// Test-only completion hook used by the real simulator lifecycle tests.
+    func completeSelfTestDownload(id: String, finalFile: String, bytes: Int64) {
+        update(id) { record in
+            record.container = "mp4"
+            record.relativePath = finalFile
+            record.status = "completed"
+            record.progress = 1
+            record.bytes = bytes
+            record.totalBytes = bytes
+            record.error = nil
+            record.partialFile = nil
+        }
+        persist()
+        enforceQuota()
+    }
+
     func item(sourceId: String, itemId: String, episodeId: String) -> DownloadItem? {
         let key = Self.key(sourceId: sourceId, itemId: itemId, episodeId: episodeId)
         return items.first { $0.id == key }

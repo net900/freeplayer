@@ -198,6 +198,26 @@ final class TogetherSession: ObservableObject {
 
     // MARK: - lifecycle
 
+    /// UI acceptance fixture: install an already-joined guest state without
+    /// opening LAN sockets or the public relay. Used only by `-fp-ui-fixture`.
+    func configureUiTestGuest(roomCode: String, state: TogetherRemoteState) {
+        stopInternal(notify: false)
+        self.roomCode = roomCode
+        isHost = false
+        isActive = true
+        joined = true
+        viaRelay = false
+        lanJoined = false
+        remoteHostId = state.hostId
+        members = [
+            TogetherMember(id: state.hostId, name: "测试房主", host: true),
+            TogetherMember(id: localId, name: localName, host: false),
+        ]
+        remoteState = state
+        statusMessage = "已通过跨网络中继加入，跟随房主播放"
+        errorMessage = ""
+    }
+
     @discardableResult
     func host() -> String {
         stopInternal(notify: false)

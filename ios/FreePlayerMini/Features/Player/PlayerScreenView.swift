@@ -554,11 +554,13 @@ struct PlayerScreen: View {
                     }
                     .buttonStyle(FpCardButtonStyle())
                     .accessibilityLabel(playerTitleAccessibilityLabel)
+                    .accessibilityIdentifier("player-title")
                     .accessibilityHint("查看详情")
                 } else {
                     playerTitleLabel
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel(playerTitleAccessibilityLabel)
+                        .accessibilityIdentifier("player-title")
                 }
                 Spacer(minLength: 4)
                 FpAirPlayRouteButton()
@@ -605,6 +607,7 @@ struct PlayerScreen: View {
                 }
                 .buttonStyle(FpCardButtonStyle())
                 .accessibilityLabel("更多")
+                .accessibilityIdentifier("player-more")
             }
             .padding(.horizontal, 4).padding(.vertical, 6)
             .padding(.horizontal, 12).padding(.top, 4)

@@ -20,7 +20,9 @@ struct FreePlayerMiniApp: App {
                 .environmentObject(container.navigation)
                 .environmentObject(container.together)
                 .task {
-                    if !ProcessInfo.processInfo.arguments.contains("-fp-selftest") {
+                    if AppSelfTest.isUiFixtureLaunch {
+                        await UiTestFixture.configure(container: container)
+                    } else if !AppSelfTest.isSelfTestLaunch && !AppSelfTest.isLifecycleLaunch {
                         container.start()
                     }
                 }

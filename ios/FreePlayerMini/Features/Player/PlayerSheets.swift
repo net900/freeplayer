@@ -206,28 +206,35 @@ struct MoreSheet<Actions: View>: View {
             ScrollView {
                 VStack(spacing: 0) {
                     if canQuality {
-                        row(icon: FpIcons.quality, title: "清晰度", subtitle: qualityLabel, action: onQuality)
+                        row(icon: FpIcons.quality, title: "清晰度", subtitle: qualityLabel,
+                            identifier: "player-option-quality", action: onQuality)
                     }
-                    row(icon: FpIcons.speed, title: "倍速", subtitle: String(format: "%.3g×", rate), action: onSpeed)
-                    row(icon: "aspectratio", title: "画面比例", subtitle: aspectLabel, action: onAspect)
+                    row(icon: FpIcons.speed, title: "倍速", subtitle: String(format: "%.3g×", rate),
+                        identifier: "player-option-speed", action: onSpeed)
+                    row(icon: "aspectratio", title: "画面比例", subtitle: aspectLabel,
+                        identifier: "player-option-aspect", action: onAspect)
                     if canEpisodes {
-                        row(icon: FpIcons.list, title: "选集", subtitle: episodeLabel, action: onEpisodes)
+                        row(icon: FpIcons.list, title: "选集", subtitle: episodeLabel,
+                            identifier: "player-option-episodes", action: onEpisodes)
                     }
                     if canDanmaku {
-                        row(icon: FpIcons.danmaku, title: "弹幕列表", subtitle: "", action: onDanmaku)
+                        row(icon: FpIcons.danmaku, title: "弹幕列表", subtitle: "",
+                            identifier: "player-option-danmaku", action: onDanmaku)
                     }
                     actions.padding(.horizontal, FpSpacing.x2)
                 }
                 .padding(.horizontal, FpSpacing.x3)
             }
             Divider().overlay(FpColor.divider).padding(.horizontal, FpSpacing.x4)
-            row(icon: FpIcons.settings, title: "播放设置", subtitle: "", action: onSettings)
+            row(icon: FpIcons.settings, title: "播放设置", subtitle: "",
+                identifier: "player-option-settings", action: onSettings)
                 .padding(.horizontal, FpSpacing.x3).padding(.bottom, FpSpacing.x2)
         }
     }
 
-    private func row(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
-        PlayerOptionRow(icon: icon, title: title, value: subtitle, action: action)
+    private func row(icon: String, title: String, subtitle: String, identifier: String,
+                     action: @escaping () -> Void) -> some View {
+        PlayerOptionRow(icon: icon, title: title, value: subtitle, identifier: identifier, action: action)
     }
 }
 
@@ -268,6 +275,7 @@ struct AspectSheet: View {
                         }
                         .buttonStyle(FpCardButtonStyle())
                         .accessibilityAddTraits(option.value == current ? .isSelected : [])
+                        .accessibilityIdentifier("player-aspect-\(option.value)")
                         if index + 1 < options.count {
                             Rectangle().fill(FpColor.divider).frame(height: 1).accessibilityHidden(true)
                         }
@@ -330,7 +338,8 @@ struct PlayerSettingsSheet: View {
                             .accessibilityLabel("播放器音量")
                     }
                     if let onDanmakuSettings {
-                        PlayerOptionRow(icon: FpIcons.danmaku, title: "弹幕显示设置", value: "", action: onDanmakuSettings)
+                        PlayerOptionRow(icon: FpIcons.danmaku, title: "弹幕显示设置", value: "",
+                                        identifier: "player-option-danmaku-settings", action: onDanmakuSettings)
                     }
                 }
                 .padding(FpSpacing.x4)
@@ -343,6 +352,7 @@ private struct PlayerOptionRow: View {
     let icon: String
     let title: String
     let value: String
+    let identifier: String
     let action: () -> Void
 
     var body: some View {
@@ -368,6 +378,7 @@ private struct PlayerOptionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())
+        .accessibilityIdentifier(identifier)
     }
 }
 

@@ -43,4 +43,25 @@ targets:
       - package: swift-nio-ssl
         product: NIOSSL
     scheme:
-      testTargets: []
+      testTargets:
+        - FreePlayerMiniUITests
+  FreePlayerMiniUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: FreePlayerMiniUITests
+    dependencies:
+      - target: FreePlayerMini
+    settings:
+      base:
+        CODE_SIGN_STYLE: Automatic
+        CURRENT_PROJECT_VERSION: 22
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: 0.2.2
+        PRODUCT_BUNDLE_IDENTIFIER: cn.freeplayer.mini.uitests
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        TEST_TARGET_NAME: FreePlayerMini

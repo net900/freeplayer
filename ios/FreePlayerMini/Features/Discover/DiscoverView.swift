@@ -193,6 +193,7 @@ private struct DiscoverCatalog: View {
                 if caps.has(Cap.category) { tool("分类", FpIcons.category, .category(tag: "")) }
                 if caps.has(Cap.calendar) { tool("日历", FpIcons.calendar, .calendar) }
                 FpIconButton(icon: "person.2", label: "一起看") { showTogether = true }
+                    .accessibilityIdentifier("together-entry")
                 if caps.has(Cap.search) {
                     FpIconButton(icon: FpIcons.search, label: "搜索") { navigation.open(.search) }
                 }
