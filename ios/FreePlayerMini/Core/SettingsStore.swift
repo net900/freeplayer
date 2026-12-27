@@ -10,7 +10,7 @@ struct AppSettings {
     var autoPip: Bool = false
     var backgroundPlay: Bool = true
     var feedAutoHide: Bool = false
-    var feedKeepProgress: Bool = false
+    var feedKeepProgress: Bool = true
     var preload: Bool = true
     var wifiOnlyPreload: Bool = true
     var preloadCount: Int = 2
@@ -39,6 +39,8 @@ struct AppSettings {
     var danmakuShowUser: Bool = false
     /// -1 auto (series +4 dB, short drama unchanged), 0 off, 1 +4 dB, 2 +8 dB.
     var audioBoost: Int = -1
+    var downloadWifiOnly: Bool = false
+    var mobileDownloadNoticeSeen: Bool = false
 
     var fontScaleValue: Double {
         min(1.6, max(0.85, Double(fontScale) / 100.0 * 1.0))
@@ -95,7 +97,7 @@ final class SettingsStore: ObservableObject {
             autoPip: defaults.object(forKey: "auto_pip") as? Bool ?? false,
             backgroundPlay: defaults.object(forKey: "background_play") as? Bool ?? true,
             feedAutoHide: defaults.object(forKey: "feed_auto_hide") as? Bool ?? false,
-            feedKeepProgress: defaults.object(forKey: "feed_keep_progress") as? Bool ?? false,
+            feedKeepProgress: defaults.object(forKey: "feed_keep_progress") as? Bool ?? true,
             preload: defaults.object(forKey: "preload") as? Bool ?? true,
             wifiOnlyPreload: defaults.object(forKey: "wifi_only_preload") as? Bool ?? true,
             preloadCount: min(3, max(1, preloadCount)),
@@ -125,7 +127,9 @@ final class SettingsStore: ObservableObject {
                 ? (defaults.object(forKey: "seek_step_sec") as? Int ?? 10) : 10,
             danmakuArea: min(100, max(25, defaults.object(forKey: "danmaku_area") as? Int ?? 100)),
             danmakuShowUser: defaults.object(forKey: "danmaku_show_user") as? Bool ?? false,
-            audioBoost: min(2, max(-1, defaults.object(forKey: "audio_boost") as? Int ?? -1))
+            audioBoost: min(2, max(-1, defaults.object(forKey: "audio_boost") as? Int ?? -1)),
+            downloadWifiOnly: defaults.object(forKey: "download_wifi_only") as? Bool ?? false,
+            mobileDownloadNoticeSeen: defaults.object(forKey: "mobile_download_notice_seen") as? Bool ?? false
         )
         if settings.clientId.isEmpty {
             settings.clientId = clientId
@@ -221,6 +225,8 @@ final class SettingsStore: ObservableObject {
         defaults.set(value.danmakuArea, forKey: "danmaku_area")
         defaults.set(value.danmakuShowUser, forKey: "danmaku_show_user")
         defaults.set(value.audioBoost, forKey: "audio_boost")
+        defaults.set(value.downloadWifiOnly, forKey: "download_wifi_only")
+        defaults.set(value.mobileDownloadNoticeSeen, forKey: "mobile_download_notice_seen")
         defaults.set(value.activeSourceId, forKey: "active_source_id")
         defaults.set(value.diagnostics, forKey: "diagnostics")
     }

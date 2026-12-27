@@ -496,9 +496,9 @@ struct SearchView: View {
             if source.supports(Cap.searchFilter) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(Self.filterOptions, id: \.0) { id, label in
-                            FpChip(text: label, selected: vm.selectedFilter == id) {
-                                vm.selectFilter(id)
+                        ForEach(Array(Self.filterOptions.enumerated()), id: \.offset) { _, option in
+                            FpChip(text: option.1, selected: vm.selectedFilter == option.0) {
+                                vm.selectFilter(option.0)
                             }
                         }
                     }

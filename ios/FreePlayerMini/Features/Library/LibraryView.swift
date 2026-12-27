@@ -606,8 +606,10 @@ struct LibraryView: View {
                 openDownload(entry, source: source)
             } label: {
                 ZStack(alignment: .bottom) {
-                    FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0, fallbackTitle: entry.title)
-                        .frame(width: 64)
+                    FpRemoteImage(url: entry.cover,
+                                  ratio: source?.uiManifest.display.landscape() == true ? 16.0 / 9.0 : 3.0 / 4.0,
+                                  fallbackTitle: entry.title)
+                        .frame(width: source?.uiManifest.display.landscape() == true ? 96 : 64)
                     if entry.isDownloading {
                         FpProgressLine(progress: entry.progress)
                     }

@@ -175,6 +175,8 @@ struct ShowcaseView: View {
     let source: any SourceAdapter
 
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -284,7 +286,8 @@ struct ShowcaseView: View {
 
     private var rotationKey: String? {
         guard vm.hero.count > 1, !touchingBanner, !reduceMotion, !voiceOver,
-              scenePhase == .active, navigation.selectedTab == .home, player.request == nil else { return nil }
+              scenePhase == .active, navigation.selectedTab == .home, player.request == nil,
+              !settings.dataSaverActive(isWiFi: network.isWiFi) else { return nil }
         return selectedBanner
     }
 

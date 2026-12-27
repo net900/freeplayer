@@ -17,6 +17,7 @@ struct FreePlayerMiniApp: App {
                 .environmentObject(container.auth)
                 .environmentObject(container.switcher)
                 .environmentObject(container.navigation)
+                .environmentObject(container.together)
                 .task {
                     container.start()
                 }

@@ -23,6 +23,9 @@ private struct DiscoverCatalog: View {
     let source: any SourceAdapter
     let selectionRevision: UInt64
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var together: TogetherSession
+    @EnvironmentObject private var coordinator: PlayerCoordinator
+    @State private var showTogether = false
     @State private var items: [Item] = []
     @State private var next = ""
     @State private var visited = Set<String>()
@@ -70,6 +73,21 @@ private struct DiscoverCatalog: View {
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
+        .sheet(isPresented: $showTogether) {
+            TogetherJoinSheet(together: together) { state in
+                let sourceId = state.sourceId.isEmpty ? source.record.id : state.sourceId
+                guard sourceId == source.record.id, state.itemId.count <= 256,
+                      state.episodeId.count <= 256 else { return false }
+                coordinator.open(PlaybackRequest(
+                    sourceId: source.record.id, itemId: state.itemId,
+                    title: state.title, cover: state.cover,
+                    episodeId: state.episodeId, startPositionMs: state.positionMs
+                ))
+                return true
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private var catalog: some View {
@@ -106,6 +124,7 @@ private struct DiscoverCatalog: View {
                 V2NavButton(source: source)
                 if caps.has(Cap.category) { tool("分类", FpIcons.category, .category(tag: "")) }
                 if caps.has(Cap.calendar) { tool("日历", FpIcons.calendar, .calendar) }
+                FpIconButton(icon: "person.2", label: "一起看") { showTogether = true }
                 if caps.has(Cap.search) {
                     FpIconButton(icon: FpIcons.search, label: "搜索") { navigation.open(.search) }
                 }

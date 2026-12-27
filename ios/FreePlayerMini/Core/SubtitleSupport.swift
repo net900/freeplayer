@@ -1,5 +1,10 @@
 import Foundation
 
+struct PlayerTrackChoice: Identifiable, Hashable {
+    let id: String
+    let label: String
+}
+
 struct SubtitleCue: Identifiable, Hashable {
     let id = UUID()
     var start: Double
@@ -200,22 +205,68 @@ struct SkipSegment: Hashable {
     }
 
     static func introEndMs(plan: MediaPlan?, stream: Stream?, settings: AppSettings) -> Int64 {
-        guard settings.skipIntroOutro else { return 0 }
+        introEndMs(plan: plan, stream: stream, enabled: settings.skipIntroOutro,
+                   introSec: settings.skipIntroSec)
+    }
+
+    static func introEndMs(plan: MediaPlan?, stream: Stream?,
+                           enabled: Bool, introSec: Int) -> Int64 {
+        guard enabled else { return 0 }
         let segments = list(plan: plan, stream: stream)
         if let opening = segments.first(where: { $0.isOpening && $0.startMs <= 1500 && !$0.isToEnd }) {
             return max(0, opening.endMs)
         }
-        return Int64(max(0, settings.skipIntroSec)) * 1000
+        return Int64(max(0, introSec)) * 1000
     }
 
     static func outroStartMs(plan: MediaPlan?, stream: Stream?, durationMs: Int64,
                              settings: AppSettings) -> Int64? {
-        guard settings.skipIntroOutro, durationMs > 0 else { return nil }
+        outroStartMs(plan: plan, stream: stream, durationMs: durationMs,
+                     enabled: settings.skipIntroOutro, outroSec: settings.skipOutroSec)
+    }
+
+    static func outroStartMs(plan: MediaPlan?, stream: Stream?, durationMs: Int64,
+                             enabled: Bool, outroSec: Int) -> Int64? {
+        guard enabled, durationMs > 0 else { return nil }
         let segments = list(plan: plan, stream: stream)
         if let ending = segments.first(where: { $0.isEnding }) {
             return ending.startMs
         }
-        let seconds = Int64(max(0, settings.skipOutroSec)) * 1000
+        let seconds = Int64(max(0, outroSec)) * 1000
         return seconds > 0 && durationMs > seconds ? durationMs - seconds : nil
+    }
+}
+
+
+/// Per-series skip override saved from the player's skip sheet.
+struct SeriesSkipOverride: Codable, Equatable {
+    var enabled: Bool
+    var introSec: Int
+    var outroSec: Int
+}
+
+enum SeriesSkipStore {
+    private static func key(_ sourceId: String, _ itemId: String) -> String {
+        "series_skip_\(sourceId)_\(itemId)"
+    }
+
+    static func load(sourceId: String, itemId: String) -> SeriesSkipOverride? {
+        guard let data = UserDefaults.standard.data(forKey: key(sourceId, itemId)),
+              let value = try? JSONDecoder().decode(SeriesSkipOverride.self, from: data) else { return nil }
+        return SeriesSkipOverride(enabled: value.enabled,
+                                  introSec: min(1800, max(0, value.introSec)),
+                                  outroSec: min(1800, max(0, value.outroSec)))
+    }
+
+    static func save(_ value: SeriesSkipOverride, sourceId: String, itemId: String) {
+        let normalized = SeriesSkipOverride(enabled: value.enabled,
+                                            introSec: min(1800, max(0, value.introSec)),
+                                            outroSec: min(1800, max(0, value.outroSec)))
+        guard let data = try? JSONEncoder().encode(normalized) else { return }
+        UserDefaults.standard.set(data, forKey: key(sourceId, itemId))
+    }
+
+    static func clear(sourceId: String, itemId: String) {
+        UserDefaults.standard.removeObject(forKey: key(sourceId, itemId))
     }
 }

@@ -16,7 +16,8 @@ struct DanmakuLayer: View {
     var body: some View {
         let input = DanmakuInput(lines: lines, size: min(28, max(12, settings.danmakuFontSp)),
                                  blocked: settings.danmakuBlockWords,
-                                 showUser: settings.danmakuShowUser)
+                                 showUser: settings.danmakuShowUser,
+                                 defaultColor: settings.danmakuColor)
         let interval = reduceMotion ? 0.25 : 1.0 / 60.0
         TimelineView(.animation(minimumInterval: interval, paused: !playing)) { _ in
             Canvas { context, size in
@@ -92,6 +93,7 @@ private struct DanmakuInput: Equatable {
     let size: Int
     let blocked: String
     let showUser: Bool
+    let defaultColor: String
 
     func prepare() async -> [DanmakuRun] {
         let words = blocked.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "，" })
@@ -108,7 +110,9 @@ private struct DanmakuInput: Equatable {
                 let folded = text.lowercased()
                 if words.contains(where: { folded.contains($0) }) { continue }
             }
-            let color = Self.color(line.color) ?? .white
+            let rawColor = line.color.trimmingCharacters(in: .whitespacesAndNewlines)
+            let color = Self.color(rawColor.isEmpty || rawColor.uppercased() == "#FFFFFF" ? defaultColor : rawColor)
+                ?? Self.color(defaultColor) ?? .white
             let string = NSAttributedString(string: text, attributes: [
                 .font: font, .foregroundColor: color
             ])

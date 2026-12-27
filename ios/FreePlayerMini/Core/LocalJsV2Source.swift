@@ -95,6 +95,7 @@ final class LocalJsV2Source: SourceAdapter {
     private let cacheLock = NSLock()
     private var policy: V2HttpPolicy
     private var mediaHeaders: [String: String] = [:]
+    private var echDomains: Set<String> = []
     private var fixtureTransport: LocalJsV2Transport?
     private var engine: V2ScriptEngine?
     private var engineTask: Task<V2ScriptEngine, Error>?
@@ -233,9 +234,9 @@ final class LocalJsV2Source: SourceAdapter {
             mediaHeaders = policy.mediaHeaders
         }
         if let ech = raw.obj("ech"), ech.bool("enabled") {
-            // iOS URLSession exposes no public ECH knob; still validate the
-            // declaration so a manifest cannot widen its granted host set.
-            _ = try V2HttpPolicy.unimplementedEchDomains(raw, policy: policy)
+            echDomains = try V2HttpPolicy.echDomains(raw, policy: policy)
+        } else {
+            echDomains = []
         }
 
         var parsedUI = raw.obj("ui").map(UIManifest.from) ?? .empty
@@ -1079,7 +1080,7 @@ final class LocalJsV2Source: SourceAdapter {
         try checkOpen()
         let engine = try await engineInstance()
         let isPilot = pilot != nil
-        let total: TimeInterval = isPilot ? 8 : limits.totalSeconds
+        let total: TimeInterval = isPilot ? 8 : (echDomains.isEmpty ? limits.totalSeconds : max(limits.totalSeconds, 210))
         let deadline = DispatchTime.now() + .seconds(Int(total))
         var startArgs = args
         if !isPilot {
@@ -1136,12 +1137,13 @@ final class LocalJsV2Source: SourceAdapter {
                 let (validated, used) = try policy.validate(rawRequest, remainingBytes: requestBytes)
                 requestBytes -= used
                 requests += 1
-                onRequest?(validated)
+                let request = withEch(validated)
+                onRequest?(request)
                 let remaining = Self.remainingSeconds(deadline)
                 guard remaining > 0 else {
                     throw SourceError("V2 operation deadline exceeded", kind: .timeout)
                 }
-                let response = try await executeRequest(validated, remaining: remaining,
+                let response = try await executeRequest(request, remaining: remaining,
                                                         maxResponseBytes: responseBytes)
                 let bodyBytes = response.body.utf8.count
                 guard bodyBytes <= responseBytes else {
@@ -1170,8 +1172,9 @@ final class LocalJsV2Source: SourceAdapter {
                     }
                     let (validated, used) = try policy.validate(object, remainingBytes: requestBytes)
                     requestBytes -= used
-                    onRequest?(validated)
-                    prepared.append(validated)
+                    let request = withEch(validated)
+                    onRequest?(request)
+                    prepared.append(request)
                 }
                 let remaining = Self.remainingSeconds(deadline)
                 guard remaining > 0 else {
@@ -1220,6 +1223,17 @@ final class LocalJsV2Source: SourceAdapter {
                 throw SourceError("Unknown V2 step type", kind: .parse)
             }
         }
+    }
+
+    private func withEch(_ request: V2HTTPRequest) -> V2HTTPRequest {
+        guard !echDomains.isEmpty, let host = request.url.host?.lowercased() else { return request }
+        let enabled = echDomains.contains { domain in
+            host == domain || host.hasSuffix("." + domain)
+        }
+        guard enabled else { return request }
+        var copy = request
+        copy.ech = true
+        return copy
     }
 
     private func executeRequest(_ request: V2HTTPRequest, remaining: TimeInterval,

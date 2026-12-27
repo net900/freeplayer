@@ -197,6 +197,10 @@ struct SettingsView: View {
                     $0.dataSaverUserSet = true
                 }
             }
+            toggleRow("仅 Wi-Fi 下载", subtitle: "移动网络下不开始新的离线下载",
+                      value: settings.settings.downloadWifiOnly) { value in
+                settings.update { $0.downloadWifiOnly = value }
+            }
         }
     }
 
@@ -571,6 +575,38 @@ struct DanmakuSettingsSheet: View {
                            suffix: "%") { value in settings.update { $0.danmakuDensity = value } }
                     slider("显示区域", value: Double(settings.settings.danmakuArea), range: 25...100,
                            suffix: "%") { value in settings.update { $0.danmakuArea = value } }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("默认颜色").fpFont(.body).foregroundStyle(FpColor.text2)
+                        HStack(spacing: 8) {
+                            ForEach(Array(Self.danmakuColors.enumerated()), id: \.offset) { _, option in
+                                let hex = option.0
+                                let name = option.1
+                                Button {
+                                    settings.update { $0.danmakuColor = hex }
+                                } label: {
+                                    Circle()
+                                        .fill(Color(hexString: hex) ?? .white)
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            Circle().strokeBorder(
+                                                settings.settings.danmakuColor.caseInsensitiveCompare(hex) == .orderedSame
+                                                    ? FpColor.accent : FpColor.divider,
+                                                lineWidth: settings.settings.danmakuColor.caseInsensitiveCompare(hex) == .orderedSame ? 3 : 1
+                                            )
+                                        }
+                                        .frame(width: 40, height: 40)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(FpCardButtonStyle())
+                                .accessibilityLabel(name)
+                                .accessibilityAddTraits(
+                                    settings.settings.danmakuColor.caseInsensitiveCompare(hex) == .orderedSame ? .isSelected : []
+                                )
+                            }
+                        }
+                    }
+                    .padding(.horizontal, FpSpacing.x4)
+                    .padding(.vertical, FpSpacing.x2)
                     toggle("显示发送者", subtitle: "在弹幕前显示用户名",
                            value: settings.settings.danmakuShowUser) { value in
                         settings.update { $0.danmakuShowUser = value }
@@ -605,6 +641,11 @@ struct DanmakuSettingsSheet: View {
         }
         .background(FpCanvas())
     }
+
+    private static let danmakuColors: [(String, String)] = [
+        ("#FFFFFF", "白色"), ("#FF6B6B", "红色"), ("#F2B84B", "金色"),
+        ("#6BB6FF", "蓝色"), ("#6BE39B", "绿色"), ("#C79BFF", "紫色"),
+    ]
 
     private func slider(_ title: String, value: Double, range: ClosedRange<Double>, suffix: String,
                         onChange: @escaping (Int) -> Void) -> some View {

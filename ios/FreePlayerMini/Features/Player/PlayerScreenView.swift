@@ -1,9 +1,10 @@
 import SwiftUI
 import UIKit
+import AVKit
 import Combine
 
 enum PlayerSheet: String, Identifiable {
-    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series
+    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series, tracks, skip, together
     var id: String { rawValue }
 }
 
@@ -23,6 +24,7 @@ struct PlayerScreen: View {
     @EnvironmentObject private var coordinator: PlayerCoordinator
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var network: NetworkMonitor
+    @EnvironmentObject private var together: TogetherSession
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -32,6 +34,14 @@ struct PlayerScreen: View {
     @StateObject private var downloadStore = DownloadStore.shared
     @State private var sheet: PlayerSheet?
     @State private var showDetail = false
+    @State private var skipDraft: SeriesSkipOverride?
+    @State private var pendingMobileDownload: (episodeId: String, index: Int, title: String)?
+    @State private var hostSeekAt: Int64 = 0
+    @State private var lastRemoteSeekAt: Int64 = 0
+    @State private var pendingTogetherSeekMs: Int64 = -1
+    @State private var lastTogetherSeekAt = Date.distantPast
+    @State private var togetherStateInitialized = false
+    @State private var togetherMismatchAt = Date.distantPast
     @State private var showLogin = false
     @State private var pendingLike: EpisodeReference?
     @State private var pendingFavorite: Item?
@@ -112,7 +122,7 @@ struct PlayerScreen: View {
                         rate: vm.playbackSpeed
                     )
                 }
-                if !vm.subtitleCues.isEmpty, sheet == nil {
+                if vm.sidecarSubtitleEnabled, !vm.subtitleCues.isEmpty, sheet == nil {
                     VStack {
                         Spacer()
                         PlayerSubtitleOverlay(clock: vm.clock, cues: vm.subtitleCues)
@@ -176,6 +186,51 @@ struct PlayerScreen: View {
         .tint(FpColor.cinemaAccent)
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
+        .onAppear {
+            vm.isTogetherGuest = together.isActive && !together.isHost
+            vm.onUserSeek = { hostSeekAt = Int64(Date().timeIntervalSince1970 * 1000) }
+            if let state = together.remoteState { applyTogetherState(state) }
+        }
+        .onChange(of: together.isActive) { active in
+            vm.isTogetherGuest = active && !together.isHost
+            if !active {
+                togetherStateInitialized = false
+                pendingTogetherSeekMs = -1
+                lastRemoteSeekAt = 0
+            }
+        }
+        .onChange(of: together.isHost) { _ in
+            vm.isTogetherGuest = together.isActive && !together.isHost
+        }
+        .onChange(of: together.remoteState) { state in
+            if let state { applyTogetherState(state) }
+        }
+        .onChange(of: together.errorMessage) { message in
+            if !message.isEmpty { toast.show(message) }
+        }
+        .confirmationDialog("使用移动网络下载？", isPresented: Binding(
+            get: { pendingMobileDownload != nil },
+            set: { if !$0 { pendingMobileDownload = nil } }
+        )) {
+            Button("继续下载") {
+                settings.update { $0.mobileDownloadNoticeSeen = true }
+                if let pending = pendingMobileDownload {
+                    pendingMobileDownload = nil
+                    downloadStore.enqueue(source: source, item: vm.item,
+                                          episodeId: pending.episodeId,
+                                          episodeIndex: pending.index,
+                                          episodeTitle: pending.title)
+                    toast.show("已加入离线下载")
+                    closeSheet()
+                }
+            }
+            Button("取消", role: .cancel) { pendingMobileDownload = nil }
+        } message: {
+            Text("当前未连接 Wi-Fi，下载会消耗移动数据流量。")
+        }
+        .task(id: togetherTaskKey) {
+            await runTogetherHostTicker()
+        }
         .task {
             brightnessBefore = UIScreen.main.brightness
             PlaybackEngine.holdIdleTimer("player")
@@ -202,6 +257,9 @@ struct PlayerScreen: View {
             hudTask?.cancel()
             pip.onRestore = nil
             pip.detach()
+            vm.isTogetherGuest = false
+            vm.onUserSeek = nil
+            if together.isActive { together.stop() }
             vm.stop()
             PlaybackEngine.releaseIdleTimer("player")
             if let playerSet = brightnessSetByPlayer,
@@ -467,6 +525,9 @@ struct PlayerScreen: View {
                         .accessibilityLabel(playerTitleAccessibilityLabel)
                 }
                 Spacer(minLength: 4)
+                FpAirPlayRouteButton()
+                    .frame(width: 44, height: 44)
+                    .accessibilityLabel("隔空播放")
                 if pip.isPossible || pip.isActive {
                     Button {
                         if pip.isActive { pip.stop() } else { pip.start() }
@@ -901,6 +962,33 @@ struct PlayerScreen: View {
                 }
                 .buttonStyle(FpCardButtonStyle())
             }
+            Button {
+                sheet = .together
+                bumpChrome()
+            } label: {
+                Label(together.isActive ? "一起看 · \(together.roomCode)" : "一起看",
+                      systemImage: "person.2")
+                    .fpFont(.body)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            if !source.presentsShortDramaFeed && request.offlineItem == nil {
+                Button {
+                    skipDraft = SeriesSkipStore.load(sourceId: source.record.id, itemId: vm.item.id)
+                        ?? SeriesSkipOverride(enabled: settings.settings.skipIntroOutro,
+                                              introSec: settings.settings.skipIntroSec,
+                                              outroSec: settings.settings.skipOutroSec)
+                    sheet = .skip
+                    bumpChrome()
+                } label: {
+                    Label("跳过片头片尾", systemImage: "forward.end")
+                        .fpFont(.body)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+            }
             Menu {
                 ForEach([-1, 0, 1, 2], id: \.self) { mode in
                     Button {
@@ -923,6 +1011,18 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
+            if vm.audioTrackChoices.count > 1 || vm.subtitleTrackChoices.count > 1 {
+                Button {
+                    sheet = .tracks
+                    bumpChrome()
+                } label: {
+                    Label("音轨与字幕", systemImage: "captions.bubble")
+                        .fpFont(.body)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+            }
             if source.supports(Cap.download) && source.supports(Cap.play),
                request.offlineItem == nil {
                 let episodeId = vm.currentEpisode?.id ?? vm.episodeReference?.episodeId ?? request.episodeId
@@ -941,6 +1041,14 @@ struct PlayerScreen: View {
                     if existing?.isDownloading == true {
                         toast.show("正在下载中")
                         sheet = nil
+                        return
+                    }
+                    if settings.settings.downloadWifiOnly && !network.isWiFi {
+                        toast.show("仅 Wi-Fi 下载已开启")
+                        return
+                    }
+                    if !network.isWiFi && !settings.settings.mobileDownloadNoticeSeen {
+                        pendingMobileDownload = (episodeId, episodeIndex, vm.currentEpisode?.displayTitle ?? "")
                         return
                     }
                     downloadStore.enqueue(source: source, item: vm.item, episodeId: episodeId,
@@ -1008,6 +1116,16 @@ struct PlayerScreen: View {
             )
         case .danmaku:
             DanmakuPanel(vm: vm, clock: vm.clock, settings: settings, onClose: closeSheet)
+        case .tracks:
+            trackSheet
+        case .skip:
+            skipSheet
+        case .together:
+            VStack(spacing: 0) {
+                FpSheetHeader(title: "一起看", subtitle: together.isActive ? "房间 \(together.roomCode)" : "跨网络同步观看",
+                              onClose: closeSheet)
+                TogetherRoomPanel(together: together)
+            }
         case .more:
             MoreSheet(
                 canQuality: vm.canChangeQuality,
@@ -1062,6 +1180,239 @@ struct PlayerScreen: View {
                 }
             }
             .padding(.bottom, FpSpacing.x3)
+        }
+    }
+
+    private var skipSheet: some View {
+        let draft = skipDraft ?? SeriesSkipOverride(enabled: settings.settings.skipIntroOutro,
+                                                    introSec: settings.settings.skipIntroSec,
+                                                    outroSec: settings.settings.skipOutroSec)
+        return VStack(spacing: 0) {
+            FpSheetHeader(title: "跳过片头片尾", subtitle: vm.item.title, onClose: closeSheet)
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                    FpSettingRow(title: "启用本剧跳过规则", subtitle: "仅对当前作品生效，优先于全局设置") {
+                        FpToggle(title: "启用本剧跳过规则", isOn: Binding(
+                            get: { draft.enabled },
+                            set: { value in
+                                var next = draft
+                                next.enabled = value
+                                skipDraft = next
+                            }
+                        ))
+                    }
+                    skipSecondsRow(title: "片头结束秒数", value: draft.introSec,
+                                   currentTitle: "使用当前进度") { value in
+                        var next = draft
+                        next.introSec = value
+                        skipDraft = next
+                    } useCurrent: {
+                        var next = draft
+                        next.introSec = max(0, Int(vm.position.rounded()))
+                        skipDraft = next
+                    }
+                    skipSecondsRow(title: "片尾开始剩余秒数", value: draft.outroSec,
+                                   currentTitle: "使用当前剩余") { value in
+                        var next = draft
+                        next.outroSec = value
+                        skipDraft = next
+                    } useCurrent: {
+                        var next = draft
+                        next.outroSec = max(0, Int((vm.duration - vm.position).rounded()))
+                        skipDraft = next
+                    }
+                    Text("0 表示跟随内容源 skips 标记；未提供标记时使用这里填写的秒数。")
+                        .fpFont(.micro).foregroundStyle(FpColor.text3)
+                    HStack(spacing: FpSpacing.x2) {
+                        Button("清除本剧规则") {
+                            SeriesSkipStore.clear(sourceId: source.record.id, itemId: vm.item.id)
+                            vm.updateSkipOverride(nil)
+                            closeSheet()
+                        }
+                        .buttonStyle(FpSecondaryButtonStyle())
+                        Button("保存") {
+                            SeriesSkipStore.save(draft, sourceId: source.record.id, itemId: vm.item.id)
+                            vm.updateSkipOverride(draft)
+                            toast.show("已保存本剧跳过规则")
+                            closeSheet()
+                        }
+                        .buttonStyle(FpPrimaryButtonStyle())
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                .padding(.bottom, FpSpacing.x6)
+            }
+        }
+    }
+
+    private func skipSecondsRow(title: String, value: Int, currentTitle: String,
+                                onChange: @escaping (Int) -> Void,
+                                useCurrent: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).fpFont(.body).foregroundStyle(FpColor.cinemaText)
+                Spacer()
+                TextField("秒", value: Binding(
+                    get: { value },
+                    set: { onChange(min(1800, max(0, $0))) }
+                ), format: .number)
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 64)
+                .fpInputField(minHeight: 36)
+                Text("秒").fpFont(.micro).foregroundStyle(FpColor.cinemaText2)
+            }
+            Button(currentTitle, action: useCurrent)
+                .buttonStyle(FpGhostButtonStyle())
+        }
+    }
+
+    @ViewBuilder
+    private var trackSheet: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(title: "音轨与字幕", subtitle: vm.subtitleLabel, onClose: closeSheet)
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                    if vm.audioTrackChoices.count > 1 {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("音轨").fpFont(.micro).foregroundStyle(FpColor.text2)
+                            ForEach(vm.audioTrackChoices) { choice in
+                                trackRow(choice: choice, selected: vm.selectedAudioTrackID == choice.id) {
+                                    vm.selectAudioTrack(choice.id)
+                                }
+                            }
+                        }
+                    }
+                    if vm.subtitleTrackChoices.count > 1 {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("字幕").fpFont(.micro).foregroundStyle(FpColor.text2)
+                            ForEach(vm.subtitleTrackChoices) { choice in
+                                trackRow(choice: choice, selected: vm.selectedSubtitleTrackID == choice.id) {
+                                    vm.selectSubtitleTrack(choice.id)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                .padding(.bottom, FpSpacing.x6)
+            }
+        }
+    }
+
+    private func trackRow(choice: PlayerTrackChoice, selected: Bool,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: FpSpacing.x2) {
+                Text(choice.label).fpFont(.body)
+                    .foregroundStyle(selected ? FpColor.cinemaAccent : FpColor.cinemaText)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if selected {
+                    Image(systemName: FpIcons.check)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(FpColor.cinemaAccent)
+                }
+            }
+            .frame(minHeight: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var togetherTaskKey: String {
+        "\(together.isActive)-\(together.isHost)-\(together.roomCode)"
+    }
+
+    private func runTogetherHostTicker() async {
+        guard together.isActive, together.isHost else { return }
+        while !Task.isCancelled && together.isActive && together.isHost {
+            let episodeId = vm.plan?.episodeId
+                ?? vm.currentEpisode?.id
+                ?? request.episodeId
+            let playing = vm.hasPlaybackIntent && vm.state != .error && vm.state != .ended
+            together.broadcast(
+                itemId: request.itemId, episodeId: episodeId, playing: playing,
+                positionMs: fpMillis(vm.position), speed: vm.playbackSpeed,
+                sourceId: source.record.id, title: vm.item.title, cover: vm.item.cover,
+                episodeIndex: vm.currentEpisode?.index ?? 0, seekAt: hostSeekAt
+            )
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+
+    private func showTogetherMismatch(_ message: String) {
+        let now = Date()
+        guard now.timeIntervalSince(togetherMismatchAt) >= 5 else { return }
+        togetherMismatchAt = now
+        toast.show(message)
+    }
+
+    private func applyTogetherState(_ state: TogetherRemoteState) {
+        guard together.isActive, !together.isHost else { return }
+        vm.isTogetherGuest = true
+        if !state.sourceId.isEmpty, state.sourceId != source.record.id {
+            showTogetherMismatch("请先切换到和房主相同的播放源")
+            return
+        }
+        if !state.itemId.isEmpty, state.itemId != request.itemId {
+            showTogetherMismatch("房主正在看其他内容")
+            return
+        }
+        let first = !togetherStateInitialized
+        if first {
+            togetherStateInitialized = true
+            lastRemoteSeekAt = state.seekAt
+        }
+        let episodeId = vm.currentEpisode?.id ?? request.episodeId
+        if !state.episodeId.isEmpty, state.episodeId != episodeId {
+            let target = vm.episodes.first(where: { $0.id == state.episodeId })
+                ?? (state.episodeIndex > 0 ? vm.episodes.first(where: { $0.index == state.episodeIndex }) : nil)
+            if let target {
+                if target.id != vm.currentEpisode?.id {
+                    showTogetherMismatch("房主切换了集数，正在同步…")
+                    Task {
+                        await vm.togetherSwitchEpisode(target, positionMs: state.positionMs,
+                                                       playing: state.playing)
+                    }
+                    return
+                }
+            } else if vm.episodes.isEmpty && source.supports(Cap.episodes) {
+                return
+            }
+        }
+        let localPlaying = vm.hasPlaybackIntent && vm.state != .error && vm.state != .ended
+        if state.playing != localPlaying {
+            vm.togetherSetPlaying(state.playing)
+        }
+        let remoteSpeed = min(4.0, max(0.25, state.speed))
+        if abs(vm.rate - remoteSpeed) > 0.01 {
+            vm.togetherSetRate(remoteSpeed)
+        }
+        let now = Date()
+        if !first, state.seekAt > 0, state.seekAt != lastRemoteSeekAt {
+            lastRemoteSeekAt = state.seekAt
+            pendingTogetherSeekMs = state.positionMs
+            toast.show("房主已调整进度")
+        }
+        if pendingTogetherSeekMs >= 0 {
+            pendingTogetherSeekMs = state.positionMs
+            if (vm.state == .ready || vm.state == .playing),
+               now.timeIntervalSince(lastTogetherSeekAt) >= 0.5 {
+                lastTogetherSeekAt = now
+                vm.togetherSeek(to: Double(state.positionMs) / 1000)
+                pendingTogetherSeekMs = -1
+            }
+            return
+        }
+        let ready = vm.state == .ready || vm.state == .playing
+        let drift = fpMillis(vm.position) - state.positionMs
+        let tolerance: Int64 = state.viaRelay ? 6_000 : 4_000
+        if ready, abs(drift) > tolerance,
+           now.timeIntervalSince(lastTogetherSeekAt) >= 4 {
+            lastTogetherSeekAt = now
+            vm.togetherSeek(to: Double(state.positionMs) / 1000)
         }
     }
 
@@ -1252,5 +1603,27 @@ private struct PlayerTimeline: View {
                 .lineLimit(1).minimumScaleFactor(0.6).frame(maxWidth: 60)
         }
         .onChange(of: thumbStore.revision) { _ in }
+    }
+}
+
+
+/// Native AirPlay route picker used on iOS in place of Android's DLNA sheet.
+struct FpAirPlayRouteButton: UIViewRepresentable {
+    var tint: UIColor = .white
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.prioritizesVideoDevices = true
+        view.tintColor = tint
+        view.activeTintColor = tint
+        view.backgroundColor = .clear
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        view.setContentHuggingPriority(.required, for: .vertical)
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = tint
+        uiView.activeTintColor = tint
     }
 }

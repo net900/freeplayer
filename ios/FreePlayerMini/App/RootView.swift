@@ -10,6 +10,7 @@ struct RootView: View {
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var switcher: SourceSwitcher
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var together: TogetherSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var discoverSelectionRevision: UInt64 = 0
     // Keep visited tabs alive so switching back does not recreate the feed,
@@ -82,6 +83,7 @@ struct RootView: View {
                     .environmentObject(navigation)
                     .environmentObject(switcher)
                     .environmentObject(network)
+                    .environmentObject(together)
             } else {
                 VStack(spacing: FpSpacing.x4) {
                     FpStateView(

@@ -78,6 +78,15 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var danmakuNotice = ""
     @Published private(set) var subtitleCues: [SubtitleCue] = []
     @Published private(set) var subtitleLabel = ""
+    @Published private(set) var sidecarSubtitleEnabled = false
+    @Published private(set) var audioTrackChoices: [PlayerTrackChoice] = []
+    @Published private(set) var subtitleTrackChoices: [PlayerTrackChoice] = []
+    @Published private(set) var selectedAudioTrackID = ""
+    @Published private(set) var selectedSubtitleTrackID = ""
+    @Published private(set) var skipOverride: SeriesSkipOverride?
+    var isTogetherGuest = false
+    var onUserSeek: (() -> Void)?
+    private var allowingTogetherControl = false
     @Published var danmakuEnabled: Bool
 
     private var resolver: PlaybackResolver?
@@ -104,6 +113,10 @@ final class PlayerViewModel: ObservableObject {
     private var rateSaveTask: Task<Void, Never>?
     private var danmakuTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
+    private var audioTrackMap: [String: (AVMediaSelectionGroup, AVMediaSelectionOption)] = [:]
+    private var embeddedSubtitleMap: [String: (AVMediaSelectionGroup, AVMediaSelectionOption)] = [:]
+    private var sidecarSubtitleTracks: [SubtitleTrack] = []
+    private var sidecarSubtitleIndex: Int?
     private var episodeListTask: Task<Void, Never>?
     private var episodeListRevision = 0
     private var visitedEpisodeCursors = Set<String>()
@@ -119,6 +132,9 @@ final class PlayerViewModel: ObservableObject {
     private var preloadedNextEpisodeID = ""
     private var preloadTask: Task<Void, Never>?
     private var skippedOutroRevision = -1
+    private var effectiveSkipEnabled: Bool { skipOverride?.enabled ?? settings.settings.skipIntroOutro }
+    private var effectiveIntroSec: Int { skipOverride?.introSec ?? settings.settings.skipIntroSec }
+    private var effectiveOutroSec: Int { skipOverride?.outroSec ?? settings.settings.skipOutroSec }
 
     @Published private(set) var episodeTransitionActive = false
 
@@ -551,6 +567,15 @@ final class PlayerViewModel: ObservableObject {
         danmakuNotice = ""
         subtitleCues = []
         subtitleLabel = ""
+        sidecarSubtitleEnabled = false
+        audioTrackChoices = []
+        subtitleTrackChoices = []
+        selectedAudioTrackID = ""
+        selectedSubtitleTrackID = ""
+        audioTrackMap.removeAll()
+        embeddedSubtitleMap.removeAll()
+        sidecarSubtitleTracks = []
+        sidecarSubtitleIndex = nil
         state = .opening
         error = nil
         streams = []
@@ -560,6 +585,7 @@ final class PlayerViewModel: ObservableObject {
         let episodeId = episode?.id ?? fallbackEpisodeId
         requestedEpisodeID = episodeId
         requestedPosition = fallbackPosition
+        skipOverride = SeriesSkipStore.load(sourceId: source.record.id, itemId: item.id)
         if let offline = request.offlineItem,
            offline.sourceId == source.record.id,
            episodeId.isEmpty || offline.episodeId.isEmpty || episodeId == offline.episodeId
@@ -619,7 +645,8 @@ final class PlayerViewModel: ObservableObject {
             plan = resolved.plan
             streams = resolved.plan.streams
             let introEnd = Double(SkipSegment.introEndMs(
-                plan: resolved.plan, stream: resolved.stream, settings: settings.settings
+                plan: resolved.plan, stream: resolved.stream,
+                enabled: effectiveSkipEnabled, introSec: effectiveIntroSec
             )) / 1000
             var skippedIntro = false
             if introEnd > 0, resume < introEnd, resume < 2 {
@@ -636,7 +663,7 @@ final class PlayerViewModel: ObservableObject {
             engagementTask = Task { [weak self] in await self?.loadEpisodeInteractions() }
             danmakuTask = Task { [weak self] in await self?.loadDanmaku() }
             subtitleTask = Task { [weak self] in
-                await self?.loadSubtitles(plan: resolved.plan, stream: resolved.stream)
+                await self?.prepareSubtitleTracks(plan: resolved.plan, stream: resolved.stream)
             }
         } catch {
             guard revision == loadRevision else { return }
@@ -742,11 +769,12 @@ final class PlayerViewModel: ObservableObject {
                 }
                 let positionMs = fpMillis(seconds)
                 if self.skippedOutroRevision != self.loadRevision,
-                   self.settings.settings.skipIntroOutro,
+                   self.effectiveSkipEnabled,
                    self.wantsPlayback, self.state == .playing,
                    let outro = SkipSegment.outroStartMs(
                        plan: self.plan, stream: self.selectedStream,
-                       durationMs: fpMillis(self.duration), settings: self.settings.settings
+                       durationMs: fpMillis(self.duration),
+                       enabled: self.effectiveSkipEnabled, outroSec: self.effectiveOutroSec
                    ), positionMs >= outro {
                     if self.canGoNext, self.settings.settings.autoNext {
                         self.skippedOutroRevision = self.loadRevision
@@ -769,6 +797,7 @@ final class PlayerViewModel: ObservableObject {
                 case .readyToPlay:
                     self.updateRenderedSize(item)
                     AudioBoostProcessor.apply(to: item, gainDb: self.audioBoostGainDb)
+                    self.refreshTrackChoices(for: item)
                     if let change = self.pendingQuality, change.item === item {
                         self.pendingQuality = nil
                         self.commitQuality(change.preference)
@@ -911,6 +940,15 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func handleEnded() {
+        if isTogetherGuest {
+            automaticTransition = false
+            state = .ended
+            isPlaying = false
+            isBuffering = false
+            position = duration
+            saveProgress(completed: true)
+            return
+        }
         let willAutoNext = playbackActive && settings.settings.autoNext && canGoNext
         automaticTransition = willAutoNext
         state = .ended
@@ -946,6 +984,11 @@ final class PlayerViewModel: ObservableObject {
         AudioBoostProcessor.apply(to: item, gainDb: audioBoostGainDb)
     }
 
+    func updateSkipOverride(_ value: SeriesSkipOverride?) {
+        skipOverride = value
+        skippedOutroRevision = -1
+    }
+
     func pause() {
         wantsPlayback = false
         interruptedResume = false
@@ -964,7 +1007,49 @@ final class PlayerViewModel: ObservableObject {
         updateNowPlaying()
     }
 
+    private func permitTogetherControl() -> Bool {
+        if isTogetherGuest && !allowingTogetherControl {
+            toast?.show("一起看由房主控制播放与进度")
+            return false
+        }
+        return true
+    }
+
+    func togetherSetPlaying(_ playing: Bool) {
+        allowingTogetherControl = true
+        defer { allowingTogetherControl = false }
+        if playing { resumePlayback() } else { pause() }
+    }
+
+    func togetherSeek(to seconds: Double) {
+        allowingTogetherControl = true
+        defer { allowingTogetherControl = false }
+        seek(to: seconds)
+    }
+
+    func togetherSetRate(_ value: Double) {
+        let next = min(3, max(0.5, value))
+        guard next != rate else { return }
+        allowingTogetherControl = true
+        defer { allowingTogetherControl = false }
+        rate = next
+        if temporaryRate == nil && wantsPlayback && state != .opening && state != .error
+            && state != .ended && player?.timeControlStatus != .paused {
+            player?.rate = Float(next)
+        }
+        updateNowPlaying()
+    }
+
+    func togetherSwitchEpisode(_ episode: Episode, positionMs: Int64, playing: Bool) async {
+        allowingTogetherControl = true
+        defer { allowingTogetherControl = false }
+        await openEpisode(episode, fallbackPosition: Double(max(0, positionMs)) / 1000,
+                          fallbackEpisodeId: episode.id, feedHandoff: true,
+                          resumePlayback: playing)
+    }
+
     func playPause() {
+        guard permitTogetherControl() else { return }
         guard let player, playbackActive, state != .error, state != .opening else { return }
         // While buffering/waiting the user intent may be playing even though
         // timeControlStatus is not .playing; tapping must pause, not no-op.
@@ -986,6 +1071,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func resumePlayback() {
+        guard permitTogetherControl() else { return }
         guard didSetup, playbackActive, let player,
               state != .error, state != .opening else { return }
         if state == .ended { seek(to: 0) }
@@ -1000,6 +1086,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        guard permitTogetherControl() else { return }
         guard let player, state != .opening, state != .error, duration > 0 || seconds == 0 else { return }
         if state == .ended { state = .paused }
         let target = min(max(0, seconds), max(0, duration > 0 ? duration - 0.2 : seconds))
@@ -1008,6 +1095,7 @@ final class PlayerViewModel: ObservableObject {
         position = target
         saveProgress()
         updateNowPlaying()
+        if !allowingTogetherControl { onUserSeek?() }
     }
 
     func seekDelta(_ delta: Double) {
@@ -1065,8 +1153,17 @@ final class PlayerViewModel: ObservableObject {
         subtitleTask?.cancel()
         subtitleCues = []
         subtitleLabel = ""
+        sidecarSubtitleEnabled = false
+        sidecarSubtitleTracks = []
+        sidecarSubtitleIndex = nil
+        audioTrackMap.removeAll()
+        embeddedSubtitleMap.removeAll()
+        selectedAudioTrackID = ""
+        selectedSubtitleTrackID = ""
+        audioTrackChoices = []
+        subtitleTrackChoices = []
         subtitleTask = Task { [weak self] in
-            await self?.loadSubtitles(plan: self?.plan, stream: current)
+            await self?.prepareSubtitleTracks(plan: self?.plan, stream: current)
         }
         qualityTask?.cancel()
         let preference = current.height > 0 ? "\(current.height)p" : nil
@@ -1184,6 +1281,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func selectEpisode(_ episode: Episode) {
+        guard permitTogetherControl() else { return }
         guard episode.id != currentEpisode?.id else { return }
         automaticTransition = false
         playbackRecoveryAttempts = 0
@@ -1194,6 +1292,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func nextEpisode(manual: Bool) async {
+        guard permitTogetherControl() else { return }
         guard let current = currentEpisode,
               let index = episodes.firstIndex(where: { $0.id == current.id }) else {
             if manual { toast?.show("请从选集选择要播放的剧集") }
@@ -1223,6 +1322,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func previousEpisode() {
+        guard permitTogetherControl() else { return }
         guard let current = currentEpisode,
               let index = episodes.firstIndex(where: { $0.id == current.id }),
               index > 0 else { return }
@@ -1559,12 +1659,132 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    // MARK: - subtitles
+    // MARK: - tracks and subtitles
 
-    func loadSubtitles(plan: MediaPlan?, stream: Stream?) async {
+    func refreshTrackChoices(for item: AVPlayerItem) {
+        let asset = item.asset
+        audioTrackMap.removeAll()
+        embeddedSubtitleMap.removeAll()
+        var audio: [PlayerTrackChoice] = []
+        if let group = asset.mediaSelectionGroup(forMediaCharacteristic: .audible) {
+            let current = item.currentMediaSelection.selectedMediaOption(in: group)
+            for (index, option) in group.options.enumerated() {
+                let id = "audio-\(index)"
+                let label = option.localizedDisplayName
+                    ?? (option.displayName.isEmpty ? "音轨 \(index + 1)" : option.displayName)
+                audioTrackMap[id] = (group, option)
+                audio.append(PlayerTrackChoice(id: id, label: label))
+                if let current, current === option { selectedAudioTrackID = id }
+            }
+        }
+        audioTrackChoices = audio
+        if !audio.contains(where: { $0.id == selectedAudioTrackID }) {
+            selectedAudioTrackID = audio.first?.id ?? ""
+        }
+        var subtitleSelected = selectedSubtitleTrackID
+        if let group = asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            let current = item.currentMediaSelection.selectedMediaOption(in: group)
+            for (index, option) in group.options.enumerated() {
+                let id = "embedded-\(index)"
+                let label = option.localizedDisplayName
+                    ?? (option.displayName.isEmpty ? "内嵌字幕 \(index + 1)" : option.displayName)
+                embeddedSubtitleMap[id] = (group, option)
+                if let current, current === option { subtitleSelected = id }
+            }
+        }
+        rebuildSubtitleChoices(preferred: subtitleSelected)
+    }
+
+    private func rebuildSubtitleChoices(preferred: String? = nil) {
+        var choices: [PlayerTrackChoice] = [PlayerTrackChoice(id: "subtitle-off", label: "关闭字幕")]
+        let embedded = embeddedSubtitleMap.keys.sorted { lhs, rhs in
+            (Int(lhs.replacingOccurrences(of: "embedded-", with: "")) ?? 0)
+                < (Int(rhs.replacingOccurrences(of: "embedded-", with: "")) ?? 0)
+        }
+        for id in embedded {
+            guard let entry = embeddedSubtitleMap[id] else { continue }
+            let label = entry.1.localizedDisplayName
+                ?? (entry.1.displayName.isEmpty ? "内嵌字幕" : entry.1.displayName)
+            choices.append(PlayerTrackChoice(id: id, label: label))
+        }
+        for (index, track) in sidecarSubtitleTracks.enumerated() {
+            let label = track.label.isEmpty ? "外挂字幕 \(index + 1)" : track.label
+            choices.append(PlayerTrackChoice(id: "sidecar-\(index)", label: label))
+        }
+        subtitleTrackChoices = choices
+        let candidate = preferred ?? selectedSubtitleTrackID
+        if choices.contains(where: { $0.id == candidate }) {
+            selectedSubtitleTrackID = candidate
+        } else if let sidecar = sidecarSubtitleIndex, sidecarSubtitleTracks.indices.contains(sidecar) {
+            selectedSubtitleTrackID = "sidecar-\(sidecar)"
+            sidecarSubtitleEnabled = true
+        } else {
+            selectedSubtitleTrackID = "subtitle-off"
+            sidecarSubtitleEnabled = false
+        }
+    }
+
+    func selectAudioTrack(_ id: String) {
+        guard let (group, option) = audioTrackMap[id], let item = player?.currentItem else { return }
+        item.select(option, in: group)
+        selectedAudioTrackID = id
+    }
+
+    func selectSubtitleTrack(_ id: String) {
+        guard let item = player?.currentItem else { return }
+        if id == "subtitle-off" {
+            sidecarSubtitleEnabled = false
+            selectedSubtitleTrackID = id
+            if let group = embeddedSubtitleMap.values.first?.0 {
+                item.select(nil, in: group)
+            }
+            return
+        }
+        if id.hasPrefix("sidecar-"), let index = Int(id.replacingOccurrences(of: "sidecar-", with: "")),
+           sidecarSubtitleTracks.indices.contains(index) {
+            selectedSubtitleTrackID = id
+            sidecarSubtitleEnabled = true
+            sidecarSubtitleIndex = index
+            if let group = embeddedSubtitleMap.values.first?.0 {
+                item.select(nil, in: group)
+            }
+            subtitleTask?.cancel()
+            subtitleCues = []
+            subtitleLabel = ""
+            let track = sidecarSubtitleTracks[index]
+            subtitleTask = Task { [weak self] in
+                await self?.loadSidecarSubtitle(track: track)
+            }
+            return
+        }
+        if let (group, option) = embeddedSubtitleMap[id] {
+            item.select(option, in: group)
+            selectedSubtitleTrackID = id
+            sidecarSubtitleEnabled = false
+            sidecarSubtitleIndex = nil
+        }
+    }
+
+    func prepareSubtitleTracks(plan: MediaPlan?, stream: Stream?) async {
         let tracks = SubtitleSupport.tracks(plan: plan, stream: stream)
-        guard let track = tracks.first(where: { $0.isDefault }) ?? tracks.first,
-              let url = URL(string: track.url),
+        sidecarSubtitleTracks = tracks
+        guard !tracks.isEmpty else {
+            if selectedSubtitleTrackID.isEmpty { selectedSubtitleTrackID = "subtitle-off" }
+            rebuildSubtitleChoices()
+            return
+        }
+        let index = tracks.firstIndex(where: { $0.isDefault }) ?? 0
+        sidecarSubtitleIndex = index
+        if selectedSubtitleTrackID.isEmpty || selectedSubtitleTrackID == "subtitle-off" {
+            selectedSubtitleTrackID = "sidecar-\(index)"
+            sidecarSubtitleEnabled = true
+        }
+        rebuildSubtitleChoices()
+        await loadSidecarSubtitle(track: tracks[index])
+    }
+
+    private func loadSidecarSubtitle(track: SubtitleTrack) async {
+        guard let url = URL(string: track.url),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
         let revision = loadRevision
         var headers = MediaRequestPolicy.shared.headers(for: url)

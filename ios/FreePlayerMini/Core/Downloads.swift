@@ -64,6 +64,7 @@ final class DownloadStore: ObservableObject {
     @Published private(set) var items: [DownloadItem] = []
     private var tasks: [String: Task<Void, Never>] = [:]
     private var loaded = false
+    private var backgroundTask: BackgroundTaskToken?
 
     private var indexURL: URL { AppPaths.downloadsDirectory.appendingPathComponent("downloads.json") }
 
@@ -149,6 +150,7 @@ final class DownloadStore: ObservableObject {
     func cancel(id: String) {
         tasks[id]?.cancel()
         tasks[id] = nil
+        finishBackgroundTaskIfIdle()
         if let existing = items.first(where: { $0.id == id }) {
             removeFiles(existing)
         }
@@ -161,10 +163,22 @@ final class DownloadStore: ObservableObject {
     }
 
     private func startTask(id: String, source: any SourceAdapter, item: Item) {
+        ensureBackgroundTask()
         tasks[id] = Task { [weak self] in
             guard let self else { return }
             await self.run(id: id, source: source, item: item)
         }
+    }
+
+    private func ensureBackgroundTask() {
+        guard backgroundTask == nil else { return }
+        backgroundTask = BackgroundTaskToken(name: "offline-download")
+    }
+
+    private func finishBackgroundTaskIfIdle() {
+        guard tasks.isEmpty else { return }
+        backgroundTask?.end()
+        backgroundTask = nil
     }
 
     private func update(_ id: String, _ mutate: (inout DownloadItem) -> Void) {
@@ -273,10 +287,12 @@ final class DownloadStore: ObservableObject {
                 record.error = nil
             }
             tasks[id] = nil
+            finishBackgroundTaskIfIdle()
             persist()
         } catch {
             if error is CancellationError || Task.isCancelled {
                 tasks[id] = nil
+                finishBackgroundTaskIfIdle()
                 return
             }
             if let existing = self.item(id: id) {
@@ -287,6 +303,7 @@ final class DownloadStore: ObservableObject {
                 record.error = (error as? SourceError)?.message ?? error.localizedDescription
             }
             tasks[id] = nil
+            finishBackgroundTaskIfIdle()
             persist()
         }
     }

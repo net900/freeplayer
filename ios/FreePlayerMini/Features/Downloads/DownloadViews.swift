@@ -8,8 +8,11 @@ struct DownloadEpisodeSheet: View {
     let fallbackEpisodeIndex: Int
 
     @EnvironmentObject private var toast: ToastCenter
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.dismiss) private var dismiss
     @StateObject private var store = DownloadStore.shared
+    @State private var pendingMobileEpisode: Episode?
 
     private var rows: [Episode] {
         if !episodes.isEmpty { return Episode.ordered(episodes) }
@@ -70,11 +73,15 @@ struct DownloadEpisodeSheet: View {
                                     .buttonStyle(FpPrimaryButtonStyle(compact: true))
                             } else {
                                 Button("下载") {
-                                    store.enqueue(
-                                        source: source, item: item, episodeId: episode.id,
-                                        episodeIndex: episode.index, episodeTitle: episode.displayTitle
-                                    )
-                                    toast.show("已加入离线下载")
+                                    if settings.settings.downloadWifiOnly && !network.isWiFi {
+                                        toast.show("仅 Wi-Fi 下载已开启")
+                                        return
+                                    }
+                                    if !network.isWiFi && !settings.settings.mobileDownloadNoticeSeen {
+                                        pendingMobileEpisode = episode
+                                        return
+                                    }
+                                    enqueue(episode)
                                 }
                                 .buttonStyle(FpPrimaryButtonStyle(compact: true))
                             }
@@ -87,5 +94,28 @@ struct DownloadEpisodeSheet: View {
                 .padding(.bottom, FpSpacing.x6)
             }
         }
+        .confirmationDialog("使用移动网络下载？", isPresented: Binding(
+            get: { pendingMobileEpisode != nil },
+            set: { if !$0 { pendingMobileEpisode = nil } }
+        )) {
+            Button("继续下载") {
+                settings.update { $0.mobileDownloadNoticeSeen = true }
+                if let episode = pendingMobileEpisode {
+                    pendingMobileEpisode = nil
+                    enqueue(episode)
+                }
+            }
+            Button("取消", role: .cancel) { pendingMobileEpisode = nil }
+        } message: {
+            Text("当前未连接 Wi-Fi，下载会消耗移动数据流量。")
+        }
+    }
+
+    private func enqueue(_ episode: Episode) {
+        store.enqueue(
+            source: source, item: item, episodeId: episode.id,
+            episodeIndex: episode.index, episodeTitle: episode.displayTitle
+        )
+        toast.show("已加入离线下载")
     }
 }

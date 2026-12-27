@@ -209,7 +209,7 @@ struct V2HttpPolicy {
         )
     }
 
-    static func unimplementedEchDomains(_ json: JSONObject, policy: V2HttpPolicy) throws -> Set<String> {
+    static func echDomains(_ json: JSONObject, policy: V2HttpPolicy) throws -> Set<String> {
         guard let ech = json.obj("ech"), ech.bool("enabled") else { return [] }
         guard let rows = ech.arr("domains"), (1...16).contains(rows.count) else {
             throw SourceError("Invalid V2 manifest ech domains", kind: .parse)
@@ -437,6 +437,11 @@ final class V2HTTPTransport: @unchecked Sendable {
 
     private func executeOnce(_ request: V2HTTPRequest, timeout: TimeInterval,
                              maxResponseBytes: Int) async throws -> (Int, String, String?) {
+        if request.ech {
+            return try await V2EchClient.shared.execute(
+                request, timeout: timeout, maxResponseBytes: maxResponseBytes
+            )
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never

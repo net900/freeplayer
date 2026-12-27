@@ -243,6 +243,7 @@ final class AppContainer: ObservableObject {
             database = try! Database(path: ":memory:")
         }
         settings = SettingsStore()
+        together = TogetherSession(selfId: settings.settings.clientId)
         sourceStore = SourceStore(db: database)
         library = LibraryStore(db: database)
         registry = SourceRegistry(store: sourceStore, settings: settings, library: library, http: http)

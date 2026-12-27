@@ -30,6 +30,8 @@ struct FeedView: View {
     @State private var animating = false
     @State private var paused = false
     @State private var configured = false
+    @State private var dataSaverOptIn = false
+    @State private var dataSaverHintShown = false
     @State private var configureToken: UUID?
     @State private var audioOwner = "feed-\(UUID().uuidString)"
     @State private var interruptedWhilePlaying = false
@@ -64,6 +66,10 @@ struct FeedView: View {
         return min(2, settings.settings.preloadCount)
     }
 
+    private var dataSaverBlocking: Bool {
+        settings.dataSaverActive(isWiFi: network.isWiFi) && !dataSaverOptIn
+    }
+
     private var active: Bool {
         visible && UIApplication.shared.applicationState == .active
             && navigation.selectedTab == .home && !covered
@@ -74,14 +80,14 @@ struct FeedView: View {
     }
 
     private var canHide: Bool {
-        active && settings.settings.feedAutoHide && !voiceOver && !paused && pool.isPlaying &&
-        !animating && !holding && pool.state(at: vm.current) == .ready
+        active && !dataSaverBlocking && settings.settings.feedAutoHide && !voiceOver && !paused
+            && pool.isPlaying && !animating && !holding && pool.state(at: vm.current) == .ready
     }
 
     private var hidden: Bool { navigation.feedChromeHidden && canHide }
 
     private var bufferingIndex: Int? {
-        active && !paused && pool.state(at: vm.current) == .buffering ? vm.current : nil
+        active && !paused && !dataSaverBlocking && pool.state(at: vm.current) == .buffering ? vm.current : nil
     }
 
     private func reveal() {
@@ -93,7 +99,7 @@ struct FeedView: View {
     }
 
     private func updatePlayback() {
-        let shouldPlay = active && !paused && !vm.items.isEmpty
+        let shouldPlay = active && !paused && !vm.items.isEmpty && !dataSaverBlocking
         if shouldPlay {
             PlaybackEngine.activateAudioSession(owner: audioOwner)
             PlaybackEngine.holdIdleTimer("feed-\(audioOwner)")
@@ -257,11 +263,30 @@ struct FeedView: View {
             reveal()
             heartVisible = false
             paused = false
+            dataSaverOptIn = false
             guard visible, active, vm.items.indices.contains(newValue) else { return }
-            pool.onSelected(newValue)
-            applyResume(to: newValue)
+            if dataSaverBlocking {
+                pool.releaseAll()
+            } else {
+                pool.onSelected(newValue)
+                applyResume(to: newValue)
+            }
             updatePlayback()
             vm.onCurrentChanged(newValue)
+        }
+        .onChange(of: network.isWiFi) { _ in
+            if active && configured {
+                if dataSaverBlocking { dataSaverOptIn = false; paused = true }
+                syncPool()
+                updatePlayback()
+            }
+        }
+        .onChange(of: settings.settings.dataSaver) { _ in
+            if active && configured {
+                if dataSaverBlocking { dataSaverOptIn = false; paused = true }
+                syncPool()
+                updatePlayback()
+            }
         }
         .onChange(of: preloadWindow) { _ in
             if active && configured { syncPool() }
@@ -487,7 +512,7 @@ struct FeedView: View {
     }
 
     private func syncPool() {
-        guard visible, active, !vm.items.isEmpty else {
+        guard visible, active, !vm.items.isEmpty, !dataSaverBlocking else {
             pool.releaseAll()
             return
         }
@@ -591,6 +616,14 @@ struct FeedView: View {
                     .padding(FpSpacing.x3)
                     .fpMediaShadow()
                     .padding(.horizontal, 32)
+                } else if dataSaverBlocking {
+                    VStack(spacing: 6) {
+                        Image(systemName: FpIcons.play).font(.system(size: 30, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("省流量模式：点击播放当前内容")
+                            .fpFont(.micro).foregroundStyle(.white.opacity(0.86))
+                    }
+                    .fpMediaShadow().allowsHitTesting(false)
                 } else if active && !paused && pool.state(at: vm.current).isLoading {
                     PlaybackWait(text: pool.state(at: vm.current) == .resolving ? "正在准备…" : "正在缓冲…")
                         .id(vm.current)
@@ -640,6 +673,17 @@ struct FeedView: View {
 
     private func togglePlayback() {
         if hidden { reveal(); return }
+        if dataSaverBlocking {
+            dataSaverOptIn = true
+            paused = false
+            if !dataSaverHintShown {
+                dataSaverHintShown = true
+                toast.show("正在使用移动网络播放，已关闭后续预加载")
+            }
+            syncPool()
+            updatePlayback()
+            return
+        }
         if case .error = pool.state(at: vm.current) { return }
         paused.toggle()
         updatePlayback()
