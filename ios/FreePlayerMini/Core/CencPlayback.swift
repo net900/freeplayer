@@ -354,11 +354,12 @@ struct CencIndex {
         }
         defer { CCCryptorRelease(cryptor) }
         var output = [UInt8](repeating: 0, count: data.count)
+        let outputCount = output.count
         var moved = 0
         let updateStatus: CCCryptorStatus = data.withUnsafeBytes { input in
             output.withUnsafeMutableBytes { target in
                 CCCryptorUpdate(cryptor, input.baseAddress, data.count,
-                                target.baseAddress, output.count, &moved)
+                                target.baseAddress, outputCount, &moved)
             }
         }
         guard updateStatus == kCCSuccess, moved == data.count else {

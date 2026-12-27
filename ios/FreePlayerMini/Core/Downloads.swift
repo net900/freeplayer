@@ -851,6 +851,7 @@ enum DownloadMediaDecoder {
             throw SourceError("HLS 加密分片参数无效", kind: .parse)
         }
         var output = Data(count: data.count + kCCBlockSizeAES128)
+        let outputCapacity = output.count
         var moved = 0
         let status: CCCryptorStatus = output.withUnsafeMutableBytes { outPtr in
             data.withUnsafeBytes { inPtr in
@@ -860,7 +861,7 @@ enum DownloadMediaDecoder {
                             CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
                             CCOptions(kCCOptionPKCS7Padding), keyPtr.baseAddress, key.count,
                             ivPtr.baseAddress, inPtr.baseAddress, data.count,
-                            outPtr.baseAddress, output.count, &moved
+                            outPtr.baseAddress, outputCapacity, &moved
                         )
                     }
                 }

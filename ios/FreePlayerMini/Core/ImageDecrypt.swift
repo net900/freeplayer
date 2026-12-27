@@ -76,6 +76,7 @@ enum HuangguoCoverDecrypt {
 
     private static func aesCBCOut(_ data: Data) -> Data? {
         var output = Data(count: data.count + kCCBlockSizeAES128)
+        let outputCapacity = output.count
         var moved = 0
         let status: CCCryptorStatus = output.withUnsafeMutableBytes { outPtr in
             data.withUnsafeBytes { inPtr in
@@ -85,7 +86,7 @@ enum HuangguoCoverDecrypt {
                             CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0,
                             keyPtr.baseAddress, key.count, ivPtr.baseAddress,
                             inPtr.baseAddress, data.count,
-                            outPtr.baseAddress, output.count, &moved
+                            outPtr.baseAddress, outputCapacity, &moved
                         )
                     }
                 }
