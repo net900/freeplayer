@@ -156,7 +156,9 @@ extension RecommendedSource {
         let installedBase = normalizedSourceURL(record.baseUrl)
         if !srcBase.isEmpty, !installedBase.isEmpty, srcBase == installedBase { return true }
         if !id.isEmpty, record.id == id || record.id.hasPrefix(id + "_") { return true }
-        if isHongguoV2, record.isHongguoV2Package { return true }
+        if isHongguoV2, record.isLocalJs,
+           record.id == "hongguo-v2" || record.id.hasPrefix("hongguo-v2_")
+               || normalizedSourceURL(record.packageUrl).hasSuffix("/hongguo-v2.js") { return true }
         if kind == "local-js", record.isLocalJs, record.packageUrl.isEmpty, !id.isEmpty,
            record.manifestJson.contains("\"id\":\"\(id)\"") { return true }
         return false

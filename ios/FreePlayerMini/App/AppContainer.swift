@@ -217,6 +217,7 @@ final class AppContainer: ObservableObject {
     let http: HTTPClient
     let database: Database
     let settings: SettingsStore
+    let together: TogetherSession
     let sourceStore: SourceStore
     let library: LibraryStore
     let registry: SourceRegistry

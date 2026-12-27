@@ -213,13 +213,12 @@ final class DownloadStore: ObservableObject {
             guard let picked = Self.pickDownloadStream(plan: plan) else {
                 throw SourceError("当前内容没有可离线保存的线路", kind: .business)
             }
-            let url = picked.url
-            let container = Self.isHLS(stream: picked, url: url) ? "hls" : "mp4"
-            var headers = MediaRequestPolicy.shared.headers(for: URL(string: picked.url)!)
-            for (key, value) in plan.mediaHeaders { headers[key] = value }
             guard let mediaURL = URL(string: picked.url) else {
                 throw SourceError("下载地址无效", kind: .parse)
             }
+            let container = Self.isHLS(stream: picked, url: mediaURL) ? "hls" : "mp4"
+            var headers = MediaRequestPolicy.shared.headers(for: mediaURL)
+            for (key, value) in plan.mediaHeaders { headers[key] = value }
             let plannedRelative = container == "hls" ? "\(fileBase)/index.m3u8" : "\(fileBase).mp4"
             update(id) { record in
                 record.container = container
@@ -891,7 +890,7 @@ final class OfflineHLSResource: NSObject, AVAssetResourceLoaderDelegate, @unchec
     }
 
     private func handle(_ request: AVAssetResourceLoadingRequest) {
-        let url = request.requestingRequest.url
+        let url = request.request.url
         let name = url?.lastPathComponent ?? ""
         guard !name.isEmpty, !name.contains("/"), !name.contains("..") else {
             request.finishLoading(with: SourceError("离线播放列表地址无效", kind: .parse))

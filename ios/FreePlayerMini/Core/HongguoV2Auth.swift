@@ -98,7 +98,7 @@ final class HongguoV2Auth: @unchecked Sendable {
 
         static func validHeaderToken(_ value: String) -> Bool {
             !value.isEmpty && value.utf8.count <= 8192
-                && value.unicodeScalars.allSatisfy { $0.value > 0x20 && $0.value <= 0x7e && $0 != 0x3b }
+                && value.unicodeScalars.allSatisfy { $0.value > 0x20 && $0.value <= 0x7e && $0.value != 0x3b }
         }
     }
 
@@ -453,7 +453,7 @@ final class HongguoV2Auth: @unchecked Sendable {
     func pollBrowser(sessionId: String) async throws -> V2BrowserPoll {
         let id = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, id.count <= 512,
-              id.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7f && $0 != 0x2f && $0 != 0x5c }) else {
+              id.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7f && $0.value != 0x2f && $0.value != 0x5c }) else {
             throw SourceError("缺少登录会话")
         }
         guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),

@@ -1683,8 +1683,7 @@ final class PlayerViewModel: ObservableObject {
             let current = item.currentMediaSelection.selectedMediaOption(in: group)
             for (index, option) in group.options.enumerated() {
                 let id = "audio-\(index)"
-                let label = option.localizedDisplayName
-                    ?? (option.displayName.isEmpty ? "音轨 \(index + 1)" : option.displayName)
+                let label = option.displayName.isEmpty ? "音轨 \(index + 1)" : option.displayName
                 audioTrackMap[id] = (group, option)
                 audio.append(PlayerTrackChoice(id: id, label: label))
                 if let current, current === option { selectedAudioTrackID = id }
@@ -1699,8 +1698,7 @@ final class PlayerViewModel: ObservableObject {
             let current = item.currentMediaSelection.selectedMediaOption(in: group)
             for (index, option) in group.options.enumerated() {
                 let id = "embedded-\(index)"
-                let label = option.localizedDisplayName
-                    ?? (option.displayName.isEmpty ? "内嵌字幕 \(index + 1)" : option.displayName)
+                let label = option.displayName.isEmpty ? "内嵌字幕 \(index + 1)" : option.displayName
                 embeddedSubtitleMap[id] = (group, option)
                 if let current, current === option { subtitleSelected = id }
             }
@@ -1716,8 +1714,7 @@ final class PlayerViewModel: ObservableObject {
         }
         for id in embedded {
             guard let entry = embeddedSubtitleMap[id] else { continue }
-            let label = entry.1.localizedDisplayName
-                ?? (entry.1.displayName.isEmpty ? "内嵌字幕" : entry.1.displayName)
+            let label = entry.1.displayName.isEmpty ? "内嵌字幕" : entry.1.displayName
             choices.append(PlayerTrackChoice(id: id, label: label))
         }
         for (index, track) in sidecarSubtitleTracks.enumerated() {

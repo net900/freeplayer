@@ -147,7 +147,7 @@ struct CencIndex {
                 var length = Int64(be32(data, index))
                 if length == 1 {
                     guard index + 16 <= data.count else { index += 1; continue }
-                    length = be64(data, index + 8)
+                    length = Int64(clamping: be64(data, index + 8))
                 }
                 if length >= 8, Int64(index) + length <= Int64(data.count) { return index }
             }

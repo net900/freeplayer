@@ -393,14 +393,11 @@ struct RemoteGatewaySheet: View {
                         .fpInputField()
                         .disabled(validating || saving)
                         .onChange(of: url) { _ in manifest = nil; error = nil }
-                    if mode == 2 {
-                        recommendedContent
-                    }
-                    if mode != 2, let error {
+                    if let error {
                         Text(error).fpFont(.body).foregroundStyle(FpColor.danger)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if mode != 2, let manifest {
+                    if let manifest {
                         ManifestPreview(manifest: manifest)
                     }
                     Button {

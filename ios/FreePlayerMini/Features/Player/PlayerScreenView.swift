@@ -1580,7 +1580,7 @@ private struct PlayerTimeline: View {
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)
                                 .frame(width: 160, height: 90)
-                                .background(FpColor.cinemaSurface)
+                                .background(FpColor.cinemaPanel)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)

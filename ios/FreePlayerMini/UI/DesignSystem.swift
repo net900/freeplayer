@@ -84,7 +84,7 @@ enum FpColor {
     static let borderStrong = ui { $0.borderStrong }
     static let glass = composite({ $0.canvas }, { $0.glassHover })
     static let cinemaBg = IntelligentTheme.dark.canvas.color
-    static let cinemaPanel = composite({ IntelligentTheme.dark.canvas }, { IntelligentTheme.dark.surfaceStrong })
+    static let cinemaPanel = composite({ _ in IntelligentTheme.dark.canvas }, { _ in IntelligentTheme.dark.surfaceStrong })
     static let cinemaText = IntelligentTheme.dark.ink.color
     static let cinemaText2 = IntelligentTheme.dark.muted.color
     static let cinemaAccent = IntelligentTheme.dark.ink.color

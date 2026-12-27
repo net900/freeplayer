@@ -861,7 +861,7 @@ struct DetailView: View {
                     Task {
                         if let link = await vm.shareLink() {
                             UIPasteboard.general.string = link
-                            toast?.show("分享链接已复制")
+                            toast.show("分享链接已复制")
                         }
                     }
                 }

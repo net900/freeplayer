@@ -70,16 +70,15 @@ enum AudioBoostProcessor {
                 }
             }
         )
-        var created: Unmanaged<MTAudioProcessingTap>?
+        var created: MTAudioProcessingTap?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks,
             kMTAudioProcessingTapCreationFlag_PostEffects, &created
         )
-        guard status == noErr, let created else {
+        guard status == noErr, let tap = created else {
             Unmanaged<AudioBoostBox>.fromOpaque(clientInfo).release()
             return
         }
-        let tap = created.takeRetainedValue()
         box.tap = tap
         let parameters = AVMutableAudioMixInputParameters(track: track)
         parameters.audioTapProcessor = tap
