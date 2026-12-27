@@ -274,61 +274,6 @@ extension IntelligentTheme {
     }
 }
 
-// MARK: Resolving prop values
-
-extension IntelligentTheme {
-    /// A colour token's value.
-    func color(_ token: ColorToken) -> ThemeColor {
-        switch token {
-        case .ink: ink
-        case .muted: muted
-        case .faint: faint
-        case .canvas: canvas
-        case .surface: surface
-        case .surfaceStrong: surfaceStrong
-        case .border: border
-        case .info: info
-        case .success: success
-        case .warning: warning
-        case .danger: danger
-        case .purple: purple
-        case .pink: pink
-        case .infoSoft: infoSoft
-        case .successSoft: successSoft
-        case .warningSoft: warningSoft
-        case .dangerSoft: dangerSoft
-        case .purpleSoft: purpleSoft
-        case .pinkSoft: pinkSoft
-        case .chart1: chart1
-        case .chart2: chart2
-        case .chart3: chart3
-        case .chart4: chart4
-        case .chart5: chart5
-        case .chart6: chart6
-        }
-    }
-
-    /// What a Color prop paints: its token's colour, or what its raw CSS
-    /// names (nil when it names no colour, as the page would ignore it).
-    func paint(_ value: ColorValue) -> CSSPaint? {
-        switch value {
-        case let .token(token): .color(color(token))
-        case let .css(text): CSSPaint.parse(text)
-        }
-    }
-
-    /// A Radius prop in points.
-    func radius(_ value: Radius) -> Double {
-        switch value {
-        case .token(.sm): radiusSm
-        case .token(.md): radiusMd
-        case .token(.lg): radiusLg
-        case .token(.xl): radiusXl
-        case let .points(p): p
-        }
-    }
-}
-
 // MARK: Light or dark
 
 /// A mode the host forces on the library's views.

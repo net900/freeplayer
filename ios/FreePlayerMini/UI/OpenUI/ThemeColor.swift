@@ -434,7 +434,12 @@ struct CSSColorParser {
             let c = values.map { ($0 * 16 + $0) / 255 }
             return ThemeColor(red: c[0], green: c[1], blue: c[2], alpha: c.count == 4 ? c[3] : 1)
         case 6, 8:
-            let c = stride(from: 0, to: values.count, by: 2).map { (values[$0] * 16 + values[$0 + 1]) / 255 }
+            var c: [Double] = []
+            var index = 0
+            while index + 1 < values.count {
+                c.append((values[index] * 16 + values[index + 1]) / 255)
+                index += 2
+            }
             return ThemeColor(red: c[0], green: c[1], blue: c[2], alpha: c.count == 4 ? c[3] : 1)
         default: return nil
         }
