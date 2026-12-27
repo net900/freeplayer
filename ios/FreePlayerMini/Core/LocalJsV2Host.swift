@@ -435,12 +435,12 @@ final class V2HTTPTransport: @unchecked Sendable {
                 throw SourceError("V2 HTTP cross-origin redirects are forbidden", kind: .http)
             }
             let switchToGet = status == 303 || ((status == 301 || status == 302) && current.method == "POST")
-            var headers = current.headers
-            if switchToGet { headers.removeValue(forKey: "content-type") }
+            var nextHeaders = current.headers
+            if switchToGet { nextHeaders.removeValue(forKey: "content-type") }
             current = V2HTTPRequest(
                 method: switchToGet ? "GET" : current.method,
                 url: next,
-                headers: headers,
+                headers: nextHeaders,
                 body: switchToGet ? nil : current.body,
                 ech: current.ech,
                 followRedirects: current.followRedirects

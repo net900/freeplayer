@@ -254,13 +254,13 @@ final class DetailViewModel: ObservableObject {
         }
         async let cloudHistory: Void = syncCloudHistory()
         await refreshAccountMetadata()
-        if source.usesCloudCollections, registry?.account.loggedIn == true {
-            await registry?.refreshCloudFavorite(source: source, itemId: itemId)
+        if source.usesCloudCollections, registry.account.loggedIn == true {
+            await registry.refreshCloudFavorite(source: source, itemId: itemId)
         }
         if source.supports(Cap.episodes) && source.supports(Cap.play) {
             await loadEpisodePage(reset: true)
         }
-        if registry?.account.loggedIn == true {
+        if registry.account.loggedIn == true {
             await loadCloudSocial()
         }
         await cloudHistory

@@ -22,7 +22,7 @@ final class ProtocolSource: SourceAdapter {
         self.clientId = clientId
         self.onRecordChanged = onRecordChanged
         if let raw = record.manifestJson.isEmpty ? nil : parseJSONObject(record.manifestJson) {
-            let parsed = effectiveManifest(SourceManifest.from(raw))
+            let parsed = SourceManifest.from(raw)
             manifest = parsed
             capabilities = parsed.capabilities
             uiManifest = Self.fallbackUI(parsed, raw: raw)
@@ -88,7 +88,7 @@ final class ProtocolSource: SourceAdapter {
         guard var chosen else {
             throw SourceError("源没有返回 manifest", kind: .business)
         }
-        chosen = effectiveManifest(chosen)
+        
         let cachedUI = manifest?.id == chosen.id ? manifest?.raw?.obj("ui") : nil
         manifest = chosen
         capabilities = chosen.capabilities

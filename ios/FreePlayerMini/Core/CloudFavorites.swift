@@ -49,7 +49,7 @@ func groupFavoriteRows(_ rows: [Item]) -> [CloudFavoriteGroup] {
         if buckets[row.id] == nil { order.append(row.id) }
         buckets[row.id, default: []].append(row)
     }
-    return order.compactMap { id in
+    return order.compactMap { id -> CloudFavoriteGroup? in
         guard let items = buckets[id], !items.isEmpty else { return nil }
         let showRows = items.filter { $0.favoriteEpisode() == nil }
         let episodes = items.compactMap { $0.favoriteEpisode() }
