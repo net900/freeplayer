@@ -855,22 +855,19 @@ private struct ReplyThreadContent: View {
                                 comment: reply,
                                 sourceId: vm.source.record.id,
                                 onLike: vm.source.supports(Cap.commentsLike) && !reply.id.isEmpty ? {
-                                    Task { @MainActor in await vm.toggleLike(reply) }
-                                    return
+                                    _ = Task { @MainActor in await vm.toggleLike(reply) }
                                 } : nil,
                                 onDelete: reply.isMine && vm.source.supports(Cap.commentsDelete) && !reply.id.isEmpty ? {
-                                    Task { @MainActor in
+                                    _ = Task { @MainActor in
                                         await vm.delete(reply)
                                         toast.show("已删除")
                                     }
-                                    return
                                 } : nil,
                                 onReport: !reply.isMine && vm.source.supports(Cap.report) && !reply.id.isEmpty ? {
-                                    Task { @MainActor in
+                                    _ = Task { @MainActor in
                                         await vm.report(reply)
                                         toast.show("已提交举报")
                                     }
-                                    return
                                 } : nil
                             )
                             .padding(.horizontal, FpSpacing.x4)
@@ -909,8 +906,8 @@ private struct ReplyThreadContent: View {
                             if value.count > 300 { vm.draft = String(value.prefix(300)) }
                         }
                     Button("发送") {
-                        let action = {
-                            Task {
+                        let action: () -> Void = {
+                            _ = Task { @MainActor in
                                 let ok = await vm.send()
                                 if ok {
                                     inputFocused = false
