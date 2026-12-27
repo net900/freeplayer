@@ -30,7 +30,7 @@ jobs:
           "$build_dir/ios-parity-checks"
 
   build-ios:
-    runs-on: macos-26-intel
+    runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v4
