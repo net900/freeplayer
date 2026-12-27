@@ -66,6 +66,72 @@ class LocalSourceLifecycleTest {
     }
 
     @Test
+    fun genericV2UpdateDoesNotUseOrMutateHongguoPluginPolicy() = runBlocking {
+        val hongguoPlugin = LocalJsV2Plugin(
+            loadScript = { error("unused") },
+            allowedOrigins = setOf("https://hongguo.example"),
+            transport = LocalJsV2Transport { _, _, _ -> error("unexpected HTTP") },
+        )
+        val registry = SourceRegistry(
+            context, OkHttpClient(), store, settings, scope,
+            mapOf("hongguo-v2" to hongguoPlugin),
+        )
+        registry.init()
+        fun genericScript(version: String) = """
+            var SOURCE_ID = 'generic-test';
+            var __FP_SOURCE_V2 = {
+              manifest: { id: SOURCE_ID, name: 'Generic', protocol: '2', version: '$version',
+                capabilities: ['feed'],
+                policy: { origins: ['https://generic.example'] } },
+              start: function () { return { type: 'result', data: {} }; },
+              resume: function () { return { type: 'result', data: {} }; }
+            };
+        """.trimIndent()
+        val record = registry.addLocalJs(genericScript("1.0.0"), packageUrl = server.url("/generic-test.js").toString())
+            .getOrThrow()
+        val updatedScript = genericScript("1.0.1")
+        server.enqueue(MockResponse().setBody(share(updatedScript)))
+        server.enqueue(MockResponse().setBody(updatedScript))
+        assertTrue(registry.updateLocalJsSource(record))
+        assertEquals("1.0.1", store.find(record.id)?.packageVersion)
+        assertTrue(hongguoPlugin.policy.hostAllowed("hongguo.example"))
+        assertFalse(hongguoPlugin.policy.hostAllowed("generic.example"))
+    }
+
+    @Test
+    fun genericV2WithoutSourceIdConstantInstallsUsingManifestId() = runBlocking {
+        val registry = registry(OkHttpClient())
+        registry.init()
+        val script = """
+            var __FP_SOURCE_V2 = {
+              manifest: { id: "literal-id", name: "Literal", protocol: "2",
+                version: "1.0.0", capabilities: ["feed"] },
+              start: function () { return { type: "result", data: {} }; },
+              resume: function () { return { type: "result", data: {} }; }
+            };
+        """.trimIndent()
+        val record = registry.addLocalJs(script).getOrThrow()
+        assertEquals("literal-id", record.id)
+        registry.select(record.id, chosen = true)
+        assertEquals(SourceStatus.Ready, registry.status.value)
+    }
+
+    @Test
+    fun legacyLocalGatewayAndDllSourcesAreRemoved() = runBlocking {
+        store.upsert(SourceRecord("old-v1", "红果本地网关", SourceKind.PROTOCOL, baseUrl = "http://127.0.0.1:64517"))
+        store.upsert(SourceRecord("old-gw", "旧网关", SourceKind.GATEWAY))
+        store.upsert(SourceRecord("old-dll", "红果完整版", SourceKind.LOCAL_JS, jsPath = "C:/old/freeplayer_core.dll"))
+        store.upsert(SourceRecord("keep", "正常源", SourceKind.LOCAL_JS))
+        settings.setChosenSource("old-v1")
+        val registry = registry(OkHttpClient())
+        registry.init()
+        assertEquals(listOf("keep"), store.all().map { it.id })
+        assertEquals(listOf("keep"), registry.sources.value.map { it.id })
+        assertTrue(registry.needsStartupChoice)
+        assertFalse(settings.settings.value.sourceChosen)
+    }
+
+    @Test
     fun legacyGatewayIsRemovedWithoutNetwork() = runBlocking {
         settings.setChosenSource("hongguo")
         store.upsert(SourceRecord("hongguo", "红果完整版", SourceKind.GATEWAY, builtin = true, enabled = true))
@@ -87,7 +153,7 @@ class LocalSourceLifecycleTest {
     @Test
     fun cachedScriptLoadsOnRestartWithoutNetwork() = runBlocking {
         val script = v2Script("1.0.0")
-        server.enqueue(MockResponse().setBody(script))
+        enqueueInstall(script)
         val first = registry(OkHttpClient())
         first.init()
         val record = first.installRecommended(recommendation()).getOrThrow()
@@ -97,7 +163,7 @@ class LocalSourceLifecycleTest {
         assertTrue(cached.isFile)
         first.select(record.id, chosen = true)
         assertEquals(SourceStatus.Ready, first.status.value)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
 
         val offlineHttp = OkHttpClient.Builder().addInterceptor {
             throw IOException("startup must not hit the cloud")
@@ -107,19 +173,20 @@ class LocalSourceLifecycleTest {
         assertEquals(SourceStatus.Ready, second.status.value)
         assertEquals(record.id, second.active.value?.record?.id)
         assertNotNull(second.active.value?.manifest)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     @Test
     fun syncUpdatesOnlyChangedValidScript() = runBlocking {
         val v1 = v2Script("1.0.0")
-        server.enqueue(MockResponse().setBody(v1))
+        enqueueInstall(v1)
         val registry = registry(OkHttpClient())
         registry.init()
         val record = registry.installRecommended(recommendation()).getOrThrow()
         registry.select(record.id, chosen = true)
         val path = File(record.jsPath)
-        server.takeRequest() // installation script request
+        assertEquals("/hongguo-v2.js", server.takeRequest().path)
+        assertEquals("/hongguo-v2.js.sha256", server.takeRequest().path)
 
         // Unchanged: only the small sidecar is requested, never the whole script.
         server.enqueue(MockResponse().setBody(share(v1) + "  hongguo-v2.js\n"))
@@ -152,7 +219,7 @@ class LocalSourceLifecycleTest {
     @Test
     fun sidecarChecksumMismatchKeepsInstalledScript() = runBlocking {
         val v1 = v2Script("1.0.0")
-        server.enqueue(MockResponse().setBody(v1))
+        enqueueInstall(v1)
         val registry = registry(OkHttpClient())
         registry.init()
         val record = registry.installRecommended(recommendation()).getOrThrow()
@@ -171,7 +238,7 @@ class LocalSourceLifecycleTest {
     @Test
     fun missingSidecarFallsBackToFullScriptCheck() = runBlocking {
         val v1 = v2Script("1.0.0")
-        server.enqueue(MockResponse().setBody(v1))
+        enqueueInstall(v1)
         val registry = registry(OkHttpClient())
         registry.init()
         val record = registry.installRecommended(recommendation()).getOrThrow()
@@ -212,7 +279,7 @@ class LocalSourceLifecycleTest {
     @Test
     fun missingLocalFileIsRestoredBySidecarUpdate() = runBlocking {
         val script = v2Script("1.0.0")
-        server.enqueue(MockResponse().setBody(script))
+        enqueueInstall(script)
         val registry = registry(OkHttpClient())
         registry.init()
         val record = registry.installRecommended(recommendation()).getOrThrow()
@@ -235,7 +302,7 @@ class LocalSourceLifecycleTest {
         val script = v2Script("1.0.0")
         val scriptSha = share(script)
         assertFalse(LocalJsV2Source.hasCompiledCache(scriptSha))
-        server.enqueue(MockResponse().setBody(script))
+        enqueueInstall(script)
         val first = registry(OkHttpClient())
         first.init()
         val record = first.installRecommended(recommendation()).getOrThrow()
@@ -262,7 +329,7 @@ class LocalSourceLifecycleTest {
         second.init()
         val active = checkNotNull(second.active.value)
         assertEquals("cached-9.9", active.manifest?.version)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
 
         // First real operation runs the deferred compile and reveals the script's
         // actual manifest version (the operation itself fails on the fixture data).
@@ -274,8 +341,8 @@ class LocalSourceLifecycleTest {
     fun reinstallingRecommendationReplacesSameRecordInsteadOfDuplicating() = runBlocking {
         val v1 = v2Script("1.0.0")
         val v2 = v2Script("1.0.1")
-        server.enqueue(MockResponse().setBody(v1))
-        server.enqueue(MockResponse().setBody(v2))
+        enqueueInstall(v1)
+        enqueueInstall(v2)
         val registry = registry(OkHttpClient())
         registry.init()
         val first = registry.installRecommended(recommendation()).getOrThrow()
@@ -289,7 +356,7 @@ class LocalSourceLifecycleTest {
     @Test
     fun missingLocalFileFailsWithoutNetwork() = runBlocking {
         val script = v2Script("1.0.0")
-        server.enqueue(MockResponse().setBody(script))
+        enqueueInstall(script)
         val first = registry(OkHttpClient())
         first.init()
         val record = first.installRecommended(recommendation()).getOrThrow()
@@ -304,7 +371,7 @@ class LocalSourceLifecycleTest {
         assertTrue(second.status.value is SourceStatus.Error)
         assertNull(second.active.value)
         assertTrue((second.status.value as SourceStatus.Error).message.contains("重新下载"))
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     private fun registry(http: OkHttpClient): SourceRegistry {
@@ -328,8 +395,15 @@ class LocalSourceLifecycleTest {
         description = "",
     )
 
+    private fun enqueueInstall(script: String) {
+        server.enqueue(MockResponse().setBody(script))
+        // The installer also tries the adjacent .sha256 sidecar; 404 means
+        // "no sidecar" and falls back to accepting the downloaded script.
+        server.enqueue(MockResponse().setResponseCode(404))
+    }
+
     private fun v2Script(version: String): String {
-        val caps = LocalJsV2Source.V2_CAPABILITIES.joinToString(",") { "'$it'" }
+        val caps = LocalJsV2Source.HONGGUO_V2_REQUIRED_CAPABILITIES.joinToString(",") { "'$it'" }
         return """
             var __FP_SOURCE_V2 = {
               manifest:{id:'hongguo-v2',name:'红果短剧',version:'$version',protocol:'2',capabilities:[$caps],

@@ -74,3 +74,22 @@ internal fun RecommendedSource.hasNewerBuildThan(record: SourceRecord): Boolean 
     val installedVersion = record.packageVersion.trim()
     return wantedVersion.isNotEmpty() && installedVersion.isNotEmpty() && wantedVersion != installedVersion
 }
+
+/** Old Hongguo local-gateway V1 rows (native core/DLL/loopback protocol) must never show as sources. */
+internal fun SourceRecord.isLegacyLocalGatewayRecord(): Boolean {
+    if (isGateway) return true
+    val text = listOf(id, name, baseUrl, jsAsset, jsPath, packageUrl).joinToString(" ").lowercase()
+    if (text.contains(".dll") || text.contains(".exe") || text.contains(".so") ||
+        text.contains("freeplayer_core") || text.contains("freeplayer-gateway") ||
+        text.contains("freeplayer_gateway") ||
+        name.contains("本地核心") || name.contains("云端核心") || name.contains("红果完整版") ||
+        name.contains("本地网关") || name.contains("红果网关") || name.contains("本地核心网关") ||
+        (id.equals("hongguo", ignoreCase = true) && kind != SourceKind.LOCAL_JS)
+    ) return true
+    val url = baseUrl.trim().lowercase()
+    val loopback = url.startsWith("http://127.0.0.1") || url.startsWith("https://127.0.0.1") ||
+        url.startsWith("http://localhost") || url.startsWith("https://localhost") ||
+        url.startsWith("http://[::1]") || url.startsWith("https://[::1]")
+    return loopback && (kind == SourceKind.PROTOCOL || name.contains("红果") ||
+        name.contains("hongguo", ignoreCase = true) || id.contains("hongguo", ignoreCase = true))
+}

@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.core.source
 
+import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.model.SourceRecord
@@ -88,6 +89,15 @@ class SourceInstallRoutingTest {
         assertTrue(noSha.hasNewerBuildThan(old.copy(packageSha256 = "")))
         assertFalse(noSha.hasNewerBuildThan(old.copy(packageSha256 = "", packageVersion = "2.0")))
         assertFalse(rec.copy(kind = "online").hasNewerBuildThan(old))
+    }
+
+    @Test
+    fun hongguoRequiredCapabilitiesDoNotRequireUiPage() {
+        assertTrue(Cap.UI_PAGE in LocalJsV2Source.V2_CAPABILITIES)
+        assertFalse(Cap.UI_PAGE in LocalJsV2Source.HONGGUO_V2_REQUIRED_CAPABILITIES)
+        assertTrue(LocalJsV2Source.HONGGUO_V2_REQUIRED_CAPABILITIES.containsAll(
+            listOf(Cap.FEED, Cap.PLAY, Cap.DOWNLOAD, Cap.EMOJIS, Cap.REPORT),
+        ))
     }
 
     @Test

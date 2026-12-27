@@ -1405,5 +1405,8 @@ internal class LocalJsV2Source(
             Cap.COMMENTS_LIKE, Cap.COMMENTS_DELETE, Cap.DANMAKU_SEND, Cap.EMOTICONS,
             Cap.REPORT, Cap.UPLOAD_PICTURE, Cap.DOWNLOAD, Cap.EMOJIS,
         )
+
+        /** Capabilities the built-in Hongguo V2 flow expects; it uses native home pages, not ui_page. */
+        val HONGGUO_V2_REQUIRED_CAPABILITIES = V2_CAPABILITIES - Cap.UI_PAGE
     }
 }

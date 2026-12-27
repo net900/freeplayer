@@ -148,8 +148,9 @@ class SourceRegistry(
         var removedActive = false
         for (record in records) {
             when {
-                record.isGateway -> {
+                record.isLegacyLocalGatewayRecord() -> {
                     store.delete(record.id)
+                    if (record.isLocalJs) runCatching { removeOwnedScript(record) }
                     if (prefs.activeSourceId == record.id) removedActive = true
                 }
                 record.builtin -> {
@@ -413,7 +414,7 @@ class SourceRegistry(
     }
 
     suspend fun refreshList() {
-        val records = store.all()
+        val records = store.all().filterNot { it.isLegacyLocalGatewayRecord() }
         _builtins.value = records.filter { it.builtin }
         _sources.value = records.filter { it.enabled }
     }
@@ -425,7 +426,7 @@ class SourceRegistry(
             val client = ProtocolClient(trimmed, settings.settings.value.clientId, http)
             val manifests = client.sources()
             val manifest = manifests.firstOrNull() ?: throw SourceException("该地址没有返回 SourceProtocol 源")
-            val all = store.all().filter { it.enabled && !it.isGateway }
+            val all = store.all().filter { it.enabled && !it.isLegacyLocalGatewayRecord() }
             val sameUrl = all.firstOrNull { it.baseUrl.trim().trimEnd('/') == trimmed }
             val existingRecord = sameUrl ?: all.firstOrNull { it.id == manifest.id }
             val recordId = existingRecord?.id ?: manifest.id
@@ -565,7 +566,7 @@ class SourceRegistry(
                         val actual = sha256(bytes)
                         installLocalScript(
                             sourceName = source.name,
-                            script = String(bytes, Charsets.UTF_8),
+                            script = String(bytes, Charsets.UTF_8).removePrefix("﻿"),
                             packageUrl = source.packageUrl,
                             packageSha256 = actual,
                             packageVersion = source.packageVersion,
@@ -610,7 +611,7 @@ class SourceRegistry(
                 metaId = manifest.id.ifBlank { "hongguo-v2" }
                 metaName = manifest.name.ifBlank { sourceName.ifBlank { metaId } }
                 metaVersion = manifest.version
-                if (!probe.capabilities.containsAll(LocalJsV2Source.V2_CAPABILITIES) ||
+                if (!probe.capabilities.containsAll(LocalJsV2Source.HONGGUO_V2_REQUIRED_CAPABILITIES) ||
                     !probe.uiManifest.homeTabs.map { it.channel }.containsAll(listOf("", "live", "comic"))
                 ) throw SourceException("红果 V2 缺少现有功能")
                 cachedManifest = probe.manifestCacheJson(scriptSha).orEmpty()
@@ -621,6 +622,8 @@ class SourceRegistry(
             val resolved = v2PluginForScript(script, localJsV2Plugins)
             val pluginId = resolved?.first
                 ?: Regex("SOURCE_ID\\s*=\\s*['\"]([A-Za-z0-9._-]+)['\"]").find(script)?.groupValues?.get(1)
+                ?: Regex("""manifest\s*:\s*\{[\s\S]{0,400}?\bid\s*:\s*[\x27\x22]([A-Za-z0-9._-]+)[\x27\x22]""")
+                    .find(script)?.groupValues?.get(1)
                 ?: "probe"
             val plugin = resolved?.second ?: newGenericV2Plugin()
             val v2ProbeRecord = probeRecord.copy(id = pluginId, packageSha256 = scriptSha)
@@ -686,7 +689,7 @@ class SourceRegistry(
                 jsPath = file.absolutePath,
                 packageUrl = packageUrl,
                 packageSha256 = scriptSha,
-                packageVersion = packageVersion.ifBlank { metaVersion },
+                packageVersion = metaVersion.ifBlank { packageVersion },
                 manifestJson = cachedManifest.ifEmpty { existing?.manifestJson.orEmpty() },
             )
             store.upsert(record)
@@ -723,7 +726,7 @@ class SourceRegistry(
             try {
                 probe.init().getOrThrow()
                 val version = probe.manifest?.version.orEmpty()
-                if (!probe.capabilities.containsAll(LocalJsV2Source.V2_CAPABILITIES) ||
+                if (!probe.capabilities.containsAll(LocalJsV2Source.HONGGUO_V2_REQUIRED_CAPABILITIES) ||
                     !probe.uiManifest.homeTabs.map { it.channel }.containsAll(listOf("", "live", "comic"))
                 ) throw SourceException("红果 V2 更新缺少现有功能，保留当前版本")
                 return ValidatedScript(version, probe.manifestCacheJson(probeRecord.packageSha256).orEmpty())
@@ -731,9 +734,12 @@ class SourceRegistry(
                 probe.close()
             }
         } else if (script.contains("__FP_SOURCE_V2")) {
+            // Generic V2 updates must use an isolated generic plugin. Falling
+            // back to the shared Hongguo plugin would fail ECH validation and
+            // could overwrite the Hongguo plugin's HTTP policy with this
+            // script's manifest policy.
             val plugin = localJsV2Plugins[record.id]
                 ?: v2PluginForScript(script, localJsV2Plugins)?.second
-                ?: localJsV2Plugins.values.firstOrNull()
                 ?: newGenericV2Plugin()
             val probe = LocalJsV2Source(probeRecord, plugin, loadScript = { script })
             try {
@@ -1193,7 +1199,7 @@ internal fun v2PluginForScript(
 /** Restore the explicitly chosen installed source; never invent a default source. */
 internal fun startupSource(id: String, chosen: Boolean, records: List<SourceRecord>): String? {
     if (!chosen) return null
-    val installed = records.filter { it.enabled && !it.builtin && !it.isGateway }
+    val installed = records.filter { it.enabled && !it.builtin && !it.isLegacyLocalGatewayRecord() }
     val saved = installed.firstOrNull { it.id == id }
     if (saved != null) return saved.id
     return installed.firstOrNull()?.id

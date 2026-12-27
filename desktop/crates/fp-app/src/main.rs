@@ -4800,6 +4800,7 @@ impl App {
             device_model: String::new(),
             device_probe: false,
         };
+        app.purge_legacy_sources();
         // Restore download records before the first detail render so completed
         // episodes are marked and interrupted jobs are resumable immediately.
         app.load_downloads();
@@ -8235,6 +8236,7 @@ impl App {
         }
         for install in &self.source_installs {
             if install.path.is_empty()
+                || is_legacy_source_install(install)
                 || entries
                     .iter()
                     .any(|entry| same_source_url(&entry.url, &install.path))
@@ -8256,6 +8258,23 @@ impl App {
             });
         }
         entries
+    }
+
+    /// Drop legacy V1 local-gateway/DLL rows from persisted source lists so
+    /// upgraded clients never keep showing dead sources in the switcher.
+    fn purge_legacy_sources(&mut self) {
+        let saved_before = self.saved_sources.len();
+        self.saved_sources.retain(|entry| {
+            !is_removed_demo_source(&entry.url, &entry.kind, &entry.name)
+        });
+        let installs_before = self.source_installs.len();
+        self.source_installs.retain(|install| !is_legacy_source_install(install));
+        if self.saved_sources.len() != saved_before {
+            self.save_saved_sources();
+        }
+        if self.source_installs.len() != installs_before {
+            self.save_source_installs();
+        }
     }
 
     fn save_source_installs(&mut self) {
@@ -12898,18 +12917,24 @@ impl App {
                         if url.is_empty() {
                             continue;
                         }
+                        let name = entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&url)
+                            .to_string();
+                        let kind = entry
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("online")
+                            .to_string();
+                        // Retired local-gateway/DLL entries are not installable.
+                        if kind == "gateway" || is_removed_demo_source(&url, &kind, &name) {
+                            continue;
+                        }
                         items.push(RecommendedSource {
-                            name: entry
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&url)
-                                .to_string(),
+                            name,
                             url,
-                            kind: entry
-                                .get("kind")
-                                .and_then(Value::as_str)
-                                .unwrap_or("online")
-                                .to_string(),
+                            kind,
                             summary: entry
                                 .get("description")
                                 .or_else(|| entry.get("summary"))
@@ -32242,14 +32267,56 @@ fn is_removed_demo_source(url: &str, kind: &str, name: &str) -> bool {
     let kind = kind.trim();
     let name = name.trim();
     let lower = url.to_ascii_lowercase();
+    let lower_kind = kind.to_ascii_lowercase();
+    let lower_name = name.to_lowercase();
+    let loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]");
     matches!(url, "core" | "core:hongguo" | "demo" | "demo-local")
-        || matches!(kind, "core" | "demo" | "demo-local")
-        || lower.contains("freeplayer_core.dll")
-        || name.contains("云端核心")
-        || name.contains("本地核心")
-        || name.contains("红果完整版")
+        || lower == "core"
+        || lower.starts_with("core:")
+        || lower.starts_with("gateway://")
+        || matches!(
+            lower_kind.as_str(),
+            "core" | "demo" | "demo-local" | "local-core" | "local_core"
+                | "local-gateway" | "local_gateway" | "gateway-v1" | "gateway_v1" | "dll"
+        )
+        || lower.contains("freeplayer_core")
+        || lower.contains("freeplayer-gateway")
+        || lower.contains("freeplayer_gateway")
+        || lower.ends_with(".dll")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".so")
+        || lower_name.contains("云端核心")
+        || lower_name.contains("本地核心")
+        || lower_name.contains("红果完整版")
+        || lower_name.contains("本地网关")
+        || lower_name.contains("红果网关")
+        || lower_name.contains("本地核心网关")
+        || lower_name.ends_with(".dll")
+        || lower_name.contains("freeplayer_core")
+        || (loopback
+            && (lower_kind == "gateway"
+                || lower_name.contains("红果")
+                || lower_name.contains("hongguo")))
         || name == "演示本地源"
         || name == "演示内容"
+}
+
+/// A saved install from the old DLL/local-gateway era is not a JS script and
+/// must be removed from the switch list and source registry.
+fn is_legacy_source_install(install: &SourceInstall) -> bool {
+    let path = install.path.trim();
+    let is_js = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"));
+    !is_js
+        || is_removed_demo_source(path, "local", &install.name)
+        || is_removed_demo_source(&install.origin, "", &install.name)
 }
 
 fn format_rate_label(rate: f64) -> String {
@@ -36322,6 +36389,31 @@ fn parse_range(value: &str, size: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod v2_catalog_tests {
     use super::*;
+
+    #[test]
+    fn legacy_gateway_and_dll_sources_are_filtered() {
+        assert!(is_removed_demo_source("C:/old/freeplayer_core.dll", "gateway", "红果本地网关"));
+        assert!(is_removed_demo_source("http://127.0.0.1:64517", "gateway", "红果短剧"));
+        assert!(is_removed_demo_source("core:hongguo", "gateway", ""));
+        assert!(is_removed_demo_source("https://old.example/gateway-v1", "local-gateway", ""));
+        assert!(is_removed_demo_source("https://old.example/dll", "dll", "红果完整版"));
+        assert!(!is_removed_demo_source("https://example.com", "gateway", "某网络网关"));
+        assert!(!is_removed_demo_source("https://freeplayer.8a5.cn/sources/hongguo-v2.js", "local-js", "红果短剧"));
+        let legacy = SourceInstall {
+            path: "C:/old/core.dll".to_string(),
+            origin: String::new(),
+            name: "红果完整版".to_string(),
+            ..Default::default()
+        };
+        assert!(is_legacy_source_install(&legacy));
+        let script = SourceInstall {
+            path: "D:/sources/hongguo-v2.js".to_string(),
+            origin: "https://freeplayer.8a5.cn/sources/hongguo-v2.js".to_string(),
+            name: "红果短剧".to_string(),
+            ..Default::default()
+        };
+        assert!(!is_legacy_source_install(&script));
+    }
 
     #[test]
     fn v2_script_validation_requires_full_manifest_language() {
