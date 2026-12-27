@@ -5,10 +5,9 @@ extension SourceAdapter {
     /// default to home.feed even when they do not represent short dramas.
     var presentsShortDramaFeed: Bool {
         guard supports(Cap.feed), supports(Cap.play) else { return false }
-        if record.id == "hongguo" || record.id == "hongguo-v2" { return true }
         if let raw = manifest?.raw,
            raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true { return true }
-        return record.isGateway && uiManifest.defaultPage.hasPrefix(PageType.homeFeed)
+        return uiManifest.defaultPage.hasPrefix(PageType.homeFeed)
     }
 }
 
@@ -47,7 +46,7 @@ struct HomeRootView: View {
         case .needsRemoteGateway:
             FpStateView(
                 icon: FpIcons.server,
-                title: "红果需要远程网关",
+                title: "需要远程网关",
                 message: "在设置中填写 HTTPS 远程网关地址后即可观看。",
                 actionTitle: "去设置", action: { navigation.open(.settings) }
             )

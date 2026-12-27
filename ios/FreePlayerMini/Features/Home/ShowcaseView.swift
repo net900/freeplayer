@@ -34,7 +34,7 @@ final class ShowcaseViewModel: ObservableObject {
         error = nil
         if !restoredSnapshot, rows.isEmpty, hero.isEmpty {
             restoredSnapshot = true
-            if !source.isHongguoFeedSource,
+            if !source.skipsFeedSnapshot,
                let snapshot = await ShowcaseSnapshotStore.shared.load(sourceId: source.record.id),
                !Task.isCancelled, token == generation {
                 hero = snapshot.hero
@@ -52,7 +52,7 @@ final class ShowcaseViewModel: ObservableObject {
         guard !Task.isCancelled, token == generation else { return }
         if rows.isEmpty { error = shelfError ?? (hero.isEmpty ? heroError : nil) }
         loading = false
-        if !hero.isEmpty || !rows.isEmpty, !source.isHongguoFeedSource {
+        if !hero.isEmpty || !rows.isEmpty, !source.skipsFeedSnapshot {
             ShowcaseSnapshotStore.shared.save(
                 sourceId: source.record.id, hero: hero,
                 rows: rows.map { ShowcaseRowSnapshot(tab: $0.tab, items: $0.items, isNew: $0.isNew) }
@@ -247,7 +247,10 @@ struct ShowcaseView: View {
         .onChange(of: navigation.home.count) { count in
             if count == 0 { Task { await refreshProgress() } }
         }
-        .onChange(of: registry.hongguoFavoriteChanges) { _ in
+        .onChange(of: registry.cloudFavoriteChanges) { _ in
+            Task { await refreshProgress() }
+        }
+        .onChange(of: registry.account.userId) { _ in
             Task { await refreshProgress() }
         }
         .onChange(of: bannerPaths) { paths in
@@ -257,8 +260,11 @@ struct ShowcaseView: View {
 
     private func refreshProgress() async {
         let id = source.record.id
+        if source.usesCloudCollections && registry.account.loggedIn {
+            await registry.refreshCloudFavorites(source: source)
+        }
         let entries = (try? await library.history(sourceId: id, limit: 24)) ?? []
-        let favorites = source.usesHongguoCloudCollections ? [] : ((try? await library.favorites(sourceId: id)) ?? [])
+        let favorites = source.usesCloudCollections ? [] : ((try? await library.favorites(sourceId: id)) ?? [])
         guard !Task.isCancelled, source.record.id == id else { return }
         continuing = entries.filter { $0.positionMs >= 5_000 && $0.progress < 0.98 }
         favoriteIDs = Set(favorites.map(\.itemId))
@@ -391,14 +397,14 @@ struct ShowcaseView: View {
                         navigation.openDetail(item)
                     }
                 }
-                if source.supportsHongguoCloudCollections || !source.usesHongguoCloudCollections {
-                    let saved = source.usesHongguoCloudCollections ? registry.isHongguoFavorite(item) : favoriteIDs.contains(item.id)
+                if source.supportsCloudCollections || !source.usesCloudCollections {
+                    let saved = source.usesCloudCollections ? registry.isCloudFavorite(item) : favoriteIDs.contains(item.id)
                     FpIconButton(icon: saved ? FpIcons.bookmarkFill : FpIcons.bookmark,
                                  label: saved ? "取消收藏" : "收藏", tint: saved ? FpColor.cinemaAccent : FpColor.cinemaText) {
                         Task { await favorite(item) }
                     }
                     .accessibilityAddTraits(saved ? .isSelected : [])
-                    .disabled(savingFavorite || (source.usesHongguoCloudCollections && registry.hongguoFavoriteRequests[item.id] != nil))
+                    .disabled(savingFavorite || (source.usesCloudCollections && registry.cloudFavoriteRequests[item.id] != nil))
                 }
             }
         }
@@ -482,14 +488,14 @@ struct ShowcaseView: View {
 
     @MainActor
     private func favorite(_ item: Item) async {
-        if source.usesHongguoCloudCollections {
-            guard source.supportsHongguoCloudCollections else { return }
+        if source.usesCloudCollections {
+            guard source.supportsCloudCollections else { return }
             if !registry.account.loggedIn {
                 auth.require(source) {
-                    Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                    Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
                 }
             } else {
-                await registry.toggleHongguoFavorite(source: source, item: item, toast: toast)
+                await registry.toggleCloudFavorite(source: source, item: item, toast: toast)
             }
             return
         }

@@ -162,6 +162,9 @@ struct FeedView: View {
                 syncPool()
                 updatePlayback()
             }
+            if source.usesCloudCollections && registry.account.loggedIn {
+                Task { await registry.refreshCloudFavorites(source: source) }
+            }
         }
         .onAppear {
             visible = true
@@ -174,6 +177,11 @@ struct FeedView: View {
                 syncPool()
             }
             updatePlayback()
+        }
+        .onChange(of: registry.account.loggedIn) { loggedIn in
+            if loggedIn, source.usesCloudCollections {
+                Task { await registry.refreshCloudFavorites(source: source) }
+            }
         }
         .onDisappear {
             visible = false
@@ -370,9 +378,12 @@ struct FeedView: View {
                     episodeAvailable: ref != nil,
                     canComment: ref?.episodeId.isEmpty == false,
                     engagement: engagement,
-                    bookmarkLabel: source.supportsHongguoCloudCollections && !item.id.isEmpty ? "收藏作品" : nil,
-                    bookmarked: registry.isHongguoFavorite(item),
-                    bookmarkBusy: registry.hongguoFavoriteRequests[item.id] != nil,
+                    bookmarkLabel: item.id.isEmpty ? nil
+                        : (source.supportsCloudCollections ? "收藏作品" : "收藏"),
+                    bookmarked: source.supportsCloudCollections
+                        ? registry.isCloudFavorite(item) : vm.isFavorite(item),
+                    bookmarkBusy: source.supportsCloudCollections
+                        && registry.cloudFavoriteRequests[item.id] != nil,
                     likeBusy: ref.map { pendingLikes.contains($0) } ?? false,
                     capabilities: source.capabilities,
                     paused: paused,
@@ -384,11 +395,13 @@ struct FeedView: View {
                     onSynopsis: { synopsisItem = preview ?? item },
                     onLike: { if let ref { like(item, ref: ref) } },
                     onBookmark: {
-                        if source.supportsHongguoCloudCollections {
+                        if source.supportsCloudCollections {
                             gated {
                                 guard currentItem?.id == item.id else { return }
-                                Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                                Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
                             }
+                        } else {
+                            Task { await vm.toggleFavorite(item) }
                         }
                     },
                     onComment: { if let ref { comment(item, ref: ref) } },

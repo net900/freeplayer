@@ -8,17 +8,20 @@ final class CommentsViewModel: ObservableObject {
     @Published private(set) var loadingMore = false
     @Published private(set) var error: String?
     @Published private(set) var total = 0
+    @Published private(set) var reviewScore = ""
+    @Published private(set) var reviewScoreCount: Int64 = 0
     @Published private(set) var sending = false
     @Published var draft = ""
     @Published var replyTo: Comment?
     @Published private(set) var requiresLogin = false
+    @Published var actionNeedsLogin = false
     private var visitedCursors = Set<String>()
     private var actingComments = Set<String>()
     private var loadRevision = 0
 
     let source: any SourceAdapter
     let item: Item
-    let kind: String
+    @Published private(set) var kind: String
     let episodeId: String
     private var next = ""
     private var toast: ToastCenter?
@@ -26,11 +29,27 @@ final class CommentsViewModel: ObservableObject {
     init(source: any SourceAdapter, item: Item, kind: String = "comment", episodeId: String = "") {
         self.source = source
         self.item = item
-        self.kind = kind
+        self.kind = kind == "review" ? "review" : "comment"
         self.episodeId = episodeId.isEmpty ? item.extraString("vid") : episodeId
     }
 
     var canLoadMore: Bool { !next.isEmpty }
+
+    func switchKind(_ nextKind: String) async {
+        let normalized = nextKind == "review" ? "review" : "comment"
+        guard normalized != kind else { return }
+        kind = normalized
+        replyTo = nil
+        next = ""
+        comments = []
+        total = 0
+        reviewScore = ""
+        reviewScoreCount = 0
+        error = nil
+        requiresLogin = false
+        loading = true
+        await load(reset: true)
+    }
 
     func configure(toast: ToastCenter) {
         self.toast = toast
@@ -74,6 +93,10 @@ final class CommentsViewModel: ObservableObject {
             }
             next = page.next.isEmpty || page.next == cursor || visitedCursors.contains(page.next) ? "" : page.next
             total = max(page.total, comments.count)
+            if kind == "review", !page.score.isEmpty {
+                reviewScore = page.score
+                reviewScoreCount = page.scoreCount
+            }
             error = nil
             requiresLogin = false
         } catch {
@@ -81,6 +104,7 @@ final class CommentsViewModel: ObservableObject {
             let failure = error as? SourceError
             self.error = failure?.message ?? "评论加载失败"
             requiresLogin = failure?.code == 401 || failure?.code == 40100
+                || failure?.code == 403 || failure?.needsLogin == true
         }
     }
 
@@ -122,7 +146,9 @@ final class CommentsViewModel: ObservableObject {
             replyTo = nil
             return true
         } catch {
-            toast?.show((error as? SourceError)?.message ?? "发送失败")
+            let failure = error as? SourceError
+            if failure?.needsLogin == true { actionNeedsLogin = true }
+            toast?.show(failure?.message ?? "发送失败")
             return false
         }
     }
@@ -142,7 +168,9 @@ final class CommentsViewModel: ObservableObject {
             )
         } catch {
             if let index = comments.firstIndex(where: { $0.id == comment.id }) { comments[index] = comment }
-            toast?.show((error as? SourceError)?.message ?? "操作失败")
+            let failure = error as? SourceError
+            if failure?.needsLogin == true { actionNeedsLogin = true }
+            toast?.show(failure?.message ?? "操作失败")
         }
     }
 
@@ -165,7 +193,9 @@ final class CommentsViewModel: ObservableObject {
                                            reasonId: "1", reason: "违规内容")
             toast?.show("已提交举报")
         } catch {
-            toast?.show((error as? SourceError)?.message ?? "举报失败")
+            let failure = error as? SourceError
+            if failure?.needsLogin == true { actionNeedsLogin = true }
+            toast?.show(failure?.message ?? "举报失败")
         }
     }
 }
@@ -206,12 +236,25 @@ struct CommentsSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             FpSheetHeader(
-                title: kind == "review" ? "剧评" : "评论",
+                title: vm.kind == "review" ? "剧评" : (vm.episodeId.isEmpty ? "评论" : "本集评论"),
                 subtitle: vm.total > 0 ? "共 \(vm.total) 条" : "",
                 onClose: onClose ?? { dismiss() }
             )
+            if !vm.episodeId.isEmpty {
+                commentKindTabs
+            }
+            if vm.kind == "review", !vm.reviewScore.isEmpty {
+                let scoreText = vm.reviewScoreCount > 0
+                    ? "评分 \(vm.reviewScore) · \(vm.reviewScoreCount) 人评分"
+                    : "评分 \(vm.reviewScore)"
+                Text(scoreText)
+                    .fpFont(.body).fontWeight(.semibold).foregroundStyle(FpColor.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, FpSpacing.x4)
+                    .padding(.top, FpSpacing.x1)
+            }
             content
-            if source.supports(Cap.auth) { inputBar }
+            if source.supports(Cap.comments) { inputBar }
         }
         .background(onClose == nil ? FpColor.bg : Color.clear)
         .task {
@@ -232,9 +275,16 @@ struct CommentsSheet: View {
                 .presentationDetents([.large])
         }
         .sheet(item: $threadTarget) { comment in
-            ReplyThreadSheet(source: source, item: item, comment: comment, kind: kind, episodeId: vm.episodeId)
+            ReplyThreadSheet(source: source, item: item, comment: comment, kind: vm.kind, episodeId: vm.episodeId)
                 .environmentObject(toast)
+                .environmentObject(registry)
                 .presentationDetents([.medium, .large])
+        }
+        .onChange(of: vm.actionNeedsLogin) { needs in
+            guard needs else { return }
+            vm.actionNeedsLogin = false
+            inputFocused = false
+            showLogin = true
         }
         .sheet(isPresented: $showEmoticons) {
             EmoticonPickerSheet(source: source) { token in
@@ -269,7 +319,34 @@ struct CommentsSheet: View {
         }
     }
 
-    private var commentNoun: String { kind == "review" ? "剧评" : "评论" }
+    private var commentNoun: String { vm.kind == "review" ? "剧评" : "评论" }
+
+    private var commentKindTabs: some View {
+        HStack(spacing: FpSpacing.x2) {
+            commentKindTab(title: "本集评论", selected: vm.kind != "review") {
+                Task { await vm.switchKind("comment") }
+            }
+            commentKindTab(title: "剧评", selected: vm.kind == "review") {
+                Task { await vm.switchKind("review") }
+            }
+            Spacer()
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.top, FpSpacing.x1)
+    }
+
+    private func commentKindTab(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .fpFont(.body).fontWeight(selected ? .semibold : .regular)
+                .foregroundStyle(selected ? FpColor.accent : FpColor.text2)
+                .padding(.horizontal, FpSpacing.x3)
+                .frame(minHeight: 36)
+                .background(selected ? FpColor.accent.opacity(0.14) : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 
     @ViewBuilder
     private var content: some View {
@@ -284,7 +361,7 @@ struct CommentsSheet: View {
                 actionTitle: vm.requiresLogin && source.supports(Cap.auth) && !registry.account.loggedIn ? "登录" : "重试",
                 action: {
                     if vm.requiresLogin && source.supports(Cap.auth) && !registry.account.loggedIn {
-                        gated { Task { await vm.load() } }
+                        requireLogin { Task { await vm.load() } }
                     } else { Task { await vm.load() } }
                 }
             )
@@ -303,14 +380,14 @@ struct CommentsSheet: View {
                         CommentRowView(
                             comment: comment,
                             sourceId: source.record.id,
-                            onLike: source.supports(Cap.auth) && source.supports(Cap.commentsLike) && !comment.id.isEmpty ? {
+                            onLike: source.supports(Cap.commentsLike) && !comment.id.isEmpty ? {
                                 gated { Task { await vm.toggleLike(comment) } }
                             } : nil,
-                            onDelete: comment.isMine && registry.account.loggedIn && source.supports(Cap.commentsDelete) && !comment.id.isEmpty ? {
+                            onDelete: comment.isMine && source.supports(Cap.commentsDelete) && !comment.id.isEmpty ? {
                                 deleteTarget = comment
                                 showDeleteConfirm = true
                             } : nil,
-                            onReply: source.supports(Cap.auth) && source.supports(Cap.commentsReply) && !comment.id.isEmpty ? {
+                            onReply: source.supports(Cap.commentsReply) && !comment.id.isEmpty ? {
                                 vm.replyTo = comment
                                 inputFocused = true
                             } : nil,
@@ -341,6 +418,15 @@ struct CommentsSheet: View {
     }
 
     private func gated(_ action: @escaping () -> Void) {
+        if source.supports(Cap.auth), source.manifest?.auth?.required == true,
+           !registry.account.loggedIn {
+            requireLogin(action)
+        } else {
+            action()
+        }
+    }
+
+    private func requireLogin(_ action: @escaping () -> Void) {
         guard source.supports(Cap.auth), !registry.account.loggedIn else { action(); return }
         afterLogin = action
         inputFocused = false
@@ -439,7 +525,15 @@ struct CommentRowView: View {
                     Text(comment.userName.isEmpty ? "匿名" : comment.userName)
                         .fpFont(.body).fontWeight(.semibold)
                         .foregroundStyle(FpColor.text2)
+                    if !comment.replyTo.isEmpty {
+                        Text("回复 \(comment.replyTo)")
+                            .fpFont(.micro).foregroundStyle(FpColor.text3).lineLimit(1)
+                    }
                     if comment.isMine { FpBadge(text: "我") }
+                    if !comment.score.isEmpty {
+                        Text("评分 \(comment.score)")
+                            .fpFont(.micro).fontWeight(.semibold).foregroundStyle(FpColor.accent)
+                    }
                     Spacer()
                     Text(fpTimeAgo(comment.createdAt))
                         .fpFont(.micro).fontWeight(.regular)
@@ -595,6 +689,8 @@ final class RepliesViewModel: ObservableObject {
     @Published private(set) var loading = true
     @Published private(set) var loadingMore = false
     @Published private(set) var error: String?
+    @Published var draft = ""
+    @Published private(set) var sending = false
     let source: any SourceAdapter
     let item: Item
     let comment: Comment
@@ -660,6 +756,52 @@ final class RepliesViewModel: ObservableObject {
         guard !loading, !loadingMore, !next.isEmpty else { return }
         await load(reset: false)
     }
+
+    func toggleLike(_ reply: Comment) async {
+        guard source.supports(Cap.commentsLike), let index = replies.firstIndex(where: { $0.id == reply.id }) else { return }
+        let target = !reply.liked
+        replies[index] = reply.copy(liked: target, likeCount: max(0, reply.likeCount + (target ? 1 : -1)))
+        do {
+            try await source.likeComment(commentId: reply.id, liked: target, kind: kind,
+                                         itemId: item.id, episodeId: episodeId)
+        } catch {
+            if let current = replies.firstIndex(where: { $0.id == reply.id }) { replies[current] = reply }
+        }
+    }
+
+    func delete(_ reply: Comment) async {
+        guard source.supports(Cap.commentsDelete) else { return }
+        do {
+            try await source.deleteComment(commentId: reply.id, kind: reply.isReply ? "reply" : kind)
+            replies.removeAll { $0.id == reply.id }
+        } catch { }
+    }
+
+    func send() async -> Bool {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sending, source.supports(Cap.commentsReply) else { return false }
+        sending = true
+        defer { sending = false }
+        do {
+            _ = try await source.replyComment(
+                itemId: item.id, commentId: comment.id, episodeId: episodeId,
+                kind: kind, text: text
+            )
+            draft = ""
+            await load(reset: true)
+            return true
+        } catch {
+            let failure = error as? SourceError
+            self.error = failure?.message ?? "回复失败"
+            return false
+        }
+    }
+
+    func report(_ reply: Comment) async {
+        guard source.supports(Cap.report), !reply.id.isEmpty else { return }
+        _ = try? await source.reportComment(commentId: reply.id, kind: kind,
+                                            reasonId: "1", reason: "违规内容")
+    }
 }
 
 struct ReplyThreadSheet: View {
@@ -678,6 +820,10 @@ struct ReplyThreadSheet: View {
 
 private struct ReplyThreadContent: View {
     @StateObject private var vm: RepliesViewModel
+    @EnvironmentObject private var toast: ToastCenter
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var auth: AuthGate
+    @State private var inputFocused = false
     let dismiss: () -> Void
 
     init(source: any SourceAdapter, item: Item, comment: Comment, kind: String, episodeId: String,
@@ -705,8 +851,26 @@ private struct ReplyThreadContent: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(vm.replies) { reply in
-                            CommentRowView(comment: reply, sourceId: vm.source.record.id)
-                                .padding(.horizontal, FpSpacing.x4)
+                            CommentRowView(
+                                comment: reply,
+                                sourceId: vm.source.record.id,
+                                onLike: vm.source.supports(Cap.commentsLike) && !reply.id.isEmpty ? {
+                                    Task { await vm.toggleLike(reply) }
+                                } : nil,
+                                onDelete: reply.isMine && vm.source.supports(Cap.commentsDelete) && !reply.id.isEmpty ? {
+                                    Task {
+                                        await vm.delete(reply)
+                                        toast.show("已删除")
+                                    }
+                                } : nil,
+                                onReport: !reply.isMine && vm.source.supports(Cap.report) && !reply.id.isEmpty ? {
+                                    Task {
+                                        await vm.report(reply)
+                                        toast.show("已提交举报")
+                                    }
+                                } : nil
+                            )
+                            .padding(.horizontal, FpSpacing.x4)
                         }
                         if let error = vm.error {
                             FpInlineError(message: error) { Task { await vm.load(reset: !vm.canLoadMore) } }
@@ -728,6 +892,44 @@ private struct ReplyThreadContent: View {
                     .padding(.bottom, FpSpacing.x4)
                 }
             }
+            if vm.source.supports(Cap.commentsReply) {
+                HStack(spacing: FpSpacing.x2) {
+                    TextField("回复 \(vm.comment.userName.isEmpty ? "此评论" : vm.comment.userName)…",
+                              text: $vm.draft, axis: .vertical)
+                        .fpFont(.body)
+                        .lineLimit(1...3)
+                        .focused($inputFocused)
+                        .padding(.horizontal, FpSpacing.x3)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 44)
+                        .onChange(of: vm.draft) { value in
+                            if value.count > 300 { vm.draft = String(value.prefix(300)) }
+                        }
+                    Button("发送") {
+                        let action = {
+                            Task {
+                                let ok = await vm.send()
+                                if ok {
+                                    inputFocused = false
+                                    toast.show("已回复")
+                                } else if let failure = vm.error {
+                                    toast.show(failure)
+                                }
+                            }
+                        }
+                        if vm.source.supports(Cap.auth), !registry.account.loggedIn {
+                            auth.require(vm.source, action: action)
+                        } else {
+                            action()
+                        }
+                    }
+                    .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                    .disabled(vm.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.sending)
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                .padding(.vertical, FpSpacing.x2)
+                .background(FpColor.bg)
+            }
         }
         .background(FpColor.bg)
         .task {
@@ -735,6 +937,7 @@ private struct ReplyThreadContent: View {
             await vm.load()
         }
     }
+
 }
 
 struct EmoticonPickerSheet: View {

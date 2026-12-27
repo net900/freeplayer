@@ -65,6 +65,7 @@ extern void CNIOBoringSSL_ERR_error_string_n(uint32_t packed_error, char *buf, s
 extern void CNIOBoringSSL_ERR_clear_error(void);
 
 #define FP_SSL_VERIFY_PEER 0x01
+#define FP_TLS1_2_VERSION 0x0303
 #define FP_TLS1_3_VERSION 0x0304
 #define FP_SSL_ERROR_SSL 1
 #define FP_SSL_ERROR_WANT_READ 2
@@ -241,16 +242,17 @@ static int fp_append(uint8_t **buffer, size_t *capacity, size_t *length,
     return 1;
 }
 
-int fp_ech_https_request(const char *ip, int port, const char *host,
-                         const uint8_t *request, size_t request_len,
-                         const uint8_t *ech_config, size_t ech_config_len,
-                         int timeout_ms, size_t max_bytes,
-                         FpEchResponse *out) {
+static int fp_https_request_impl(const char *ip, int port, const char *host,
+                                 const uint8_t *request, size_t request_len,
+                                 const uint8_t *ech_config, size_t ech_config_len,
+                                 int use_ech, int timeout_ms, size_t max_bytes,
+                                 FpEchResponse *out) {
     if (!out) return 1;
     memset(out, 0, sizeof(*out));
     if (!ip || !ip[0] || !host || !host[0] || !request || request_len == 0 ||
-        !ech_config || ech_config_len == 0 || port <= 0 || port > 65535 || max_bytes == 0) {
-        fp_set_error(out, 2, "invalid ECH request parameters");
+        (use_ech && (!ech_config || ech_config_len == 0)) ||
+        port <= 0 || port > 65535 || max_bytes == 0) {
+        fp_set_error(out, 2, use_ech ? "invalid ECH request parameters" : "invalid TLS request parameters");
         return 1;
     }
     int fd = fp_connect_ipv4(ip, port, timeout_ms, out);
@@ -270,16 +272,26 @@ int fp_ech_https_request(const char *ip, int port, const char *host,
         fp_take_ssl_error(out, "TLS session failed", 2);
         goto cleanup;
     }
-    if (!CNIOBoringSSL_SSL_set_min_proto_version(ssl, FP_TLS1_3_VERSION) ||
-        !CNIOBoringSSL_SSL_set_max_proto_version(ssl, FP_TLS1_3_VERSION)) {
-        fp_take_ssl_error(out, "TLS 1.3 setup failed", 2);
-        goto cleanup;
+    if (use_ech) {
+        if (!CNIOBoringSSL_SSL_set_min_proto_version(ssl, FP_TLS1_3_VERSION) ||
+            !CNIOBoringSSL_SSL_set_max_proto_version(ssl, FP_TLS1_3_VERSION)) {
+            fp_take_ssl_error(out, "TLS 1.3 setup failed", 2);
+            goto cleanup;
+        }
+    } else {
+        if (!CNIOBoringSSL_SSL_set_min_proto_version(ssl, FP_TLS1_2_VERSION) ||
+            !CNIOBoringSSL_SSL_set_max_proto_version(ssl, FP_TLS1_3_VERSION)) {
+            fp_take_ssl_error(out, "TLS version setup failed", 2);
+            goto cleanup;
+        }
     }
     CNIOBoringSSL_SSL_set_custom_verify(ssl, FP_SSL_VERIFY_PEER, fp_verify_callback);
-    CNIOBoringSSL_SSL_set_reject_unusable_ech_config(ssl, 1);
-    if (CNIOBoringSSL_SSL_set1_ech_config_list(ssl, ech_config, ech_config_len) != 1) {
-        fp_take_ssl_error(out, "ECH config rejected", 2);
-        goto cleanup;
+    if (use_ech) {
+        CNIOBoringSSL_SSL_set_reject_unusable_ech_config(ssl, 1);
+        if (CNIOBoringSSL_SSL_set1_ech_config_list(ssl, ech_config, ech_config_len) != 1) {
+            fp_take_ssl_error(out, "ECH config rejected", 2);
+            goto cleanup;
+        }
     }
     if (CNIOBoringSSL_SSL_set_tlsext_host_name(ssl, host) != 1) {
         fp_take_ssl_error(out, "SNI setup failed", 2);
@@ -370,6 +382,25 @@ cleanup:
     if (ctx) CNIOBoringSSL_SSL_CTX_free(ctx);
     close(fd);
     return result;
+}
+
+int fp_ech_https_request(const char *ip, int port, const char *host,
+                         const uint8_t *request, size_t request_len,
+                         const uint8_t *ech_config, size_t ech_config_len,
+                         int timeout_ms, size_t max_bytes,
+                         FpEchResponse *out) {
+    return fp_https_request_impl(ip, port, host, request, request_len,
+                                 ech_config, ech_config_len, 1,
+                                 timeout_ms, max_bytes, out);
+}
+
+int fp_tls_https_request(const char *ip, int port, const char *host,
+                         const uint8_t *request, size_t request_len,
+                         int timeout_ms, size_t max_bytes,
+                         FpEchResponse *out) {
+    return fp_https_request_impl(ip, port, host, request, request_len,
+                                 NULL, 0, 0,
+                                 timeout_ms, max_bytes, out);
 }
 
 const char *fp_ech_error_string(const FpEchResponse *out) {

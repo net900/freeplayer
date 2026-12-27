@@ -89,8 +89,10 @@ final class DetailViewModel: ObservableObject {
     }
 
     var reviewEpisodeId: String {
-        // Reviews are scoped to the first episode, not the resume target or feed clip.
-        episodes.first?.id ?? (source.supports(Cap.episodes) ? "" : displayItem.extraString("vid"))
+        // Reviews are scoped to the first numbered episode, not the resume target or feed clip.
+        if let numbered = episodes.first(where: { $0.index > 0 && !$0.id.isEmpty }) { return numbered.id }
+        return episodes.first(where: { !$0.id.isEmpty })?.id
+            ?? (source.supports(Cap.episodes) ? "" : displayItem.extraString("vid"))
     }
 
     var actionEpisodeId: String {
@@ -99,8 +101,13 @@ final class DetailViewModel: ObservableObject {
     }
 
     var allowsLike: Bool {
-        item != nil && !displayItem.id.isEmpty && (source.supports(Cap.like) || source.usesLocalVideoLikes)
-            && (!actionEpisodeId.isEmpty || !source.supports(Cap.episodes))
+        let episodeReady = source.hasEpisodeScopedSocial()
+            ? !reviewEpisodeId.isEmpty
+            : (!reviewEpisodeId.isEmpty || !source.supports(Cap.episodes))
+        let commentsReady = !source.detailCommentsRequireEpisode() || !reviewEpisodeId.isEmpty
+        return item != nil && !displayItem.id.isEmpty
+            && (source.supports(Cap.like) || source.usesLocalVideoLikes)
+            && episodeReady && commentsReady
     }
 
     var counters: EpisodeInteractions {
@@ -241,16 +248,50 @@ final class DetailViewModel: ObservableObject {
         }
 
         loading = false
-        if !source.usesHongguoCloudCollections {
+        if !source.usesCloudCollections {
             let cached = (try? await library.isFavorite(sourceId: source.record.id, itemId: itemId)) ?? false
             isFavorite = cached || displayItem.extra?.optionalBool("favorited") == true
         }
         async let cloudHistory: Void = syncCloudHistory()
         await refreshAccountMetadata()
+        if source.usesCloudCollections, registry?.account.loggedIn == true {
+            await registry?.refreshCloudFavorite(source: source, itemId: itemId)
+        }
         if source.supports(Cap.episodes) && source.supports(Cap.play) {
             await loadEpisodePage(reset: true)
         }
+        if registry?.account.loggedIn == true {
+            await loadCloudSocial()
+        }
         await cloudHistory
+    }
+
+    func loadCloudSocial() async {
+        guard let registry, registry.account.loggedIn, registry.active === source else { return }
+        let id = itemId
+        let vid = reviewEpisodeId
+        if source.hasEpisodeScopedSocial() && vid.isEmpty { return }
+        let likeRev = likeRevision
+        let followRev = followRevision
+        let reserveRev = reservationRevision
+        var cloudLiked: Bool?
+        if source.supports(Cap.like) {
+            cloudLiked = try? await source.likedAcrossPages(itemId: id, vid: vid)
+        }
+        guard !Task.isCancelled, registry.active === source, registry.account.loggedIn else { return }
+        if let cloudLiked, !acting, likeRev == likeRevision { isLiked = cloudLiked }
+        var cloudFollowed: Bool?
+        if source.supports(Cap.follow) {
+            cloudFollowed = try? await source.followedAcrossPages(itemId: id)
+        }
+        guard !Task.isCancelled, registry.active === source, registry.account.loggedIn else { return }
+        if let cloudFollowed, !followBusy, followRev == followRevision { isFollowed = cloudFollowed }
+        var cloudReserved: Bool?
+        if source.supports(Cap.reserve) || source.supports(Cap.reservation) {
+            cloudReserved = try? await source.reservedAcrossPages(itemId: id)
+        }
+        guard !Task.isCancelled, registry.active === source, registry.account.loggedIn else { return }
+        if let cloudReserved, !reservationBusy, reserveRev == reservationRevision { isReserved = cloudReserved }
     }
 
     func refreshAccountMetadata() async {
@@ -282,13 +323,13 @@ final class DetailViewModel: ObservableObject {
     }
 
     func loadEpisodeInteractions(episodeId: String) async {
-        guard allowsLike, episodeId == actionEpisodeId,
+        guard allowsLike, episodeId == reviewEpisodeId,
               !(acting && actingEpisodeId == episodeId) else { return }
         let revision = likeRevision
         if source.usesLocalVideoLikes {
             let ref = EpisodeReference(itemId: displayItem.id, episodeId: episodeId)
             let saved = try? await library.localVideoLiked(sourceId: source.record.id, ref: ref)
-            guard !Task.isCancelled, episodeId == actionEpisodeId,
+            guard !Task.isCancelled, episodeId == reviewEpisodeId,
                   !(acting && actingEpisodeId == episodeId), revision == likeRevision else { return }
             isLiked = saved == true
             episodeLikes = EpisodeInteractions(liked: saved)
@@ -298,7 +339,7 @@ final class DetailViewModel: ObservableObject {
         if !(acting && actingEpisodeId == episodeId) { episodeLikes = fallback; isLiked = fallback.liked == true }
         guard source.supports(Cap.stats), source.supports(Cap.like),
               let values = try? await source.stats(ids: [itemId], vid: episodeId),
-              let match = values[itemId], !Task.isCancelled, episodeId == actionEpisodeId,
+              let match = values[itemId], !Task.isCancelled, episodeId == reviewEpisodeId,
               !(acting && actingEpisodeId == episodeId), revision == likeRevision else { return }
         episodeLikes = match.interactions.fillingMissing(from: fallback)
         isLiked = episodeLikes.liked == true
@@ -403,7 +444,7 @@ final class DetailViewModel: ObservableObject {
     }
 
     func toggleFavorite() async {
-        guard !source.usesHongguoCloudCollections, !favoriteBusy else { return }
+        guard !source.usesCloudCollections, !favoriteBusy else { return }
         favoriteBusy = true
         defer { favoriteBusy = false }
         let item = displayItem
@@ -430,7 +471,7 @@ final class DetailViewModel: ObservableObject {
     }
 
     func toggleLike(episodeId: String) async {
-        guard allowsLike, episodeId == actionEpisodeId, !acting else { return }
+        guard allowsLike, episodeId == reviewEpisodeId, !acting else { return }
         likeRevision &+= 1
         acting = true
         actingEpisodeId = episodeId
@@ -447,7 +488,7 @@ final class DetailViewModel: ObservableObject {
             try await source.saveVideoLike(target, item: displayItem, ref: ref,
                                            index: currentEpisode?.index ?? 0, library: library)
         } catch {
-            if episodeId == actionEpisodeId { episodeLikes = previous; isLiked = previous.liked == true }
+            if episodeId == reviewEpisodeId { episodeLikes = previous; isLiked = previous.liked == true }
             toast?.show((error as? SourceError)?.message ?? "点赞失败")
         }
     }
@@ -507,10 +548,11 @@ final class DetailViewModel: ObservableObject {
 
     func reloadCommentsPreview() async {
         let episodeId = reviewEpisodeId
-        guard source.supports(Cap.comments), !episodeId.isEmpty else { return }
+        guard source.supports(Cap.comments),
+              !source.detailCommentsRequireEpisode() || !episodeId.isEmpty else { return }
         reviewError = nil
         do {
-            let page = try await source.comments(itemId: itemId, episodeId: episodeId, kind: "review", cursor: "", limit: 4)
+            let page = try await source.comments(itemId: itemId, episodeId: episodeId, kind: source.detailCommentsKind(), cursor: "", limit: 4)
             guard !Task.isCancelled, episodeId == reviewEpisodeId else { return }
             previewComments = page.items
             previewCommentTotal = max(page.total, page.items.count)
@@ -601,14 +643,14 @@ struct DetailView: View {
             _ = await (stats, album, related, works)
         }
         .task(id: vm.reviewEpisodeId) { await vm.reloadCommentsPreview() }
-        .task(id: vm.allowsLike ? EpisodeReference(itemId: itemId, episodeId: vm.actionEpisodeId) : nil) {
-            await vm.loadEpisodeInteractions(episodeId: vm.actionEpisodeId)
+        .task(id: vm.allowsLike ? EpisodeReference(itemId: itemId, episodeId: vm.reviewEpisodeId) : nil) {
+            await vm.loadEpisodeInteractions(episodeId: vm.reviewEpisodeId)
         }
         .onChange(of: player.request?.id) { id in
             if id == nil {
                 Task {
                     await vm.refreshHistory()
-                    await vm.loadEpisodeInteractions(episodeId: vm.actionEpisodeId)
+                    await vm.loadEpisodeInteractions(episodeId: vm.reviewEpisodeId)
                 }
             }
         }
@@ -639,6 +681,16 @@ struct DetailView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .onChange(of: registry.account.loggedIn) { loggedIn in
+            guard loggedIn else { return }
+            Task {
+                await vm.refreshAccountMetadata()
+                await vm.loadCloudSocial()
+                if source.usesCloudCollections {
+                    await registry.refreshCloudFavorite(source: source, itemId: vm.itemId)
+                }
+            }
+        }
         .sheet(isPresented: $showLogin, onDismiss: {
             let action = afterLogin
             let accepted = loginAccepted
@@ -654,7 +706,7 @@ struct DetailView: View {
         .sheet(isPresented: $showComments, onDismiss: {
             Task { await vm.reloadCommentsPreview() }
         }) {
-            CommentsSheet(source: vm.source, item: vm.displayItem, kind: "review", episodeId: vm.reviewEpisodeId)
+            CommentsSheet(source: vm.source, item: vm.displayItem, kind: vm.source.detailCommentsKind(), episodeId: vm.reviewEpisodeId)
                 .environmentObject(registry)
                 .environmentObject(toast)
                 .presentationDetents([.medium, .large])
@@ -680,12 +732,14 @@ struct DetailView: View {
                         || vm.stats?.categories.isEmpty == false {
                         ScrollView(.horizontal, showsIndicators: false) { statRow(counters) }
                     }
+                    peopleSection
                     metaFieldsSection
                     workShelf("作品系列", items: vm.series, loading: vm.loadingSeries, error: vm.seriesError, album: true)
                     relatedWorksSection
+                    directRelatedNovelSection
                     relatedGroupsSection
                     workShelf("相关推荐", items: vm.relatedItems, loading: vm.loadingRelated, error: vm.relatedError, album: false)
-                    if source.supports(Cap.comments) && !vm.reviewEpisodeId.isEmpty {
+                    if commentsReady {
                         sectionRule
                         commentsSection
                     }
@@ -805,17 +859,17 @@ struct DetailView: View {
 
     private var actionRow: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 72, maximum: 180), spacing: 6)], spacing: 6) {
-            if source.supportsHongguoCloudCollections {
+            if source.supportsCloudCollections {
                 let item = vm.displayItem
-                let saved = registry.isHongguoFavorite(item)
+                let saved = registry.isCloudFavorite(item)
                 DetailActionButton(icon: saved ? "bookmark.fill" : FpIcons.bookmark,
                                    title: "收藏", active: saved) {
                     gated {
-                        Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                        Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
                     }
                 }
-                .disabled(registry.hongguoFavoriteRequests[item.id] != nil)
-            } else if !source.usesHongguoCloudCollections {
+                .disabled(registry.cloudFavoriteRequests[item.id] != nil)
+            } else if !source.usesCloudCollections {
                 DetailActionButton(icon: vm.isFavorite ? "bookmark.fill" : FpIcons.bookmark,
                                    title: "收藏", active: vm.isFavorite) {
                     Task { await vm.toggleFavorite() }
@@ -823,7 +877,7 @@ struct DetailView: View {
                 .disabled(vm.favoriteBusy)
             }
             if vm.allowsLike {
-                let episodeId = vm.actionEpisodeId
+                let episodeId = vm.reviewEpisodeId
                 DetailActionButton(icon: vm.isLiked ? FpIcons.heartFill : FpIcons.heart,
                                    title: source.usesLocalVideoLikes ? "本机点赞" : "点赞",
                                    active: vm.isLiked, color: FpColor.accent) {
@@ -832,7 +886,7 @@ struct DetailView: View {
                 }
                 .disabled(vm.acting)
             }
-            if vm.source.supports(Cap.auth) && vm.source.supports(Cap.follow)
+            if vm.source.supports(Cap.follow)
                 && (statusCode != 3 || vm.isFollowed || !vm.source.supports(Cap.reservation)) {
                 DetailActionButton(
                     icon: vm.isFollowed ? FpIcons.bellFill : FpIcons.bell,
@@ -844,7 +898,7 @@ struct DetailView: View {
                 }
                 .disabled(vm.followBusy)
             }
-            if vm.source.supports(Cap.auth) && vm.source.supports(Cap.reservation)
+            if vm.source.supports(Cap.reservation)
                 && (!vm.source.supports(Cap.follow) || statusCode == 3 || vm.isReserved) {
                 DetailActionButton(
                     icon: vm.isReserved ? FpIcons.bellFill : FpIcons.bell,
@@ -871,10 +925,10 @@ struct DetailView: View {
                     showDownloads = true
                 }
             }
-            if vm.source.supports(Cap.comments) && !vm.reviewEpisodeId.isEmpty {
+            if commentsReady {
                 let total = (vm.previewCommentTotal ?? 0)
                 DetailActionButton(icon: FpIcons.comment,
-                                   title: total > 0 ? "剧评 \(fpCompact(Int64(total)))" : "剧评",
+                                   title: total > 0 ? "\(commentsTitle) \(fpCompact(Int64(total)))" : commentsTitle,
                                    active: false) {
                     openComments()
                 }
@@ -945,6 +999,69 @@ struct DetailView: View {
         }
     }
 
+    private func peopleNames(_ key: String) -> [String] {
+        let rows = vm.displayItem.extra?.arr(key) ?? []
+        var seen = Set<String>()
+        return rows.compactMap { raw -> String? in
+            let value: String
+            if let text = raw as? String { value = text }
+            else if let obj = raw as? JSONObject {
+                value = obj.str("name").isEmpty ? obj.str("text") : obj.str("name")
+            } else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return nil }
+            return trimmed
+        }
+    }
+
+    @ViewBuilder
+    private var peopleSection: some View {
+        let metaNames = Set(vm.displayItem.metaFields.flatMap { $0.values.map(\.text) })
+        let actors = peopleNames("actors").filter { !metaNames.contains($0) }
+        let roles = peopleNames("roles")
+        if !actors.isEmpty || !roles.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                peopleRow("演员", names: actors)
+                peopleRow("角色", names: roles)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fpSurfaceCard(padding: 14)
+            .padding(.horizontal, FpSpacing.x4)
+        }
+    }
+
+    @ViewBuilder
+    private func peopleRow(_ title: String, names: [String]) -> some View {
+        if !names.isEmpty {
+            HStack(alignment: .top, spacing: 10) {
+                Text(title).fpFont(.micro).foregroundStyle(FpColor.text3)
+                    .frame(width: 44, alignment: .leading).padding(.top, 8)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(names, id: \.self) { name in
+                            Button(name) {
+                                navigation.open(.person(userId: "", name: name))
+                            }
+                            .buttonStyle(FpButtonRowStyle())
+                            .fpFont(.body).foregroundStyle(FpColor.accent)
+                            .frame(minHeight: 36)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var directRelatedNovelSection: some View {
+        let works = vm.relatedWorks
+        if let novel = works?.novel {
+            novelCard(novel)
+        } else if let novel = vm.displayItem.extra?.obj("related_novel") {
+            novelCard(novel)
+        }
+    }
+
     @ViewBuilder
     private var metaFieldsSection: some View {
         let rows = vm.displayItem.metaFields
@@ -1010,9 +1127,6 @@ struct DetailView: View {
                 if !adaptations.isEmpty { groupShelf("相关作品", items: adaptations) }
                 if !works.comics.isEmpty { groupShelf("漫剧推荐", items: works.comics) }
                 if !works.recommends.isEmpty { groupShelf("相关推荐", items: works.recommends) }
-                if let novel = works.novel ?? vm.displayItem.extra?.obj("related_novel") {
-                    novelCard(novel)
-                }
             }
         }
     }
@@ -1154,14 +1268,14 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: FpSpacing.x2) {
             if vm.source.supports(Cap.comments) {
                 HStack {
-                    Text("剧评").fpFont(.title).foregroundStyle(FpColor.text)
+                    Text(commentsTitle).fpFont(.title).foregroundStyle(FpColor.text)
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button {
                         openComments()
                     } label: {
                         HStack(spacing: 2) {
-                            Text(vm.previewCommentTotal.map { "全部 \($0) 条" } ?? "打开剧评")
+                            Text(vm.previewCommentTotal.map { "全部 \($0) 条" } ?? "打开\(commentsTitle)")
                                 .fpFont(.body)
                             Image(systemName: FpIcons.chevronRight).font(.system(size: 11, weight: .semibold))
                                 .accessibilityHidden(true)
@@ -1176,7 +1290,7 @@ struct DetailView: View {
                 if let error = vm.reviewError {
                     FpInlineError(message: error) { Task { await vm.reloadCommentsPreview() } }
                 } else if vm.previewComments.isEmpty {
-                    Text(vm.previewCommentTotal == nil ? "正在加载剧评…" : "还没有剧评")
+                    Text(vm.previewCommentTotal == nil ? "正在加载\(commentsTitle)…" : "还没有\(commentsTitle)")
                         .fpFont(.body).foregroundStyle(FpColor.text3)
                         .padding(.horizontal, FpSpacing.x4)
                 } else {
@@ -1235,8 +1349,17 @@ struct DetailView: View {
         if let onPlay { onPlay(request) } else { player.open(request) }
     }
 
+    private var commentsReady: Bool {
+        vm.source.supports(Cap.comments)
+            && (!vm.source.detailCommentsRequireEpisode() || !vm.reviewEpisodeId.isEmpty)
+    }
+
+    private var commentsTitle: String {
+        vm.source.detailCommentsKind() == "review" ? "剧评" : "评论"
+    }
+
     private func openComments() {
-        guard !vm.reviewEpisodeId.isEmpty else { return }
+        guard commentsReady else { return }
         showComments = true
     }
 
@@ -1368,18 +1491,23 @@ struct EpisodeBrowser: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.fpFontScale) private var fontScale
     @State private var group = 0
+    @State private var sortedDesc = false
     @ScaledMetric(relativeTo: .body) private var cellWidth: CGFloat = 52
     private let groupSize = 24
     private var scaledCellWidth: CGFloat { cellWidth * CGFloat(fontScale) }
 
+    private var orderedEpisodes: [Episode] {
+        sortedDesc ? episodes.sorted { $0.index > $1.index } : episodes
+    }
     private var groupCount: Int { (episodes.count + groupSize - 1) / groupSize }
     private var currentGroup: Int? {
-        guard let id = current?.id, let index = episodes.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let id = current?.id, let index = orderedEpisodes.firstIndex(where: { $0.id == id }) else { return nil }
         return index / groupSize
     }
     private var visibleEpisodes: ArraySlice<Episode> {
-        let start = min(episodes.count, group * groupSize)
-        return episodes[start..<min(start + groupSize, episodes.count)]
+        let ordered = orderedEpisodes
+        let start = min(ordered.count, group * groupSize)
+        return ordered[start..<min(start + groupSize, ordered.count)]
     }
 
     private var subtitle: String {
@@ -1401,13 +1529,29 @@ struct EpisodeBrowser: View {
                 .buttonStyle(FpCardButtonStyle())
                 .padding(.horizontal, FpSpacing.x4)
             }
-            if groupCount > 1 {
-                HStack(spacing: 0) {
+            HStack(spacing: 0) {
+                if groupCount > 1 {
                     rangeSelector
-                    if let currentGroup, currentGroup != group {
-                        FpIconButton(icon: FpIcons.scope, label: "定位当前集", tint: FpColor.accent) { jumpToCurrent() }
-                            .padding(.trailing, FpSpacing.x2)
+                } else {
+                    Spacer(minLength: 0)
+                }
+                if episodes.count > 1 {
+                    Button {
+                        sortedDesc.toggle()
+                        jumpToCurrent()
+                    } label: {
+                        Text(sortedDesc ? "正序" : "倒序")
+                            .fpFont(.body)
+                            .foregroundStyle(FpColor.accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
                     }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel(sortedDesc ? "切换为正序" : "切换为倒序")
+                }
+                if let currentGroup, currentGroup != group {
+                    FpIconButton(icon: FpIcons.scope, label: "定位当前集", tint: FpColor.accent) { jumpToCurrent() }
+                        .padding(.trailing, FpSpacing.x2)
                 }
             }
             ScrollViewReader { proxy in
@@ -1452,6 +1596,7 @@ struct EpisodeBrowser: View {
                     // group they are browsing; only clamp the page range.
                     group = min(group, max(0, groupCount - 1))
                 }
+                .onChange(of: sortedDesc) { _ in group = 0 }
             }
             .id(group)
         }

@@ -4,7 +4,7 @@ import AVKit
 import Combine
 
 enum PlayerSheet: String, Identifiable {
-    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series, tracks, skip, together
+    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series, tracks, skip, together, aspect
     var id: String { rawValue }
 }
 
@@ -45,6 +45,8 @@ struct PlayerScreen: View {
     @State private var showLogin = false
     @State private var pendingLike: EpisodeReference?
     @State private var pendingFavorite: Item?
+    @State private var pendingDanmakuDraft = ""
+    @State private var danmakuDraftToRestore = ""
     @State private var commentReference: EpisodeReference?
     @State private var selectedWork: Item?
     @State private var pendingPlayback: PlaybackRequest?
@@ -119,7 +121,8 @@ struct PlayerScreen: View {
                         timeProvider: { vm.currentTimeSeconds() },
                         settings: settings.settings,
                         playing: vm.isPlaying && scenePhase == .active,
-                        rate: vm.playbackSpeed
+                        rate: vm.playbackSpeed,
+                        emojiMap: EmojiStore.shared.map(for: source.record.id)
                     )
                 }
                 if vm.sidecarSubtitleEnabled, !vm.subtitleCues.isEmpty, sheet == nil {
@@ -187,6 +190,7 @@ struct PlayerScreen: View {
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
         .onAppear {
+            vm.setNetworkWiFi(network.isWiFi)
             vm.isTogetherGuest = together.isActive && !together.isHost
             vm.onUserSeek = { self.hostSeekAt = Int64(Date().timeIntervalSince1970 * 1000) }
             if let state = together.remoteState { applyTogetherState(state) }
@@ -249,6 +253,11 @@ struct PlayerScreen: View {
             // Let the episode resolve first; switching episodes should not cancel a series lookup.
             do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
             await vm.loadSeries()
+        }
+        .task(id: "\(vm.item.id)|\(registry.account.loggedIn)|\(registry.account.userId)") {
+            if source.usesCloudCollections && registry.account.loggedIn {
+                await registry.refreshCloudFavorite(source: source, itemId: vm.item.id)
+            }
         }
         .onDisappear {
             backgroundPauseTask?.cancel()
@@ -382,7 +391,11 @@ struct PlayerScreen: View {
         .onChange(of: vm.canChangeQuality) { available in
             if !available && sheet == .quality { closeSheet() }
         }
+        .onChange(of: network.isWiFi) { wifi in
+            vm.setNetworkWiFi(wifi)
+        }
         .onChange(of: network.generation) { _ in
+            vm.setNetworkWiFi(network.isWiFi)
             vm.networkChanged()
         }
         .onReceive(saveTimer) { _ in
@@ -425,6 +438,7 @@ struct PlayerScreen: View {
         .sheet(isPresented: $showLogin, onDismiss: {
             pendingLike = nil
             pendingFavorite = nil
+            pendingDanmakuDraft = ""
             if resumeAfterLogin {
                 resumeAfterLogin = false
                 vm.resumePlayback()
@@ -440,11 +454,21 @@ struct PlayerScreen: View {
                     }
                     if let item = pendingFavorite, vm.item.id == item.id {
                         pendingFavorite = nil
-                        Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                        Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
+                    }
+                    if !pendingDanmakuDraft.isEmpty {
+                        danmakuDraftToRestore = pendingDanmakuDraft
+                        pendingDanmakuDraft = ""
+                        DispatchQueue.main.async { sheet = .danmaku }
                     }
                     showLogin = false
                 },
-                onCancel: { pendingLike = nil; pendingFavorite = nil; showLogin = false }
+                onCancel: {
+                    pendingLike = nil
+                    pendingFavorite = nil
+                    pendingDanmakuDraft = ""
+                    showLogin = false
+                }
             )
             .environmentObject(registry)
             .environmentObject(toast)
@@ -669,9 +693,9 @@ struct PlayerScreen: View {
     private var interactionRow: some View {
         if let reference = vm.episodeReference {
             HStack(spacing: 4) {
-                if source.supportsHongguoCloudCollections {
+                if source.supportsCloudCollections {
                     let item = vm.item
-                    FpActionRailButton(icon: FpIcons.bookmark, label: "收藏作品", active: registry.isHongguoFavorite(item)) {
+                    FpActionRailButton(icon: FpIcons.bookmark, label: "收藏作品", active: registry.isCloudFavorite(item)) {
                         if !registry.account.loggedIn {
                             resumeAfterLogin = vm.hasPlaybackIntent
                             vm.pause()
@@ -679,10 +703,10 @@ struct PlayerScreen: View {
                             sheet = nil
                             showLogin = true
                         } else {
-                            Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                            Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
                         }
                     }
-                    .disabled(registry.hongguoFavoriteRequests[item.id] != nil)
+                    .disabled(registry.cloudFavoriteRequests[item.id] != nil)
                 }
                 if source.supports(Cap.like) || source.usesLocalVideoLikes {
                     FpActionRailButton(icon: FpIcons.heart, label: source.usesLocalVideoLikes ? "本机点赞" : "点赞",
@@ -698,8 +722,10 @@ struct PlayerScreen: View {
                     }
                     .disabled(vm.liking)
                 }
-                if source.supports(Cap.comments) && !reference.episodeId.isEmpty {
-                    FpActionRailButton(icon: FpIcons.comment, label: "本集评论",
+                if source.supports(Cap.comments)
+                    && (!source.detailCommentsRequireEpisode() || !reference.episodeId.isEmpty) {
+                    FpActionRailButton(icon: FpIcons.comment,
+                                       label: source.detailCommentsKind() == "review" ? "剧评" : "本集评论",
                                        count: vm.episodeInteractions.comments.map(fpCompact) ?? "") {
                         resumeAfterComments = vm.hasPlaybackIntent
                         vm.pause()
@@ -942,6 +968,7 @@ struct PlayerScreen: View {
             commentReference = nil
             Task { await vm.loadEpisodeInteractions() }
         }
+        if sheet == .danmaku { danmakuDraftToRestore = "" }
         sheet = nil
         if resumeAfterComments {
             resumeAfterComments = false
@@ -1038,8 +1065,14 @@ struct PlayerScreen: View {
                         sheet = nil
                         return
                     }
-                    if existing?.isDownloading == true {
+                    if let existing, existing.isDownloading {
                         toast.show("正在下载中")
+                        sheet = nil
+                        return
+                    }
+                    if let existing, existing.isPaused {
+                        downloadStore.resume(id: existing.id, source: source)
+                        toast.show("已继续下载")
                         sheet = nil
                         return
                     }
@@ -1057,7 +1090,9 @@ struct PlayerScreen: View {
                     toast.show("已加入离线下载")
                     sheet = nil
                 } label: {
-                    Label(existing?.isCompleted == true ? "已下载" : (existing?.isDownloading == true ? "下载中…" : "下载本集"),
+                    Label(existing?.isCompleted == true ? "已下载"
+                          : (existing?.isDownloading == true ? "下载中…"
+                             : (existing?.isPaused == true ? "继续下载" : "下载本集")),
                           systemImage: existing?.isCompleted == true ? "checkmark.circle.fill" : FpIcons.download)
                         .fpFont(.body)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -1115,7 +1150,16 @@ struct PlayerScreen: View {
                 onSeries: hasWorkSeries ? { sheet = .series } : nil
             )
         case .danmaku:
-            DanmakuPanel(vm: vm, clock: vm.clock, settings: settings, onClose: closeSheet)
+            DanmakuPanel(vm: vm, clock: vm.clock, settings: settings,
+                         initialDraft: danmakuDraftToRestore,
+                         onNeedLogin: { text in
+                             resumeAfterLogin = vm.hasPlaybackIntent
+                             vm.pause()
+                             pendingDanmakuDraft = text
+                             sheet = nil
+                             showLogin = true
+                         },
+                         onClose: closeSheet)
         case .tracks:
             trackSheet
         case .skip:
@@ -1133,14 +1177,20 @@ struct PlayerScreen: View {
                 canDanmaku: source.supports(Cap.danmaku),
                 rate: vm.rate,
                 qualityLabel: vm.renderedResolution.isEmpty ? "" : "当前 " + vm.renderedResolution,
+                aspectLabel: aspectLabel(settings.settings.playerAspect),
                 episodeLabel: vm.currentEpisode?.displayTitle ?? "",
                 onQuality: { sheet = .quality },
+                onAspect: { sheet = .aspect },
                 onSpeed: { sheet = .speed },
                 onEpisodes: { sheet = .episodes },
                 onDanmaku: { sheet = .danmaku },
                 onSettings: { sheet = .settings },
                 onClose: closeSheet
             ) { moreActions }
+        case .aspect:
+            AspectSheet(current: settings.settings.playerAspect, onSelect: { value in
+                settings.update { $0.playerAspect = value }
+            }, onClose: closeSheet)
         case .settings:
             PlayerSettingsSheet(vm: vm, settings: settings, showAutoNext: canSelectEpisodes,
                                 onDanmakuSettings: source.supports(Cap.danmaku) ? { sheet = .danmakuSettings } : nil,
@@ -1149,7 +1199,8 @@ struct PlayerScreen: View {
             DanmakuPanel(vm: vm, clock: vm.clock, settings: settings, onClose: closeSheet, onBack: { sheet = .settings })
         case .comments:
             if let reference = commentReference, reference == vm.episodeReference {
-                CommentsSheet(source: source, item: vm.item, kind: "comment", episodeId: reference.episodeId, onClose: closeSheet)
+                CommentsSheet(source: source, item: vm.item, kind: source.detailCommentsKind(),
+                              episodeId: reference.episodeId, onClose: closeSheet)
                     .environmentObject(registry)
                     .environmentObject(toast)
             }
@@ -1458,6 +1509,14 @@ struct PlayerScreen: View {
             vm.hideChrome()
         } else {
             bumpChrome()
+        }
+    }
+
+    private func aspectLabel(_ value: String) -> String {
+        switch value {
+        case "zoom": return "铺满"
+        case "fill": return "拉伸"
+        default: return "适应"
         }
     }
 

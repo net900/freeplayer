@@ -86,7 +86,7 @@ final class ThumbPreviewStore: ObservableObject {
         ) else { return nil }
         let (raw, response) = result
         guard (200...299).contains(response.statusCode), !raw.isEmpty else { return nil }
-        let data = HuangguoCoverDecrypt.decryptIfNeeded(raw, host: url.host ?? "")
+        let data = SourceImageDecryptPolicy.shared.decryptIfNeeded(raw, host: url.host ?? "")
         return UIImage(data: data)
     }
 }

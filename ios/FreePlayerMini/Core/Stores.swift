@@ -2,10 +2,6 @@ import Foundation
 import Combine
 
 final class SourceStore {
-    static let jiguangAsset = "sources_jiguang.js"
-    static let jiguangURL = "https://freeplayer.8a5.cn/sources/jiguang.js"
-    static let jiguangSHA = "4ec12392cad810a511eee01e1a23af17299238fa78aedad348dc6f1e63fd3229"
-    static let jiguangVersion = "1.0.0"
 
     private let db: Database
 
@@ -64,26 +60,7 @@ final class SourceStore {
         try await db.write("UPDATE sources SET enabled = ? WHERE id = ?", [enabled ? 1 : 0, id])
     }
 
-    func seedBuiltins() async throws {
-        let existing = try await all()
-        let ids = Set(existing.map(\.id))
-        if !ids.contains("hongguo") {
-            try await upsert(SourceRecord(
-                id: "hongguo", name: "红果短剧", kind: .gateway,
-                builtin: true, order: 0
-            ))
-        }
-        if !ids.contains("jiguang") {
-            try await upsert(SourceRecord(
-                id: "jiguang", name: "极光影院", kind: .localJs,
-                jsAsset: Self.jiguangAsset,
-                packageUrl: Self.jiguangURL,
-                packageSha256: Self.jiguangSHA,
-                packageVersion: Self.jiguangVersion,
-                builtin: true, order: 1
-            ))
-        }
-    }
+    func seedBuiltins() async throws {}
 
     private static func record(_ row: [String: Any]) -> SourceRecord {
         let kind = SourceKind(rawValue: FPDatabaseValues.string(row, "kind")) ?? .protocolSource

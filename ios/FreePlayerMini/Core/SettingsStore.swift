@@ -26,6 +26,7 @@ struct AppSettings {
     var danmakuBlockWords: String = ""
     var clientId: String = ""
     var activeSourceId: String = ""
+    var sourceChosen: Bool = false
     var diagnostics: Bool = false
     var v2Paging: String = "source"
     var skipIntroOutro: Bool = false
@@ -92,7 +93,7 @@ final class SettingsStore: ObservableObject {
             themeMode: ["dark", "light", "system"].contains(theme) ? theme : "dark",
             fontScale: min(130, max(85, font)),
             defaultQuality: defaults.string(forKey: "default_quality") ?? "auto",
-            defaultSpeed: min(3.0, max(0.5, speed)),
+            defaultSpeed: min(5.0, max(0.25, speed)),
             autoNext: defaults.object(forKey: "auto_next") as? Bool ?? true,
             autoPip: defaults.object(forKey: "auto_pip") as? Bool ?? false,
             backgroundPlay: defaults.object(forKey: "background_play") as? Bool ?? true,
@@ -113,6 +114,7 @@ final class SettingsStore: ObservableObject {
             danmakuBlockWords: defaults.string(forKey: "danmaku_block_words") ?? "",
             clientId: clientId,
             activeSourceId: defaults.string(forKey: "active_source_id") ?? "",
+            sourceChosen: defaults.bool(forKey: "source_chosen"),
             diagnostics: defaults.object(forKey: "diagnostics") as? Bool ?? false,
             v2Paging: ["source", "pages", "load_more"].contains(defaults.string(forKey: "v2_paging") ?? "source")
                 ? (defaults.string(forKey: "v2_paging") ?? "source") : "source",
@@ -140,7 +142,7 @@ final class SettingsStore: ObservableObject {
         var next = settings
         transform(&next)
         next.fontScale = min(130, max(85, next.fontScale))
-        next.defaultSpeed = min(3.0, max(0.5, next.defaultSpeed))
+        next.defaultSpeed = min(5.0, max(0.25, next.defaultSpeed))
         next.preloadCount = min(3, max(1, next.preloadCount))
         next.danmakuFontSp = min(28, max(12, next.danmakuFontSp))
         next.danmakuOpacity = min(100, max(25, next.danmakuOpacity))
@@ -173,6 +175,27 @@ final class SettingsStore: ObservableObject {
 
     func setActiveSource(_ id: String) {
         update { $0.activeSourceId = id }
+    }
+
+    func setChosenSource(_ id: String) {
+        update {
+            $0.activeSourceId = id
+            $0.sourceChosen = !id.isEmpty
+        }
+    }
+
+    /// Clear user history/settings while keeping the generated client id and
+    /// installed sources, matching Android's "clear all data" behaviour.
+    func resetAllPreservingSources() {
+        let keepClientId = settings.clientId
+        let keepSource = settings.activeSourceId
+        let keepChosen = settings.sourceChosen && !keepSource.isEmpty
+        var next = AppSettings()
+        next.clientId = keepClientId
+        next.activeSourceId = keepSource
+        next.sourceChosen = keepChosen
+        settings = next
+        persist(next)
     }
 
     func resetDanmakuSettings() {
@@ -228,6 +251,7 @@ final class SettingsStore: ObservableObject {
         defaults.set(value.downloadWifiOnly, forKey: "download_wifi_only")
         defaults.set(value.mobileDownloadNoticeSeen, forKey: "mobile_download_notice_seen")
         defaults.set(value.activeSourceId, forKey: "active_source_id")
+        defaults.set(value.sourceChosen, forKey: "source_chosen")
         defaults.set(value.diagnostics, forKey: "diagnostics")
     }
 }

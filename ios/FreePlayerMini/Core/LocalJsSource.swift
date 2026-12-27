@@ -536,9 +536,8 @@ final class LocalJsSource: SourceAdapter {
         self.upstreamHost = URL(string: upstream)?.host?.lowercased() ?? ""
 
         var caps = Set(meta.capabilities.map { $0.lowercased() })
-        // jiguang declares neither hero nor suggest even though the script
-        // implements both. A capability backed by `urls.*` + `parse*` is real,
-        // so expose it instead of hiding a working feature.
+        // A capability backed by `urls.*` + `parse*` is real; expose it
+        // instead of hiding a working feature.
         if meta.flags.hero { caps.insert(Cap.hero) }
         if meta.flags.suggest { caps.insert(Cap.suggest) }
         if meta.flags.rankMeta { caps.insert(Cap.rankMeta) }
@@ -684,12 +683,8 @@ final class LocalJsSource: SourceAdapter {
         try upstream?.checkPlaybackAccess()
         let upstreamData = upstream?.obj("data")
         try upstreamData?.checkPlaybackAccess()
-        // Bundled Jiguang's parser omits login flags and deduplicates URLs; the
-        // upstream needLogin/flag markers are informational only and must never
-        // hide otherwise playable qualities (all real CDN URLs play without
-        // login). Only explicit protocol error codes gate playback.
-        let upstreamRows: [JSONObject]? = record.builtin && record.id == "jiguang"
-            ? upstreamData.map { Array($0.objects("list").prefix(128)) } : nil
+        // Only explicit protocol error codes gate playback.
+        let upstreamRows: [JSONObject]? = nil
         let upstreamByURL = upstreamRows.map { Dictionary(grouping: $0, by: { $0.str("url") }) }
         guard let raw = try await parseObject("parsePlay", text: text, ctx: ctx) else {
             throw SourceError("源没有返回播放地址", kind: .business)

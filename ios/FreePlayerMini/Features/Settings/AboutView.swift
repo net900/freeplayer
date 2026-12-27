@@ -28,7 +28,7 @@ struct AboutView: View {
                         infoRow("源协议", "SourceProtocol V1 / V2")
                         infoRow("脚本运行时", "JavaScriptCore · __FP_SOURCE_V2")
                         infoRow("客户端 ID", settings.settings.clientId)
-                        infoRow("内置源", "极光影院（本地 JS） · 红果短剧（远程网关）")
+                        infoRow("内容源", "由用户添加的 SourceProtocol 脚本或远程网关")
                     }
 
                     infoCard {

@@ -47,7 +47,7 @@ private struct DiscoverCatalog: View {
     }
 
     private var caps: Set<String> { source.capabilities }
-    private var rankFirst: Bool { source.usesHongguoRankContract && caps.has(Cap.rank) }
+    private var rankFirst: Bool { source.supports(Cap.rankMeta) && caps.has(Cap.rank) }
     private var hasPosters: Bool { caps.hasAny([Cap.new, Cap.category, Cap.feed]) }
     private var categoryFirst: Bool {
         caps.has(Cap.category) && (source.presentsShortDramaFeed || !caps.has(Cap.new))
@@ -281,6 +281,8 @@ struct DiscoverSkeleton: View {
 struct DiscoverGrid: View {
     let items: [Item]
     var numbered = false
+    var reservedIds: Set<String> = []
+    var onReserve: ((Item) -> Void)? = nil
     var onLast: (() -> Void)? = nil
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var navigation: NavigationCoordinator
@@ -301,6 +303,21 @@ struct DiscoverGrid: View {
                             FpRemoteImage(url: item.cover, fallbackTitle: item.title)
                             Text(item.title).fpFont(.body).foregroundStyle(FpColor.text).lineLimit(2)
                         }
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if reservedIds.contains(item.id) {
+                        Text("已预约")
+                            .fpFont(.micro).foregroundStyle(FpColor.onAccent)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(FpColor.accent, in: Capsule())
+                            .padding(6)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contextMenu {
+                    if let onReserve {
+                        Button(reservedIds.contains(item.id) ? "取消预约" : "预约") { onReserve(item) }
                     }
                 }
                 .onAppear { if index == items.count - 1 { onLast?() } }

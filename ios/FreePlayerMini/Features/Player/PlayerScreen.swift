@@ -88,6 +88,8 @@ final class PlayerViewModel: ObservableObject {
     var onUserSeek: (() -> Void)?
     private var allowingTogetherControl = false
     @Published var danmakuEnabled: Bool
+    var danmakuSendNeedsLogin = false
+    private var networkIsWiFi = true
 
     private var resolver: PlaybackResolver?
     private var toast: ToastCenter?
@@ -265,6 +267,7 @@ final class PlayerViewModel: ObservableObject {
         guard !episodeId.isEmpty || !source.supports(Cap.episodes) else { return }
         preloadedNextEpisodeID = ""
         preloadTask?.cancel()
+        preloadTask = nil
         let resume = pendingSeek ?? (position > 0 ? position : Double(max(0, request.startPositionMs)) / 1000)
         let keepPlayback = wantsPlayback
         let episode = currentEpisode ?? matchingEpisode(episodeId)
@@ -284,21 +287,36 @@ final class PlayerViewModel: ObservableObject {
         self.settings = settings
         self.request = request
         self.item = Item.minimal(id: request.itemId, title: request.title, cover: request.cover)
-        self.rate = settings.settings.defaultSpeed
+        self.rate = SeriesSpeedStore.load(sourceId: source.record.id, itemId: request.itemId)
+            ?? settings.settings.defaultSpeed
         self.danmakuEnabled = settings.settings.danmakuEnabled && source.supports(Cap.danmaku)
+    }
+
+    func setNetworkWiFi(_ wifi: Bool) {
+        networkIsWiFi = wifi
+    }
+
+    private var dataSaverActive: Bool {
+        settings.dataSaverActive(isWiFi: networkIsWiFi)
+    }
+
+    private func nextEpisodeTarget() -> Episode? {
+        Episode.next(
+            in: episodes,
+            currentId: currentEpisode?.id ?? playbackEpisodeID,
+            currentIndex: currentEpisode?.index ?? episodeIndex,
+            planNextId: plan?.nextEpisodeId ?? ""
+        )
     }
 
     var title: String { item.title.isEmpty ? request.title : item.title }
     var episodeIndex: Int { currentEpisode?.index ?? 0 }
     var canGoNext: Bool {
-        guard let current = currentEpisode,
-              let index = episodes.firstIndex(where: { $0.id == current.id }) else { return false }
-        return index + 1 < episodes.count || !episodeCursor.isEmpty
+        nextEpisodeTarget() != nil || !episodeCursor.isEmpty
     }
     var canGoPrevious: Bool {
-        guard let current = currentEpisode,
-              let index = episodes.firstIndex(where: { $0.id == current.id }) else { return false }
-        return index > 0
+        Episode.previous(in: episodes, currentId: currentEpisode?.id ?? playbackEpisodeID,
+                         currentIndex: currentEpisode?.index ?? episodeIndex) != nil
     }
     var canChangeQuality: Bool { Set(streams.map(\.url)).count > 1 }
     var playbackEpisodeID: String {
@@ -358,12 +376,11 @@ final class PlayerViewModel: ObservableObject {
     /// Resolve the next episode's signed plan ahead of time so auto-next does
     /// not start with a network round trip after the current item ends.
     private func preloadNextEpisodeIfNeeded() {
-        guard didSetup, !Task.isCancelled, settings.settings.autoNext,
-              source.supports(Cap.episodes), let current = currentEpisode,
-              let index = episodes.firstIndex(where: { $0.id == current.id }),
-              index + 1 < episodes.count else { return }
-        let next = episodes[index + 1]
-        guard !next.id.isEmpty, next.id != preloadedNextEpisodeID else { return }
+        guard didSetup, !Task.isCancelled, settings.settings.preload,
+              !isTogetherGuest, !dataSaverActive,
+              !(settings.settings.wifiOnlyPreload && !networkIsWiFi),
+              source.supports(Cap.episodes), let next = nextEpisodeTarget(),
+              !next.id.isEmpty, next.id != preloadedNextEpisodeID else { return }
         preloadedNextEpisodeID = next.id
         preloadTask?.cancel()
         let resolver = playbackResolver(quality: settings.settings.defaultQuality)
@@ -949,7 +966,8 @@ final class PlayerViewModel: ObservableObject {
             saveProgress(completed: true)
             return
         }
-        let willAutoNext = playbackActive && settings.settings.autoNext && canGoNext
+        let willAutoNext = playbackActive && settings.settings.autoNext
+            && !dataSaverActive && canGoNext
         automaticTransition = willAutoNext
         state = .ended
         isPlaying = false
@@ -1041,7 +1059,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func togetherSetRate(_ value: Double) {
-        let next = min(3, max(0.5, value))
+        let next = min(5, max(0.25, value))
         guard next != rate else { return }
         allowingTogetherControl = true
         defer { allowingTogetherControl = false }
@@ -1116,7 +1134,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func setRate(_ value: Double) {
-        let next = min(3, max(0.5, value))
+        let next = min(5, max(0.25, value))
         guard next != rate else { return }
         rate = next
         if temporaryRate == nil && wantsPlayback && state != .opening && state != .error
@@ -1135,8 +1153,12 @@ final class PlayerViewModel: ObservableObject {
     func persistRate() {
         rateSaveTask?.cancel()
         rateSaveTask = nil
-        guard rate != settings.settings.defaultSpeed else { return }
-        settings.update { $0.defaultSpeed = rate }
+        guard rate.isFinite, rate >= 0.25, rate <= 5 else { return }
+        if request.itemId.isEmpty {
+            settings.update { $0.defaultSpeed = rate }
+        } else {
+            SeriesSpeedStore.save(rate, sourceId: source.record.id, itemId: request.itemId)
+        }
     }
 
     func setTemporaryRate(_ value: Double?) {
@@ -1306,22 +1328,18 @@ final class PlayerViewModel: ObservableObject {
 
     func nextEpisode(manual: Bool) async {
         guard permitTogetherControl() else { return }
-        guard let current = currentEpisode,
-              let index = episodes.firstIndex(where: { $0.id == current.id }) else {
-            if manual { toast?.show("请从选集选择要播放的剧集") }
-            else { automaticTransition = false; showChrome() }
-            return
-        }
         let revision = loadRevision
         playbackRecoveryAttempts = 0
-        if index + 1 >= episodes.count && !episodeCursor.isEmpty {
+        var target = nextEpisodeTarget()
+        if target == nil && !episodeCursor.isEmpty {
             await waitForEpisodeLoad()
-            if index + 1 >= episodes.count && !episodeCursor.isEmpty && !loadingEpisodes {
+            if nextEpisodeTarget() == nil && !episodeCursor.isEmpty && !loadingEpisodes {
                 await loadEpisodePage()
             }
+            target = nextEpisodeTarget()
         }
         guard didSetup, revision == loadRevision, !Task.isCancelled else { return }
-        guard index + 1 < episodes.count else {
+        guard let target else {
             if manual {
                 toast?.show(episodesError ?? (episodeCursor.isEmpty ? "已经是最后一集" : "可在选集继续加载"))
             } else {
@@ -1331,15 +1349,22 @@ final class PlayerViewModel: ObservableObject {
             return
         }
         saveProgress()
-        await openEpisode(episodes[index + 1], softTransition: true)
+        // A plan-provided next id may not be listed yet; keep it selectable so
+        // auto-next can chain episodes before the next page arrives.
+        if matchingEpisode(target.id) == nil {
+            episodes = Episode.ordered(episodes + [target])
+        }
+        await openEpisode(target, softTransition: true)
     }
 
     func previousEpisode() {
         guard permitTogetherControl() else { return }
-        guard let current = currentEpisode,
-              let index = episodes.firstIndex(where: { $0.id == current.id }),
-              index > 0 else { return }
-        selectEpisode(episodes[index - 1])
+        guard let target = Episode.previous(
+            in: episodes,
+            currentId: currentEpisode?.id ?? playbackEpisodeID,
+            currentIndex: currentEpisode?.index ?? episodeIndex
+        ) else { return }
+        selectEpisode(target)
     }
 
     func retry() {
@@ -1614,10 +1639,16 @@ final class PlayerViewModel: ObservableObject {
         guard let ref = episodeReference else { return }
         let revision = loadRevision
         let reaction = likeRevision
+        var cloudLiked: Bool?
         if source.usesLocalVideoLikes {
             let saved = try? await library.localVideoLiked(sourceId: source.record.id, ref: ref)
             guard didSetup, revision == loadRevision, reaction == likeRevision, !Task.isCancelled, episodeReference == ref, !liking else { return }
             episodeInteractions.liked = saved
+        } else if source.supports(Cap.like), source.account.loggedIn,
+                  source.hasEpisodeScopedSocial() || !ref.episodeId.isEmpty {
+            cloudLiked = try? await source.likedAcrossPages(itemId: ref.itemId, vid: ref.episodeId)
+            guard didSetup, revision == loadRevision, reaction == likeRevision, !Task.isCancelled, episodeReference == ref, !liking else { return }
+            if let cloudLiked { episodeInteractions.liked = cloudLiked }
         }
         guard !Task.isCancelled, !ref.episodeId.isEmpty, source.supports(Cap.stats) else { return }
         let results = try? await source.stats(ids: [ref.itemId], vid: ref.episodeId)
@@ -1625,6 +1656,9 @@ final class PlayerViewModel: ObservableObject {
               let stats = results?[ref.itemId], reaction == likeRevision, !liking else { return }
         var values = stats.interactions.fillingMissing(from: episodeInteractions)
         if source.usesLocalVideoLikes { values.liked = episodeInteractions.liked; values.likes = nil }
+        else if source.supports(Cap.like), source.account.loggedIn {
+            values.liked = cloudLiked ?? episodeInteractions.liked
+        }
         episodeInteractions = values
     }
 
@@ -1886,18 +1920,36 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func sendDanmaku(_ text: String) async -> Bool {
+        danmakuSendNeedsLogin = false
         guard source.supports(Cap.danmakuSend), let episodeID = plan?.episodeId, !episodeID.isEmpty else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        let offset = max(0, currentTimeSeconds())
         do {
             _ = try await source.sendDanmaku(
                 itemId: item.id, episodeId: episodeID, text: trimmed,
-                offsetSec: Int(position)
+                offsetSec: Int(offset)
             )
-            toast?.show("已发送，审核通过后所有人可见")
+            let line = DanmakuLine(
+                id: "local-\(Int(Date().timeIntervalSince1970 * 1000))",
+                time: offset, text: trimmed, color: settings.settings.danmakuColor,
+                mode: "scroll", likeCount: 0, liked: false, userName: "我"
+            )
+            danmakuLines.append(line)
+            danmakuLines.sort { $0.time < $1.time }
+            if !danmakuEnabled {
+                danmakuEnabled = true
+                settings.update { $0.danmakuEnabled = true }
+            }
+            toast?.show("弹幕已发送")
             return true
         } catch {
-            toast?.show((error as? SourceError)?.message ?? "弹幕发送失败")
+            let sourceError = error as? SourceError
+            if sourceError?.needsLogin == true || sourceError?.message.contains("登录") == true {
+                danmakuSendNeedsLogin = true
+                return false
+            }
+            toast?.show(sourceError?.message ?? "弹幕发送失败")
             return false
         }
     }

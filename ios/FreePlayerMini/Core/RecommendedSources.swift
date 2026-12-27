@@ -140,13 +140,6 @@ func normalizedSourceURL(_ raw: String) -> String {
 }
 
 extension RecommendedSource {
-    var isHongguoV2: Bool {
-        let package = normalizedSourceURL(packageUrl)
-        let wantedId = id.lowercased()
-        return wantedId == "hongguo-v2" || wantedId == "src_hongguo_v2" || wantedId == "src_hongguo"
-            || package.hasSuffix("/hongguo-v2.js") || normalizedSourceURL(url).hasSuffix("/hongguo-v2.js")
-    }
-
     func matchesInstalled(_ record: SourceRecord) -> Bool {
         guard record.enabled, record.kind != .gateway else { return false }
         let srcPackage = normalizedSourceURL(packageUrl)
@@ -156,9 +149,6 @@ extension RecommendedSource {
         let installedBase = normalizedSourceURL(record.baseUrl)
         if !srcBase.isEmpty, !installedBase.isEmpty, srcBase == installedBase { return true }
         if !id.isEmpty, record.id == id || record.id.hasPrefix(id + "_") { return true }
-        if isHongguoV2, record.isLocalJs,
-           record.id == "hongguo-v2" || record.id.hasPrefix("hongguo-v2_")
-               || normalizedSourceURL(record.packageUrl).hasSuffix("/hongguo-v2.js") { return true }
         if kind == "local-js", record.isLocalJs, record.packageUrl.isEmpty, !id.isEmpty,
            record.manifestJson.contains("\"id\":\"\(id)\"") { return true }
         return false
@@ -191,14 +181,12 @@ func isLegacyLocalGatewayRecord(_ record: SourceRecord) -> Bool {
         || text.contains("freeplayer_core") || text.contains("freeplayer-gateway")
         || text.contains("freeplayer_gateway")
         || record.name.contains("本地核心") || record.name.contains("云端核心")
-        || record.name.contains("红果完整版") || record.name.contains("本地网关")
-        || record.name.contains("红果网关") || record.name.contains("本地核心网关") {
+        || record.name.contains("本地网关") || record.name.contains("本地核心网关") {
         return true
     }
     let url = record.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let loopback = url.hasPrefix("http://127.0.0.1") || url.hasPrefix("https://127.0.0.1")
         || url.hasPrefix("http://localhost") || url.hasPrefix("https://localhost")
         || url.hasPrefix("http://[::1]") || url.hasPrefix("https://[::1]")
-    return loopback && (record.kind == .protocolSource || record.name.contains("红果")
-        || record.name.lowercased().contains("hongguo") || record.id.lowercased().contains("hongguo"))
+    return loopback && record.kind == .protocolSource
 }

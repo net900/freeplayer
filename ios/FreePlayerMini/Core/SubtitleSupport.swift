@@ -245,6 +245,32 @@ struct SeriesSkipOverride: Codable, Equatable {
     var outroSec: Int
 }
 
+/// Per-series playback speed override. Missing entries fall back to the
+/// global default setting, mirroring the Android SeriesSpeedStore.
+enum SeriesSpeedStore {
+    private static func key(_ sourceId: String, _ itemId: String) -> String {
+        "series_speed_\(sourceId)_\(itemId)"
+    }
+
+    static func load(sourceId: String, itemId: String) -> Double? {
+        guard !itemId.isEmpty else { return nil }
+        let key = key(sourceId, itemId)
+        guard UserDefaults.standard.object(forKey: key) != nil else { return nil }
+        let value = UserDefaults.standard.double(forKey: key)
+        return value.isFinite && value >= 0.25 && value <= 5.0 ? value : nil
+    }
+
+    static func save(_ speed: Double, sourceId: String, itemId: String) {
+        guard !itemId.isEmpty, speed.isFinite else { return }
+        UserDefaults.standard.set(min(5.0, max(0.25, speed)), forKey: key(sourceId, itemId))
+    }
+
+    static func clear(sourceId: String, itemId: String) {
+        guard !itemId.isEmpty else { return }
+        UserDefaults.standard.removeObject(forKey: key(sourceId, itemId))
+    }
+}
+
 enum SeriesSkipStore {
     private static func key(_ sourceId: String, _ itemId: String) -> String {
         "series_skip_\(sourceId)_\(itemId)"

@@ -505,13 +505,6 @@ struct SearchView: View {
                     .padding(.horizontal, FpSpacing.x4)
                 }
                 .padding(.bottom, FpSpacing.x2)
-            } else if source.record.id == "hongguo" {
-                FpSegmented(
-                    items: [(value: 0, label: "全部"), (value: 1, label: "剧集"), (value: 2, label: "视频")],
-                    selection: Binding(get: { vm.tab }, set: { vm.selectTab($0) })
-                )
-                .padding(.horizontal, FpSpacing.x4)
-                .padding(.bottom, FpSpacing.x2)
             } else if !vm.results.isEmpty {
                 HStack(alignment: .firstTextBaseline) {
                     Text("搜索结果").fpFont(.section).foregroundStyle(FpColor.text)

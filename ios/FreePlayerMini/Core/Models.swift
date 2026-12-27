@@ -650,10 +650,7 @@ struct Item: Identifiable {
     }
 
     var previewURL: String {
-        let explicit = extraString("preview").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !explicit.isEmpty { return explicit }
-        let vid = extraString("vid").isEmpty ? id : extraString("vid")
-        return vid.isEmpty ? "" : "https://d.surrit.com/\(vid)/preview.mp4"
+        extraString("preview").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var metaFields: [MetaFieldRow] {
@@ -769,6 +766,45 @@ struct Episode: Identifiable {
             if lhs.element.index != rhs.element.index { return lhs.element.index < rhs.element.index }
             return lhs.offset < rhs.offset
         }.map(\.element)
+    }
+
+    /// Resolves the next episode without relying on wire order. A plan-provided
+    /// id is trusted only when it is a real episode after `currentId`, or when
+    /// the current id is not in the list yet, so a stale plan cannot send
+    /// playback backwards.
+    static func next(in episodes: [Episode], currentId: String, currentIndex: Int,
+                     planNextId: String) -> Episode? {
+        let ordered = ordered(episodes)
+        let currentPos = ordered.firstIndex { $0.id == currentId }
+        if !planNextId.isEmpty && planNextId != currentId {
+            if let planPos = ordered.firstIndex(where: { $0.id == planNextId }),
+               currentPos == nil || planPos > currentPos! {
+                return ordered[planPos]
+            }
+            if !ordered.contains(where: { $0.id == planNextId }),
+               currentPos == nil || currentPos == ordered.count - 1 {
+                return Episode(id: planNextId, index: max(currentIndex + 1, 1),
+                               title: "", durationSec: 0, extra: nil)
+            }
+        }
+        if let currentPos, currentPos + 1 < ordered.count {
+            return ordered[currentPos + 1]
+        }
+        if currentIndex > 0 {
+            return ordered.first { $0.index > currentIndex }
+        }
+        return nil
+    }
+
+    static func previous(in episodes: [Episode], currentId: String, currentIndex: Int) -> Episode? {
+        let ordered = ordered(episodes)
+        if let currentPos = ordered.firstIndex(where: { $0.id == currentId }), currentPos > 0 {
+            return ordered[currentPos - 1]
+        }
+        if currentIndex > 1 {
+            return ordered.last { $0.index > 0 && $0.index < currentIndex }
+        }
+        return nil
     }
 }
 
@@ -1365,7 +1401,7 @@ enum CategoryFilterQuery {
         return values.joined(separator: ",")
     }
 
-    /// Mirrors the Hongguo short-filter scene vocabulary derived from the
+    /// Mirrors the short-filter scene vocabulary derived from the
     /// currently selected genre/content_type (or the page tag fallback).
     static func shortFilterScene(genre: String, contentType: String, tag: String) -> String {
         for raw in [contentType, genre, tag] {
@@ -1460,6 +1496,9 @@ struct Comment: Identifiable, Hashable {
     var liked: Bool
     var isMine: Bool
     var images: [CommentImage] = []
+    var score: String = ""
+    var replyTo: String = ""
+    var isReply: Bool = false
 
     func copy(liked: Bool? = nil, likeCount: Int64? = nil) -> Comment {
         var next = self
@@ -1474,7 +1513,9 @@ struct Comment: Identifiable, Hashable {
             avatar: json.str("avatar"), createdAt: json.long("created_at"),
             likeCount: json.long("like_count"), replyCount: json.long("reply_count"),
             liked: json.bool("liked"), isMine: json.bool("is_mine"),
-            images: objects(from: json.arr("images")).compactMap(CommentImage.from)
+            images: objects(from: json.arr("images")).compactMap(CommentImage.from),
+            score: json.str("score"), replyTo: json.str("reply_to"),
+            isReply: json.bool("is_reply")
         )
     }
 }
@@ -1485,13 +1526,16 @@ struct CommentPage {
     var next: String
     var hasMore: Bool
     var source: String
+    var score: String = ""
+    var scoreCount: Int64 = 0
 
     static let empty = CommentPage(items: [], total: 0, next: "", hasMore: false, source: "")
     static func from(_ json: JSONObject) -> CommentPage {
         CommentPage(
             items: objects(from: json.arr("items")).prefix(500).map(Comment.from),
             total: json.int("total"), next: json.str("next"),
-            hasMore: json.bool("has_more"), source: json.str("source")
+            hasMore: json.bool("has_more"), source: json.str("source"),
+            score: json.str("score"), scoreCount: json.long("score_count")
         )
     }
 }

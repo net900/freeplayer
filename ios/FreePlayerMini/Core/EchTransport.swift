@@ -24,6 +24,13 @@ final class V2EchClient: @unchecked Sendable {
     private static let configTTL: TimeInterval = 300
     private static let configStaleLimit: TimeInterval = 24 * 3600
     private static let dnsTTL: TimeInterval = 300
+    /// Known public anycast endpoints for the DoH bootstrap hosts. Connecting
+    /// to these pinned IPs avoids trusting the system resolver before ECH is
+    /// established, while SNI and certificate checks still use the real host.
+    private static let pinnedDoH: [String: [String]] = [
+        "dns.alidns.com": ["223.5.5.5", "223.6.6.6"],
+        "doh.pub": ["119.29.29.29", "1.12.12.12", "120.53.53.53"],
+    ]
 
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "fp.v2.ech.connection", qos: .userInitiated)
@@ -52,7 +59,7 @@ final class V2EchClient: @unchecked Sendable {
     // MARK: - request
 
     func execute(_ request: V2HTTPRequest, timeout: TimeInterval,
-                 maxResponseBytes: Int) async throws -> (Int, String, String?) {
+                 maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
         guard let host = request.url.host?.lowercased(), !host.isEmpty,
               request.url.scheme?.lowercased() == "https" else {
             throw SourceError("V2 ECH requires HTTPS", kind: .http)
@@ -105,7 +112,7 @@ final class V2EchClient: @unchecked Sendable {
                     guard let text = String(data: parsed.body, encoding: .utf8) else {
                         throw SourceError("V2 HTTP response is not UTF-8", kind: .parse)
                     }
-                    return (parsed.status, text, parsed.location)
+                    return (parsed.status, text, parsed.location, Self.responseHeaders(parsed.headers))
                 } catch let error as V2EchBridgeError {
                     if error.code == 2 {
                         invalidateConfig()
@@ -224,6 +231,12 @@ final class V2EchClient: @unchecked Sendable {
     }
 
     private func fetchJSON(_ url: URL, headers: [String: String]) async throws -> JSONObject {
+        if let host = url.host?.lowercased(), let ips = Self.pinnedDoH[host] {
+            if let result = try? await fetchPinnedJSON(url: url, host: host, ips: ips,
+                                                       headers: headers) {
+                return result
+            }
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
@@ -245,6 +258,78 @@ final class V2EchClient: @unchecked Sendable {
         return root
     }
 
+    private func fetchPinnedJSON(url: URL, host: String, ips: [String],
+                                 headers: [String: String]) async throws -> JSONObject {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw SourceError("ECH DoH URL is invalid", kind: .parse)
+        }
+        var path = components.percentEncodedPath
+        if path.isEmpty { path = "/" }
+        if let query = components.percentEncodedQuery, !query.isEmpty { path += "?" + query }
+        var request = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n"
+        request += "Accept: application/dns-json\r\nUser-Agent: " + Self.defaultUserAgent + "\r\n"
+        for (name, value) in headers.sorted(by: { $0.key < $1.key })
+        where name.caseInsensitiveCompare("Accept") != .orderedSame {
+            guard HeaderPolicy.isValidName(name), HeaderPolicy.isValidValue(value, maxBytes: 4096) else { continue }
+            request += name + ": " + value + "\r\n"
+        }
+        request += "\r\n"
+        let rawRequest = Data(request.utf8)
+        var lastError: Error = SourceError("ECH DoH request failed", kind: .network)
+        for ip in ips {
+            try Task.checkCancellation()
+            do {
+                let raw = try await performPinnedTLS(ip: ip, host: host, request: rawRequest,
+                                                     timeoutMs: 5000, maxBytes: 512 * 1024)
+                let parsed = try Self.parseRawResponse(raw)
+                guard parsed.status == 200, parsed.body.count <= 512 * 1024,
+                      let root = parseJSONObject(parsed.body) else {
+                    throw SourceError("ECH DoH request failed", kind: .network)
+                }
+                return root
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func performPinnedTLS(ip: String, host: String, request: Data,
+                                  timeoutMs: Int, maxBytes: Int) async throws -> Data {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            queue.async {
+                var out = FpEchResponse()
+                let status = ip.withCString { ipPtr in
+                    host.withCString { hostPtr in
+                        request.withUnsafeBytes { requestPtr in
+                            fp_tls_https_request(
+                                ipPtr, 443, hostPtr,
+                                requestPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                requestPtr.count,
+                                Int32(timeoutMs), maxBytes, &out
+                            )
+                        }
+                    }
+                }
+                let message: String = withUnsafePointer(to: &out) { pointer in
+                    guard let cString = fp_ech_error_string(pointer) else { return "" }
+                    return String(cString: cString)
+                }
+                if status == 0, out.error_code == 0, let data = out.data, out.length > 0 {
+                    let value = Data(bytes: data, count: out.length)
+                    fp_ech_free(&out)
+                    continuation.resume(returning: value)
+                } else {
+                    let code = Int(out.error_code)
+                    fp_ech_free(&out)
+                    continuation.resume(throwing: V2EchBridgeError(
+                        code: code, message: message.isEmpty ? "ECH DoH TLS request failed" : message
+                    ))
+                }
+            }
+        }
+    }
+
     private static func isPublicIPv4(_ raw: String) -> Bool {
         var address = in_addr()
         guard inet_pton(AF_INET, raw, &address) == 1 else { return false }
@@ -255,7 +340,9 @@ final class V2EchClient: @unchecked Sendable {
         if first == 100 && (64...127).contains(second) { return false }
         if first == 169 && second == 254 { return false }
         if first == 172 && (16...31).contains(second) { return false }
-        if first == 192 && second == 168 { return false }
+        if first == 192 && [0, 2, 88, 168].contains(second) { return false }
+        if first == 198 && [18, 19, 51].contains(second) { return false }
+        if first == 203 && second == 0 { return false }
         network = 0
         return true
     }
@@ -521,6 +608,22 @@ final class V2EchClient: @unchecked Sendable {
                 cursor += 2
             } else {
                 throw SourceError("V2 ECH chunked response is invalid", kind: .parse)
+            }
+        }
+        return out
+    }
+
+    private static func responseHeaders(_ headers: [(String, String)]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (rawName, value) in headers {
+            let key = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            if var existing = out[key] {
+                existing += key == "set-cookie" ? "\n" : ", "
+                if existing.utf8.count + value.utf8.count <= 32_768 { existing += value }
+                out[key] = existing
+            } else if value.utf8.count <= 32_768 {
+                out[key] = value
             }
         }
         return out

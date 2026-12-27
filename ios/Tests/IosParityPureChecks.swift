@@ -102,6 +102,27 @@ struct IosParityPureChecks {
         try check(strip?.sheetUrls.count == 2 && strip?.perSheet == 36, "thumb strip")
         try check(strip?.indexAt(targetMs: 20_000, durationMs: 120_000) == 10, "thumb index by interval")
 
+        // Episode ordering and plan-provided next episode fallback.
+        let eps = [
+            Episode(id: "e3", index: 3, title: "", durationSec: 0, extra: nil),
+            Episode(id: "e1", index: 1, title: "", durationSec: 0, extra: nil),
+            Episode(id: "e2", index: 2, title: "", durationSec: 0, extra: nil),
+        ]
+        try check(Episode.next(in: eps, currentId: "e1", currentIndex: 1, planNextId: "")?.id == "e2",
+                  "next episode by number")
+        try check(Episode.next(in: eps, currentId: "e3", currentIndex: 3, planNextId: "e4")?.id == "e4",
+                  "plan next episode fallback")
+        try check(Episode.next(in: eps, currentId: "e2", currentIndex: 2, planNextId: "e1")?.id == "e3",
+                  "stale plan next ignored")
+        try check(Episode.previous(in: eps, currentId: "e3", currentIndex: 3)?.id == "e2",
+                  "previous episode by number")
+
+        // Per-series speed override round trip.
+        SeriesSpeedStore.save(1.75, sourceId: "pure", itemId: "series")
+        try check(SeriesSpeedStore.load(sourceId: "pure", itemId: "series") == 1.75, "series speed load")
+        SeriesSpeedStore.clear(sourceId: "pure", itemId: "series")
+        try check(SeriesSpeedStore.load(sourceId: "pure", itemId: "series") == nil, "series speed clear")
+
         print("iOS pure parity checks passed")
     }
 }

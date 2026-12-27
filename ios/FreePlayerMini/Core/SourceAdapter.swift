@@ -96,52 +96,16 @@ extension SourceAdapter {
         } else { throw SourceError.unsupported("like") }
     }
 
-    var isHongguoV2Package: Bool {
-        guard record.isLocalJs else { return false }
-        if record.id == "hongguo-v2" || record.id.hasPrefix("hongguo-v2_") { return true }
-        let raw = record.packageUrl
-            .split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let package = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-        return package.hasSuffix("/hongguo-v2.js")
-    }
-    var isHongguoGatewaySource: Bool {
-        record.isGateway && (record.id == "hongguo" || record.id.hasPrefix("hongguo_")
-            || manifest?.id == "hongguo")
-    }
-    var isHongguoV2Source: Bool {
-        isHongguoV2Package || (record.isLocalJs && manifest?.id == "hongguo-v2")
-    }
-    var isHongguoSource: Bool { isHongguoV2Source || isHongguoGatewaySource }
-    var isJiguangPackage: Bool {
-        guard record.isLocalJs else { return false }
-        if record.id == "jiguang" || record.id.hasPrefix("jiguang_") { return true }
-        let raw = record.packageUrl
-            .split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let package = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-        return package.hasSuffix("/jiguang.js")
-    }
-
-    /// Hongguo feed rotates quickly; never show yesterday's snapshot before fresh rows.
-    var isHongguoFeedSource: Bool {
-        let id = record.id
-        if id == "hongguo" || id == "hongguo-v2" || id.hasPrefix("hongguo-v2_") { return true }
-        if manifest?.id == "hongguo-v2" { return true }
-        let package = record.packageUrl.lowercased()
-        return package.hasSuffix("/hongguo-v2.js") || package.contains("/hongguo-v2.js?")
-    }
-    /// Hongguo account collections live in the cloud even when the source does
-    /// not advertise every optional write route.
-    var usesHongguoCloudCollections: Bool { isHongguoSource }
-    /// Sources with a real account and series favorites keep the cloud shelf as
-    /// the source of truth; local SQLite remains an offline write cache.
+    /// Sources with a real account and favorites keep the cloud shelf as the
+    /// source of truth; local SQLite remains an offline write cache.
     var usesCloudCollections: Bool {
         supports(Cap.auth) && supports(Cap.favorite)
-            && (usesHongguoCloudCollections || record.isLocalJs)
     }
-    var supportsHongguoCloudCollections: Bool {
-        usesHongguoCloudCollections && supports(Cap.auth) && supports(Cap.favorite)
+    var supportsCloudCollections: Bool { usesCloudCollections }
+    /// Sources may declare that live feeds must not flash a stale snapshot.
+    var skipsFeedSnapshot: Bool {
+        manifest?.raw?.optionalBool("feed_snapshot") == false
     }
-    var supportsCloudCollections: Bool { usesCloudCollections && supports(Cap.auth) && supports(Cap.favorite) }
 
     func feed(channel: String, cursor: String, limit: Int, refresh: Bool) async throws -> ItemPage {
         throw SourceError.unsupported("feed")

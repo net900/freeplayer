@@ -60,11 +60,7 @@ final class FeedViewModel: ObservableObject {
                                 requiresAuth: needsLogin, categoryTag: ""))
         }
         var routes = Set<String>()
-        // Both home_tabs and navigation can supply a follow channel.
-        let followKeys = ["follow", "follows", "subscribe"]
         tabs = tabs.filter { tab in
-            guard tab.title.trimmingCharacters(in: .whitespacesAndNewlines) != "追更",
-                  !followKeys.contains(tab.key.lowercased()), !followKeys.contains(tab.channel.lowercased()) else { return false }
             let categoryOnly = tab.channel.isEmpty && !tab.categoryTag.isEmpty
             return routes.insert(categoryOnly ? "category:" + tab.categoryTag : "feed:" + tab.channel).inserted
         }
@@ -80,7 +76,7 @@ final class FeedViewModel: ObservableObject {
         // Hongguo loads the live first page directly so stale rows never flash
         // and then jump to new data.
         let snapshot: FeedSnapshot?
-        if source.isHongguoFeedSource {
+        if source.skipsFeedSnapshot {
             await reloadLocalState()
             snapshot = nil
         } else {
@@ -192,7 +188,7 @@ final class FeedViewModel: ObservableObject {
     }
 
     func toggleFavorite(_ item: Item) async {
-        guard let adapter, !adapter.usesHongguoCloudCollections, let library,
+        guard let adapter, !adapter.usesCloudCollections, let library,
               !favoriteRequests.contains(item.id) else { return }
         favoriteRequests.insert(item.id)
         defer { favoriteRequests.remove(item.id) }
@@ -254,7 +250,7 @@ final class FeedViewModel: ObservableObject {
 
     private func reloadLocalState() async {
         guard let adapter, let library else { return }
-        let favorites = adapter.usesHongguoCloudCollections ? [] : ((try? await library.favorites(sourceId: adapter.record.id)) ?? [])
+        let favorites = adapter.usesCloudCollections ? [] : ((try? await library.favorites(sourceId: adapter.record.id)) ?? [])
         let entries = (try? await library.history(sourceId: adapter.record.id)) ?? []
         favorited = Set(favorites.map(\.itemId))
         history = Dictionary(uniqueKeysWithValues: entries.map { ($0.itemId, $0) })
@@ -355,7 +351,7 @@ final class FeedViewModel: ObservableObject {
             error = nil
             resetFailed = false
             sourceName = adapter.record.name
-            if reset && !merged.isEmpty && !adapter.isHongguoFeedSource {
+            if reset && !merged.isEmpty && !adapter.skipsFeedSnapshot {
                 FeedSnapshotStore.shared.save(sourceId: adapter.record.id, tabs: tabs, tabIndex: tabIndex,
                                               items: merged, next: next, canLoadMore: canLoadMore)
             }

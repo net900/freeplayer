@@ -24,9 +24,11 @@ struct DownloadItem: Codable, Identifiable, Hashable {
     var durationMs: Int64
     var createdAt: Int64
     var updatedAt: Int64
+    var preferredMaxHeight: Int?
 
     var isCompleted: Bool { status == "completed" }
     var isDownloading: Bool { status == "queued" || status == "downloading" }
+    var isPaused: Bool { status == "paused" }
     var fileURL: URL { AppPaths.downloadsDirectory.appendingPathComponent(relativePath) }
 
     func playbackRequest(startPositionMs: Int64 = 0) -> PlaybackRequest {
@@ -63,6 +65,10 @@ final class DownloadStore: ObservableObject {
 
     @Published private(set) var items: [DownloadItem] = []
     private var tasks: [String: Task<Void, Never>] = [:]
+    private var taskTokens: [String: UUID] = [:]
+    private var pending: [String] = []
+    private var pendingInputs: [String: (source: any SourceAdapter, item: Item)] = [:]
+    private let maxConcurrent = 2
     private var loaded = false
     private var backgroundTask: BackgroundTaskToken?
 
@@ -81,8 +87,8 @@ final class DownloadStore: ObservableObject {
         items = decoded.compactMap { record in
             var value = record
             if value.isDownloading {
-                value.status = "failed"
-                value.error = "下载已中断，可重试"
+                value.status = "paused"
+                value.error = "下载已中断，可继续"
             }
             let path = value.isCompleted ? value.fileURL.path : nil
             if let path, !fm.fileExists(atPath: path) {
@@ -114,12 +120,17 @@ final class DownloadStore: ObservableObject {
 
     @discardableResult
     func enqueue(source: any SourceAdapter, item: Item,
-                 episodeId: String, episodeIndex: Int, episodeTitle: String = "") -> String {
+                 episodeId: String, episodeIndex: Int, episodeTitle: String = "",
+                 maxHeight: Int = 0) -> String {
         let episode = episodeId.isEmpty ? (item.extraString("vid").isEmpty ? "default" : item.extraString("vid")) : episodeId
         let id = Self.key(sourceId: source.record.id, itemId: item.id, episodeId: episode)
         if let existing = items.first(where: { $0.id == id }) {
             if existing.status == "completed" || existing.isDownloading { return id }
             tasks[id]?.cancel()
+            tasks[id] = nil
+            taskTokens[id] = nil
+            pending.removeAll { $0 == id }
+            pendingInputs[id] = nil
             removeFiles(existing)
             items.removeAll { $0.id == id }
         }
@@ -130,7 +141,8 @@ final class DownloadStore: ObservableObject {
             episodeTitle: episodeTitle, contentType: item.extraString("content_type"),
             qualityLabel: "", container: "mp4", relativePath: "",
             status: "queued", progress: 0, bytes: 0, totalBytes: 0, error: nil,
-            durationMs: Int64(item.durationSec) * 1000, createdAt: now, updatedAt: now
+            durationMs: Int64(item.durationSec) * 1000, createdAt: now, updatedAt: now,
+            preferredMaxHeight: maxHeight > 0 ? maxHeight : nil
         )
         items.insert(record, at: 0)
         persist()
@@ -144,18 +156,62 @@ final class DownloadStore: ObservableObject {
         var copy = item
         copy.extra = ["content_type": old.contentType]
         enqueue(source: source, item: copy, episodeId: old.episodeId,
-                episodeIndex: old.episodeIndex, episodeTitle: old.episodeTitle)
+                episodeIndex: old.episodeIndex, episodeTitle: old.episodeTitle,
+                maxHeight: old.preferredMaxHeight ?? 0)
+    }
+
+    func pause(id: String) {
+        guard let existing = items.first(where: { $0.id == id }), existing.isDownloading else { return }
+        tasks[id]?.cancel()
+        tasks[id] = nil
+        taskTokens[id] = nil
+        pending.removeAll { $0 == id }
+        pendingInputs[id] = nil
+        drainQueue()
+        finishBackgroundTaskIfIdle()
+        removeFiles(existing)
+        update(id) { record in
+            record.status = "paused"
+            record.relativePath = ""
+            record.progress = 0
+            record.bytes = 0
+            record.error = "已暂停，可继续下载"
+        }
+        persist()
+    }
+
+    func resume(id: String, source: any SourceAdapter) {
+        guard let old = item(id: id), old.status == "paused" else { return }
+        let item = Item.minimal(id: old.itemId, title: old.title, cover: old.cover)
+        var copy = item
+        copy.extra = ["content_type": old.contentType]
+        update(id) { record in
+            record.status = "queued"
+            record.error = nil
+        }
+        persist()
+        startTask(id: id, source: source, item: copy)
+    }
+
+    func pauseAll() {
+        for record in items where record.isDownloading {
+            pause(id: record.id)
+        }
     }
 
     func cancel(id: String) {
         tasks[id]?.cancel()
         tasks[id] = nil
-        finishBackgroundTaskIfIdle()
+        taskTokens[id] = nil
+        pending.removeAll { $0 == id }
+        pendingInputs[id] = nil
         if let existing = items.first(where: { $0.id == id }) {
             removeFiles(existing)
         }
         items.removeAll { $0.id == id }
         persist()
+        drainQueue()
+        finishBackgroundTaskIfIdle()
     }
 
     func delete(id: String) {
@@ -164,10 +220,31 @@ final class DownloadStore: ObservableObject {
 
     private func startTask(id: String, source: any SourceAdapter, item: Item) {
         ensureBackgroundTask()
-        tasks[id] = Task { [weak self] in
-            guard let self else { return }
-            await self.run(id: id, source: source, item: item)
+        pendingInputs[id] = (source, item)
+        if !pending.contains(id) { pending.append(id) }
+        drainQueue()
+    }
+
+    private func drainQueue() {
+        while tasks.count < maxConcurrent, !pending.isEmpty {
+            let id = pending.removeFirst()
+            guard let input = pendingInputs.removeValue(forKey: id),
+                  let record = item(id: id), record.isDownloading else { continue }
+            let token = UUID()
+            taskTokens[id] = token
+            tasks[id] = Task { [weak self] in
+                guard let self else { return }
+                await self.run(id: id, source: input.source, item: input.item, token: token)
+            }
         }
+    }
+
+    private func finishTask(id: String, token: UUID) {
+        guard taskTokens[id] == token else { return }
+        tasks[id] = nil
+        taskTokens[id] = nil
+        drainQueue()
+        finishBackgroundTaskIfIdle()
     }
 
     private func ensureBackgroundTask() {
@@ -176,7 +253,7 @@ final class DownloadStore: ObservableObject {
     }
 
     private func finishBackgroundTaskIfIdle() {
-        guard tasks.isEmpty else { return }
+        guard tasks.isEmpty, pending.isEmpty else { return }
         backgroundTask?.end()
         backgroundTask = nil
     }
@@ -196,8 +273,11 @@ final class DownloadStore: ObservableObject {
         }
     }
 
-    private func run(id: String, source: any SourceAdapter, item: Item) async {
-        guard let initial = self.item(id: id) else { return }
+    private func run(id: String, source: any SourceAdapter, item: Item, token: UUID) async {
+        guard let initial = self.item(id: id), !Task.isCancelled, initial.isDownloading else {
+            finishTask(id: id, token: token)
+            return
+        }
         let fileBase = UUID().uuidString
         do {
             update(id) { record in
@@ -207,10 +287,10 @@ final class DownloadStore: ObservableObject {
             }
             let request = PlayRequest(
                 itemId: item.id, episodeId: initial.episodeId, quality: "auto",
-                maxHeight: 0, contentType: initial.contentType
+                maxHeight: initial.preferredMaxHeight ?? 0, contentType: initial.contentType
             )
             let plan = try await source.play(request: request)
-            guard let picked = Self.pickDownloadStream(plan: plan) else {
+            guard let picked = Self.pickDownloadStream(plan: plan, maxHeight: initial.preferredMaxHeight ?? 0) else {
                 throw SourceError("当前内容没有可离线保存的线路", kind: .business)
             }
             guard let mediaURL = URL(string: picked.url) else {
@@ -285,13 +365,11 @@ final class DownloadStore: ObservableObject {
                 record.totalBytes = bytes
                 record.error = nil
             }
-            tasks[id] = nil
-            finishBackgroundTaskIfIdle()
+            finishTask(id: id, token: token)
             persist()
         } catch {
             if error is CancellationError || Task.isCancelled {
-                tasks[id] = nil
-                finishBackgroundTaskIfIdle()
+                finishTask(id: id, token: token)
                 return
             }
             if let existing = self.item(id: id) {
@@ -301,8 +379,7 @@ final class DownloadStore: ObservableObject {
                 record.status = "failed"
                 record.error = (error as? SourceError)?.message ?? error.localizedDescription
             }
-            tasks[id] = nil
-            finishBackgroundTaskIfIdle()
+            finishTask(id: id, token: token)
             persist()
         }
     }
@@ -324,13 +401,15 @@ final class DownloadStore: ObservableObject {
         return container == "hls" || mime.contains("mpegurl") || url.pathExtension.lowercased() == "m3u8"
     }
 
-    private static func pickDownloadStream(plan: MediaPlan) -> Stream? {
+    private static func pickDownloadStream(plan: MediaPlan, maxHeight: Int = 0) -> Stream? {
         let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
             let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
+            let rebuild = stream.extraString("rebuild").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isVVC = codec.contains("vvc") || codec.contains("h266")
+                || codec.contains("vvi1") || codec.contains("vvc1") || codec.contains("bytevc2")
             guard path.utf8.count <= 4096,
-                  !codec.contains("vvc"), !codec.contains("h266"),
-                  !codec.contains("vvi1"), !codec.contains("vvc1"),
+                  !isVVC || rebuild == "h264",
                   let url = URL(string: path), let scheme = url.scheme?.lowercased(),
                   scheme == "http" || scheme == "https",
                   let host = url.host, !host.isEmpty, !HostPolicy.isPrivate(host),
@@ -353,7 +432,8 @@ final class DownloadStore: ObservableObject {
             return playable ? stream : nil
         }
         guard !candidates.isEmpty else { return nil }
-        let capped = candidates.filter { $0.height <= 0 || $0.height <= 1080 }
+        let cap = maxHeight > 0 ? maxHeight : 1080
+        let capped = candidates.filter { $0.height <= 0 || $0.height <= cap }
         let pool = capped.isEmpty ? candidates : capped
         return pool.sorted { lhs, rhs in
             if lhs.height != rhs.height { return lhs.height > rhs.height }

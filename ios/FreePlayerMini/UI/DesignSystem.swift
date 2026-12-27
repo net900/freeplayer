@@ -787,7 +787,7 @@ enum FpArtwork {
         ) else { return nil }
         let (rawData, http) = result
         guard (200...299).contains(http.statusCode), !rawData.isEmpty else { return nil }
-        let data = HuangguoCoverDecrypt.decryptIfNeeded(rawData, host: url.host ?? "")
+        let data = SourceImageDecryptPolicy.shared.decryptIfNeeded(rawData, host: url.host ?? "")
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

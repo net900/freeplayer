@@ -13,7 +13,7 @@ enum SourceStatus: Equatable {
     var message: String {
         switch self {
         case .error(let message): return message
-        case .needsRemoteGateway: return "红果需要远程网关"
+        case .needsRemoteGateway: return "需要远程网关"
         case .loading: return "正在连接内容源…"
         case .ready: return "已连接"
         case .idle: return ""
@@ -30,16 +30,19 @@ final class SourceRegistry: ObservableObject {
     @Published private(set) var active: (any SourceAdapter)?
     @Published private(set) var activeRecord: SourceRecord?
     @Published private(set) var status: SourceStatus = .idle
+    @Published private(set) var needsStartupChoice = false
     @Published private(set) var account: AccountUser = .guest {
         didSet {
             if oldValue.loggedIn != account.loggedIn || oldValue.userId != account.userId {
-                hongguoFavoriteChanges = [:]
-                hongguoFavoriteRequests = [:]
+                cloudFavoriteChanges = [:]
+                cloudFavoriteRequests = [:]
+                cloudFavoriteIds = []
             }
         }
     }
-    @Published private(set) var hongguoFavoriteChanges: [String: Bool] = [:]
-    @Published private(set) var hongguoFavoriteRequests: [String: UUID] = [:]
+    @Published private(set) var cloudFavoriteChanges: [String: Bool] = [:]
+    @Published private(set) var cloudFavoriteRequests: [String: UUID] = [:]
+    @Published private(set) var cloudFavoriteIds: Set<String> = []
 
     private let store: SourceStore
     private let settings: SettingsStore
@@ -83,8 +86,11 @@ final class SourceRegistry: ObservableObject {
             try await migrateLegacyBuiltins()
             await refreshList()
             let preferred = settings.settings.activeSourceId
-            let enabled = sources.filter(\.enabled)
-            let target = enabled.first(where: { $0.id == preferred }) ?? enabled.first
+            let enabled = sources.filter { $0.enabled && !$0.builtin }
+            let target = settings.settings.sourceChosen
+                ? (enabled.first(where: { $0.id == preferred }) ?? enabled.first)
+                : nil
+            needsStartupChoice = target == nil
             if let target {
                 await select(target.id, persist: true)
             } else {
@@ -168,7 +174,7 @@ final class SourceRegistry: ObservableObject {
         do {
             let existing = try await store.find(pilot.record.id)
             guard myGeneration == generation else { return }
-            guard existing == nil, pilot.record.id != "jiguang", pilot.record.id != "hongguo" else {
+            guard existing == nil else {
                 status = .error("V2 试点 ID 与已安装源冲突")
                 return
             }
@@ -232,14 +238,36 @@ final class SourceRegistry: ObservableObject {
         let origins = manifestPolicy?.strList("origins") ?? []
         MediaRequestPolicy.shared.configure(headers: mediaHeaders, mediaDomains: mediaDomains, origins: origins)
         FpArtwork.clear()
+        needsStartupChoice = false
         if persist {
-            settings.setActiveSource(record.id)
+            settings.setChosenSource(record.id)
         }
         await refreshList()
         if myGeneration == generation, pilot == nil,
            let fresh = sources.first(where: { $0.id == record.id }) {
             activeRecord = fresh
         }
+    }
+
+    /// Refresh the active protocol source manifest from its remote gateway.
+    func refreshActiveManifest() async throws {
+        guard let source = active as? ProtocolSource, activeRecord?.kind == .protocolSource else {
+            throw SourceError("仅远程网关源支持刷新清单", kind: .unsupported)
+        }
+        try await source.refreshManifest()
+        try? await store.upsert(source.record)
+        account = (try? await source.accountInfo()) ?? source.account
+        status = .ready
+        await refreshList()
+        if let fresh = sources.first(where: { $0.id == source.record.id }) {
+            activeRecord = fresh
+        }
+        let manifestPolicy = source.manifest?.raw?.obj("policy")
+        MediaRequestPolicy.shared.configure(
+            headers: manifestPolicy?.stringMap("media_headers") ?? [:],
+            mediaDomains: manifestPolicy?.strList("media_domains") ?? [],
+            origins: manifestPolicy?.strList("origins") ?? []
+        )
     }
 
     func reloadActive() async {
@@ -288,23 +316,48 @@ final class SourceRegistry: ObservableObject {
         active = nil
         activeV2Pilot = nil
         account = .guest
-        hongguoFavoriteChanges = [:]
-        hongguoFavoriteRequests = [:]
+        cloudFavoriteChanges = [:]
+        cloudFavoriteRequests = [:]
+        cloudFavoriteIds = []
         MediaRequestPolicy.shared.clear()
+        SourceImageDecryptPolicy.shared.clear()
         FpArtwork.clear()
     }
 
-    func isHongguoFavorite(_ item: Item) -> Bool {
-        account.loggedIn && (hongguoFavoriteChanges[item.id] ?? item.extraBool("favorited"))
+    func isCloudFavorite(_ item: Item) -> Bool {
+        account.loggedIn && (cloudFavoriteChanges[item.id]
+            ?? (cloudFavoriteIds.contains(item.id) || item.extraBool("favorited")))
     }
 
-    func setHongguoFavorite(source: any SourceAdapter, itemId: String, favorite: Bool) async throws -> Bool {
-        try await updateHongguoFavorite(source: source, item: .minimal(id: itemId, title: ""), target: favorite) != nil
+    /// Load show-level favorite IDs from the cloud so feed/showcase cards show
+    /// their state even when list rows omit the `favorited` flag.
+    func refreshCloudFavorites(source: any SourceAdapter) async {
+        guard let active, active === source, account.loggedIn,
+              source.usesCloudFavorites, source.supports(Cap.favorite) else { return }
+        let accountID = account.userId
+        guard let groups = try? await source.favoriteGroups() else { return }
+        guard self.active === source, account.loggedIn, account.userId == accountID else { return }
+        cloudFavoriteIds = Set(groups.filter(\.hasShowFavorite).map { $0.item.id })
     }
 
-    func toggleHongguoFavorite(source: any SourceAdapter, item: Item, toast: ToastCenter) async {
+    func refreshCloudFavorite(source: any SourceAdapter, itemId: String) async {
+        guard let active, active === source, account.loggedIn,
+              source.usesCloudFavorites, source.supports(Cap.favorite),
+              !itemId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let accountID = account.userId
+        guard let saved = try? await source.showFavoriteStatus(itemId: itemId) else { return }
+        guard self.active === source, account.loggedIn, account.userId == accountID else { return }
+        cloudFavoriteChanges[itemId] = saved
+        if saved { cloudFavoriteIds.insert(itemId) } else { cloudFavoriteIds.remove(itemId) }
+    }
+
+    func setCloudFavorite(source: any SourceAdapter, itemId: String, favorite: Bool) async throws -> Bool {
+        try await updateCloudFavorite(source: source, item: .minimal(id: itemId, title: ""), target: favorite) != nil
+    }
+
+    func toggleCloudFavorite(source: any SourceAdapter, item: Item, toast: ToastCenter) async {
         do {
-            if let target = try await updateHongguoFavorite(source: source, item: item, target: nil) {
+            if let target = try await updateCloudFavorite(source: source, item: item, target: nil) {
                 toast.show(target ? "已收藏" : "已取消收藏")
             }
         } catch {
@@ -312,41 +365,34 @@ final class SourceRegistry: ObservableObject {
         }
     }
 
-    private func updateHongguoFavorite(source: any SourceAdapter, item: Item, target: Bool?) async throws -> Bool? {
+    private func updateCloudFavorite(source: any SourceAdapter, item: Item, target: Bool?) async throws -> Bool? {
         let id = item.id
-        guard let active, active === source, source.supportsHongguoCloudCollections,
-              account.loggedIn, !id.isEmpty, hongguoFavoriteRequests[id] == nil else { return nil }
+        guard let active, active === source, source.supportsCloudCollections,
+              account.loggedIn, !id.isEmpty, cloudFavoriteRequests[id] == nil else { return nil }
         let requestID = UUID()
-        hongguoFavoriteRequests[id] = requestID
+        cloudFavoriteRequests[id] = requestID
         defer {
-            if hongguoFavoriteRequests[id] == requestID { hongguoFavoriteRequests[id] = nil }
+            if cloudFavoriteRequests[id] == requestID { cloudFavoriteRequests[id] = nil }
         }
         do {
             let favorite: Bool
             if let target { favorite = target }
-            else if let saved = hongguoFavoriteChanges[id] ?? item.extra?.optionalBool("favorited") { favorite = !saved }
+            else if let saved = cloudFavoriteChanges[id] ?? item.extra?.optionalBool("favorited") { favorite = !saved }
             else {
                 // Older/partial items may omit the account flag. Consult the cloud,
                 // never the preexisting SQLite row, before toggling an unknown state.
-                var cursor = ""
-                var seen = Set<String>()
-                var found = false
-                while seen.insert(cursor).inserted {
-                    let page = try await source.favorites(cursor: cursor, limit: 50)
-                    guard hongguoFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
-                    found = page.items.contains { $0.id == id }
-                    if found || page.next.isEmpty { break }
-                    cursor = page.next
-                }
+                let found = try await source.showFavoriteStatus(itemId: id)
+                guard cloudFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
                 favorite = !found
             }
-            guard hongguoFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
+            guard cloudFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
             try await source.setFavorite(itemId: id, favorite: favorite)
-            guard hongguoFavoriteRequests[id] == requestID else { return nil }
-            hongguoFavoriteChanges[id] = favorite
+            guard cloudFavoriteRequests[id] == requestID else { return nil }
+            cloudFavoriteChanges[id] = favorite
+            if favorite { cloudFavoriteIds.insert(id) } else { cloudFavoriteIds.remove(id) }
             return favorite
         } catch {
-            guard hongguoFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
+            guard cloudFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
             throw error
         }
     }
@@ -366,23 +412,6 @@ final class SourceRegistry: ObservableObject {
             throw SourceError("该地址没有返回 SourceProtocol 源")
         }
         return manifests
-    }
-
-    func configureHongguo(url: String) async throws -> SourceManifest {
-        let manifests = try await gatewayManifests(url: url)
-        guard let manifest = manifests.first else {
-            throw SourceError("该地址没有返回 SourceProtocol 源")
-        }
-        guard var record = try await store.find("hongguo") else {
-            throw SourceError("内置源缺失，请重装应用")
-        }
-        record.baseUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        record.name = manifest.name.isEmpty ? record.name : manifest.name
-        record.packageVersion = manifest.version
-        record.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? ""
-        try await store.upsert(record)
-        await refreshList()
-        return manifest
     }
 
     @discardableResult
@@ -505,6 +534,33 @@ final class SourceRegistry: ObservableObject {
         return record
     }
 
+    /// Removes account credentials, library state, cached media and user
+    /// preferences while keeping the installed source list.
+    func clearAllLocalData() async {
+        if let active { try? await active.logout() }
+        let current = activeRecord?.id ?? settings.settings.activeSourceId
+        closeActive()
+        let records = (try? await store.all()) ?? sources
+        for record in records {
+            try? await store.updateCredential(id: record.id, credentialJson: "")
+            CredentialStore.delete(sourceId: record.id)
+            CredentialStore.delete(sourceId: "v2auth-\(record.id)")
+            V2AuthStateStore.shared.clearSource(sourceId: record.id)
+            UserDefaults.standard.removeObject(forKey: "v2_device_\(record.id)")
+        }
+        V2AuthStateStore.shared.clearAll()
+        try? await library.clearAll()
+        settings.resetAllPreservingSources()
+        FpArtwork.clear()
+        URLCache.shared.removeAllCachedResponses()
+        await refreshList()
+        if let target = current ?? sources.first(where: { $0.enabled })?.id {
+            await select(target, persist: false)
+        } else {
+            status = .idle
+        }
+    }
+
     func deleteSource(_ id: String) async throws {
         guard let record = try await store.find(id) else {
             throw SourceError("源不存在")
@@ -518,6 +574,7 @@ final class SourceRegistry: ObservableObject {
         try? await library.deleteSourceData(sourceId: id)
         CredentialStore.delete(sourceId: id)
         CredentialStore.delete(sourceId: "v2auth-\(id)")
+        V2AuthStateStore.shared.clearSource(sourceId: id)
         UserDefaults.standard.removeObject(forKey: "v2_device_\(id)")
         await refreshList()
         if activeRecord == nil {
@@ -894,7 +951,6 @@ final class SourceRegistry: ObservableObject {
                 )
                 return LocalJsV2Source(
                     record: record, script: script, http: http,
-                    auth: HongguoV2Auth(sourceId: record.id),
                     localLibrary: localLibrary, onRecordChanged: onChange
                 )
             }

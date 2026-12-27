@@ -26,6 +26,14 @@ int fp_ech_https_request(const char *ip, int port, const char *host,
                          int timeout_ms, size_t max_bytes,
                          FpEchResponse *out);
 
+/// Performs one blocking HTTPS (TLS 1.2/1.3, no ECH) request to a pinned IPv4
+/// endpoint for DoH bootstrap. SNI and certificate verification still use the
+/// real DoH hostname, so DNS poisoning cannot redirect the bootstrap endpoint.
+int fp_tls_https_request(const char *ip, int port, const char *host,
+                         const uint8_t *request, size_t request_len,
+                         int timeout_ms, size_t max_bytes,
+                         FpEchResponse *out);
+
 const char *fp_ech_error_string(const FpEchResponse *out);
 void fp_ech_free(FpEchResponse *out);
 

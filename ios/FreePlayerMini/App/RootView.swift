@@ -13,6 +13,7 @@ struct RootView: View {
     @EnvironmentObject private var together: TogetherSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var discoverSelectionRevision: UInt64 = 0
+    @State private var showStartupChooser = false
     // Keep visited tabs alive so switching back does not recreate the feed,
     // players, or refetch every list. Tabs are mounted lazily on first use.
     @State private var mountedTabs: Set<AppTab> = [.home]
@@ -49,6 +50,19 @@ struct RootView: View {
         .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: network.isConnected)
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [navigation.selectedTab]
+        }
+        .sheet(isPresented: $showStartupChooser) {
+            AddSourceView(initialMode: 2)
+                .environmentObject(registry)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
+        .onAppear {
+            if registry.needsStartupChoice { showStartupChooser = true }
+        }
+        .onChange(of: registry.needsStartupChoice) { needed in
+            if needed { showStartupChooser = true }
+            else if showStartupChooser { showStartupChooser = false }
         }
         .sheet(isPresented: $switcher.isPresented) {
             SourceSwitcherSheet()

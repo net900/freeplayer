@@ -4,6 +4,7 @@ import SwiftUI
 final class PersonViewModel: ObservableObject {
     let source: any SourceAdapter
     let userId: String
+    let displayName: String
 
     @Published private(set) var profile: PersonProfile?
     @Published private(set) var works: [Item] = []
@@ -18,13 +19,19 @@ final class PersonViewModel: ObservableObject {
     private var profileToken = UUID()
     private var worksToken = UUID()
 
-    init(source: any SourceAdapter, userId: String) {
+    init(source: any SourceAdapter, userId: String, displayName: String = "") {
         self.source = source
         self.userId = userId
+        self.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var usesSearchFallback: Bool {
+        !source.supports(Cap.personWorks) && source.supports(Cap.search) && !displayName.isEmpty
     }
 
     var canLoadMore: Bool {
-        source.supports(Cap.personWorks) && !nextCursor.isEmpty && !loadingWorks && !loadingMore
+        (source.supports(Cap.personWorks) || usesSearchFallback)
+            && !nextCursor.isEmpty && !loadingWorks && !loadingMore
     }
 
     func load(force: Bool = true) async {
@@ -33,7 +40,7 @@ final class PersonViewModel: ObservableObject {
         loadingProfile = true
         profileError = nil
         if force { profile = nil }
-        if source.supports(Cap.person) {
+        if source.supports(Cap.person), !userId.isEmpty {
             do {
                 let value = try await source.person(userId: userId)
                 guard pToken == profileToken, !Task.isCancelled else { return }
@@ -50,7 +57,7 @@ final class PersonViewModel: ObservableObject {
     }
 
     func loadWorks(reset: Bool) async {
-        guard source.supports(Cap.personWorks) else {
+        guard source.supports(Cap.personWorks) || usesSearchFallback else {
             loadingWorks = false
             return
         }
@@ -70,7 +77,14 @@ final class PersonViewModel: ObservableObject {
         let token = worksToken
         let cursor = reset ? "" : nextCursor
         do {
-            let page = try await source.personWorks(userId: userId, cursor: cursor, limit: 20)
+            let page: ItemPage
+            if source.supports(Cap.personWorks) {
+                page = try await source.personWorks(userId: userId, cursor: cursor, limit: 20)
+            } else if source.supports(Cap.searchFilter) {
+                page = try await source.searchFiltered(q: displayName, cursor: cursor, limit: 20, filter: "")
+            } else {
+                page = try await source.search(q: displayName, cursor: cursor, limit: 20, tabType: 0)
+            }
             guard token == worksToken, !Task.isCancelled else { return }
             let incoming = page.items.filter { !$0.id.isEmpty }
             if reset {
@@ -108,7 +122,7 @@ struct PersonView: View {
         self.source = source
         self.userId = userId
         self.initialName = initialName
-        _vm = StateObject(wrappedValue: PersonViewModel(source: source, userId: userId))
+        _vm = StateObject(wrappedValue: PersonViewModel(source: source, userId: userId, displayName: initialName))
     }
 
     private var title: String {

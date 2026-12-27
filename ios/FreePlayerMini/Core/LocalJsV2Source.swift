@@ -46,7 +46,7 @@ final class LocalJsV2Source: SourceAdapter {
         Cap.feed, Cap.hero, Cap.suggest, Cap.rank, Cap.rankMeta, Cap.new,
         Cap.category, Cap.categoryMeta, Cap.calendar, Cap.album, Cap.related,
         Cap.relatedWorks, Cap.comments, Cap.commentsReply, Cap.danmaku,
-        Cap.hotSearch, Cap.searchFilter, Cap.person, Cap.personWorks,
+        Cap.hotSearch, Cap.searchFilter, Cap.person, Cap.personWorks, Cap.stats,
         Cap.auth, Cap.like, Cap.favorite, Cap.follow, Cap.reservation, "reserve",
         Cap.history, Cap.progress, Cap.share, Cap.commentsLike, Cap.commentsDelete,
         Cap.danmakuSend, Cap.emoticons, Cap.report, Cap.uploadPicture, Cap.download,
@@ -86,7 +86,7 @@ final class LocalJsV2Source: SourceAdapter {
     private let fixtureOrigin: LocalJsV2Origin?
     private let script: String
     private let http: HTTPClient
-    private let authRuntime: HongguoV2Auth?
+    private let authStore = V2AuthStateStore.shared
     private let localLibrary: V2LocalLibrary?
     private let onRecordChanged: (SourceRecord) -> Void
     private let limits = Limits()
@@ -120,14 +120,13 @@ final class LocalJsV2Source: SourceAdapter {
     // MARK: - init
 
     init(record: SourceRecord, script: String, http: HTTPClient,
-         auth: HongguoV2Auth? = nil, localLibrary: V2LocalLibrary? = nil,
+         localLibrary: V2LocalLibrary? = nil,
          onRecordChanged: @escaping (SourceRecord) -> Void) {
         self.pilot = nil
         self.fixtureOrigin = nil
         self.record = record
         self.script = script
         self.http = http
-        self.authRuntime = auth
         self.localLibrary = localLibrary
         self.onRecordChanged = onRecordChanged
         self.policy = V2HttpPolicy(allowAllFallback: true)
@@ -140,7 +139,6 @@ final class LocalJsV2Source: SourceAdapter {
         self.record = record
         self.script = script
         self.http = HTTPClient()
-        self.authRuntime = nil
         self.localLibrary = nil
         self.onRecordChanged = { _ in }
         self.policy = policy
@@ -183,20 +181,13 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     private func setupAuth() {
-        guard let authRuntime else { return }
-        if let saved = authRuntime.session() {
-            account = AccountUser(loggedIn: true, userId: saved.userId,
-                                  userName: saved.userName, avatar: saved.avatar)
+        if let user = authStore.user(sourceId: sourceId) {
+            account = user
         } else {
             account = .guest
         }
-        cachedDevice = authRuntime.device()
+        cachedDevice = authStore.device(sourceId: sourceId)
         cachedDeviceText = jsonStringify(cachedDevice ?? [:]) ?? ""
-        if capabilities.has(Cap.auth), manifest?.auth == nil, var current = manifest {
-            current.auth = AuthInfo(required: false, methods: ["qrcode"], login: nil,
-                                    credentialHeader: "", credentialPrefix: "")
-            manifest = current
-        }
     }
 
     private func restoreCachedManifest() -> JSONObject? {
@@ -238,6 +229,7 @@ final class LocalJsV2Source: SourceAdapter {
         } else {
             echDomains = []
         }
+        try SourceImageDecryptPolicy.shared.configure(images: raw.obj("images"), policy: policy)
 
         var parsedUI = raw.obj("ui").map(UIManifest.from) ?? .empty
         if parsedUI.defaultPage.isEmpty {
@@ -465,10 +457,6 @@ final class LocalJsV2Source: SourceAdapter {
 
     func hero() async throws -> [Item] {
         guard supports(Cap.hero) else { return [] }
-        if isHongguoV2Source {
-            let page = try await feed(channel: "", cursor: "", limit: 12, refresh: false)
-            return Array(page.items.prefix(10))
-        }
         return try await operate(Cap.hero, args: [:]) { data in
             guard let rows = data["items"] as? [Any] else {
                 throw SourceError("V2 hero requires an items array", kind: .parse)
@@ -493,7 +481,7 @@ final class LocalJsV2Source: SourceAdapter {
 
     func searchFiltered(q: String, cursor: String, limit: Int, filter: String) async throws -> ItemPage {
         if filter.isEmpty { return try await search(q: q, cursor: cursor, limit: limit, tabType: 0) }
-        return try await operate(Cap.searchFilter, args: [
+        return try await operateAs(Cap.searchFilter, operation: "search", args: [
             "q": q, "cursor": cursor, "limit": limit, "filter": filter,
         ]) { data in
             try Self.itemPage(data, cursor: cursor, convert: self.decodeItem)
@@ -667,10 +655,7 @@ final class LocalJsV2Source: SourceAdapter {
             "tags": item.tags,
         ]
         if let extra = item.extra {
-            if let value = extra["content_type"] as? NSNumber { args["content_type"] = value.intValue }
-            let category = extra.str("category")
-            if !category.isEmpty { args["category"] = category }
-            if let novel = extra.obj("related_novel") { args["related_novel"] = novel }
+            args["extra"] = extra
         }
         return try await operate(Cap.relatedWorks, args: args) { data in
             RelatedWorks.from(data)
@@ -898,47 +883,45 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     func loginQr() async throws -> LoginQr {
-        guard let authRuntime, supports(Cap.auth) else { throw SourceError.unsupported("auth") }
-        return try await authRuntime.createQr()
+        try await authOperate("auth_qr_create", args: [:]) { LoginQr.from($0) }
     }
 
     func loginQrStatus(token: String) async throws -> LoginStatus {
-        guard let authRuntime else { throw SourceError.unsupported("auth") }
-        let poll = try await authRuntime.pollQr(token: token)
-        if poll.status == "confirmed", let candidate = poll.candidate {
+        let data = try await authOperate("auth_qr_poll", args: ["token": token]) { $0 }
+        let status = data.str("status")
+        let description = data.str("description")
+        if status == "confirmed", let auth = data.obj("auth") {
             do {
-                let user = try await finishLogin(candidate)
-                return LoginStatus(status: "confirmed", description: "登录成功", loggedIn: true, user: user)
+                let user = try await finishLoginAuth(auth, hint: data.obj("user"))
+                return LoginStatus(status: "confirmed",
+                                   description: description.isEmpty ? "登录成功" : description,
+                                   loggedIn: true, user: user)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                return LoginStatus(status: "failed", description: (error as? SourceError)?.message ?? "登录失败",
+                return LoginStatus(status: "failed",
+                                   description: (error as? SourceError)?.message ?? "登录失败",
                                    loggedIn: false, user: nil)
             }
         }
-        return LoginStatus(status: poll.status, description: poll.description, loggedIn: false, user: nil)
+        return LoginStatus(status: status, description: description, loggedIn: false, user: nil)
     }
 
     func accountInfo() async throws -> AccountUser {
-        guard let authRuntime else { return account }
-        guard let saved = authRuntime.session() else {
+        guard supports(Cap.auth) else { return account }
+        guard let saved = authStore.auth(sourceId: sourceId) else {
             account = .guest
             return .guest
         }
         do {
-            let user = try await verifyCandidate(V2AuthCandidate(
-                cookie: saved.cookie, token: saved.token, userId: saved.userId,
-                userName: saved.userName, avatar: saved.avatar
-            ))
+            let user = try await verifyAuth(saved)
             if user.loggedIn {
-                authRuntime.saveSession(V2AuthSession(
-                    cookie: saved.cookie, token: saved.token,
-                    userId: user.userId, userName: user.userName, avatar: user.avatar
-                ))
+                authStore.saveUser(sourceId: sourceId, user: user)
                 account = user
                 return user
             }
-            authRuntime.clearSession()
+            authStore.clearAuth(sourceId: sourceId)
+            authStore.clearUser(sourceId: sourceId)
             account = .guest
             return .guest
         } catch is CancellationError {
@@ -949,29 +932,35 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     func logout() async throws {
-        authRuntime?.clearSession()
+        authStore.clearAuth(sourceId: sourceId)
+        authStore.clearUser(sourceId: sourceId)
         account = .guest
         clearCaches()
     }
 
     var supportsBrowserSms: Bool {
-        authRuntime != nil && supports(Cap.auth)
+        guard supports(Cap.auth) else { return false }
+        let methods = manifest?.auth?.methods ?? []
+        return methods.contains { method in
+            let value = method.lowercased()
+            return value == "browser" || value == "browser_sms" || value == "sms_browser"
+                || value == "sms" || value == "sms_login" || value == "mobile" || value == "sms_code"
+        }
     }
 
     func createBrowserSmsSession() async throws -> BrowserSmsSession {
-        guard let authRuntime, supports(Cap.auth) else { throw SourceError.unsupported("浏览器短信登录") }
-        let payload = try await authRuntime.createBrowserSession()
-        return try BrowserSmsSession(payload)
+        try await authOperate("auth_browser_create", args: [:]) { try BrowserSmsSession($0) }
     }
 
     func browserSmsStatus(sessionId: String) async throws -> BrowserSmsStatus {
-        guard let authRuntime else { throw SourceError.unsupported("auth") }
-        let poll = try await authRuntime.pollBrowser(sessionId: sessionId)
-        if poll.status == "confirmed", let candidate = poll.candidate {
+        let data = try await authOperate("auth_browser_poll", args: ["session_id": sessionId]) { $0 }
+        let status = data.str("status")
+        let description = data.str("description")
+        if status == "confirmed", let auth = data.obj("auth") {
             do {
-                let user = try await finishLogin(candidate)
+                let user = try await finishLoginAuth(auth, hint: data.obj("user"))
                 let payload: JSONObject = [
-                    "status": "confirmed", "description": poll.description,
+                    "status": "confirmed", "description": description.isEmpty ? "登录成功" : description,
                     "logged_in": true,
                     "user": ["logged_in": true, "user_id": user.userId,
                              "user_name": user.userName, "avatar": user.avatar],
@@ -986,9 +975,10 @@ final class LocalJsV2Source: SourceAdapter {
                 ])
             }
         }
-        var payload: JSONObject = ["status": poll.status, "description": poll.description, "logged_in": false]
-        if !poll.userId.isEmpty || !poll.userName.isEmpty {
-            payload["user"] = ["user_id": poll.userId, "user_name": poll.userName, "avatar": poll.avatar]
+        var payload: JSONObject = ["status": status, "description": description, "logged_in": false]
+        if let user = data.obj("user") {
+            payload["user"] = ["user_id": user.str("user_id"),
+                               "user_name": user.str("user_name"), "avatar": user.str("avatar")]
         }
         return BrowserSmsStatus(payload)
     }
@@ -997,32 +987,35 @@ final class LocalJsV2Source: SourceAdapter {
         try await accountInfo()
     }
 
-    private func verifyCandidate(_ candidate: V2AuthCandidate) async throws -> AccountUser {
-        let authJSON: JSONObject = ["cookie": candidate.cookie, "token": candidate.token]
-        let data = try await runOperation("account", args: [:], authOverride: authJSON, onRequest: nil)
-        let user = AccountUser.from(data)
-        if user.userId.isEmpty && !candidate.userId.isEmpty {
-            var promoted = user
-            promoted.userId = candidate.userId
-            if promoted.userName.isEmpty { promoted.userName = candidate.userName }
-            if promoted.avatar.isEmpty { promoted.avatar = candidate.avatar }
-            return promoted
+    func login(method: String, fields: [String: String]) async throws -> AccountUser {
+        let data = try await authOperate("login", args: ["method": method, "fields": fields]) { $0 }
+        if let auth = data.obj("auth") {
+            return try await finishLoginAuth(auth, hint: data.obj("user"))
         }
-        return user
+        return AccountUser.from(data)
     }
 
-    private func finishLogin(_ candidate: V2AuthCandidate) async throws -> AccountUser {
-        guard let authRuntime else { throw SourceError.unsupported("auth") }
+    private func authOperate<T>(_ operation: String, args: JSONObject,
+                                decode: (JSONObject) throws -> T) async throws -> T {
+        guard supports(Cap.auth) else { throw SourceError.unsupported("auth") }
+        let data = try await runOperation(operation, args: args, authOverride: nil, onRequest: nil)
+        return try decode(data)
+    }
+
+    private func verifyAuth(_ auth: JSONObject) async throws -> AccountUser {
+        let data = try await runOperation("account", args: [:], authOverride: auth, onRequest: nil)
+        return AccountUser.from(data)
+    }
+
+    private func finishLoginAuth(_ auth: JSONObject, hint: JSONObject?) async throws -> AccountUser {
         var explicitInvalid = false
         var lastError: String?
         for attempt in 0..<3 {
             do {
-                let user = try await verifyCandidate(candidate)
+                let user = try await verifyAuth(auth)
                 if user.loggedIn {
-                    authRuntime.saveSession(V2AuthSession(
-                        cookie: candidate.cookie, token: candidate.token,
-                        userId: user.userId, userName: user.userName, avatar: user.avatar
-                    ))
+                    authStore.saveAuth(sourceId: sourceId, value: auth)
+                    authStore.saveUser(sourceId: sourceId, user: user)
                     account = user
                     clearCaches()
                     return user
@@ -1040,13 +1033,17 @@ final class LocalJsV2Source: SourceAdapter {
         if explicitInvalid {
             throw SourceError("登录态未通过校验，请重试", kind: .business)
         }
-        if !candidate.cookie.isEmpty || !candidate.token.isEmpty {
-            let saved = AccountUser(loggedIn: true, userId: candidate.userId,
-                                    userName: candidate.userName, avatar: candidate.avatar)
-            authRuntime.saveSession(V2AuthSession(
-                cookie: candidate.cookie, token: candidate.token,
-                userId: saved.userId, userName: saved.userName, avatar: saved.avatar
-            ))
+        if !auth.str("cookie").isEmpty || !auth.str("token").isEmpty {
+            let hintUser = hint.map { AccountUser.from($0) }
+            let saved: AccountUser
+            if let hintUser, hintUser.loggedIn {
+                saved = hintUser
+            } else {
+                saved = AccountUser(loggedIn: true, userId: auth.str("user_id"),
+                                    userName: auth.str("user_name"), avatar: auth.str("avatar"))
+            }
+            authStore.saveAuth(sourceId: sourceId, value: auth)
+            authStore.saveUser(sourceId: sourceId, user: saved)
             account = saved
             clearCaches()
             return saved
@@ -1088,17 +1085,11 @@ final class LocalJsV2Source: SourceAdapter {
                 startArgs["__device"] = device
             }
             if operation != "play" {
+                let isAuthOp = operation.hasPrefix("auth_") || operation == "login"
                 if let authOverride {
-                    if !authOverride.str("cookie").isEmpty || !authOverride.str("token").isEmpty {
-                        startArgs["__auth"] = authOverride
-                    }
-                } else if let saved = authRuntime?.session() {
-                    let auth: JSONObject = [
-                        "cookie": saved.cookie, "token": saved.token, "user_id": saved.userId,
-                    ]
-                    if !saved.cookie.isEmpty || !saved.token.isEmpty {
-                        startArgs["__auth"] = auth
-                    }
+                    if !authOverride.isEmpty { startArgs["__auth"] = authOverride }
+                } else if !isAuthOp, let saved = authStore.auth(sourceId: sourceId), !saved.isEmpty {
+                    startArgs["__auth"] = saved
                 }
                 startArgs["__parallel"] = true
                 if operation == "danmaku" { startArgs["__danmaku_cursor"] = true }
@@ -1264,7 +1255,11 @@ final class LocalJsV2Source: SourceAdapter {
         }
         let response = try await transport.send(request, timeout: remaining,
                                                 maxResponseBytes: maxResponseBytes)
-        try Self.requireV2ResponseStatus(response.status)
+        if request.followRedirects {
+            try Self.requireV2ResponseStatus(response.status)
+        } else if !(100...599).contains(response.status) {
+            throw SourceError("Invalid V2 HTTP status", kind: .parse)
+        }
         return response
     }
 
@@ -1292,7 +1287,7 @@ final class LocalJsV2Source: SourceAdapter {
         let changed = cachedDeviceText != nextText
         cachedDevice = next
         cachedDeviceText = nextText
-        if changed { authRuntime?.saveDevice(next) }
+        if changed { authStore.saveDevice(sourceId: sourceId, value: next) }
     }
 
     private static func remainingSeconds(_ deadline: DispatchTime) -> TimeInterval {
@@ -1453,7 +1448,7 @@ final class LocalJsV2Source: SourceAdapter {
         }
         let planFields: Set<String> = [
             "source", "item_id", "episode_id", "expires_at", "streams", "decryption",
-            "headers", "next_episode_id", "duration_ms", "extra",
+            "headers", "next_episode_id", "duration_ms", "extra", "rebuild",
         ]
         if let headers = data["headers"] as? JSONObject, !headers.isEmpty {
             throw SourceError("V2 media request headers are not supported", code: 501, kind: .unsupported)
@@ -1480,8 +1475,9 @@ final class LocalJsV2Source: SourceAdapter {
         }
         let streamFields: Set<String> = [
             "id", "protocol", "container", "codec", "mime_type", "url",
-            "quality", "width", "height", "headers", "decryption",
+            "quality", "width", "height", "headers", "decryption", "extra", "rebuild",
         ]
+        let planRebuild = data.str("rebuild").trimmingCharacters(in: .whitespacesAndNewlines)
         let allowedCodecs: Set<String> = isHLS ? ["h264", "hevc"] : ["h264", "hevc", "bytevc2"]
         var seen = Set<String>()
         var streams: [Stream] = []
@@ -1534,11 +1530,15 @@ final class LocalJsV2Source: SourceAdapter {
             if isHLS, streamDecryption?.required == true {
                 throw SourceError("V2 HLS playback requires clear media", code: 501, kind: .unsupported)
             }
+            var extra = row.obj("extra") ?? [:]
+            let streamRebuild = row.str("rebuild").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !streamRebuild.isEmpty, extra["rebuild"] == nil { extra["rebuild"] = streamRebuild }
+            if !planRebuild.isEmpty, extra["rebuild"] == nil { extra["rebuild"] = planRebuild }
             streams.append(Stream(
                 id: id, quality: quality, height: height, width: width, bandwidth: 0,
                 codec: codec, container: isHLS ? "hls" : "mp4", url: url.absoluteString,
                 mimeType: isHLS ? "application/vnd.apple.mpegurl" : "video/mp4",
-                extra: nil, decryption: streamDecryption
+                extra: extra.isEmpty ? nil : extra, decryption: streamDecryption
             ))
         }
         let next: String

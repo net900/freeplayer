@@ -13,6 +13,8 @@ struct SettingsView: View {
     @State private var showDanmakuSettings = false
     @State private var showClearLibrary = false
     @State private var showClearDownloads = false
+    @State private var showClearAll = false
+    @State private var clearingAll = false
     @StateObject private var downloadStore = DownloadStore.shared
     @State private var showUpdate = false
     @State private var showFeedback = false
@@ -45,7 +47,7 @@ struct SettingsView: View {
         return options
     }
 
-    private let speeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+    private let speeds: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,6 +94,22 @@ struct SettingsView: View {
                 toast.show("离线下载已清理")
             }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("清除全部数据？", isPresented: $showClearAll) {
+            Button("确认清除", role: .destructive) {
+                guard !clearingAll else { return }
+                clearingAll = true
+                Task {
+                    for item in downloadStore.items { downloadStore.delete(id: item.id) }
+                    await registry.clearAllLocalData()
+                    cacheBytes = Int64(URLCache.shared.currentDiskUsage)
+                    clearingAll = false
+                    toast.show("全部数据已清除")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除历史、收藏、设置、缓存、下载与账号登录状态，已安装内容源会保留。")
         }
         .confirmationDialog("清理本地图片缓存？", isPresented: $showClearLibrary) {
             Button("清理", role: .destructive) {
@@ -305,6 +323,15 @@ struct SettingsView: View {
                 }
                 .frame(minHeight: 56)
             }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("将删除历史、收藏、设置、缓存与账号登录状态，已安装内容源会保留。")
+                    .fpFont(.micro).foregroundStyle(FpColor.text3)
+                Button(clearingAll ? "正在清除…" : "清除全部数据") { showClearAll = true }
+                    .buttonStyle(FpGhostButtonStyle())
+                    .disabled(clearingAll)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: 64)
         }
     }
 

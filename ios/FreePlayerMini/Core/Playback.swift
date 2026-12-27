@@ -121,7 +121,13 @@ actor PlaybackResolver {
         }
         try Task.checkCancellation()
         let within = maxHeight > 0 ? options.filter { $0.height == 0 || $0.height <= maxHeight } : options
-        guard let stream = (within.isEmpty ? options : within).max(by: { $0.height < $1.height }) else {
+        let pool = within.isEmpty ? options : within
+        let preferred = quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = pool.first { stream in
+            !preferred.isEmpty && preferred.lowercased() != "auto" && preferred.lowercased() != "highest"
+                && stream.quality.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(preferred) == .orderedSame
+        }
+        guard let stream = requested ?? pool.max(by: { $0.height < $1.height }) else {
             throw SourceError("当前线路没有 iOS 可播放的地址，请重试", kind: .business)
         }
         plan.streams = options
@@ -135,9 +141,11 @@ actor PlaybackResolver {
         let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
             let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
+            let rebuild = stream.extraString("rebuild").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isVVC = codec.contains("vvc") || codec.contains("h266")
+                || codec.contains("vvi1") || codec.contains("vvc1") || codec.contains("bytevc2")
             guard path.utf8.count <= 4096,
-                  !codec.contains("vvc"), !codec.contains("h266"),
-                  !codec.contains("vvi1"), !codec.contains("vvc1"), let url = URL(string: path),
+                  !isVVC || rebuild == "h264", let url = URL(string: path),
                   let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
                   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                   seen.insert(path).inserted else { return nil }

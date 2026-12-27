@@ -34,7 +34,7 @@ struct SourcesView: View {
                         FpStateView(
                             icon: FpIcons.localSource,
                             title: "还没有内容源",
-                            message: "从推荐源安装红果短剧、极光影视、ThisAv 等脚本，或手动添加远程地址 / 本地 JS。",
+                            message: "从推荐源安装脚本，或手动添加远程地址 / 本地 JS。",
                             actionTitle: "添加内容源",
                             action: { showAdd = true }
                         )
@@ -142,6 +142,9 @@ struct SourcesView: View {
                 if active && record.enabled {
                     Button("重新加载") { Task { await reloadActive(record) } }
                 }
+                if active && record.kind == .protocolSource && record.enabled {
+                    Button("刷新源清单") { Task { await refreshManifest(record) } }
+                }
                 if record.isLocalJs && !record.packageUrl.isEmpty {
                     Button("检查并更新脚本") { Task { await updateScript(record) } }
                 }
@@ -226,6 +229,18 @@ struct SourcesView: View {
         }
     }
 
+    private func refreshManifest(_ record: SourceRecord) async {
+        guard busyId.isEmpty else { return }
+        busyId = record.id
+        defer { busyId = "" }
+        do {
+            try await registry.refreshActiveManifest()
+            toast.show("已刷新 \(record.name) 源清单")
+        } catch {
+            toast.show((error as? SourceError)?.message ?? "刷新失败")
+        }
+    }
+
     private func updateScript(_ record: SourceRecord) async {
         guard busyId.isEmpty else { return }
         busyId = record.id
@@ -278,8 +293,7 @@ struct SourceSwitcherSheet: View {
                         } label: {
                             HStack(spacing: FpSpacing.x3) {
                                 ZStack {
-                                    Image(systemName: record.id == "jiguang" ? FpIcons.play
-                                          : (record.id == "hongguo" ? FpIcons.tv : FpIcons.network))
+                                    Image(systemName: FpIcons.network)
                                         .font(.system(size: 20, weight: .semibold))
                                         .foregroundStyle(registry.activeRecord?.id == record.id ? FpColor.accent : FpColor.text2)
                                         .accessibilityHidden(true)
@@ -433,11 +447,7 @@ struct RemoteGatewaySheet: View {
         }
         .background(FpCanvas())
         .interactiveDismissDisabled(validating || saving)
-        .task {
-            if url.isEmpty {
-                url = await registry.recordedBaseUrl(for: "hongguo")
-            }
-        }
+
     }
 
     private func validate() async {
@@ -459,11 +469,11 @@ struct RemoteGatewaySheet: View {
         saving = true
         error = nil
         do {
-            _ = try await registry.configureHongguo(url: url)
-            await registry.select("hongguo")
+            let record = try await registry.addProtocol(url: url)
+            await registry.select(record.id)
             if registry.status == .ready {
                 navigation.resetAll()
-                toast.show("红果远程网关已连接")
+                toast.show("远程网关已连接")
                 dismiss()
                 onConnected?()
             } else {
@@ -480,7 +490,7 @@ struct AddSourceView: View {
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
-    @State private var mode = 0
+    @State private var mode: Int
     @State private var url = ""
     @State private var script = ""
     @State private var manifest: SourceManifest?
@@ -494,6 +504,10 @@ struct AddSourceView: View {
     @State private var recommendedLoading = false
     @State private var recommendedError: String?
     @State private var installingId = ""
+
+    init(initialMode: Int = 0) {
+        _mode = State(initialValue: initialMode == 2 ? 2 : 0)
+    }
 
     private var isJsURL: Bool {
         let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
