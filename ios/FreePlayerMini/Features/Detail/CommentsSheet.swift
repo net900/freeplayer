@@ -157,6 +157,17 @@ final class CommentsViewModel: ObservableObject {
             toast?.show((error as? SourceError)?.message ?? "删除失败")
         }
     }
+
+    func report(_ comment: Comment) async {
+        guard source.supports(Cap.report), !comment.id.isEmpty else { return }
+        do {
+            try await source.reportComment(commentId: comment.id, kind: kind,
+                                           reasonId: "1", reason: "违规内容")
+            toast?.show("已提交举报")
+        } catch {
+            toast?.show((error as? SourceError)?.message ?? "举报失败")
+        }
+    }
 }
 
 struct CommentsSheet: View {
@@ -172,6 +183,8 @@ struct CommentsSheet: View {
     @StateObject private var vm: CommentsViewModel
     @State private var deleteTarget: Comment?
     @State private var showDeleteConfirm = false
+    @State private var reportTarget: Comment?
+    @State private var showEmoticons = false
     @State private var threadTarget: Comment?
     @State private var showLogin = false
     @State private var acceptedLogin = false
@@ -203,6 +216,7 @@ struct CommentsSheet: View {
         .background(onClose == nil ? FpColor.bg : Color.clear)
         .task {
             vm.configure(toast: toast)
+            await EmojiStore.shared.ensure(source: source)
             await vm.load()
         }
         .sheet(isPresented: $showLogin, onDismiss: {
@@ -221,6 +235,27 @@ struct CommentsSheet: View {
             ReplyThreadSheet(source: source, item: item, comment: comment, kind: kind, episodeId: vm.episodeId)
                 .environmentObject(toast)
                 .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showEmoticons) {
+            EmoticonPickerSheet(source: source) { token in
+                vm.draft += token
+                if vm.draft.count > 300 { vm.draft = String(vm.draft.prefix(300)) }
+            }
+            .environmentObject(toast)
+            .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog("举报这条评论？", isPresented: Binding(
+            get: { reportTarget != nil },
+            set: { if !$0 { reportTarget = nil } }
+        )) {
+            Button("举报违规内容", role: .destructive) {
+                let target = reportTarget
+                reportTarget = nil
+                if let target { gated { Task { await vm.report(target) } } }
+            }
+            Button("取消", role: .cancel) { reportTarget = nil }
+        } message: {
+            Text("举报会提交给内容源审核，恶意举报可能被上游拒绝。")
         }
         .confirmationDialog("删除这条评论？", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) {
@@ -267,6 +302,7 @@ struct CommentsSheet: View {
                     ForEach(vm.comments) { comment in
                         CommentRowView(
                             comment: comment,
+                            sourceId: source.record.id,
                             onLike: source.supports(Cap.auth) && source.supports(Cap.commentsLike) && !comment.id.isEmpty ? {
                                 gated { Task { await vm.toggleLike(comment) } }
                             } : nil,
@@ -280,6 +316,9 @@ struct CommentsSheet: View {
                             } : nil,
                             onOpenThread: comment.replyCount > 0 && source.supports(Cap.commentsReply) ? {
                                 threadTarget = comment
+                            } : nil,
+                            onReport: !comment.isMine && source.supports(Cap.report) && !comment.id.isEmpty ? {
+                                reportTarget = comment
                             } : nil
                         )
                         .padding(.horizontal, FpSpacing.x4)
@@ -329,6 +368,20 @@ struct CommentsSheet: View {
                 .padding(.horizontal, FpSpacing.x4)
             }
             HStack(spacing: FpSpacing.x2) {
+                if source.supports(Cap.emoticons) {
+                    Button {
+                        inputFocused = false
+                        showEmoticons = true
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(FpColor.text2)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("选择表情")
+                }
                 TextField("说点什么…", text: $vm.draft, axis: .vertical)
                     .fpFont(.body)
                     .lineLimit(1...3)
@@ -369,10 +422,12 @@ struct CommentsSheet: View {
 
 struct CommentRowView: View {
     let comment: Comment
+    var sourceId: String = ""
     var onLike: (() -> Void)?
     var onDelete: (() -> Void)?
     var onReply: (() -> Void)?
     var onOpenThread: (() -> Void)?
+    var onReport: (() -> Void)?
     @State private var imageSelection: CommentImageSelection?
     @State private var copied = false
 
@@ -391,10 +446,7 @@ struct CommentRowView: View {
                         .foregroundStyle(FpColor.text3)
                 }
                 if !comment.text.isEmpty {
-                    Text(comment.text)
-                        .fpFont(.body)
-                        .foregroundStyle(FpColor.text)
-                        .fixedSize(horizontal: false, vertical: true)
+                    EmojiText(text: comment.text, sourceId: sourceId)
                 }
                 if !comment.images.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -468,6 +520,13 @@ struct CommentRowView: View {
                                 .foregroundStyle(FpColor.text3)
                         }
                     }
+                    if let onReport {
+                        Button(action: onReport) { Text("举报").frame(minWidth: 44, minHeight: 44) }
+                            .buttonStyle(FpCardButtonStyle())
+                            .fpFont(.micro)
+                            .foregroundStyle(FpColor.text3)
+                            .accessibilityLabel("举报这条评论")
+                    }
                     if let onDelete {
                         Button(action: onDelete) { Text("删除").frame(minWidth: 44, minHeight: 44) }
                             .buttonStyle(FpCardButtonStyle())
@@ -486,6 +545,11 @@ struct CommentRowView: View {
                     copyComment()
                 } label: {
                     Label("复制评论", systemImage: "doc.on.doc")
+                }
+            }
+            if let onReport {
+                Button(role: .destructive, action: onReport) {
+                    Label("举报", systemImage: "flag")
                 }
             }
         }
@@ -641,7 +705,7 @@ private struct ReplyThreadContent: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(vm.replies) { reply in
-                            CommentRowView(comment: reply)
+                            CommentRowView(comment: reply, sourceId: vm.source.record.id)
                                 .padding(.horizontal, FpSpacing.x4)
                         }
                         if let error = vm.error {
@@ -666,7 +730,78 @@ private struct ReplyThreadContent: View {
             }
         }
         .background(FpColor.bg)
-        .task { await vm.load() }
+        .task {
+            await EmojiStore.shared.ensure(source: vm.source)
+            await vm.load()
+        }
+    }
+}
+
+struct EmoticonPickerSheet: View {
+    let source: any SourceAdapter
+    let onPick: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [Emoticon] = []
+    @State private var loading = true
+    @State private var error: String?
+    private let columns = [GridItem(.adaptive(minimum: 68, maximum: 96), spacing: 10)]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(title: "表情", subtitle: source.record.name, onClose: { dismiss() })
+            if loading {
+                FpLoadingView(text: "正在加载表情…").frame(maxHeight: .infinity)
+            } else if let error, items.isEmpty {
+                FpStateView(icon: FpIcons.warning, title: "表情加载失败", message: error,
+                            actionTitle: "重试", action: { Task { await load() } })
+                    .frame(maxHeight: .infinity)
+            } else if items.isEmpty {
+                FpStateView(icon: FpIcons.empty, title: "没有可用表情").frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(items) { item in
+                            Button {
+                                onPick(Self.token(for: item))
+                            } label: {
+                                VStack(spacing: 4) {
+                                    FpFillImage(url: item.url, fallbackTitle: item.name)
+                                        .frame(width: 48, height: 48)
+                                    Text(item.name)
+                                        .fpFont(.micro)
+                                        .foregroundStyle(FpColor.text2)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 72)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel(item.name)
+                        }
+                    }
+                    .padding(FpSpacing.x4)
+                }
+            }
+        }
+        .background(FpCanvas())
+        .task { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            items = try await source.emoticons()
+        } catch {
+            self.error = (error as? SourceError)?.message ?? "表情加载失败"
+        }
+    }
+
+    private static func token(for item: Emoticon) -> String {
+        let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.hasPrefix("[") && name.hasSuffix("]") { return name }
+        return "[\(name)]"
     }
 }
 

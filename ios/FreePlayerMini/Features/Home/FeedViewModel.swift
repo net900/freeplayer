@@ -178,6 +178,17 @@ final class FeedViewModel: ObservableObject {
             try? await library.upsertHistory(entry)
             backgroundTask?.end()
         }
+        if adapter.supports(Cap.progress), adapter.account.loggedIn, !episodeId.isEmpty {
+            let source = adapter
+            let itemId = item.id
+            let positionSec = max(0, positionMs / 1000)
+            let durationSec = max(0, durationMs / 1000)
+            Task {
+                await source.saveProgress(itemId: itemId, episodeId: episodeId,
+                                          episodeIndex: max(0, index), positionSec: positionSec,
+                                          durationSec: durationSec)
+            }
+        }
     }
 
     func toggleFavorite(_ item: Item) async {
@@ -364,6 +375,7 @@ final class FeedViewModel: ObservableObject {
     private func canPrefetchNow() -> Bool {
         guard let settings, let network else { return true }
         return settings.settings.preload && network.isConnected
+            && !settings.dataSaverActive(isWiFi: network.isWiFi)
             && (!settings.settings.wifiOnlyPreload || network.isWiFi)
     }
 

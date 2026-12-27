@@ -1,0 +1,934 @@
+import Foundation
+import AVFoundation
+import CommonCrypto
+
+/// One offline episode stored under Application Support/downloads.
+struct DownloadItem: Codable, Identifiable, Hashable {
+    var id: String
+    var sourceId: String
+    var itemId: String
+    var title: String
+    var cover: String
+    var episodeId: String
+    var episodeIndex: Int
+    var episodeTitle: String
+    var contentType: String
+    var qualityLabel: String
+    var container: String
+    var relativePath: String
+    var status: String
+    var progress: Double
+    var bytes: Int64
+    var totalBytes: Int64
+    var error: String?
+    var durationMs: Int64
+    var createdAt: Int64
+    var updatedAt: Int64
+
+    var isCompleted: Bool { status == "completed" }
+    var isDownloading: Bool { status == "queued" || status == "downloading" }
+    var fileURL: URL { AppPaths.downloadsDirectory.appendingPathComponent(relativePath) }
+
+    func playbackRequest(startPositionMs: Int64 = 0) -> PlaybackRequest {
+        PlaybackRequest(
+            sourceId: sourceId, itemId: itemId, title: title, cover: cover,
+            episodeId: episodeId, startPositionMs: startPositionMs,
+            knownEpisodes: [Episode(id: episodeId, index: episodeIndex, title: episodeTitle,
+                                    durationSec: Int(durationMs / 1000), extra: nil)],
+            episodeCount: 1, contentType: contentType, offlineItem: self
+        )
+    }
+
+    var offlineStream: Stream {
+        let path = fileURL.path
+        var extra: JSONObject = [
+            "offline": "1", "offline_path": path, "offline_container": container,
+        ]
+        extra["vid"] = episodeId
+        return Stream(
+            id: "offline", quality: "离线", height: 0, width: 0, bandwidth: 0,
+            codec: "", container: container, url: fileURL.absoluteString,
+            mimeType: container == "hls" ? "application/vnd.apple.mpegurl" : "video/mp4",
+            extra: extra, decryption: .none
+        )
+    }
+}
+
+/// Offline media manager. Records are persisted as JSON and media lives in
+/// `AppPaths.downloadsDirectory`. Playback of an offline entry never touches
+/// the network or the source plan cache.
+@MainActor
+final class DownloadStore: ObservableObject {
+    static let shared = DownloadStore()
+
+    @Published private(set) var items: [DownloadItem] = []
+    private var tasks: [String: Task<Void, Never>] = [:]
+    private var loaded = false
+
+    private var indexURL: URL { AppPaths.downloadsDirectory.appendingPathComponent("downloads.json") }
+
+    init() {
+        loadFromDisk()
+    }
+
+    private func loadFromDisk() {
+        guard !loaded else { return }
+        loaded = true
+        guard let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
+        let fm = FileManager.default
+        items = decoded.compactMap { record in
+            var value = record
+            if value.isDownloading {
+                value.status = "failed"
+                value.error = "下载已中断，可重试"
+            }
+            let path = value.isCompleted ? value.fileURL.path : nil
+            if let path, !fm.fileExists(atPath: path) {
+                value.status = "failed"
+                value.error = "离线文件已丢失"
+            }
+            return value
+        }
+        persist()
+    }
+
+    private func persist() {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        try? data.write(to: indexURL, options: .atomic)
+    }
+
+    func item(id: String) -> DownloadItem? {
+        items.first { $0.id == id }
+    }
+
+    func item(sourceId: String, itemId: String, episodeId: String) -> DownloadItem? {
+        let key = Self.key(sourceId: sourceId, itemId: itemId, episodeId: episodeId)
+        return items.first { $0.id == key }
+    }
+
+    private static func key(sourceId: String, itemId: String, episodeId: String) -> String {
+        "\(sourceId)|\(itemId)|\(episodeId)"
+    }
+
+    @discardableResult
+    func enqueue(source: any SourceAdapter, item: Item,
+                 episodeId: String, episodeIndex: Int, episodeTitle: String = "") -> String {
+        let episode = episodeId.isEmpty ? (item.extraString("vid").isEmpty ? "default" : item.extraString("vid")) : episodeId
+        let id = Self.key(sourceId: source.record.id, itemId: item.id, episodeId: episode)
+        if let existing = items.first(where: { $0.id == id }) {
+            if existing.status == "completed" || existing.isDownloading { return id }
+            tasks[id]?.cancel()
+            removeFiles(existing)
+            items.removeAll { $0.id == id }
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let record = DownloadItem(
+            id: id, sourceId: source.record.id, itemId: item.id, title: item.title,
+            cover: item.cover, episodeId: episode, episodeIndex: episodeIndex,
+            episodeTitle: episodeTitle, contentType: item.extraString("content_type"),
+            qualityLabel: "", container: "mp4", relativePath: "",
+            status: "queued", progress: 0, bytes: 0, totalBytes: 0, error: nil,
+            durationMs: Int64(item.durationSec) * 1000, createdAt: now, updatedAt: now
+        )
+        items.insert(record, at: 0)
+        persist()
+        startTask(id: id, source: source, item: item)
+        return id
+    }
+
+    func retry(id: String, source: any SourceAdapter) {
+        guard let old = item(id: id) else { return }
+        let item = Item.minimal(id: old.itemId, title: old.title, cover: old.cover)
+        var copy = item
+        copy.extra = ["content_type": old.contentType]
+        enqueue(source: source, item: copy, episodeId: old.episodeId,
+                episodeIndex: old.episodeIndex, episodeTitle: old.episodeTitle)
+    }
+
+    func cancel(id: String) {
+        tasks[id]?.cancel()
+        tasks[id] = nil
+        if let existing = items.first(where: { $0.id == id }) {
+            removeFiles(existing)
+        }
+        items.removeAll { $0.id == id }
+        persist()
+    }
+
+    func delete(id: String) {
+        cancel(id: id)
+    }
+
+    private func startTask(id: String, source: any SourceAdapter, item: Item) {
+        tasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await self.run(id: id, source: source, item: item)
+        }
+    }
+
+    private func update(_ id: String, _ mutate: (inout DownloadItem) -> Void) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&items[index])
+        items[index].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    private func updateProgress(id: String, progress: Double, bytes: Int64?, total: Int64?) {
+        update(id) { record in
+            record.status = "downloading"
+            record.progress = min(0.99, max(record.progress, progress))
+            if let bytes { record.bytes = bytes }
+            if let total, total > 0 { record.totalBytes = total }
+        }
+    }
+
+    private func run(id: String, source: any SourceAdapter, item: Item) async {
+        guard let initial = self.item(id: id) else { return }
+        let fileBase = UUID().uuidString
+        do {
+            update(id) { record in
+                record.status = "downloading"
+                record.error = nil
+                record.progress = 0.01
+            }
+            let request = PlayRequest(
+                itemId: item.id, episodeId: initial.episodeId, quality: "auto",
+                maxHeight: 0, contentType: initial.contentType
+            )
+            let plan = try await source.play(request: request)
+            guard let picked = Self.pickDownloadStream(plan: plan) else {
+                throw SourceError("当前内容没有可离线保存的线路", kind: .business)
+            }
+            let url = picked.url
+            let container = Self.isHLS(stream: picked, url: url) ? "hls" : "mp4"
+            var headers = MediaRequestPolicy.shared.headers(for: URL(string: picked.url)!)
+            for (key, value) in plan.mediaHeaders { headers[key] = value }
+            guard let mediaURL = URL(string: picked.url) else {
+                throw SourceError("下载地址无效", kind: .parse)
+            }
+            let plannedRelative = container == "hls" ? "\(fileBase)/index.m3u8" : "\(fileBase).mp4"
+            update(id) { record in
+                record.container = container
+                record.relativePath = plannedRelative
+                record.qualityLabel = picked.label
+            }
+            persist()
+            let decryption = picked.decryption ?? plan.decryption
+            let needsCenc = decryption.required
+                && decryption.location.lowercased() == "client"
+                && decryption.algorithm.lowercased() == "cenc-aes-ctr"
+            let finalURL: URL
+            var bytes: Int64 = 0
+            if container == "hls" {
+                let directory = AppPaths.downloadsDirectory.appendingPathComponent(fileBase, isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                bytes = try await Self.downloadHLS(
+                    playlistURL: mediaURL, headers: headers, directory: directory
+                ) { [weak self] fraction, written, total in
+                    Task { @MainActor [weak self] in
+                        self?.updateProgress(id: id, progress: 0.02 + fraction * 0.96,
+                                             bytes: written, total: total)
+                    }
+                }
+                finalURL = directory.appendingPathComponent("index.m3u8")
+            } else {
+                let temp = try await DownloadTaskRunner.run(
+                    url: mediaURL, headers: headers
+                ) { [weak self] written, expected in
+                    let fraction = expected > 0 ? Double(written) / Double(expected) : 0
+                    Task { @MainActor [weak self] in
+                        self?.updateProgress(
+                            id: id, progress: 0.02 + fraction * (needsCenc ? 0.78 : 0.96),
+                            bytes: written, total: expected > 0 ? expected : nil
+                        )
+                    }
+                }
+                let final = AppPaths.downloadsDirectory.appendingPathComponent("\(fileBase).mp4")
+                if FileManager.default.fileExists(atPath: final.path) {
+                    try FileManager.default.removeItem(at: final)
+                }
+                if needsCenc {
+                    updateProgress(id: id, progress: 0.82, bytes: nil, total: nil)
+                    let keyHex = decryption.keyHex
+                    try await Task.detached(priority: .utility) {
+                        try DownloadMediaDecoder.decodeCenc(input: temp, output: final, keyHex: keyHex)
+                    }.value
+                    try? FileManager.default.removeItem(at: temp)
+                } else {
+                    try FileManager.default.moveItem(at: temp, to: final)
+                }
+                bytes = (try? FileManager.default.attributesOfItem(atPath: final.path)[.size] as? NSNumber)?.int64Value ?? 0
+                finalURL = final
+            }
+            guard !Task.isCancelled else { throw CancellationError() }
+            let relative = finalURL.path.replacingOccurrences(of: AppPaths.downloadsDirectory.path + "/", with: "")
+            update(id) { record in
+                record.container = container
+                record.relativePath = relative
+                record.qualityLabel = picked.label
+                record.status = "completed"
+                record.progress = 1
+                record.bytes = bytes
+                record.totalBytes = bytes
+                record.error = nil
+            }
+            tasks[id] = nil
+            persist()
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                tasks[id] = nil
+                return
+            }
+            if let existing = self.item(id: id) {
+                removeFiles(existing)
+            }
+            update(id) { record in
+                record.status = "failed"
+                record.error = (error as? SourceError)?.message ?? error.localizedDescription
+            }
+            tasks[id] = nil
+            persist()
+        }
+    }
+
+    private func removeFiles(_ record: DownloadItem) {
+        guard !record.relativePath.isEmpty else { return }
+        let target = record.fileURL
+        let fm = FileManager.default
+        if record.container == "hls" {
+            try? fm.removeItem(at: target.deletingLastPathComponent())
+        } else {
+            try? fm.removeItem(at: target)
+        }
+    }
+
+    private static func isHLS(stream: Stream, url: URL) -> Bool {
+        let container = stream.container.lowercased()
+        let mime = stream.mimeType.lowercased()
+        return container == "hls" || mime.contains("mpegurl") || url.pathExtension.lowercased() == "m3u8"
+    }
+
+    private static func pickDownloadStream(plan: MediaPlan) -> Stream? {
+        let candidates: [Stream] = plan.streams.compactMap { stream in
+            let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
+            guard path.utf8.count <= 4096,
+                  !codec.contains("vvc"), !codec.contains("h266"),
+                  !codec.contains("vvi1"), !codec.contains("vvc1"),
+                  let url = URL(string: path), let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty, !HostPolicy.isPrivate(host),
+                  url.user == nil, url.password == nil else { return nil }
+            let isHLS = DownloadStore.isHLS(stream: stream, url: url)
+            let decryption = stream.decryption ?? plan.decryption
+            if decryption.required {
+                let key = decryption.keyHex.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !isHLS,
+                      decryption.location.lowercased() == "client",
+                      decryption.algorithm.lowercased() == "cenc-aes-ctr",
+                      key.range(of: #"\A[0-9a-fA-F]{32}\z"#, options: .regularExpression) != nil else {
+                    return nil
+                }
+            }
+            let container = stream.container.lowercased()
+            let mime = stream.mimeType.lowercased()
+            let playable = isHLS || container == "mp4" || mime.contains("mp4")
+                || url.pathExtension.lowercased() == "mp4"
+            return playable ? stream : nil
+        }
+        guard !candidates.isEmpty else { return nil }
+        let capped = candidates.filter { $0.height <= 0 || $0.height <= 1080 }
+        let pool = capped.isEmpty ? candidates : capped
+        return pool.sorted { lhs, rhs in
+            if lhs.height != rhs.height { return lhs.height > rhs.height }
+            let lhls = DownloadStore.isHLS(stream: lhs, url: URL(string: lhs.url)!)
+            let rhls = DownloadStore.isHLS(stream: rhs, url: URL(string: rhs.url)!)
+            return !lhls && rhls
+        }.first
+    }
+
+    // MARK: - HLS
+
+    private static func downloadHLS(playlistURL: URL, headers: [String: String],
+                                    directory: URL,
+                                    progress: @escaping (Double, Int64, Int64) -> Void) async throws -> Int64 {
+        var text = try await fetchPlaylist(playlistURL, headers: headers)
+        var baseURL = playlistURL
+        var depth = 0
+        while text.contains("#EXT-X-STREAM-INF"), depth < 2 {
+            depth += 1
+            let variants = parseVariants(text, base: baseURL)
+            guard let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) else {
+                throw SourceError("多码率播放列表无法解析", kind: .parse)
+            }
+            baseURL = best.url
+            text = try await fetchPlaylist(baseURL, headers: headers)
+        }
+        guard text.contains("#EXTM3U"), text.contains("#EXT-X-ENDLIST") else {
+            throw SourceError("当前直播或未结束的 HLS 暂不支持离线保存", kind: .business)
+        }
+        let lines = text.components(separatedBy: CharacterSet.newlines).map { raw -> String in
+            var value = raw
+            if value.hasSuffix("\r") { value.removeLast() }
+            return value
+        }
+        let segmentCount = lines.filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && !trimmed.hasPrefix("#")
+        }.count
+        guard segmentCount > 0, segmentCount <= 8000 else {
+            throw SourceError("播放列表分片数量无效", kind: .parse)
+        }
+        var sequence = 0
+        for line in lines where line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+            sequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+        }
+        var currentKey: DownloadHLSKey?
+        var pendingByteRange: (length: Int, offset: Int?)?
+        var lastRangeEnd: [String: Int] = [:]
+        var output: [String] = []
+        var ordinal = 0
+        var totalBytes: Int64 = 0
+        var mapCount = 0
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { output.append(""); continue }
+            if line.hasPrefix("#EXT-X-KEY:") {
+                let attrs = parseAttributes(String(line.dropFirst("#EXT-X-KEY:".count)))
+                let method = (attrs["METHOD"] ?? "NONE").uppercased()
+                if method == "NONE" {
+                    currentKey = nil
+                } else if method == "AES-128" {
+                    if let format = attrs["KEYFORMAT"], format.lowercased() != "identity" {
+                        throw SourceError("HLS 密钥格式不受支持", kind: .business)
+                    }
+                    guard let uri = attrs["URI"], !uri.isEmpty,
+                          let keyURL = URL(string: uri, relativeTo: baseURL)?.absoluteURL,
+                          let safe = validMediaURL(keyURL) else {
+                        throw SourceError("HLS 密钥地址无效", kind: .parse)
+                    }
+                    let key = try await fetchData(safe, headers: headers, maxBytes: 1024)
+                    guard key.count == 16 else {
+                        throw SourceError("HLS 密钥长度无效", kind: .parse)
+                    }
+                    var iv: Data?
+                    if let rawIV = attrs["IV"], !rawIV.isEmpty {
+                        iv = parseHexIV(rawIV)
+                    }
+                    currentKey = DownloadHLSKey(data: key, explicitIV: iv)
+                } else {
+                    throw SourceError("该 HLS 加密方式暂不支持离线保存", kind: .business)
+                }
+                continue
+            }
+            if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                let spec = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let parts = spec.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+                guard let length = Int(parts.first ?? ""), length > 0 else {
+                    throw SourceError("HLS 分片范围无效", kind: .parse)
+                }
+                var offset: Int?
+                if parts.count > 1 {
+                    guard let value = Int(parts[1]), value >= 0 else {
+                        throw SourceError("HLS 分片范围无效", kind: .parse)
+                    }
+                    offset = value
+                }
+                pendingByteRange = (length, offset)
+                continue
+            }
+            if line.hasPrefix("#EXT-X-MAP:") {
+                let attrs = parseAttributes(String(line.dropFirst("#EXT-X-MAP:".count)))
+                guard let uri = attrs["URI"], !uri.isEmpty,
+                      let mapURL = URL(string: uri, relativeTo: baseURL)?.absoluteURL,
+                      let safe = validMediaURL(mapURL) else {
+                    throw SourceError("HLS 初始化分片地址无效", kind: .parse)
+                }
+                let data = try await fetchData(safe, headers: headers, maxBytes: 128 * 1024 * 1024)
+                let ext = safe.pathExtension.isEmpty ? "mp4" : safe.pathExtension
+                let name = String(format: "map-%05d.%@", mapCount, ext)
+                mapCount += 1
+                try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+                totalBytes += Int64(data.count)
+                let rewritten = "#EXT-X-MAP:URI=\"\(name)\""
+                output.append(rewritten)
+                continue
+            }
+            if line.hasPrefix("#") {
+                output.append(line)
+                continue
+            }
+            guard let segmentURL = URL(string: line, relativeTo: baseURL)?.absoluteURL,
+                  let safe = validMediaURL(segmentURL) else {
+                throw SourceError("HLS 分片地址无效", kind: .parse)
+            }
+            let keyURL = safe.absoluteString
+            let range = pendingByteRange
+            pendingByteRange = nil
+            var rangeHeader: String?
+            if let range {
+                let start = range.offset ?? lastRangeEnd[keyURL] ?? 0
+                let end = start + range.length - 1
+                rangeHeader = "bytes=\(start)-\(end)"
+                lastRangeEnd[keyURL] = start + range.length
+            }
+            var data = try await fetchData(safe, headers: headers, maxBytes: 256 * 1024 * 1024,
+                                           range: rangeHeader)
+            if let range {
+                let start = range.offset ?? lastRangeEnd[keyURL].map { $0 - range.length } ?? 0
+                if data.count >= start + range.length {
+                    data = data.subdata(in: start..<(start + range.length))
+                } else if data.count > range.length {
+                    data = data.subdata(in: 0..<range.length)
+                }
+            }
+            if let key = currentKey {
+                let iv = key.explicitIV ?? sequenceIV(sequence + ordinal)
+                data = try DownloadMediaDecoder.decryptAES128(data, key: key.data, iv: iv)
+            }
+            let ext = safe.pathExtension.isEmpty ? "ts" : safe.pathExtension
+            let name = String(format: "seg-%05d.%@", ordinal, ext)
+            try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+            totalBytes += Int64(data.count)
+            output.append(name)
+            ordinal += 1
+            progress(Double(ordinal) / Double(max(1, segmentCount)), totalBytes, 0)
+        }
+        let playlist = output.joined(separator: "\n") + "\n"
+        try playlist.write(to: directory.appendingPathComponent("index.m3u8"), atomically: true, encoding: .utf8)
+        totalBytes += Int64(playlist.utf8.count)
+        return totalBytes
+    }
+
+    private static func fetchPlaylist(_ url: URL, headers: [String: String]) async throws -> String {
+        let data = try await fetchData(url, headers: headers, maxBytes: 4 * 1024 * 1024)
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw SourceError("播放列表编码无效", kind: .parse)
+        }
+        return text
+    }
+
+    private static func fetchData(_ url: URL, headers: [String: String], maxBytes: Int,
+                                  range: String? = nil) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw SourceError("下载请求失败", kind: .http)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw SourceError("下载请求失败 HTTP \(http.statusCode)", kind: .http)
+        }
+        guard data.count <= maxBytes else {
+            throw SourceError("离线分片过大", kind: .parse)
+        }
+        return data
+    }
+
+    private static func validMediaURL(_ url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty, !HostPolicy.isPrivate(host),
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    private static func parseVariants(_ text: String, base: URL) -> [(url: URL, bandwidth: Int)] {
+        var out: [(URL, Int)] = []
+        let lines = text.components(separatedBy: CharacterSet.newlines)
+        var pendingBandwidth = 0
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                let attrs = parseAttributes(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
+                pendingBandwidth = Int(attrs["BANDWIDTH"] ?? "") ?? 0
+            } else if !line.isEmpty, !line.hasPrefix("#"), pendingBandwidth >= 0 {
+                if let url = URL(string: line, relativeTo: base)?.absoluteURL,
+                   validMediaURL(url) != nil {
+                    out.append((url, pendingBandwidth))
+                }
+                pendingBandwidth = 0
+            }
+        }
+        return out
+    }
+
+    private static func parseAttributes(_ raw: String) -> [String: String] {
+        var out: [String: String] = [:]
+        var current = ""
+        var inQuotes = false
+        var parts: [String] = []
+        for ch in raw {
+            if ch == "\"" { inQuotes.toggle(); current.append(ch) }
+            else if ch == ",", !inQuotes { parts.append(current); current = "" }
+            else { current.append(ch) }
+        }
+        if !current.isEmpty { parts.append(current) }
+        for part in parts {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let key = part[..<eq].trimmingCharacters(in: .whitespaces).uppercased()
+            var value = part[part.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !key.isEmpty { out[key] = value }
+        }
+        return out
+    }
+
+    private static func parseHexIV(_ raw: String) -> Data? {
+        var text = raw.lowercased()
+        if text.hasPrefix("0x") { text = String(text.dropFirst(2)) }
+        guard text.count <= 32, text.count % 2 == 0,
+              text.allSatisfy({ $0.isHexDigit }) else { return nil }
+        if text.count < 32 { text = String(repeating: "0", count: 32 - text.count) + text }
+        var data = Data()
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(index, offsetBy: 2)
+            guard let byte = UInt8(text[index..<next], radix: 16) else { return nil }
+            data.append(byte)
+            index = next
+        }
+        return data.count == 16 ? data : nil
+    }
+
+    private static func sequenceIV(_ sequence: Int) -> Data {
+        var out = Data(repeating: 0, count: 8)
+        var value = UInt64(max(0, sequence)).bigEndian
+        withUnsafeBytes(of: &value) { out.append(contentsOf: $0) }
+        return out
+    }
+}
+
+private struct DownloadHLSKey {
+    var data: Data
+    var explicitIV: Data?
+}
+
+/// Networking helpers for downloads.
+
+final class DownloadTaskRunner: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let headers: [String: String]
+    private let onProgress: (Int64, Int64) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var session: URLSession?
+    private var task: URLSessionDownloadTask?
+    private var finished = false
+    private var savedURL: URL?
+    private var savedError: Error?
+
+    private init(headers: [String: String], onProgress: @escaping (Int64, Int64) -> Void) {
+        self.headers = headers
+        self.onProgress = onProgress
+    }
+
+    static func run(url: URL, headers: [String: String],
+                    onProgress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+        try Task.checkCancellation()
+        let runner = DownloadTaskRunner(headers: headers, onProgress: onProgress)
+        return try await runner.start(url: url)
+    }
+
+    private func start(url: URL) async throws -> URL {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                lock.unlock()
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 60
+                for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 60
+                config.timeoutIntervalForResource = 60 * 60
+                let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+                let task = session.downloadTask(with: request)
+                lock.lock()
+                self.session = session
+                self.task = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let active = session
+        session = nil
+        let temp = savedURL
+        lock.unlock()
+        active?.finishTasksAndInvalidate()
+        guard let cont else { return }
+        switch result {
+        case .success(let url):
+            cont.resume(returning: url)
+        case .failure(let error):
+            if let temp { try? FileManager.default.removeItem(at: temp) }
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func cancel() {
+        lock.lock()
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+        finish(.failure(CancellationError()))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            savedError = SourceError("下载请求失败 HTTP \(http.statusCode)", kind: .http)
+            return
+        }
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fp-download-\(UUID().uuidString)")
+        do {
+            try FileManager.default.copyItem(at: location, to: temp)
+            lock.lock()
+            savedURL = temp
+            lock.unlock()
+        } catch {
+            savedError = error
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let saved = savedURL
+        let failure = savedError
+        lock.unlock()
+        if let error {
+            finish(.failure(error))
+        } else if let saved {
+            finish(.success(saved))
+        } else {
+            finish(.failure(failure ?? SourceError("下载失败", kind: .http)))
+        }
+    }
+}
+
+enum DownloadMediaDecoder {
+    static func decodeCenc(input: URL, output: URL, keyHex: String) throws {
+        let attrs = try FileManager.default.attributesOfItem(atPath: input.path)
+        let total = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard total > 0 else { throw SourceError("加密文件为空", kind: .parse) }
+        func read(_ offset: Int64, _ length: Int64) throws -> Data {
+            guard length > 0 else { return Data() }
+            let handle = try FileHandle(forReadingFrom: input)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(max(0, offset)))
+            var out = Data()
+            let want = Int(min(length, 128 * 1024 * 1024))
+            while out.count < want {
+                let chunk = try handle.read(upToCount: want - out.count) ?? Data()
+                if chunk.isEmpty { break }
+                out.append(chunk)
+            }
+            return out
+        }
+        var index: CencIndex?
+        let probeLen = min(total, 512 * 1024)
+        let probe = try read(0, probeLen)
+        if let parsed = try? CencIndex.parse(window: probe, base: 0, fileSize: total, keyHex: keyHex) {
+            index = parsed
+        }
+        if index == nil {
+            let headLen = min(total, 8 * 1024 * 1024)
+            let head = headLen == probeLen ? probe : try read(0, headLen)
+            if let parsed = try? CencIndex.parse(window: head, base: 0, fileSize: total, keyHex: keyHex) {
+                index = parsed
+            }
+        }
+        if index == nil {
+            var tail = min(total, 4 * 1024 * 1024)
+            let maxTail = min(total, 64 * 1024 * 1024)
+            while tail > 0 {
+                let base = total - tail
+                let data = try read(base, tail)
+                if let parsed = try? CencIndex.parse(window: data, base: base, fileSize: total, keyHex: keyHex) {
+                    index = parsed
+                    break
+                }
+                if tail >= maxTail { break }
+                tail = min(maxTail, tail * 2)
+            }
+        }
+        guard let idx = index else { throw SourceError("CENC 索引无效", kind: .parse) }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: output.path) { try fm.removeItem(at: output) }
+        guard fm.createFile(atPath: output.path, contents: nil) else {
+            throw SourceError("无法写入离线文件", kind: .business)
+        }
+        let inputHandle = try FileHandle(forReadingFrom: input)
+        let outputHandle = try FileHandle(forWritingTo: output)
+        defer {
+            try? inputHandle.close()
+            try? outputHandle.close()
+        }
+        let chunkSize: Int64 = 2 * 1024 * 1024
+        var cursor: Int64 = 0
+        while cursor < total {
+            let chunkEnd = min(total - 1, cursor + chunkSize - 1)
+            var span = idx.spanFor(start: cursor, end: chunkEnd)
+            for rewrite in idx.rewrites {
+                let rewriteEnd = rewrite.offset + Int64(rewrite.value.count) - 1
+                if rewriteEnd < cursor || rewrite.offset > chunkEnd { continue }
+                if rewrite.offset < span.lowerBound { span = rewrite.offset...span.upperBound }
+                if rewriteEnd > span.upperBound { span = span.lowerBound...rewriteEnd }
+            }
+            let spanLen = Int(span.upperBound - span.lowerBound + 1)
+            try inputHandle.seek(toOffset: UInt64(span.lowerBound))
+            var data = Data()
+            while data.count < spanLen {
+                let piece = try inputHandle.read(upToCount: spanLen - data.count) ?? Data()
+                if piece.isEmpty { break }
+                data.append(piece)
+            }
+            guard data.count == spanLen else {
+                throw SourceError("加密文件读取不完整", kind: .parse)
+            }
+            if !idx.samples.isEmpty {
+                try idx.decryptWindow(&data, start: span.lowerBound)
+            }
+            idx.applyRewrites(&data, start: span.lowerBound)
+            let from = Int(cursor - span.lowerBound)
+            let to = Int(chunkEnd - span.lowerBound + 1)
+            guard from >= 0, to <= data.count, to > from else {
+                throw SourceError("CENC 分块范围无效", kind: .parse)
+            }
+            try outputHandle.write(contentsOf: data.subdata(in: from..<to))
+            cursor = chunkEnd + 1
+        }
+    }
+
+    static func decryptAES128(_ data: Data, key: Data, iv: Data) throws -> Data {
+        guard key.count == 16, iv.count == 16, !data.isEmpty else {
+            throw SourceError("HLS 加密分片参数无效", kind: .parse)
+        }
+        var output = Data(count: data.count + kCCBlockSizeAES128)
+        var moved = 0
+        let status: CCCryptorStatus = output.withUnsafeMutableBytes { outPtr in
+            data.withUnsafeBytes { inPtr in
+                key.withUnsafeBytes { keyPtr in
+                    iv.withUnsafeBytes { ivPtr in
+                        CCCrypt(
+                            CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding), keyPtr.baseAddress, key.count,
+                            ivPtr.baseAddress, inPtr.baseAddress, data.count,
+                            outPtr.baseAddress, output.count, &moved
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else {
+            throw SourceError("HLS 分片解密失败", kind: .parse)
+        }
+        return output.prefix(moved)
+    }
+}
+
+/// AVAssetResourceLoader serving a downloaded HLS playlist and its local
+/// segments without exposing a local file URL directly to AVPlayer.
+final class OfflineHLSResource: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    let queue = DispatchQueue(label: "fp.offline.hls", qos: .userInitiated)
+    private let directory: URL
+
+    init(directory: URL) {
+        self.directory = directory
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+        queue.async { [weak self] in self?.handle(loadingRequest) }
+        return true
+    }
+
+    private func handle(_ request: AVAssetResourceLoadingRequest) {
+        let url = request.requestingRequest.url
+        let name = url?.lastPathComponent ?? ""
+        guard !name.isEmpty, !name.contains("/"), !name.contains("..") else {
+            request.finishLoading(with: SourceError("离线播放列表地址无效", kind: .parse))
+            return
+        }
+        let fileURL = directory.appendingPathComponent(name)
+        guard let data = try? Data(contentsOf: fileURL) else {
+            request.finishLoading(with: SourceError("离线分片不存在", kind: .business))
+            return
+        }
+        if let info = request.contentInformationRequest {
+            info.contentType = Self.mimeType(for: fileURL.pathExtension)
+            info.contentLength = Int64(data.count)
+            info.isByteRangeAccessSupported = true
+        }
+        guard let dataRequest = request.dataRequest else {
+            request.finishLoading()
+            return
+        }
+        let offset = Int(dataRequest.requestedOffset)
+        guard offset >= 0, offset <= data.count else {
+            request.finishLoading(with: SourceError("离线请求范围无效", kind: .parse))
+            return
+        }
+        let length: Int
+        if dataRequest.requestsAllDataToEndOfResource {
+            length = data.count - offset
+        } else {
+            length = min(Int(dataRequest.requestedLength), data.count - offset)
+        }
+        if length < 0 {
+            request.finishLoading(with: SourceError("离线请求范围无效", kind: .parse))
+            return
+        }
+        if length > 0 {
+            dataRequest.respond(with: data.subdata(in: offset..<(offset + length)))
+        }
+        request.finishLoading()
+    }
+
+    private static func mimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "m3u8": return "application/vnd.apple.mpegurl"
+        case "ts": return "video/mp2t"
+        case "m4s", "mp4": return "video/mp4"
+        case "aac": return "audio/aac"
+        default: return "application/octet-stream"
+        }
+    }
+}
+
+enum OfflineHLSResourceRegistry {
+    private static let table = NSMapTable<AVPlayerItem, OfflineHLSResource>.strongToStrongObjects()
+    static func retain(_ resource: OfflineHLSResource, for item: AVPlayerItem) {
+        table.setObject(resource, forKey: item)
+    }
+}

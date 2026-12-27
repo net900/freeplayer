@@ -29,6 +29,7 @@ struct PlayerScreen: View {
 
     @StateObject private var vm: PlayerViewModel
     @StateObject private var pip = PlayerPictureInPictureController()
+    @StateObject private var downloadStore = DownloadStore.shared
     @State private var sheet: PlayerSheet?
     @State private var showDetail = false
     @State private var showLogin = false
@@ -56,7 +57,7 @@ struct PlayerScreen: View {
     @GestureState private var boosting = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
-    private let saveTimer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
+    private let saveTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     init(source: any SourceAdapter, library: LibraryStore, settings: SettingsStore,
          request: PlaybackRequest) {
@@ -79,7 +80,7 @@ struct PlayerScreen: View {
                     FpFillImage(url: vm.item.cover, fallbackTitle: vm.title)
                         .overlay(FpColor.cinemaBg.opacity(0.62)).ignoresSafeArea()
                 }
-                PlayerLayerView(player: vm.player, gravity: .resizeAspect, onLayer: { layer in
+                PlayerLayerView(player: vm.player, gravity: playerGravity, onLayer: { layer in
                     Task { @MainActor in
                         guard let layer, let player = vm.player else {
                             pip.detach()
@@ -110,6 +111,15 @@ struct PlayerScreen: View {
                         playing: vm.isPlaying && scenePhase == .active,
                         rate: vm.playbackSpeed
                     )
+                }
+                if !vm.subtitleCues.isEmpty, sheet == nil {
+                    VStack {
+                        Spacer()
+                        PlayerSubtitleOverlay(clock: vm.clock, cues: vm.subtitleCues)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, vm.chromeVisible ? 78 : 30)
+                    .allowsHitTesting(false)
                 }
                 if locked {
                     HStack {
@@ -261,6 +271,9 @@ struct PlayerScreen: View {
         }
         .onChange(of: pip.failureCount) { _ in
             toast.show("无法进入画中画")
+        }
+        .onChange(of: settings.settings.audioBoost) { _ in
+            vm.applyAudioBoost()
         }
         .onChange(of: vm.player == nil) { isNil in
             if isNil { pip.detach() }
@@ -531,6 +544,8 @@ struct PlayerScreen: View {
         PlayerTimeline(
             clock: vm.clock,
             duration: vm.duration,
+            thumbs: vm.plan?.thumbs,
+            durationMs: vm.plan?.durationMs ?? Int64((vm.duration * 1000).rounded()),
             seekScrub: $seekScrub,
             onScrub: { value in
                 hideTask?.cancel()
@@ -700,12 +715,12 @@ struct PlayerScreen: View {
         }
         let third = size.width / 3
         if point.x < third {
-            vm.seekDelta(-10)
-            showHUD("快退 10 秒", icon: FpIcons.rewind)
+            vm.seekDelta(-seekStep)
+            showHUD("快退 \(Int(seekStep)) 秒", icon: FpIcons.rewind)
             hideHUDSoon()
         } else if point.x > third * 2 {
-            vm.seekDelta(10)
-            showHUD("快进 10 秒", icon: FpIcons.forward)
+            vm.seekDelta(seekStep)
+            showHUD("快进 \(Int(seekStep)) 秒", icon: FpIcons.forward)
             hideHUDSoon()
         } else {
             vm.playPause()
@@ -886,15 +901,72 @@ struct PlayerScreen: View {
                 }
                 .buttonStyle(FpCardButtonStyle())
             }
+            Menu {
+                ForEach([-1, 0, 1, 2], id: \.self) { mode in
+                    Button {
+                        settings.update { $0.audioBoost = mode }
+                        vm.applyAudioBoost()
+                        toast.show("音量增强：\(audioBoostLabel(mode))")
+                    } label: {
+                        if settings.settings.audioBoost == mode {
+                            Label(audioBoostLabel(mode), systemImage: FpIcons.check)
+                        } else {
+                            Text(audioBoostLabel(mode))
+                        }
+                    }
+                }
+            } label: {
+                Label("音量增强：\(audioBoostLabel(settings.settings.audioBoost))",
+                      systemImage: "speaker.wave.2")
+                    .fpFont(.body)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            if source.supports(Cap.download) && source.supports(Cap.play),
+               request.offlineItem == nil {
+                let episodeId = vm.currentEpisode?.id ?? vm.episodeReference?.episodeId ?? request.episodeId
+                let episodeIndex = vm.currentEpisode?.index ?? 0
+                let effectiveEpisodeId = episodeId.isEmpty
+                    ? (vm.item.extraString("vid").isEmpty ? "default" : vm.item.extraString("vid"))
+                    : episodeId
+                let existing = downloadStore.item(sourceId: source.record.id, itemId: vm.item.id,
+                                                   episodeId: effectiveEpisodeId)
+                Button {
+                    if let existing, existing.isCompleted {
+                        toast.show("已下载，可在“我的-下载”离线播放")
+                        sheet = nil
+                        return
+                    }
+                    if existing?.isDownloading == true {
+                        toast.show("正在下载中")
+                        sheet = nil
+                        return
+                    }
+                    downloadStore.enqueue(source: source, item: vm.item, episodeId: episodeId,
+                                          episodeIndex: episodeIndex,
+                                          episodeTitle: vm.currentEpisode?.displayTitle ?? "")
+                    toast.show("已加入离线下载")
+                    sheet = nil
+                } label: {
+                    Label(existing?.isCompleted == true ? "已下载" : (existing?.isDownloading == true ? "下载中…" : "下载本集"),
+                          systemImage: existing?.isCompleted == true ? "checkmark.circle.fill" : FpIcons.download)
+                        .fpFont(.body)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .disabled(existing?.isDownloading == true)
+            }
             if vm.state != .opening {
                 HStack(spacing: 12) {
                     if vm.canGoPrevious { previousButton }
                     if vm.duration > 0 {
-                        transportButton(icon: FpIcons.rewind, label: "快退 10 秒", enabled: true) {
-                            sheet = nil; vm.seekDelta(-10)
+                        transportButton(icon: FpIcons.rewind, label: "快退 \(Int(seekStep)) 秒", enabled: true) {
+                            sheet = nil; vm.seekDelta(-seekStep)
                         }
-                        transportButton(icon: FpIcons.forward, label: "快进 10 秒", enabled: true) {
-                            sheet = nil; vm.seekDelta(10)
+                        transportButton(icon: FpIcons.forward, label: "快进 \(Int(seekStep)) 秒", enabled: true) {
+                            sheet = nil; vm.seekDelta(seekStep)
                         }
                     }
                     if vm.canGoNext { nextButton }
@@ -1038,6 +1110,27 @@ struct PlayerScreen: View {
         }
     }
 
+    private var playerGravity: AVLayerVideoGravity {
+        switch settings.settings.playerAspect {
+        case "zoom": return .resizeAspectFill
+        case "fill": return .resize
+        default: return .resizeAspect
+        }
+    }
+
+    private var seekStep: Double {
+        Double(max(5, min(30, settings.settings.seekStepSec)))
+    }
+
+    private func audioBoostLabel(_ mode: Int) -> String {
+        switch mode {
+        case 0: return "关闭"
+        case 1: return "标准 +4 dB"
+        case 2: return "强 +8 dB"
+        default: return "自动"
+        }
+    }
+
     private var episodeSubtitle: String {
         if vm.episodeIndex > 0, !vm.episodes.isEmpty {
             return "第 \(vm.episodeIndex) 集 / 共 \(vm.episodes.count) 集"
@@ -1074,13 +1167,39 @@ struct PlayerScreen: View {
 
 /// Observes only PlayerClock so the playback clock ticks do not rebuild the
 /// player body, sheets, overlays and danmaku layer.
+private struct PlayerSubtitleOverlay: View {
+    @ObservedObject var clock: PlayerClock
+    let cues: [SubtitleCue]
+
+    var body: some View {
+        let time = clock.position
+        if let cue = cues.first(where: { $0.start <= time && time < $0.end }) {
+            Text(cue.text)
+                .fpFont(.title)
+                .fontWeight(.semibold)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.58),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fpMediaShadow()
+                .accessibilityLabel(cue.text)
+        }
+    }
+}
+
 private struct PlayerTimeline: View {
     @ObservedObject var clock: PlayerClock
     let duration: Double
+    let thumbs: ThumbStrip?
+    let durationMs: Int64
     @Binding var seekScrub: Double?
     let onScrub: (Double) -> Void
     let onCommit: (Double) -> Void
     let onCancel: () -> Void
+    @StateObject private var thumbStore = ThumbPreviewStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1099,16 +1218,39 @@ private struct PlayerTimeline: View {
             .frame(minWidth: 64)
             .overlay(alignment: .top) {
                 if let seekScrub {
-                    Text(fpDuration(fpMillis(seekScrub)))
-                        .fpFont(.section).monospacedDigit().foregroundStyle(.white)
-                        .fixedSize().fpMediaShadow().offset(y: -32)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                        .transition(reduceMotion ? .identity : .opacity)
+                    let preview = thumbs.flatMap {
+                        thumbStore.preview(for: $0,
+                                           targetMs: Int64((seekScrub * 1000).rounded()),
+                                           durationMs: durationMs)
+                    }
+                    VStack(spacing: 4) {
+                        if let preview {
+                            Image(uiImage: preview.image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 160, height: 90)
+                                .background(FpColor.cinemaSurface)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.25), lineWidth: 1)
+                                }
+                                .clipped()
+                        }
+                        Text(fpDuration(fpMillis(seekScrub)))
+                            .fpFont(.section).monospacedDigit().foregroundStyle(.white)
+                            .fixedSize()
+                    }
+                    .fpMediaShadow()
+                    .offset(y: preview == nil ? -32 : -132)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                    .transition(reduceMotion ? .identity : .opacity)
                 }
             }
             Text(fpDuration(fpMillis(duration)))
                 .fpFont(.micro).monospacedDigit().foregroundStyle(FpColor.cinemaText2)
                 .lineLimit(1).minimumScaleFactor(0.6).frame(maxWidth: 60)
         }
+        .onChange(of: thumbStore.revision) { _ in }
     }
 }

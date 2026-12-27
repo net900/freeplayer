@@ -25,8 +25,8 @@ struct AboutView: View {
 
                     infoCard {
                         infoRow("当前内容源", registry.activeRecord?.name ?? "未选择")
-                        infoRow("源协议", "SourceProtocol v1")
-                        infoRow("本地脚本", "JavaScriptCore · __FP_SOURCE api 1")
+                        infoRow("源协议", "SourceProtocol V1 / V2")
+                        infoRow("脚本运行时", "JavaScriptCore · __FP_SOURCE_V2")
                         infoRow("客户端 ID", settings.settings.clientId)
                         infoRow("内置源", "极光影院（本地 JS） · 红果短剧（远程网关）")
                     }
@@ -47,7 +47,7 @@ struct AboutView: View {
                         VStack(alignment: .leading, spacing: FpSpacing.x2) {
                             Text("技术栈").fpFont(.title).foregroundStyle(FpColor.text)
                                 .accessibilityAddTraits(.isHeader)
-                            Text("SwiftUI · AVPlayer/AVKit · JavaScriptCore · URLSession · SQLite3 · CoreImage（二维码）。无第三方 Swift 包。")
+                            Text("SwiftUI · AVPlayer/AVKit · JavaScriptCore · URLSession · SQLite3 · CoreImage（二维码）· OpenUI Intelligent UI。")
                                 .fpFont(.body).foregroundStyle(FpColor.text2)
                             Text("TV 端为 Android 独占；iOS 不构建 tvOS。")
                                 .fpFont(.body).foregroundStyle(FpColor.text2)
@@ -94,11 +94,11 @@ struct AboutView: View {
     }
 
     private func infoCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+        VStack(alignment: .leading, spacing: FpSpacing.x3) {
             content()
         }
-        .padding(FpSpacing.x4)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fpSurfaceCard(padding: FpSpacing.x4)
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {

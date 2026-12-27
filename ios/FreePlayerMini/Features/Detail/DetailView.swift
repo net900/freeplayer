@@ -32,10 +32,13 @@ final class DetailViewModel: ObservableObject {
     @Published private(set) var reviewError: String?
     @Published private(set) var series: [Item] = []
     @Published private(set) var relatedItems: [Item] = []
+    @Published private(set) var relatedWorks: RelatedWorks?
+    @Published private(set) var relatedWorksError: String?
     @Published private(set) var seriesError: String?
     @Published private(set) var relatedError: String?
     @Published private(set) var loadingSeries = false
     @Published private(set) var loadingRelated = false
+    @Published private(set) var loadingRelatedWorks = false
     @Published private(set) var episodeLikes = EpisodeInteractions()
     @Published var descriptionExpanded = false
     @Published private(set) var acting = false
@@ -221,9 +224,6 @@ final class DetailViewModel: ObservableObject {
         episodesError = nil
 
         await refreshHistory()
-        if !source.usesHongguoCloudCollections {
-            isFavorite = (try? await library.isFavorite(sourceId: source.record.id, itemId: itemId)) ?? false
-        }
         isFollowed = false
         isReserved = false
 
@@ -241,6 +241,10 @@ final class DetailViewModel: ObservableObject {
         }
 
         loading = false
+        if !source.usesHongguoCloudCollections {
+            let cached = (try? await library.isFavorite(sourceId: source.record.id, itemId: itemId)) ?? false
+            isFavorite = cached || displayItem.extra?.optionalBool("favorited") == true
+        }
         async let cloudHistory: Void = syncCloudHistory()
         await refreshAccountMetadata()
         if source.supports(Cap.episodes) && source.supports(Cap.play) {
@@ -320,6 +324,33 @@ final class DetailViewModel: ObservableObject {
                   (error as? SourceError)?.isUnsupported != true else { return }
             let message = (error as? SourceError)?.message ?? "加载失败"
             if album { seriesError = message } else { relatedError = message }
+        }
+    }
+
+    func loadRelatedWorks() async {
+        guard let item, registry?.active === source, source.supports(Cap.relatedWorks),
+              !loadingRelatedWorks else { return }
+        loadingRelatedWorks = true
+        relatedWorksError = nil
+        defer { loadingRelatedWorks = false }
+        do {
+            let works = try await source.relatedWorks(item: item)
+            try Task.checkCancellation()
+            guard registry?.active === source else { return }
+            relatedWorks = works
+        } catch {
+            guard !Task.isCancelled, registry?.active === source,
+                  (error as? SourceError)?.isUnsupported != true else { return }
+            relatedWorksError = (error as? SourceError)?.message ?? "相关作品加载失败"
+        }
+    }
+
+    func shareLink() async -> String? {
+        do {
+            return try await source.shareLink(itemId: itemId, episodeId: actionEpisodeId)
+        } catch {
+            toast?.show((error as? SourceError)?.message ?? "分享失败")
+            return nil
         }
     }
 
@@ -469,7 +500,8 @@ final class DetailViewModel: ObservableObject {
             knownEpisodes: episodes,
             episodeCount: displayItem.episodeCount,
             knownEpisodeCursor: episodeCursor,
-            albumId: displayItem.albumId
+            albumId: displayItem.albumId,
+            contentType: displayItem.extraString("content_type")
         )
     }
 
@@ -509,6 +541,7 @@ struct DetailView: View {
     @State private var pendingEpisode: Episode?
     @State private var showAllEpisodes = false
     @State private var showComments = false
+    @State private var showDownloads = false
     @State private var showLogin = false
     @State private var loginAccepted = false
     @State private var afterLogin: (() -> Void)?
@@ -564,7 +597,8 @@ struct DetailView: View {
             async let stats: Void = vm.loadStats()
             async let album: Void = vm.loadShelf(album: true)
             async let related: Void = vm.loadShelf(album: false)
-            _ = await (stats, album, related)
+            async let works: Void = vm.loadRelatedWorks()
+            _ = await (stats, album, related, works)
         }
         .task(id: vm.reviewEpisodeId) { await vm.reloadCommentsPreview() }
         .task(id: vm.allowsLike ? EpisodeReference(itemId: itemId, episodeId: vm.actionEpisodeId) : nil) {
@@ -592,6 +626,18 @@ struct DetailView: View {
                 }
             )
             .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showDownloads) {
+            DownloadEpisodeSheet(
+                source: source,
+                item: vm.displayItem,
+                episodes: vm.episodes,
+                fallbackEpisodeId: vm.actionEpisodeId,
+                fallbackEpisodeIndex: vm.currentEpisode?.index ?? 0
+            )
+            .environmentObject(toast)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showLogin, onDismiss: {
             let action = afterLogin
@@ -634,7 +680,10 @@ struct DetailView: View {
                         || vm.stats?.categories.isEmpty == false {
                         ScrollView(.horizontal, showsIndicators: false) { statRow(counters) }
                     }
+                    metaFieldsSection
                     workShelf("作品系列", items: vm.series, loading: vm.loadingSeries, error: vm.seriesError, album: true)
+                    relatedWorksSection
+                    relatedGroupsSection
                     workShelf("相关推荐", items: vm.relatedItems, loading: vm.loadingRelated, error: vm.relatedError, album: false)
                     if source.supports(Cap.comments) && !vm.reviewEpisodeId.isEmpty {
                         sectionRule
@@ -807,6 +856,21 @@ struct DetailView: View {
                 }
                 .disabled(vm.reservationBusy)
             }
+            if vm.source.supports(Cap.share) {
+                DetailActionButton(icon: "square.and.arrow.up", title: "分享", active: false) {
+                    Task {
+                        if let link = await vm.shareLink() {
+                            UIPasteboard.general.string = link
+                            toast?.show("分享链接已复制")
+                        }
+                    }
+                }
+            }
+            if vm.source.supports(Cap.download) && vm.source.supports(Cap.play) {
+                DetailActionButton(icon: FpIcons.download, title: "下载", active: false) {
+                    showDownloads = true
+                }
+            }
             if vm.source.supports(Cap.comments) && !vm.reviewEpisodeId.isEmpty {
                 let total = (vm.previewCommentTotal ?? 0)
                 DetailActionButton(icon: FpIcons.comment,
@@ -817,9 +881,9 @@ struct DetailView: View {
             }
         }
         .padding(6)
-        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
                 .stroke(FpColor.divider, lineWidth: 1)
         )
         .padding(.horizontal, FpSpacing.x4)
@@ -878,6 +942,148 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value).fpFont(.title).foregroundStyle(FpColor.text)
             Text(title).fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+        }
+    }
+
+    @ViewBuilder
+    private var metaFieldsSection: some View {
+        let rows = vm.displayItem.metaFields
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(rows) { row in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(row.label)
+                            .fpFont(.micro)
+                            .foregroundStyle(FpColor.text3)
+                            .frame(width: 66, alignment: .leading)
+                            .padding(.top, 3)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(row.values, id: \.id) { value in
+                                    if let target = value.target {
+                                        Button(value.text) {
+                                            navigation.openTarget(target, fallbackTitle: value.text)
+                                        }
+                                        .buttonStyle(FpButtonRowStyle())
+                                        .fpFont(.body)
+                                        .foregroundStyle(FpColor.accent)
+                                        .frame(minHeight: 32)
+                                    } else {
+                                        Text(value.text)
+                                            .fpFont(.body)
+                                            .foregroundStyle(FpColor.text)
+                                            .lineLimit(3)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fpSurfaceCard(padding: 14)
+            .padding(.horizontal, FpSpacing.x4)
+        }
+    }
+
+    @ViewBuilder
+    private var relatedWorksSection: some View {
+        if vm.source.supports(Cap.relatedWorks),
+           vm.loadingRelatedWorks || vm.relatedWorks != nil || vm.relatedWorksError != nil {
+            sectionRule
+            if vm.loadingRelatedWorks && vm.relatedWorks == nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    FpSectionHeader(title: "相关作品")
+                    FpLoadingView(text: "正在加载相关作品…")
+                }
+            } else if let error = vm.relatedWorksError, vm.relatedWorks == nil {
+                FpInlineError(message: error) { Task { await vm.loadRelatedWorks() } }
+            } else if let works = vm.relatedWorks {
+                let seasons = works.adaptations.filter {
+                    $0.kind == "season" && !$0.current && !$0.item.id.isEmpty
+                }.map(\.item)
+                let adaptations = works.adaptations.filter {
+                    $0.kind != "season" && !$0.current && !$0.item.id.isEmpty
+                }.map(\.item)
+                if !seasons.isEmpty { groupShelf("作品系列", items: seasons) }
+                if !adaptations.isEmpty { groupShelf("相关作品", items: adaptations) }
+                if !works.comics.isEmpty { groupShelf("漫剧推荐", items: works.comics) }
+                if !works.recommends.isEmpty { groupShelf("相关推荐", items: works.recommends) }
+                if let novel = works.novel ?? vm.displayItem.extra?.obj("related_novel") {
+                    novelCard(novel)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var relatedGroupsSection: some View {
+        let groups = vm.displayItem.relatedGroups
+        if !groups.isEmpty {
+            ForEach(groups) { group in
+                groupShelf(group.title, items: group.items)
+            }
+        }
+    }
+
+    private func groupShelf(_ title: String, items: [Item]) -> some View {
+        let visible = items.filter { !$0.id.isEmpty && $0.id != vm.itemId }
+        return Group {
+            if !visible.isEmpty {
+                sectionRule
+                VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                    FpSectionHeader(title: title)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
+                            ForEach(visible) { item in
+                                FpPosterCard(item: item, width: 132) {
+                                    navigation.openDetail(item)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, FpSpacing.x4)
+                    }
+                }
+            }
+        }
+    }
+
+    private func novelCard(_ novel: JSONObject) -> some View {
+        let title = novel.str("title").isEmpty ? novel.str("short_title") : novel.str("title")
+        return Group {
+            if !title.isEmpty {
+                sectionRule
+                VStack(alignment: .leading, spacing: 8) {
+                    FpSectionHeader(title: "原著小说")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(title).fpFont(.title).foregroundStyle(FpColor.text)
+                        let reads = novel.long("reads")
+                        let status: String = {
+                            switch novel.int("status", -1) {
+                            case 0: return "已完结"
+                            case 1: return "连载中"
+                            case 3: return "已更新"
+                            default: return ""
+                            }
+                        }()
+                        let meta = [reads > 0 ? "\(fpCompact(reads)) 阅读" : "", status]
+                            .filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !meta.isEmpty {
+                            Text(meta).fpFont(.micro).foregroundStyle(FpColor.text3)
+                        }
+                        let tags = novel.strList("tags")
+                        if !tags.isEmpty {
+                            Text(tags.prefix(6).joined(separator: " · "))
+                                .fpFont(.body).foregroundStyle(FpColor.text2)
+                                .lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fpSurfaceCard(padding: 14)
+                    .padding(.horizontal, FpSpacing.x4)
+                }
+            }
         }
     }
 
@@ -1062,22 +1268,24 @@ struct DetailActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 4) {
+            VStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(active ? color : FpColor.text2)
-                    .frame(height: 24)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(active ? FpColor.onAccent : FpColor.text2)
+                    .frame(height: 22)
                     .accessibilityHidden(true)
                 Text(active ? selectedTitle : title)
-                    .fpFont(.micro).fontWeight(active ? .semibold : .regular)
-                    .foregroundStyle(active ? color : FpColor.text2)
+                    .fpFont(.micro).fontWeight(active ? .semibold : .medium)
+                    .foregroundStyle(active ? FpColor.onAccent : FpColor.text2)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .minimumScaleFactor(0.85)
             }
-            .frame(maxWidth: .infinity, minHeight: 68)
-            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: 62)
+            .padding(.vertical, 5)
             .padding(.horizontal, 4)
+            .background(active ? FpColor.accent : Color.clear,
+                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())

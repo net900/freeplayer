@@ -268,6 +268,7 @@ struct ShowcaseView: View {
         HStack(spacing: FpSpacing.x2) {
             Spacer(minLength: 0)
             HStack(spacing: 0) {
+                V2NavButton(source: source, tint: tint)
                 if source.supports(Cap.search) {
                     FpIconButton(icon: FpIcons.search, label: "搜索", tint: tint) {
                         navigation.open(.search)
@@ -533,7 +534,8 @@ struct ShowcaseView: View {
             guard !Task.isCancelled, player.request == nil, registry.active?.record.id == id,
                   navigation.selectedTab == .home else { return }
             var request = PlaybackRequest(sourceId: id, itemId: item.id, title: item.title,
-                                          cover: item.cover, episodeId: item.extraString("vid"))
+                                          cover: item.cover, episodeId: item.extraString("vid"),
+                                          contentType: item.extraString("content_type"))
             if let entry, !entry.episodeId.isEmpty, entry.positionMs > 0,
                entry.durationMs <= 0 || entry.positionMs < entry.durationMs {
                 request.episodeId = entry.episodeId

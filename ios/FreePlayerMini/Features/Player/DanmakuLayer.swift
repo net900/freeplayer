@@ -15,7 +15,8 @@ struct DanmakuLayer: View {
 
     var body: some View {
         let input = DanmakuInput(lines: lines, size: min(28, max(12, settings.danmakuFontSp)),
-                                 blocked: settings.danmakuBlockWords)
+                                 blocked: settings.danmakuBlockWords,
+                                 showUser: settings.danmakuShowUser)
         let interval = reduceMotion ? 0.25 : 1.0 / 60.0
         TimelineView(.animation(minimumInterval: interval, paused: !playing)) { _ in
             Canvas { context, size in
@@ -44,7 +45,9 @@ struct DanmakuLayer: View {
         let start = now - travel
         let top: CGFloat = settings.danmakuAvoidOverlay ? 70 : 8
         let bottom: CGFloat = settings.danmakuAvoidOverlay ? 182 : 24
-        let lanes = min(settings.danmakuLines, Int((size.height - top - bottom) / laneHeight))
+        let areaFactor = CGFloat(min(100, max(25, settings.danmakuArea))) / 100
+        let lanes = min(settings.danmakuLines,
+                        Int(((size.height - top - bottom) * areaFactor) / laneHeight))
         guard lanes > 0 else { return }
         let limit = reduceMotion ? lanes : max(20, settings.danmakuDensity * 2)
         var low = 0, high = prepared.count
@@ -88,6 +91,7 @@ private struct DanmakuInput: Equatable {
     let lines: [DanmakuLine]
     let size: Int
     let blocked: String
+    let showUser: Bool
 
     func prepare() async -> [DanmakuRun] {
         let words = blocked.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "，" })
@@ -97,14 +101,16 @@ private struct DanmakuInput: Equatable {
         var result: [DanmakuRun] = []
         for line in lines.sorted(by: { $0.time < $1.time }) {
             if Task.isCancelled { return [] }
-            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = showUser && !line.userName.isEmpty ? "\(line.userName): \(rawText)" : rawText
             guard !text.isEmpty, line.time.isFinite else { continue }
             if !words.isEmpty {
                 let folded = text.lowercased()
                 if words.contains(where: { folded.contains($0) }) { continue }
             }
+            let color = Self.color(line.color) ?? .white
             let string = NSAttributedString(string: text, attributes: [
-                .font: font, .foregroundColor: UIColor.white
+                .font: font, .foregroundColor: color
             ])
             let glyphs = CTLineCreateWithAttributedString(string as CFAttributedString)
             let mode = line.mode.lowercased()
@@ -114,5 +120,14 @@ private struct DanmakuInput: Equatable {
             last[text] = line.time
         }
         return result
+    }
+
+    private static func color(_ raw: String) -> UIColor? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6, let number = UInt32(value, radix: 16) else { return nil }
+        return UIColor(red: CGFloat((number >> 16) & 0xFF) / 255,
+                       green: CGFloat((number >> 8) & 0xFF) / 255,
+                       blue: CGFloat(number & 0xFF) / 255, alpha: 1)
     }
 }

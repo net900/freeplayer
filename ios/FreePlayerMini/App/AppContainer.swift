@@ -17,6 +17,9 @@ enum AppTab: String, CaseIterable, Identifiable, Hashable {
 enum AppRoute: Hashable {
     case detail(id: String, title: String, cover: String, type: String)
     case search
+    case searchQuery(String)
+    case person(userId: String, name: String)
+    case page(title: String, args: [String: String])
     case rank
     case new
     case category(tag: String)
@@ -35,6 +38,7 @@ final class NavigationCoordinator: ObservableObject {
     @Published var homeReloadToken = UUID()
     @Published private(set) var sourceNavigationEpoch = UUID()
     @Published var feedChromeHidden = false
+    @Published var libraryTabRequest: LibraryTab?
 
     func resetAll() {
         feedChromeHidden = false
@@ -55,6 +59,104 @@ final class NavigationCoordinator: ObservableObject {
         case .discover: discover.append(route)
         case .library: library.append(route)
         }
+    }
+
+    /// Routes a manifest navigation item to the matching native page or to a
+    /// generic V2 `ui_page`.
+    func open(_ item: NavItem) {
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        openPage(item.page, title: title, params: item.params)
+    }
+
+    func openPage(_ rawPage: String, title: String = "", params: [String: String] = [:]) {
+        let page = rawPage.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch page {
+        case "home.feed", "home":
+            selectedTab = .home
+            home = NavigationPath()
+        case "search", "list.search":
+            self.open(.search)
+        case "list.rank":
+            self.open(.rank)
+        case "list.new":
+            self.open(.new)
+        case "list.calendar":
+            self.open(.calendar)
+        case "list.category":
+            let tag = params["tags"] ?? params["tag"] ?? params["category_tag"] ?? params["type"] ?? ""
+            self.open(.category(tag: tag))
+        case "library.history":
+            libraryTabRequest = .history
+            selectedTab = .library
+        case "library.favorites", "library.favorite":
+            libraryTabRequest = .favorites
+            selectedTab = .library
+        case "library.likes", "library.like":
+            libraryTabRequest = .likes
+            selectedTab = .library
+        case "library.follow", "library.follows", "library.following":
+            libraryTabRequest = .following
+            selectedTab = .library
+        case "library.reservations", "library.reservation":
+            libraryTabRequest = .reservations
+            selectedTab = .library
+        case "library.downloads", "library.download":
+            libraryTabRequest = .downloads
+            selectedTab = .library
+        default:
+            var args = params
+            if args["page"] == nil, !page.isEmpty { args["page"] = page }
+            if args["title"] == nil, !title.isEmpty { args["title"] = title }
+            let fallback = title.isEmpty ? (args["title"] ?? page) : title
+            self.open(.page(title: fallback, args: args))
+        }
+    }
+
+    /// Shared handler for clickable V2 targets (`page`, `item`, `search`).
+    func openTarget(_ target: JSONObject, fallbackTitle: String = "") {
+        let kind = target.str("kind").lowercased()
+        switch kind {
+        case "item":
+            let id = target.str("id").isEmpty ? target.str("item_id") : target.str("id")
+            guard !id.isEmpty else { return }
+            self.open(.detail(id: id, title: target.str("title"), cover: target.str("cover"),
+                         type: target.str("type")))
+        case "person", "user", "creator", "actor":
+            let uid = [target.str("user_id"), target.str("uid"), target.str("id")].first { !$0.isEmpty } ?? ""
+            guard !uid.isEmpty else { return }
+            let name = target.str("name").isEmpty ? target.str("title") : target.str("name")
+            self.open(.person(userId: uid, name: name.isEmpty ? fallbackTitle : name))
+        case "search":
+            let query = target.str("q")
+            if query.isEmpty { self.open(.search) } else { self.open(.searchQuery(query)) }
+        case "page":
+            let page = target.str("page")
+            guard !page.isEmpty else { return }
+            let args = Self.flattenedArgs(target.obj("args") ?? target.obj("params"))
+            openPage(page, title: target.str("title").isEmpty ? fallbackTitle : target.str("title"),
+                     params: args)
+        default:
+            if !target.str("page").isEmpty {
+                let args = Self.flattenedArgs(target.obj("args") ?? target.obj("params"))
+                openPage(target.str("page"),
+                         title: target.str("title").isEmpty ? fallbackTitle : target.str("title"),
+                         params: args)
+            } else if !target.str("id").isEmpty {
+                self.open(.detail(id: target.str("id"), title: target.str("title"),
+                             cover: target.str("cover"), type: target.str("type")))
+            }
+        }
+    }
+
+    private static func flattenedArgs(_ raw: JSONObject?) -> [String: String] {
+        guard let raw else { return [:] }
+        var out: [String: String] = [:]
+        for (key, value) in raw {
+            if let text = value as? String { out[key] = text }
+            else if let number = value as? NSNumber { out[key] = number.stringValue }
+            else if let boolean = value as? Bool { out[key] = boolean ? "1" : "0" }
+        }
+        return out
     }
 }
 
@@ -151,6 +253,12 @@ final class AppContainer: ObservableObject {
         started = true
         Task {
             await registry.start()
+            if registry.sources.isEmpty {
+                _ = try? await registry.fetchRecommended()
+            } else {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                _ = await registry.syncInstalledLocalSources()
+            }
         }
     }
 }

@@ -17,6 +17,9 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var tab = 0
     @Published private(set) var total = 0
+    @Published private(set) var hotSearchResult = HotSearchResult.empty
+    @Published private(set) var loadingHotSearch = false
+    @Published private(set) var selectedFilter = ""
 
     private var next = ""
     private var visitedCursors = Set<String>()
@@ -33,6 +36,22 @@ final class SearchViewModel: ObservableObject {
     }
 
     var canLoadMore: Bool { !next.isEmpty }
+
+    func loadHotSearch() async {
+        guard source.supports(Cap.hotSearch), !loadingHotSearch else { return }
+        loadingHotSearch = true
+        defer { loadingHotSearch = false }
+        if let result = try? await source.hotSearch() {
+            guard !Task.isCancelled else { return }
+            hotSearchResult = result
+        }
+    }
+
+    func selectFilter(_ value: String) {
+        guard source.supports(Cap.searchFilter), selectedFilter != value else { return }
+        selectedFilter = value
+        if submitted { runSearch(reset: true) }
+    }
 
     func loadHistory() async {
         historyRevision &+= 1
@@ -156,8 +175,18 @@ final class SearchViewModel: ObservableObject {
             do {
                 var requestCursor = cursor
                 var pages = 0
+                let activeFilter = selectedFilter
                 while true {
-                    let page = try await source.search(q: text, cursor: requestCursor, limit: 20, tabType: tabType())
+                    let page: ItemPage
+                    if source.supports(Cap.searchFilter) {
+                        page = try await source.searchFiltered(
+                            q: text, cursor: requestCursor, limit: 20, filter: activeFilter
+                        )
+                    } else {
+                        page = try await source.search(
+                            q: text, cursor: requestCursor, limit: 20, tabType: tabType()
+                        )
+                    }
                     guard !Task.isCancelled, currentEpoch == epoch else { return }
                     var seen = Set(results.map(\.id))
                     let fresh = page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
@@ -195,6 +224,7 @@ struct SearchView: View {
     let source: any SourceAdapter
     let library: LibraryStore
     let toast: ToastCenter
+    var initialQuery: String = ""
 
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var player: PlayerCoordinator
@@ -204,10 +234,11 @@ struct SearchView: View {
     @State private var firstVisit = true
     @StateObject private var vm: SearchViewModel
 
-    init(source: any SourceAdapter, library: LibraryStore, toast: ToastCenter) {
+    init(source: any SourceAdapter, library: LibraryStore, toast: ToastCenter, initialQuery: String = "") {
         self.source = source
         self.library = library
         self.toast = toast
+        self.initialQuery = initialQuery
         _vm = StateObject(wrappedValue: SearchViewModel(
             source: source, library: library, toast: toast
         ))
@@ -229,8 +260,17 @@ struct SearchView: View {
         .tint(FpColor.accent)
         .scrollDismissesKeyboard(.interactively)
         .task {
-            if firstVisit { focused = true; firstVisit = false }
+            if firstVisit {
+                firstVisit = false
+                if !initialQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    vm.queryChanged(initialQuery)
+                    vm.submit(initialQuery)
+                } else {
+                    focused = true
+                }
+            }
             await vm.loadHistory()
+            await vm.loadHotSearch()
             guard !Task.isCancelled else { return }
             if vm.submitted && vm.results.isEmpty && vm.error == nil && !vm.searching { vm.submit() }
         }
@@ -249,7 +289,8 @@ struct SearchView: View {
                 navigation.openDetail(item)
             } else if source.supports(Cap.play) {
                 player.open(PlaybackRequest(sourceId: source.record.id, itemId: item.id,
-                                            title: item.title, cover: item.cover, episodeId: item.extraString("vid")))
+                                            title: item.title, cover: item.cover, episodeId: item.extraString("vid"),
+                                         contentType: item.extraString("content_type")))
             }
         }
         .disabled(!source.supportsAny([Cap.detail, Cap.play]))
@@ -309,6 +350,7 @@ struct SearchView: View {
                     suggestions(vm)
                 } else {
                     historySection(vm)
+                    hotSearchSection(vm)
                 }
             }
             .padding(.top, FpSpacing.x2)
@@ -331,25 +373,94 @@ struct SearchView: View {
                         .buttonStyle(FpGhostButtonStyle())
                 }
                 .padding(.horizontal, FpSpacing.x4)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: FpSpacing.x4)], spacing: 4) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: FpSpacing.x2)], spacing: FpSpacing.x2) {
                     ForEach(vm.history, id: \.self) { word in
                         HStack(spacing: 0) {
                             Button { submit(word) } label: {
                                 Text(word).fpFont(.body).foregroundStyle(FpColor.text2).lineLimit(1)
-                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
                                     .contentShape(Rectangle())
                             }
                             Button { Task { await vm.deleteHistory(word) } } label: {
-                                Image(systemName: FpIcons.close).font(.system(size: 12))
-                                    .foregroundStyle(FpColor.text3).frame(width: 44, height: 44)
+                                Image(systemName: FpIcons.close).font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(FpColor.text3).frame(width: 38, height: 42)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("删除搜索记录：\(word)")
+                        }
+                        .padding(.leading, 12)
+                        .background(FpColor.surfaceRaised,
+                                    in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                                .strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
                         }
                         .buttonStyle(FpCardButtonStyle())
                     }
                 }
                 .padding(.horizontal, FpSpacing.x4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hotSearchSection(_ vm: SearchViewModel) -> some View {
+        let hot = vm.hotSearchResult
+        if !hot.guesses.isEmpty || !hot.boards.isEmpty {
+            VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                Text("热门搜索").fpFont(.section).foregroundStyle(FpColor.text)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, FpSpacing.x4)
+                if !hot.guesses.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: FpSpacing.x2)],
+                              alignment: .leading, spacing: FpSpacing.x2) {
+                        ForEach(Array(hot.guesses.enumerated()), id: \.offset) { index, entry in
+                            Button { submit(entry.word) } label: {
+                                HStack(spacing: 8) {
+                                    Text("\(index + 1)")
+                                        .fpFont(.micro).monospacedDigit()
+                                        .foregroundStyle(index < 3 ? FpColor.accent : FpColor.text3)
+                                        .frame(minWidth: 18)
+                                    Text(entry.word).fpFont(.body).foregroundStyle(FpColor.text)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                    if !entry.hot.isEmpty {
+                                        Text(entry.hot).fpFont(.micro).foregroundStyle(FpColor.text3)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 42)
+                                .background(FpColor.surfaceRaised,
+                                            in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                                        .strokeBorder(FpColor.divider, lineWidth: 1)
+                                        .allowsHitTesting(false)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, FpSpacing.x4)
+                }
+                ForEach(hot.boards) { board in
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !board.name.isEmpty {
+                            Text(board.name).fpFont(.micro).foregroundStyle(FpColor.text2)
+                                .padding(.horizontal, FpSpacing.x4)
+                        }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(board.items.enumerated()), id: \.offset) { _, entry in
+                                    FpChip(text: entry.word) { submit(entry.word) }
+                                }
+                            }
+                            .padding(.horizontal, FpSpacing.x4)
+                        }
+                    }
+                }
             }
         }
     }
@@ -382,23 +493,25 @@ struct SearchView: View {
 
     private func resultsContent(_ vm: SearchViewModel) -> some View {
         VStack(spacing: 0) {
-            if source.record.id == "hongguo" {
-            HStack(spacing: 0) {
-                ForEach(Array(["全部", "剧集", "视频"].enumerated()), id: \.offset) { index, title in
-                    let selected = vm.tab == index
-                    Button { vm.selectTab(index) } label: {
-                        Text(title).fpFont(.body).fontWeight(selected ? .bold : .medium)
-                            .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(selected ? FpColor.accent : FpColor.surfaceRaised)
-                            .contentShape(Rectangle())
+            if source.supports(Cap.searchFilter) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Self.filterOptions, id: \.0) { id, label in
+                            FpChip(text: label, selected: vm.selectedFilter == id) {
+                                vm.selectFilter(id)
+                            }
+                        }
                     }
-                    .buttonStyle(FpButtonRowStyle())
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .padding(.horizontal, FpSpacing.x4)
                 }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
-                .padding(.horizontal, FpSpacing.x4).padding(.bottom, FpSpacing.x2)
+                .padding(.bottom, FpSpacing.x2)
+            } else if source.record.id == "hongguo" {
+                FpSegmented(
+                    items: [(value: 0, label: "全部"), (value: 1, label: "剧集"), (value: 2, label: "视频")],
+                    selection: Binding(get: { vm.tab }, set: { vm.selectTab($0) })
+                )
+                .padding(.horizontal, FpSpacing.x4)
+                .padding(.bottom, FpSpacing.x2)
             } else if !vm.results.isEmpty {
                 HStack(alignment: .firstTextBaseline) {
                     Text("搜索结果").fpFont(.section).foregroundStyle(FpColor.text)
@@ -441,6 +554,11 @@ struct SearchView: View {
             }
         }
     }
+
+    private static let filterOptions: [(String, String)] = [
+        ("", "全部"), ("short_play", "真人剧"), ("comic", "漫剧"),
+        ("ai_comic", "AI剧"), ("film", "影视剧"),
+    ]
 
     private var skeleton: some View {
         VStack(spacing: FpSpacing.x3) {

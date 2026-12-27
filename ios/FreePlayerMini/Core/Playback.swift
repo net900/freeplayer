@@ -25,6 +25,8 @@ struct PlaybackRequest: Identifiable {
     var episodeCount: Int = 0
     var knownEpisodeCursor: String = ""
     var albumId: String = ""
+    var contentType: String = ""
+    var offlineItem: DownloadItem? = nil
 }
 
 /// Resolves card -> episode -> plan with in-flight de-duplication and a five
@@ -50,8 +52,8 @@ actor PlaybackResolver {
     }
 
     func resolve(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
-                 refresh: Bool = false) async throws -> Resolved {
-        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)"
+                 refresh: Bool = false, contentType: String = "") async throws -> Resolved {
+        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)"
         if !refresh, let cached = cache[key], Date().timeIntervalSince1970 - cached.at < 900 {
             return cached
         }
@@ -67,7 +69,8 @@ actor PlaybackResolver {
         let token = UUID()
         tokens[key] = token
         let task = Task { try await self.fetch(itemId: itemId, episodeId: episodeId,
-                                                maxHeight: maxHeight, preview: preview) }
+                                                maxHeight: maxHeight, preview: preview,
+                                                contentType: contentType) }
         inflight[key] = task
         do {
             let value = try await task.value
@@ -86,7 +89,8 @@ actor PlaybackResolver {
         }
     }
 
-    private func fetch(itemId: String, episodeId: String, maxHeight: Int, preview: Bool) async throws -> Resolved {
+    private func fetch(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
+                       contentType: String = "") async throws -> Resolved {
         var targetEpisode = episodeId
         if targetEpisode.isEmpty, source.supports(Cap.episodes) {
             let page = try await source.episodes(id: itemId, cursor: "")
@@ -98,7 +102,7 @@ actor PlaybackResolver {
         let request = PlayRequest(
             itemId: itemId, episodeId: targetEpisode, quality: quality,
             maxHeight: maxHeight, prewarm: false, transcode: false,
-            skipWarm: false, preview: preview
+            skipWarm: false, preview: preview, contentType: contentType
         )
         var plan = try await source.play(request: request)
         var options = try Self.playableStreams(in: plan)
@@ -127,9 +131,8 @@ actor PlaybackResolver {
 
     private static func playableStreams(in plan: MediaPlan) throws -> [Stream] {
         try plan.extra?.checkPlaybackAccess()
-        let canDecrypt = !plan.decryption.required || plan.decryption.location.lowercased() == "server"
         var seen = Set<String>()
-        let candidates: [Stream] = canDecrypt ? plan.streams.compactMap { stream in
+        let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
             let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
             guard path.utf8.count <= 4096,
@@ -138,10 +141,24 @@ actor PlaybackResolver {
                   let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
                   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                   seen.insert(path).inserted else { return nil }
+            let container = stream.container.lowercased()
+            let mime = stream.mimeType.lowercased()
+            let isHLS = container == "hls" || mime.contains("mpegurl")
+                || url.pathExtension.lowercased() == "m3u8"
+            let decryption = stream.decryption ?? plan.decryption
+            if decryption.required {
+                let key = decryption.keyHex.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !isHLS,
+                      decryption.location.lowercased() == "client",
+                      decryption.algorithm.lowercased() == "cenc-aes-ctr",
+                      key.range(of: #"\A[0-9a-fA-F]{32}\z"#, options: .regularExpression) != nil else {
+                    return nil
+                }
+            }
             var candidate = stream
             candidate.url = path
             return candidate
-        } : []
+        }
         return candidates
     }
 
@@ -257,11 +274,81 @@ enum PlaybackEngine {
     static func makeItem(url: URL, preview: Bool) -> AVPlayerItem {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
+        configure(item, preview: preview)
+        return item
+    }
+
+    /// Builds a player item that honours V2 media headers, clear HLS and
+    /// client-side CENC MP4 streams.
+    static func makeItem(stream: Stream, plan: MediaPlan?, preview: Bool) -> AVPlayerItem {
+        if stream.extraString("offline") == "1" {
+            return makeItem(offlinePath: stream.extraString("offline_path"),
+                            container: stream.extraString("offline_container"))
+        }
+        let raw = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return makeItem(url: URL(string: "about:blank")!, preview: preview)
+        }
+        let headers = plan?.mediaHeaders ?? [:]
+        let decryption = stream.decryption ?? plan?.decryption ?? .none
+        let container = stream.container.lowercased()
+        let mime = stream.mimeType.lowercased()
+        let isHLS = container == "hls" || mime.contains("mpegurl")
+            || url.pathExtension.lowercased() == "m3u8"
+        if decryption.required, !isHLS,
+           decryption.location.lowercased() == "client",
+           decryption.algorithm.lowercased() == "cenc-aes-ctr" {
+            let resource = CencPlaybackResource(
+                remoteURL: url, keyHex: decryption.keyHex, headers: headers,
+                expires: plan?.expiresAt ?? ""
+            )
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.scheme = "fp-cenc"
+            let customURL = components?.url ?? url
+            let asset = AVURLAsset(url: customURL)
+            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
+            let item = AVPlayerItem(asset: asset)
+            CencResourceRegistry.retain(resource, for: item)
+            configure(item, preview: preview)
+            return item
+        }
+        var options: [String: Any] = [:]
+        if !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+        let item = AVPlayerItem(asset: asset)
+        configure(item, preview: preview)
+        return item
+    }
+
+    static func makeItem(offlinePath: String, container: String) -> AVPlayerItem {
+        let url = URL(fileURLWithPath: offlinePath)
+        if container.lowercased() == "hls" {
+            let resource = OfflineHLSResource(directory: url.deletingLastPathComponent())
+            var components = URLComponents()
+            components.scheme = "fp-offline"
+            components.host = "local"
+            components.path = "/" + url.lastPathComponent
+            let asset = AVURLAsset(url: components.url ?? url)
+            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
+            let item = AVPlayerItem(asset: asset)
+            OfflineHLSResourceRegistry.retain(resource, for: item)
+            configure(item, preview: false)
+            return item
+        }
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        configure(item, preview: false)
+        return item
+    }
+
+    private static func configure(_ item: AVPlayerItem, preview: Bool) {
         item.preferredForwardBufferDuration = preview ? 6 : 15
         if #available(iOS 14.0, *) {
             item.startsOnFirstEligibleVariant = true
         }
-        return item
     }
 }
 
@@ -403,6 +490,7 @@ final class FeedPlayerPool: ObservableObject {
     private var items: [Item] = []
     private var current = -1
     private var muted = false
+    private var audioBoostDb = 0
     private var windowSize = 3
     private var released = false
 
@@ -578,6 +666,15 @@ final class FeedPlayerPool: ObservableObject {
         }
     }
 
+    func setAudioBoost(db: Int) {
+        audioBoostDb = max(0, db)
+        for player in players.values {
+            if let item = player.currentItem {
+                AudioBoostProcessor.apply(to: item, gainDb: audioBoostDb)
+            }
+        }
+    }
+
     var isMuted: Bool { muted }
 
     func pause() {
@@ -731,8 +828,10 @@ final class FeedPlayerPool: ObservableObject {
         resolutionTokens[index] = token
         tasks[index] = Task { [weak self] in
             do {
+                let contentType = item.extraString("content_type")
                 let resolved = try await resolver.resolve(
-                    itemId: itemId, episodeId: videoId, maxHeight: maxHeight, preview: true, refresh: refresh
+                    itemId: itemId, episodeId: videoId, maxHeight: maxHeight, preview: true,
+                    refresh: refresh, contentType: contentType
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
@@ -767,7 +866,8 @@ final class FeedPlayerPool: ObservableObject {
             states[index] = .error("播放地址无效")
             return
         }
-        let item = PlaybackEngine.makeItem(url: url, preview: true)
+        let item = PlaybackEngine.makeItem(stream: resolved.stream, plan: resolved.plan, preview: true)
+        AudioBoostProcessor.apply(to: item, gainDb: audioBoostDb)
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = false
         player.isMuted = true
@@ -793,6 +893,7 @@ final class FeedPlayerPool: ObservableObject {
                 guard let self, let player, self.players[index] === player else { return }
                 switch item.status {
                 case .readyToPlay:
+                    AudioBoostProcessor.apply(to: item, gainDb: self.audioBoostDb)
                     if index == self.current {
                         if !self.wantsPlayback { self.states[index] = .ready }
                         if self.pendingSeeks[index] != nil {

@@ -27,6 +27,18 @@ struct AppSettings {
     var clientId: String = ""
     var activeSourceId: String = ""
     var diagnostics: Bool = false
+    var v2Paging: String = "source"
+    var skipIntroOutro: Bool = false
+    var skipIntroSec: Int = 0
+    var skipOutroSec: Int = 0
+    var dataSaver: Bool = false
+    var dataSaverUserSet: Bool = false
+    var playerAspect: String = "fit"
+    var seekStepSec: Int = 10
+    var danmakuArea: Int = 100
+    var danmakuShowUser: Bool = false
+    /// -1 auto (series +4 dB, short drama unchanged), 0 off, 1 +4 dB, 2 +8 dB.
+    var audioBoost: Int = -1
 
     var fontScaleValue: Double {
         min(1.6, max(0.85, Double(fontScale) / 100.0 * 1.0))
@@ -99,7 +111,21 @@ final class SettingsStore: ObservableObject {
             danmakuBlockWords: defaults.string(forKey: "danmaku_block_words") ?? "",
             clientId: clientId,
             activeSourceId: defaults.string(forKey: "active_source_id") ?? "",
-            diagnostics: defaults.object(forKey: "diagnostics") as? Bool ?? false
+            diagnostics: defaults.object(forKey: "diagnostics") as? Bool ?? false,
+            v2Paging: ["source", "pages", "load_more"].contains(defaults.string(forKey: "v2_paging") ?? "source")
+                ? (defaults.string(forKey: "v2_paging") ?? "source") : "source",
+            skipIntroOutro: defaults.object(forKey: "skip_intro_outro") as? Bool ?? false,
+            skipIntroSec: min(1800, max(0, defaults.object(forKey: "skip_intro_sec") as? Int ?? 0)),
+            skipOutroSec: min(1800, max(0, defaults.object(forKey: "skip_outro_sec") as? Int ?? 0)),
+            dataSaver: defaults.object(forKey: "data_saver") as? Bool ?? false,
+            dataSaverUserSet: defaults.object(forKey: "data_saver_user_set") as? Bool ?? false,
+            playerAspect: ["fit", "zoom", "fill"].contains(defaults.string(forKey: "player_aspect") ?? "fit")
+                ? (defaults.string(forKey: "player_aspect") ?? "fit") : "fit",
+            seekStepSec: [5, 10, 30].contains(defaults.object(forKey: "seek_step_sec") as? Int ?? 10)
+                ? (defaults.object(forKey: "seek_step_sec") as? Int ?? 10) : 10,
+            danmakuArea: min(100, max(25, defaults.object(forKey: "danmaku_area") as? Int ?? 100)),
+            danmakuShowUser: defaults.object(forKey: "danmaku_show_user") as? Bool ?? false,
+            audioBoost: min(2, max(-1, defaults.object(forKey: "audio_boost") as? Int ?? -1))
         )
         if settings.clientId.isEmpty {
             settings.clientId = clientId
@@ -117,8 +143,28 @@ final class SettingsStore: ObservableObject {
         next.danmakuSpeed = min(250, max(50, next.danmakuSpeed))
         next.danmakuLines = min(12, max(2, next.danmakuLines))
         next.danmakuDensity = min(100, max(30, next.danmakuDensity))
+        next.skipIntroSec = min(1800, max(0, next.skipIntroSec))
+        next.skipOutroSec = min(1800, max(0, next.skipOutroSec))
+        next.danmakuArea = min(100, max(25, next.danmakuArea))
+        if !["fit", "zoom", "fill"].contains(next.playerAspect) { next.playerAspect = "fit" }
+        if ![5, 10, 30].contains(next.seekStepSec) { next.seekStepSec = 10 }
+        next.audioBoost = min(2, max(-1, next.audioBoost))
         settings = next
         persist(next)
+    }
+
+    func audioBoostGainDb(isShortDrama: Bool) -> Int {
+        switch settings.audioBoost {
+        case 0: return 0
+        case 1: return 4
+        case 2: return 8
+        default: return isShortDrama ? 0 : 4
+        }
+    }
+
+    func dataSaverActive(isWiFi: Bool) -> Bool {
+        let value = settings
+        return value.dataSaver || (!value.dataSaverUserSet && !isWiFi)
     }
 
     func setActiveSource(_ id: String) {
@@ -136,6 +182,8 @@ final class SettingsStore: ObservableObject {
             $0.danmakuAvoidOverlay = true
             $0.danmakuColor = "#FFFFFF"
             $0.danmakuBlockWords = ""
+            $0.danmakuArea = 100
+            $0.danmakuShowUser = false
         }
     }
 
@@ -162,6 +210,17 @@ final class SettingsStore: ObservableObject {
         defaults.set(value.danmakuAvoidOverlay, forKey: "danmaku_avoid_overlay")
         defaults.set(value.danmakuColor, forKey: "danmaku_color")
         defaults.set(value.danmakuBlockWords, forKey: "danmaku_block_words")
+        defaults.set(value.v2Paging, forKey: "v2_paging")
+        defaults.set(value.skipIntroOutro, forKey: "skip_intro_outro")
+        defaults.set(value.skipIntroSec, forKey: "skip_intro_sec")
+        defaults.set(value.skipOutroSec, forKey: "skip_outro_sec")
+        defaults.set(value.dataSaver, forKey: "data_saver")
+        defaults.set(value.dataSaverUserSet, forKey: "data_saver_user_set")
+        defaults.set(value.playerAspect, forKey: "player_aspect")
+        defaults.set(value.seekStepSec, forKey: "seek_step_sec")
+        defaults.set(value.danmakuArea, forKey: "danmaku_area")
+        defaults.set(value.danmakuShowUser, forKey: "danmaku_show_user")
+        defaults.set(value.audioBoost, forKey: "audio_boost")
         defaults.set(value.activeSourceId, forKey: "active_source_id")
         defaults.set(value.diagnostics, forKey: "diagnostics")
     }
@@ -209,5 +268,11 @@ enum AppPaths {
 
     static var jsSourceDirectory: URL {
         sourcesDirectory
+    }
+
+    static var downloadsDirectory: URL {
+        let directory = applicationSupport.appendingPathComponent("downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
     }
 }

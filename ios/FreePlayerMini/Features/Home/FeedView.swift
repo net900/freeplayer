@@ -55,6 +55,7 @@ struct FeedView: View {
 
     private var preloadAllowed: Bool {
         settings.settings.preload && network.isConnected
+            && !settings.dataSaverActive(isWiFi: network.isWiFi)
             && (!settings.settings.wifiOnlyPreload || network.isWiFi)
     }
 
@@ -143,10 +144,11 @@ struct FeedView: View {
                 allowPreload: preloadWindow > 0,
                 preloadCount: preloadWindow,
                 defaultSpeed: settings.settings.defaultSpeed,
-                muted: false
+                muted: source.uiManifest.display.previewMuted
             )
             pool.configure(source: source, sourceId: source.record.id,
                            quality: settings.settings.defaultQuality)
+            pool.setAudioBoost(db: settings.audioBoostGainDb(isShortDrama: source.presentsShortDramaFeed))
             await vm.configure(source: source, registry: registry, library: library, toast: toast,
                                settings: settings, network: network)
             guard !Task.isCancelled, configureToken == token else { return }
@@ -268,6 +270,9 @@ struct FeedView: View {
             if active { refreshPlaybackPreferences() }
         }
         .onChange(of: settings.settings.defaultSpeed) { _ in
+            if active { refreshPlaybackPreferences() }
+        }
+        .onChange(of: settings.settings.audioBoost) { _ in
             if active { refreshPlaybackPreferences() }
         }
         .onChange(of: network.generation) { _ in
@@ -468,6 +473,7 @@ struct FeedView: View {
     }
 
     private func refreshPlaybackPreferences() {
+        pool.setAudioBoost(db: settings.audioBoostGainDb(isShortDrama: source.presentsShortDramaFeed))
         pool.updatePreferences(source: source, quality: settings.settings.defaultQuality,
                                speed: settings.settings.defaultSpeed)
     }
@@ -486,7 +492,8 @@ struct FeedView: View {
             return
         }
         pool.setup(allowPreload: preloadWindow > 0, preloadCount: preloadWindow,
-                   defaultSpeed: settings.settings.defaultSpeed, muted: false)
+                   defaultSpeed: settings.settings.defaultSpeed,
+                   muted: source.uiManifest.display.previewMuted)
         refreshPlaybackPreferences()
         let current = min(vm.current, vm.items.count - 1)
         pool.update(items: vm.items, current: current)
@@ -498,22 +505,27 @@ struct FeedView: View {
     private var topChrome: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                if source.supports(Cap.search) {
+                if !source.uiManifest.usableNavigationGroups(capabilities: source.capabilities).isEmpty {
+                    V2NavButton(source: source, tint: .white)
+                } else if source.supports(Cap.search) {
                     Color.clear.frame(width: FpTouch.icon, height: FpTouch.icon)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
                 GeometryReader { geo in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: FpSpacing.x4) {
+                        HStack(spacing: 6) {
                             ForEach(Array(vm.tabs.enumerated()), id: \.offset) { index, tab in
                                 Button {
                                     recordCurrent()
                                     vm.selectTab(index)
                                 } label: {
-                                    Text(tab.title).fpFont(.title).lineLimit(1)
-                                        .fontWeight(index == vm.tabIndex ? .bold : .regular)
-                                        .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaAccent : FpColor.cinemaText2)
-                                        .frame(minWidth: 44, minHeight: 44).fpSelection(index == vm.tabIndex)
+                                    Text(tab.title).fpFont(.body).lineLimit(1)
+                                        .fontWeight(index == vm.tabIndex ? .semibold : .regular)
+                                        .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaBg : FpColor.cinemaText2)
+                                        .padding(.horizontal, 12)
+                                        .frame(minWidth: 44, minHeight: 34)
+                                        .background(index == vm.tabIndex ? FpColor.cinemaAccent : Color.clear,
+                                                    in: Capsule())
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }
@@ -726,7 +738,8 @@ struct FeedView: View {
         player.open(PlaybackRequest(
             sourceId: source.record.id, itemId: item.id, title: item.title,
             cover: item.cover, episodeId: episodeId, startPositionMs: position,
-            originIsFeed: true, episodeCount: item.episodeCount, albumId: item.albumId
+            originIsFeed: true, episodeCount: item.episodeCount, albumId: item.albumId,
+            contentType: item.extraString("content_type")
         ))
     }
 

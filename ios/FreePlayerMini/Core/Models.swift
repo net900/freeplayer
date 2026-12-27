@@ -16,8 +16,13 @@ enum Cap {
     static let categoryMeta = "category_meta"
     static let calendar = "calendar"
     static let suggest = "suggest"
+    static let hotSearch = "hot_search"
+    static let searchFilter = "search_filter"
+    static let person = "person"
+    static let personWorks = "person_works"
     static let stats = "stats"
     static let hero = "hero"
+    static let relatedWorks = "related_works"
     static let danmaku = "danmaku"
     static let danmakuSend = "danmaku_send"
     static let comments = "comments"
@@ -28,7 +33,12 @@ enum Cap {
     static let favorite = "favorite"
     static let follow = "follow"
     static let reservation = "reservation"
+    static let reserve = "reserve"
     static let subscribe = "subscribe"
+    static let share = "share"
+    static let report = "report"
+    static let uploadPicture = "upload_picture"
+    static let emojis = "emojis"
     static let auth = "auth"
     static let download = "download"
     static let multiSeason = "multi_season"
@@ -39,6 +49,7 @@ enum Cap {
     static let related = "related"
     static let decryptor = "decryptor"
     static let uiManifest = "ui_manifest"
+    static let uiPage = "ui_page"
     static let emoticons = "emoticons"
     static let progress = "progress"
     static let history = "history"
@@ -51,21 +62,64 @@ enum Cap {
     /// deliberately invisible even if a manifest declares it, so the UI can
     /// never show a dead button.
     static let iosSupported: Set<String> = [
-        feed, search, detail, episodes, play, rank, rankMeta, new, category,
-        categoryMeta, calendar, suggest, stats, hero, danmaku, danmakuSend,
-        comments, commentsReply, commentsLike, commentsDelete, like, favorite,
-        follow, reservation, subscribe, auth, uiManifest, emoticons, history,
-        favorites, likes, progress, quality, album, related,
+        feed, search, aggregateSearch, detail, episodes, play, rank, rankMeta, new,
+        category, categoryMeta, calendar, suggest, hotSearch, searchFilter, person,
+        personWorks, stats, hero, danmaku, danmakuSend, comments, commentsReply,
+        commentsLike, commentsDelete, like, favorite, follow, reservation, reserve,
+        subscribe, auth, uiManifest, uiPage, emoticons, emojis, history, favorites,
+        likes, follows, progress, quality, album, related, relatedWorks, share,
+        report, uploadPicture, download,
     ]
 
     static let vocabulary: Set<String> = [
         feed, search, detail, episodes, play, rank, new, category, calendar,
-        uiManifest, hero, suggest, stats, auth, danmaku, comments, like,
-        favorite, follow, reservation, favorites, history, likes, follows, progress, download,
-        subtitles, multiSeason, album, related, decryptor,
+        uiManifest, uiPage, hero, suggest, hotSearch, searchFilter, person,
+        personWorks, stats, auth, danmaku, comments, like, emojis,
+        favorite, follow, reservation, reserve, favorites, history, likes, follows,
+        progress, download, share, report, uploadPicture,
+        subtitles, multiSeason, album, related, relatedWorks, decryptor,
         aggregateSearch, rankMeta, categoryMeta, danmakuSend, commentsReply,
         commentsLike, commentsDelete, subscribe, quality, subtitle, emoticons,
     ]
+
+    /// Mirrors Android's `Cap.normalize`: aliases are collapsed at the source
+    /// boundary so a supported feature is never hidden by an older spelling.
+    static func normalize(_ raw: [String]) -> Set<String> {
+        var out = Set<String>()
+        for token in raw {
+            let value = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if value.isEmpty { continue }
+            switch value {
+            case "likes", "like": out.insert(like)
+            case "favorites", "favourite", "favourites", "favorite": out.insert(favorite)
+            case "follows", "follow", "subscribe", "subscription": out.insert(follow)
+            case "reservations", "reservation", "reserve": out.insert(reservation)
+            case "ui", "ui_manifest": out.insert(uiManifest)
+            case "subtitles", "subtitle": out.insert(subtitle)
+            case "comment", "comments": out.insert(comments)
+            case "comment_reply", "comments_reply": out.insert(commentsReply)
+            case "comment_like", "comments_like": out.insert(commentsLike)
+            case "comment_delete", "comments_delete": out.insert(commentsDelete)
+            case "danmaku", "danmu", "barrage": out.insert(danmaku)
+            case "danmaku_send", "danmu_send": out.insert(danmakuSend)
+            case "emoticon", "emoticons": out.insert(emoticons)
+            case "emoji", "emojis": out.insert(emojis)
+            case "report", "report_comment": out.insert(report)
+            case "upload_picture", "upload": out.insert(uploadPicture)
+            case "share", "sharing": out.insert(share)
+            case "downloads", "download": out.insert(download)
+            case "login", "auth": out.insert(auth)
+            case "related_works", "relatedworks": out.insert(relatedWorks)
+            case "hot_search", "hotsearch": out.insert(hotSearch)
+            case "search_filter", "searchfilter": out.insert(searchFilter)
+            case "person_works", "personworks": out.insert(personWorks)
+            case "ui_page", "uipage": out.insert(uiPage)
+            default:
+                if vocabulary.contains(value) || iosSupported.contains(value) { out.insert(value) }
+            }
+        }
+        return out
+    }
 }
 
 enum PageType {
@@ -83,6 +137,7 @@ enum PageType {
     static let libraryFollow = "library.follow"
     static let libraryReservations = "library.reservations"
     static let libraryDownloads = "library.downloads"
+    static let v2Page = "page"
 
     static let all: [String] = [
         homeFeed, search, listRank, listNew, listCategory, listCalendar, detail,
@@ -95,7 +150,7 @@ enum PageType {
     static let iosSupported: [String] = [
         homeFeed, search, listRank, listNew, listCategory, listCalendar, detail,
         libraryHistory, libraryFavorites, libraryLikes, libraryFollow,
-        libraryReservations,
+        libraryReservations, libraryDownloads, v2Page,
     ]
 
     static func requiredCapability(for page: String) -> String? {
@@ -112,7 +167,9 @@ enum PageType {
         case libraryLikes: return Cap.like
         case libraryFollow: return Cap.follow
         case libraryReservations: return Cap.reservation
+        case libraryDownloads: return Cap.download
         case player: return Cap.play
+        case v2Page: return Cap.uiPage
         default: return nil
         }
     }
@@ -260,6 +317,15 @@ struct SourceManifest {
         if capability == Cap.history {
             return caps.contains(Cap.history) || caps.contains(Cap.progress)
         }
+        if capability == Cap.reserve || capability == Cap.reservation || capability == Cap.subscribe {
+            return caps.contains(Cap.reserve) || caps.contains(Cap.reservation)
+                || caps.contains(Cap.subscribe) || caps.contains("reservations")
+        }
+        if capability == Cap.uiPage { return caps.contains(Cap.uiPage) }
+        if capability == Cap.report { return caps.contains(Cap.report) || caps.contains("report_comment") }
+        if capability == Cap.uploadPicture { return caps.contains(Cap.uploadPicture) || caps.contains("upload") }
+        if capability == Cap.share { return caps.contains(Cap.share) || caps.contains("sharing") }
+        if capability == Cap.relatedWorks { return caps.contains(Cap.relatedWorks) }
         return false
     }
 
@@ -267,9 +333,10 @@ struct SourceManifest {
         let auth = json.obj("auth").map(AuthInfo.from)
         let theme = json.obj("brand")?.obj("theme").map(SourceTheme.from)
             ?? json.obj("theme").map(SourceTheme.from)
-        var caps = Set(json.strList("capabilities").map { $0.lowercased() })
-        if caps.contains("ui") { caps.insert(Cap.uiManifest) }
-        caps = caps.intersection(Cap.vocabulary.union(["reserve", "follows", "reservations", "subtitle"]))
+        var caps = Cap.normalize(json.strList("capabilities"))
+        if json.strList("capabilities").contains("ui") { caps.insert(Cap.uiManifest) }
+        caps = caps.intersection(Cap.vocabulary.union([Cap.reserve, Cap.follows, "reservations",
+                                                       Cap.subtitle, Cap.uploadPicture]))
         return SourceManifest(
             id: json.str("id"),
             name: json.str("name"),
@@ -306,16 +373,85 @@ extension AuthInfo {
     }
 }
 
+struct BadgeStyle: Hashable {
+    var bg: String
+    var fg: String
+
+    static func from(_ json: JSONObject) -> BadgeStyle? {
+        let bg = json.str("bg").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bg.isEmpty else { return nil }
+        return BadgeStyle(bg: bg, fg: json.str("fg", "#ffffff"))
+    }
+}
+
+struct UiDisplay {
+    var coverAspect: String = ""
+    var paging: String = ""
+    var hoverPreview: Bool = false
+    var previewMuted: Bool = false
+    var showBadges: Bool = true
+    var showDuration: Bool = false
+    var badgeStyles: [String: BadgeStyle] = [:]
+
+    func landscape() -> Bool {
+        coverAspect == "landscape" || coverAspect == "horizontal" || coverAspect == "16:9"
+    }
+
+    func pagesByDefault() -> Bool {
+        paging != "load_more" && paging != "lazy"
+    }
+
+    static func from(_ json: JSONObject) -> UiDisplay {
+        var styles: [String: BadgeStyle] = [:]
+        if let map = json.obj("badge_styles") {
+            for (key, value) in map {
+                guard let row = value as? JSONObject, let style = BadgeStyle.from(row) else { continue }
+                styles[key] = style
+            }
+        }
+        let paging = json.str("paging").isEmpty ? json.str("pagination") : json.str("paging")
+        return UiDisplay(
+            coverAspect: json.str("cover_aspect").lowercased(),
+            paging: paging.lowercased(),
+            hoverPreview: json.bool("hover_preview"),
+            previewMuted: json.bool("preview_muted"),
+            showBadges: json["show_badges"] == nil ? true : json.bool("show_badges", true),
+            showDuration: json.bool("show_duration"),
+            badgeStyles: styles
+        )
+    }
+
+    var rawJSON: JSONObject {
+        var out: JSONObject = [
+            "cover_aspect": coverAspect,
+            "paging": paging,
+            "hover_preview": hoverPreview,
+            "preview_muted": previewMuted,
+            "show_badges": showBadges,
+            "show_duration": showDuration,
+        ]
+        if !badgeStyles.isEmpty {
+            var styles: JSONObject = [:]
+            for (key, style) in badgeStyles {
+                styles[key] = ["bg": style.bg, "fg": style.fg]
+            }
+            out["badge_styles"] = styles
+        }
+        return out
+    }
+}
+
 struct UIManifest {
     var navigation: [NavGroup]
     var homeTabs: [HomeTab]
     var defaultPage: String
     var labels: [String: String]
     var newGenderTabs: Bool
+    var display: UiDisplay
 
     static let empty = UIManifest(
         navigation: [], homeTabs: [], defaultPage: "home.feed", labels: [:],
-        newGenderTabs: true
+        newGenderTabs: true, display: UiDisplay()
     )
 
     static func from(_ json: JSONObject) -> UIManifest {
@@ -324,7 +460,8 @@ struct UIManifest {
             homeTabs: objects(from: json.arr("home_tabs")).map(HomeTab.from),
             defaultPage: json.str("default_page"),
             labels: json.stringMap("labels"),
-            newGenderTabs: json["new_gender_tabs"] == nil ? true : json.bool("new_gender_tabs", true)
+            newGenderTabs: json["new_gender_tabs"] == nil ? true : json.bool("new_gender_tabs", true),
+            display: json.obj("display").map(UiDisplay.from) ?? UiDisplay()
         )
     }
 
@@ -333,17 +470,66 @@ struct UIManifest {
         return value.isEmpty ? fallback : value
     }
 
+    func rawJSON() -> JSONObject {
+        var nav: [JSONObject] = []
+        for group in navigation {
+            var items: [JSONObject] = []
+            for item in group.items {
+                items.append([
+                    "title": item.title, "icon": item.icon, "page": item.page,
+                    "params": item.params,
+                ])
+            }
+            nav.append(["title": group.title, "icon": group.icon, "items": items])
+        }
+        var tabs: [JSONObject] = []
+        for tab in homeTabs {
+            tabs.append([
+                "key": tab.key, "title": tab.title, "channel": tab.channel,
+                "requires_auth": tab.requiresAuth, "category_tag": tab.categoryTag,
+            ])
+        }
+        return [
+            "navigation": nav, "home_tabs": tabs, "default_page": defaultPage,
+            "labels": labels, "new_gender_tabs": newGenderTabs, "display": display.rawJSON,
+        ]
+    }
+
     /// Navigation entries that point at pages this build understands and whose
     /// required capability exists on the adapter. Unknown or unsupported pages
-    /// (for example downloads on iOS) are dropped instead of rendered dead.
+    /// are dropped instead of rendered dead.
     func usableNavigation(capabilities: Set<String>) -> [NavItem] {
-        navigation.flatMap { group in
-            group.items.filter { item in
-                guard PageType.iosSupported.contains(item.page),
-                      let required = PageType.requiredCapability(for: item.page) else { return false }
-                return SourceManifest.matches(capability: required, in: capabilities)
-            }
+        usableNavigationGroups(capabilities: capabilities).flatMap(\.items)
+    }
+
+    func usableNavigationGroups(capabilities: Set<String>) -> [NavGroup] {
+        navigation.compactMap { group in
+            let items = group.items.filter { navItemSupported($0, capabilities: capabilities) }
+            return items.isEmpty ? nil : NavGroup(title: group.title, icon: group.icon, items: items)
         }
+    }
+
+    private func navItemSupported(_ item: NavItem, capabilities: Set<String>) -> Bool {
+        let page = item.page
+        if page == "page" || page == "list" {
+            guard capabilities.contains(Cap.uiPage) else { return false }
+            if item.page == "search" || item.params["page"] == "search" { return capabilities.has(Cap.search) }
+            return item.params["href"] != nil || item.params["page"] != nil
+        }
+        if !PageType.iosSupported.contains(page) && !["home", "list.category", "list.rank", "list.new", "list.search", "list.calendar"].contains(page) {
+            return false
+        }
+        if page == PageType.libraryFollow || page == "library.follows" || page == PageType.libraryReservations {
+            return capabilities.has(Cap.follow) || capabilities.has(Cap.reservation)
+        }
+        if page == PageType.homeFeed || page == "home" { return capabilities.has(Cap.feed) }
+        if page == PageType.listCategory { return capabilities.has(Cap.category) }
+        if page == PageType.listRank { return capabilities.has(Cap.rank) }
+        if page == PageType.listNew { return capabilities.has(Cap.new) }
+        if page == PageType.listCalendar { return capabilities.has(Cap.calendar) }
+        if page == PageType.listSearch || page == PageType.search { return capabilities.has(Cap.search) }
+        guard let required = PageType.requiredCapability(for: page) else { return true }
+        return SourceManifest.matches(capability: required, in: capabilities)
     }
 }
 
@@ -454,6 +640,26 @@ struct Item: Identifiable {
     var scoreText: String {
         let value = extra?.dbl("score") ?? 0
         return value > 0 ? String(format: "%.1f", value) : ""
+    }
+
+    var durationSec: Int {
+        let seconds = extraInt("duration_sec")
+        return seconds > 0 ? seconds : extraInt("duration_ms") / 1000
+    }
+
+    var previewURL: String {
+        let explicit = extraString("preview").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty { return explicit }
+        let vid = extraString("vid").isEmpty ? id : extraString("vid")
+        return vid.isEmpty ? "" : "https://d.surrit.com/\(vid)/preview.mp4"
+    }
+
+    var metaFields: [MetaFieldRow] {
+        objects(from: extra?.arr("meta_fields")).compactMap(MetaFieldRow.from)
+    }
+
+    var relatedGroups: [RelatedGroup] {
+        objects(from: extra?.arr("related_groups")).compactMap(RelatedGroup.from)
     }
 
     var displaySubtitle: String {
@@ -586,6 +792,7 @@ struct PlayRequest {
     var transcode: Bool = false
     var skipWarm: Bool = false
     var preview: Bool = false
+    var contentType: String = ""
 
     func json() -> JSONObject {
         var body: JSONObject = ["item_id": itemId, "episode_id": episodeId]
@@ -595,6 +802,7 @@ struct PlayRequest {
         if transcode { body["transcode"] = true }
         if skipWarm { body["skip_warm"] = true }
         if preview { body["preview"] = true }
+        if !contentType.isEmpty { body["content_type"] = contentType }
         return body
     }
 }
@@ -610,12 +818,18 @@ struct Stream: Identifiable {
     var url: String
     var mimeType: String
     var extra: JSONObject?
+    var decryption: DecryptionSpec? = nil
 
     var label: String {
         let name = quality.trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty { return name }
         if height > 0 { return "\(height)P" }
         return "播放线路"
+    }
+
+    func extraString(_ key: String) -> String {
+        guard let extra else { return "" }
+        return extra.str(key)
     }
 
     static func from(_ json: JSONObject) -> Stream {
@@ -628,7 +842,8 @@ struct Stream: Identifiable {
             id: json.str("id"), quality: json.str("quality"), height: json.int("height"),
             width: json.int("width"), bandwidth: json.int("bandwidth"),
             codec: json.str("codec"), container: json.str("container"),
-            url: json.str("url"), mimeType: json.str("mime_type"), extra: extra
+            url: json.str("url"), mimeType: json.str("mime_type"), extra: extra,
+            decryption: json.obj("decryption").map(DecryptionSpec.from)
         )
     }
 }
@@ -668,6 +883,8 @@ struct MediaPlan {
     var downgraded: Bool
     var durationMs: Int64
     var extra: JSONObject?
+    var thumbs: ThumbStrip? = nil
+    var mediaHeaders: [String: String] = [:]
 
     var bestStream: Stream? { streams.first }
 
@@ -684,7 +901,8 @@ struct MediaPlan {
     }
 
     static func from(_ json: JSONObject) -> MediaPlan {
-        MediaPlan(
+        let extra = json.obj("extra")
+        return MediaPlan(
             itemId: json.str("item_id"), episodeId: json.str("episode_id"),
             streams: objects(from: json.arr("streams")).map(Stream.from),
             decryption: json.obj("decryption").map(DecryptionSpec.from) ?? .none,
@@ -692,7 +910,182 @@ struct MediaPlan {
             nextEpisodeId: json.str("next_episode_id"),
             downgraded: json.bool("downgraded"),
             durationMs: json.long("duration_ms"),
-            extra: json.obj("extra")
+            extra: extra,
+            thumbs: ThumbStrip.from(extra?.obj("thumbs")),
+            mediaHeaders: [:]
+        )
+    }
+}
+
+struct ThumbStrip {
+    var url: String
+    var urls: [String]
+    var cols: Int
+    var rows: Int
+    var count: Int
+    var tileWidth: Int
+    var tileHeight: Int
+    var intervalSec: Double
+
+    var sheetUrls: [String] { urls.isEmpty ? (url.isEmpty ? [] : [url]) : urls }
+    var perSheet: Int { max(1, cols * rows) }
+
+    func indexAt(targetMs: Int64, durationMs: Int64) -> Int {
+        let raw: Int
+        if intervalSec > 0 {
+            raw = Int(floor(Double(targetMs) / 1000.0 / intervalSec))
+        } else {
+            raw = Int(floor(Double(targetMs) / Double(max(1, durationMs)) * Double(max(1, count))))
+        }
+        return min(max(0, raw), max(1, count) - 1)
+    }
+
+    static func from(_ json: JSONObject?) -> ThumbStrip? {
+        guard let json else { return nil }
+        var urls: [String] = []
+        for item in json.strList("urls") where !item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if urls.count < 512 { urls.append(item.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        var url = json.str("url").trimmingCharacters(in: .whitespacesAndNewlines)
+        if url.isEmpty { url = urls.first ?? "" }
+        if urls.isEmpty, !url.isEmpty { urls.append(url) }
+        guard !url.isEmpty else { return nil }
+        let cols = json.int("cols") > 0 ? json.int("cols") : 10
+        let rows = json.int("rows") > 0 ? json.int("rows") : 1
+        let tileW = json.int("tile_width") > 0 ? json.int("tile_width") : 240
+        let tileH = json.int("tile_height") > 0 ? json.int("tile_height") : 136
+        guard cols <= 64, rows <= 64, tileW <= 4096, tileH <= 4096 else { return nil }
+        let perSheet = max(1, cols * rows)
+        let maxCount = perSheet * max(1, urls.count)
+        let requested = json.int("count")
+        let count = requested > 0 ? min(requested, maxCount) : perSheet
+        let interval = json["interval_sec"] == nil ? 0 : max(0, json.dbl("interval_sec"))
+        return ThumbStrip(url: url, urls: urls, cols: cols, rows: rows, count: count,
+                          tileWidth: tileW, tileHeight: tileH, intervalSec: interval)
+    }
+}
+
+struct MetaFieldValue {
+    var text: String
+    var target: JSONObject?
+
+    var id: String { text + "|" + (target.flatMap { jsonStringify($0) } ?? "") }
+
+    static func from(_ json: JSONObject) -> MetaFieldValue? {
+        let text = json.str("text").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return MetaFieldValue(text: text, target: json.obj("target"))
+    }
+}
+
+struct MetaFieldRow: Identifiable {
+    var label: String
+    var values: [MetaFieldValue]
+
+    var id: String { label + "|" + values.map(\.text).joined(separator: ",") }
+
+    static func from(_ json: JSONObject) -> MetaFieldRow? {
+        let label = json.str("label").trimmingCharacters(in: .whitespacesAndNewlines)
+        let values = objects(from: json.arr("values")).compactMap(MetaFieldValue.from)
+        guard !label.isEmpty, !values.isEmpty else { return nil }
+        return MetaFieldRow(label: label, values: values)
+    }
+}
+
+struct RelatedGroup: Identifiable {
+    var title: String
+    var items: [Item]
+
+    var id: String { title + "|" + items.map(\.id).joined(separator: ",") }
+
+    static func from(_ json: JSONObject) -> RelatedGroup? {
+        let title = json.str("title").trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = objects(from: json.arr("items")).prefix(200).map(Item.from)
+        guard !title.isEmpty, !items.isEmpty else { return nil }
+        return RelatedGroup(title: title, items: Array(items))
+    }
+}
+
+struct RelatedAdaptation {
+    var item: Item
+    var kind: String
+    var label: String
+    var current: Bool
+}
+
+struct RelatedWorks {
+    var novel: JSONObject?
+    var adaptations: [RelatedAdaptation]
+    var comics: [Item]
+    var recommends: [Item]
+
+    static let empty = RelatedWorks(novel: nil, adaptations: [], comics: [], recommends: [])
+
+    static func from(_ json: JSONObject) -> RelatedWorks {
+        RelatedWorks(
+            novel: json.obj("novel"),
+            adaptations: objects(from: json.arr("adaptations")).compactMap { row in
+                guard let item = row.obj("item").map(Item.from) else { return nil }
+                return RelatedAdaptation(item: item, kind: row.str("kind"),
+                                         label: row.str("label"), current: row.bool("current"))
+            },
+            comics: objects(from: json.arr("comics")).prefix(200).map(Item.from),
+            recommends: objects(from: json.arr("recommends")).prefix(200).map(Item.from)
+        )
+    }
+}
+
+struct PersonProfile {
+    var userId: String
+    var name: String
+    var avatar: String
+    var description: String
+    var tags: [String]
+    var labels: [String]
+    var followers: Int64
+    var likes: Int64
+
+    static func from(_ json: JSONObject) -> PersonProfile {
+        PersonProfile(
+            userId: json.str("user_id"), name: json.str("name"), avatar: json.str("avatar"),
+            description: json.str("description"), tags: json.strList("tags"),
+            labels: json.strList("labels"), followers: json.long("followers"),
+            likes: json.long("likes")
+        )
+    }
+}
+
+struct HotSearchWord {
+    var word: String
+    var hot: String
+
+    static func from(_ json: JSONObject) -> HotSearchWord? {
+        let word = json.str("word").isEmpty ? json.str("text") : json.str("word")
+        guard !word.isEmpty else { return nil }
+        let hot = json.str("hot")
+        return HotSearchWord(word: word, hot: hot.isEmpty ? json.str("score") : hot)
+    }
+}
+
+struct HotSearchBoard: Identifiable {
+    var id: String { name }
+    var name: String
+    var items: [HotSearchWord]
+}
+
+struct HotSearchResult {
+    var guesses: [HotSearchWord]
+    var boards: [HotSearchBoard]
+
+    static let empty = HotSearchResult(guesses: [], boards: [])
+    static func from(_ json: JSONObject) -> HotSearchResult {
+        HotSearchResult(
+            guesses: objects(from: json.arr("guesses")).compactMap(HotSearchWord.from),
+            boards: objects(from: json.arr("boards")).compactMap { row in
+                let items = objects(from: row.arr("items")).compactMap(HotSearchWord.from)
+                guard !items.isEmpty else { return nil }
+                return HotSearchBoard(name: row.str("name"), items: items)
+            }
         )
     }
 }
@@ -1243,6 +1636,8 @@ struct LibraryEntry: Identifiable, Hashable {
     var updatedAt: Int64 = 0
     var episodeCount: Int = 0
     var reserveDate: String = ""
+    /// Cloud reservation status: true when the reserved title is already online.
+    var online: Bool = false
     /// Cloud-provided series-level finished flag when present; local per-episode
     /// done rows remain the source of truth for episode watched state.
     var done: Bool = false

@@ -446,7 +446,8 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }
 
-    func fetch(_ url: URL, limit: Int, timeout: TimeInterval = 20) async throws -> (Data, HTTPURLResponse) {
+    func fetch(_ url: URL, limit: Int, timeout: TimeInterval = 20,
+               headers: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
         guard limit > 0, let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil else {
@@ -454,6 +455,9 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
         }
         var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: timeout)
         request.httpShouldHandleCookies = false
+        for (key, value) in headers where HeaderPolicy.isValidName(key) && HeaderPolicy.isValidValue(value) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         let task = session.dataTask(with: request)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

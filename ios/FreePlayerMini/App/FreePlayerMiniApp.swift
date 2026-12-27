@@ -26,12 +26,14 @@ struct FreePlayerMiniApp: App {
 
 struct AppRootView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var registry: SourceRegistry
 
     var body: some View {
         RootView()
             .tint(FpColor.accent)
             .preferredColorScheme(preferredScheme)
             .environment(\.fpFontScale, settings.settings.fontScaleValue)
+            .environment(\.fpDisplay, registry.active?.uiManifest.display ?? UiDisplay())
     }
 
     private var preferredScheme: ColorScheme? {

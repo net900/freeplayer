@@ -103,6 +103,7 @@ private struct DiscoverCatalog: View {
     private var titleBar: some View {
         FpTopBar(title: source.presentsShortDramaFeed ? "短剧库" : "发现") {
             HStack(spacing: 4) {
+                V2NavButton(source: source)
                 if caps.has(Cap.category) { tool("分类", FpIcons.category, .category(tag: "")) }
                 if caps.has(Cap.calendar) { tool("日历", FpIcons.calendar, .calendar) }
                 if caps.has(Cap.search) {
@@ -114,17 +115,23 @@ private struct DiscoverCatalog: View {
 
     private func tool(_ title: String, _ symbol: String, _ route: AppRoute) -> some View {
         Button { navigation.open(route) } label: {
-            VStack(spacing: 2) {
-                Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(FpColor.accent)
-                Text(title).fpFont(.micro).foregroundStyle(FpColor.text)
-            }.frame(minWidth: 44, minHeight: 48).contentShape(Rectangle())
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+                Text(title).fpFont(.micro)
+            }
+            .foregroundStyle(FpColor.text)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background(FpColor.surfaceRaised, in: Capsule())
+            .overlay { Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false) }
+            .contentShape(Rectangle())
         }.buttonStyle(FpCardButtonStyle()).accessibilityLabel(title)
     }
 
     @ViewBuilder private func shortcuts(includeRank: Bool) -> some View {
         if (includeRank && caps.has(Cap.rank)) || caps.has(Cap.new) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: FpSpacing.x5) {
+                HStack(spacing: FpSpacing.x2) {
                     if includeRank && caps.has(Cap.rank) { link("排行榜", FpIcons.rankFill, .rank) }
                     if caps.has(Cap.new) { link("新上", FpIcons.new, .new) }
                 }
@@ -151,11 +158,21 @@ private struct DiscoverCatalog: View {
 
     private func link(_ title: String, _ icon: String, _ route: AppRoute) -> some View {
         Button { navigation.open(route) } label: {
-            VStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(FpColor.accent).accessibilityHidden(true)
-                Text(title).fpFont(.micro).foregroundStyle(FpColor.text2)
-            }.frame(minWidth: 54, minHeight: 58).contentShape(Rectangle())
+            HStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(FpColor.text).accessibilityHidden(true)
+                Text(title).fpFont(.body).fontWeight(.medium).foregroundStyle(FpColor.text)
+                Image(systemName: FpIcons.chevronRight).font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(FpColor.text3).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
         }.buttonStyle(FpCardButtonStyle())
     }
 
@@ -279,7 +296,8 @@ struct DiscoverGrid: View {
             navigation.openDetail(item)
         } else if source.supports(Cap.play) {
             player.open(PlaybackRequest(sourceId: source.record.id, itemId: item.id,
-                                         title: item.title, cover: item.cover, episodeId: item.extraString("vid")))
+                                         title: item.title, cover: item.cover, episodeId: item.extraString("vid"),
+                                         contentType: item.extraString("content_type")))
         }
     }
 }

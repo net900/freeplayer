@@ -76,6 +76,8 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var chromeVisible = true
     @Published private(set) var danmakuLines: [DanmakuLine] = []
     @Published private(set) var danmakuNotice = ""
+    @Published private(set) var subtitleCues: [SubtitleCue] = []
+    @Published private(set) var subtitleLabel = ""
     @Published var danmakuEnabled: Bool
 
     private var resolver: PlaybackResolver?
@@ -101,6 +103,7 @@ final class PlayerViewModel: ObservableObject {
     private var bufferTimeout: Task<Void, Never>?
     private var rateSaveTask: Task<Void, Never>?
     private var danmakuTask: Task<Void, Never>?
+    private var subtitleTask: Task<Void, Never>?
     private var episodeListTask: Task<Void, Never>?
     private var episodeListRevision = 0
     private var visitedEpisodeCursors = Set<String>()
@@ -115,6 +118,7 @@ final class PlayerViewModel: ObservableObject {
     private var automaticTransition = false
     private var preloadedNextEpisodeID = ""
     private var preloadTask: Task<Void, Never>?
+    private var skippedOutroRevision = -1
 
     @Published private(set) var episodeTransitionActive = false
 
@@ -348,10 +352,12 @@ final class PlayerViewModel: ObservableObject {
         preloadTask?.cancel()
         let resolver = playbackResolver(quality: settings.settings.defaultQuality)
         let itemId = request.itemId
+        let contentType = request.contentType
         let maxHeight = settings.settings.defaultMaxHeight
         preloadTask = Task {
             _ = try? await resolver.resolve(itemId: itemId, episodeId: next.id,
-                                            maxHeight: maxHeight, preview: false)
+                                            maxHeight: maxHeight, preview: false,
+                                            contentType: contentType)
         }
     }
 
@@ -469,6 +475,7 @@ final class PlayerViewModel: ObservableObject {
         pendingQuality = nil
         renderedSize = nil
         danmakuTask?.cancel()
+        subtitleTask?.cancel()
         episodeListTask?.cancel()
         episodeListTask = nil
         episodeListRevision += 1
@@ -506,6 +513,7 @@ final class PlayerViewModel: ObservableObject {
         guard didSetup else { return }
         loadRevision += 1
         let revision = loadRevision
+        skippedOutroRevision = -1
         qualityTask?.cancel()
         pendingQuality = nil
         renderedSize = nil
@@ -538,8 +546,11 @@ final class PlayerViewModel: ObservableObject {
         isPlaying = false
         isBuffering = false
         danmakuTask?.cancel()
+        subtitleTask?.cancel()
         danmakuLines = []
         danmakuNotice = ""
+        subtitleCues = []
+        subtitleLabel = ""
         state = .opening
         error = nil
         streams = []
@@ -549,11 +560,35 @@ final class PlayerViewModel: ObservableObject {
         let episodeId = episode?.id ?? fallbackEpisodeId
         requestedEpisodeID = episodeId
         requestedPosition = fallbackPosition
+        if let offline = request.offlineItem,
+           offline.sourceId == source.record.id,
+           episodeId.isEmpty || offline.episodeId.isEmpty || episodeId == offline.episodeId
+               || episodeId == "offline" {
+            let stream = offline.offlineStream
+            plan = MediaPlan(
+                itemId: request.itemId, episodeId: episodeId.isEmpty ? offline.episodeId : episodeId,
+                streams: [stream], decryption: .none, expiresAt: "", nextEpisodeId: "",
+                downgraded: false, durationMs: offline.durationMs,
+                extra: ["offline": true], thumbs: nil, mediaHeaders: [:]
+            )
+            streams = [stream]
+            pendingSeek = fallbackPosition > 0 ? fallbackPosition : nil
+            do {
+                try loadStream(stream)
+                if offline.durationMs > 0 { duration = Double(offline.durationMs) / 1000 }
+            } catch {
+                guard revision == loadRevision else { return }
+                self.error = (error as? SourceError)?.message ?? "离线文件无法播放"
+                state = .error
+            }
+            return
+        }
         do {
             let resolver = playbackResolver(quality: settings.settings.defaultQuality)
             let resolved = try await resolver.resolve(
                 itemId: request.itemId, episodeId: episodeId,
-                maxHeight: settings.settings.defaultMaxHeight, preview: false, refresh: refresh
+                maxHeight: settings.settings.defaultMaxHeight, preview: false, refresh: refresh,
+                contentType: request.contentType
             )
             guard revision == loadRevision, !Task.isCancelled else { return }
             let resolvedID = resolved.plan.episodeId
@@ -583,14 +618,26 @@ final class PlayerViewModel: ObservableObject {
             guard revision == loadRevision, !Task.isCancelled else { return }
             plan = resolved.plan
             streams = resolved.plan.streams
+            let introEnd = Double(SkipSegment.introEndMs(
+                plan: resolved.plan, stream: resolved.stream, settings: settings.settings
+            )) / 1000
+            var skippedIntro = false
+            if introEnd > 0, resume < introEnd, resume < 2 {
+                resume = introEnd
+                skippedIntro = true
+                toast?.show("已跳过片头")
+            }
             pendingSeek = (feedHandoff ? resume > 0 : resume >= 5) ? resume : nil
-            if !feedHandoff && resume >= 5 {
+            if !feedHandoff && resume >= 5 && !skippedIntro {
                 toast?.show("已续播 \(fpDuration(fpMillis(resume)))")
             }
             try loadStream(resolved.stream)
             preloadNextEpisodeIfNeeded()
             engagementTask = Task { [weak self] in await self?.loadEpisodeInteractions() }
             danmakuTask = Task { [weak self] in await self?.loadDanmaku() }
+            subtitleTask = Task { [weak self] in
+                await self?.loadSubtitles(plan: resolved.plan, stream: resolved.stream)
+            }
         } catch {
             guard revision == loadRevision else { return }
             automaticTransition = false
@@ -604,17 +651,26 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func loadStream(_ stream: Stream, preference: String? = nil) throws {
-        let raw = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard raw.utf8.count <= 4096, let url = URL(string: raw), let host = url.host, !host.isEmpty,
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              url.user == nil, url.password == nil else {
-            throw SourceError("播放地址无效", kind: .parse)
+        let offline = stream.extraString("offline") == "1"
+        if offline {
+            let path = stream.extraString("offline_path")
+            guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+                throw SourceError("离线文件不存在", kind: .business)
+            }
+        } else {
+            let raw = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard raw.utf8.count <= 4096, let url = URL(string: raw), let host = url.host, !host.isEmpty,
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  url.user == nil, url.password == nil else {
+                throw SourceError("播放地址无效", kind: .parse)
+            }
         }
         guard didSetup else { return }
         ensurePlayer()
         guard let player else { return }
         removeItemObservers()
-        let newItem = PlaybackEngine.makeItem(url: url, preview: false)
+        let newItem = PlaybackEngine.makeItem(stream: stream, plan: plan, preview: false)
+        AudioBoostProcessor.apply(to: newItem, gainDb: audioBoostGainDb)
         renderedSize = nil
         pendingQuality = preference.map { (item: newItem, preference: $0) }
         player.currentItem?.cancelPendingSeeks()
@@ -684,6 +740,21 @@ final class PlayerViewModel: ObservableObject {
                         }
                     }
                 }
+                let positionMs = fpMillis(seconds)
+                if self.skippedOutroRevision != self.loadRevision,
+                   self.settings.settings.skipIntroOutro,
+                   self.wantsPlayback, self.state == .playing,
+                   let outro = SkipSegment.outroStartMs(
+                       plan: self.plan, stream: self.selectedStream,
+                       durationMs: fpMillis(self.duration), settings: self.settings.settings
+                   ), positionMs >= outro {
+                    if self.canGoNext, self.settings.settings.autoNext {
+                        self.skippedOutroRevision = self.loadRevision
+                        Task { await self.nextEpisode(manual: false) }
+                    } else {
+                        self.skippedOutroRevision = self.loadRevision
+                    }
+                }
             }
         }
     }
@@ -697,6 +768,7 @@ final class PlayerViewModel: ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.updateRenderedSize(item)
+                    AudioBoostProcessor.apply(to: item, gainDb: self.audioBoostGainDb)
                     if let change = self.pendingQuality, change.item === item {
                         self.pendingQuality = nil
                         self.commitQuality(change.preference)
@@ -865,6 +937,15 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    private var audioBoostGainDb: Int {
+        settings.audioBoostGainDb(isShortDrama: source.presentsShortDramaFeed)
+    }
+
+    func applyAudioBoost() {
+        guard let item = player?.currentItem else { return }
+        AudioBoostProcessor.apply(to: item, gainDb: audioBoostGainDb)
+    }
+
     func pause() {
         wantsPlayback = false
         interruptedResume = false
@@ -981,6 +1062,12 @@ final class PlayerViewModel: ObservableObject {
 
     func selectStream(_ stream: Stream) {
         guard didSetup, let current = streams.first(where: { $0.url == stream.url }) else { return }
+        subtitleTask?.cancel()
+        subtitleCues = []
+        subtitleLabel = ""
+        subtitleTask = Task { [weak self] in
+            await self?.loadSubtitles(plan: self?.plan, stream: current)
+        }
         qualityTask?.cancel()
         let preference = current.height > 0 ? "\(current.height)p" : nil
         if current.url == selectedStream?.url, let item = player?.currentItem, state != .error {
@@ -1006,7 +1093,8 @@ final class PlayerViewModel: ObservableObject {
             guard let self else { return }
             do {
                 let output = try await resolver.resolve(itemId: reference.itemId, episodeId: reference.episodeId,
-                                                        maxHeight: 0, preview: false)
+                                                        maxHeight: 0, preview: false,
+                                                        contentType: request.contentType)
                 guard !Task.isCancelled, didSetup, let activeItem, player?.currentItem === activeItem,
                       episodeReference == reference else { return }
                 guard output.plan.episodeId == reference.episodeId else {
@@ -1199,6 +1287,18 @@ final class PlayerViewModel: ObservableObject {
             if let progressEntry { try? await library.upsertEpisodeProgress(progressEntry) }
             backgroundTask?.end()
         }
+        if source.supports(Cap.progress), source.account.loggedIn, !episodeID.isEmpty {
+            let source = self.source
+            let itemId = item.id
+            let index = max(0, index)
+            let positionSec = max(0, positionMs / 1000)
+            let durationSec = max(0, durationMs / 1000)
+            Task {
+                await source.saveProgress(itemId: itemId, episodeId: episodeID,
+                                          episodeIndex: index, positionSec: positionSec,
+                                          durationSec: durationSec)
+            }
+        }
     }
 
     // MARK: - audio session / remote commands / now playing
@@ -1276,8 +1376,8 @@ final class PlayerViewModel: ObservableObject {
     private func configureRemoteCommands() {
         clearRemoteCommands()
         let center = MPRemoteCommandCenter.shared()
-        center.skipForwardCommand.preferredIntervals = [NSNumber(value: 10)]
-        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: 10)]
+        center.skipForwardCommand.preferredIntervals = [NSNumber(value: settings.settings.seekStepSec)]
+        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: settings.settings.seekStepSec)]
         addRemoteTarget(center.playCommand) { [weak self] _ in
             Task { @MainActor in self?.resumePlayback() }
             return .success
@@ -1459,40 +1559,99 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    // MARK: - subtitles
+
+    func loadSubtitles(plan: MediaPlan?, stream: Stream?) async {
+        let tracks = SubtitleSupport.tracks(plan: plan, stream: stream)
+        guard let track = tracks.first(where: { $0.isDefault }) ?? tracks.first,
+              let url = URL(string: track.url),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        let revision = loadRevision
+        var headers = MediaRequestPolicy.shared.headers(for: url)
+        if let planHeaders = plan?.mediaHeaders {
+            for (key, value) in planHeaders { headers[key] = value }
+        }
+        guard let result = try? await BoundedHTTPFetcher.shared.fetch(
+            url, limit: 4 * 1024 * 1024, timeout: 15, headers: headers
+        ), (200...299).contains(result.1.statusCode), !result.0.isEmpty else { return }
+        let text = String(data: result.0, encoding: .utf8)
+            ?? String(data: result.0, encoding: .isoLatin1)
+        guard let text, !Task.isCancelled, revision == loadRevision else { return }
+        let cues = SubtitleSupport.parse(text)
+        guard !Task.isCancelled, revision == loadRevision else { return }
+        subtitleCues = cues
+        subtitleLabel = track.label
+    }
+
     // MARK: - danmaku
 
     func loadDanmaku() async {
         let episodeId = plan?.episodeId ?? playbackEpisodeID
         let revision = loadRevision
         guard source.supports(Cap.danmaku), !episodeId.isEmpty else { return }
+        await EmojiStore.shared.ensure(source: source)
+        var lines: [DanmakuLine] = []
+        var seen = Set<String>()
+        var cursor = ""
+        var notice = ""
+        var hasMore = true
         if let cached = try? await library.cachedDanmaku(sourceId: source.record.id, episodeId: episodeId),
            let object = parseJSONObject(cached) {
             guard !Task.isCancelled, revision == loadRevision else { return }
             let page = DanmakuPage.from(object)
-            let lines = page.items.sorted { $0.time < $1.time }
+            for line in page.items.sorted(by: { $0.time < $1.time }) {
+                let key = "\(line.id)|\(line.time)|\(line.text)"
+                if seen.insert(key).inserted { lines.append(line) }
+            }
+            notice = page.notice
             danmakuLines = lines
-            danmakuNotice = page.notice
-            return
+            danmakuNotice = notice
+            let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            hasMore = page.hasMore && !next.isEmpty
+            cursor = hasMore ? next : ""
+            if !hasMore { return }
         }
         guard !Task.isCancelled, revision == loadRevision else { return }
         let seconds = Int(fpMillis(duration > 0 ? duration : Double(plan?.durationMs ?? 0) / 1000) / 1000)
-        if let page = try? await source.danmaku(
-            itemId: item.id, episodeId: episodeId, durationSec: seconds, offsetSec: 0
-        ) {
-            guard !Task.isCancelled, revision == loadRevision else { return }
-            let lines = page.items.sorted { $0.time < $1.time }
-            danmakuLines = lines
-            danmakuNotice = page.notice
-            let payload: JSONObject = [
-                "items": lines.map { line -> JSONObject in
-                    ["id": line.id, "t": line.time, "text": line.text, "color": line.color,
-                     "mode": line.mode, "like_count": line.likeCount, "liked": line.liked]
-                },
-                "next": page.next, "has_more": page.hasMore, "source": page.source, "notice": page.notice,
-            ]
-            if let json = jsonStringify(payload) {
-                try? await library.cacheDanmaku(sourceId: source.record.id, episodeId: episodeId, payload: json)
+        var pages = 0
+        var lastNext = ""
+        repeat {
+            let page: DanmakuPage
+            do {
+                page = try await source.danmaku(
+                    itemId: item.id, episodeId: episodeId, durationSec: seconds,
+                    offsetSec: 0, cursor: cursor
+                )
+            } catch {
+                if lines.isEmpty, let error = error as? SourceError, !error.isUnsupported {
+                    danmakuNotice = error.message
+                }
+                break
             }
+            guard !Task.isCancelled, revision == loadRevision else { return }
+            pages += 1
+            for line in page.items.sorted(by: { $0.time < $1.time }) {
+                let key = "\(line.id)|\(line.time)|\(line.text)"
+                if seen.insert(key).inserted { lines.append(line) }
+            }
+            lines.sort { $0.time < $1.time }
+            danmakuLines = lines
+            if !page.notice.isEmpty { notice = page.notice; danmakuNotice = notice }
+            let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            hasMore = page.hasMore && !next.isEmpty && next != cursor && next != lastNext
+            lastNext = next
+            cursor = hasMore ? next : ""
+        } while hasMore && pages < 32 && lines.count < 8000
+        let payload: JSONObject = [
+            "items": lines.map { line -> JSONObject in
+                ["id": line.id, "t": line.time, "text": line.text, "color": line.color,
+                 "mode": line.mode, "like_count": line.likeCount, "liked": line.liked]
+            },
+            "next": cursor, "has_more": hasMore && !cursor.isEmpty,
+            "source": "v2", "notice": notice,
+        ]
+        if let json = jsonStringify(payload) {
+            try? await library.cacheDanmaku(sourceId: source.record.id, episodeId: episodeId, payload: json)
         }
     }
 
