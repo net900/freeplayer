@@ -33,6 +33,7 @@ enum AppSelfTest {
         lines.append(await run("v2_login_cloud_favorites_follows") { try await testV2Source() })
         lines.append(await run("player_model_smoke") { try await testPlayerModel() })
         lines.append(await run("download_range_resume") { try await testDownloadResume() })
+        lines.append(await run("background_download_recovery") { try await testBackgroundRecovery() })
         lines.append(await run("together_cross_source_join") { try await testTogetherJoin() })
         lines.append(await run("proxy_ech_helpers") { try await testProxyEchHelpers() })
         let output = lines.joined(separator: "\n") + "\n"
@@ -256,6 +257,8 @@ enum AppSelfTest {
     // MARK: - Resumable download (local Range server supplied by the runner)
 
     private static func testDownloadResume() async throws {
+        try require(BackgroundDownloadManager.shared.usesBackgroundSession,
+                    "download transport is not using Background URLSession")
         guard let rawURL = ProcessInfo.processInfo.environment["FP_SELFTEST_RANGE_URL"],
               let url = URL(string: rawURL) else {
             throw Failure(message: "missing FP_SELFTEST_RANGE_URL")
@@ -286,6 +289,61 @@ enum AppSelfTest {
         ) { _, _ in }
         let freshData = try Data(contentsOf: freshURL)
         try require(freshData == full, "fresh download content mismatch")
+    }
+
+    /// Simulates the post-suspension/relaunch callback: a background task finished
+    /// a ranged direct download and DownloadStore must append + finalize it.
+    private static func testBackgroundRecovery() async throws {
+        let store = DownloadStore.shared
+        let fileManager = FileManager.default
+        let id = "selftest-bg-\(UUID().uuidString)"
+        let directory = AppPaths.downloadsDirectory
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let partialRelative = "\(id).part"
+        let finalRelative = "\(id).mp4"
+        let partialURL = directory.appendingPathComponent(partialRelative)
+        let finalURL = directory.appendingPathComponent(finalRelative)
+        defer { store.delete(id: id) }
+        let full = Data("ABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
+        try Data(full.prefix(10)).write(to: partialURL)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        store.seedDownloadForSelfTest(DownloadItem(
+            id: id, sourceId: "selftest", itemId: id, title: "Background Recovery",
+            cover: "", episodeId: "e1", episodeIndex: 1, episodeTitle: "E1",
+            contentType: "movie", qualityLabel: "测试", container: "mp4",
+            relativePath: finalRelative, status: "downloading", progress: 0.2,
+            bytes: 10, totalBytes: Int64(full.count), error: nil, durationMs: 0,
+            createdAt: now, updatedAt: now, preferredMaxHeight: nil,
+            partialFile: partialRelative
+        ))
+        let staged = fileManager.temporaryDirectory
+            .appendingPathComponent("\(id)-staged.tmp")
+        try Data(full.dropFirst(10)).write(to: staged)
+        let remote = URL(string: "https://example.com/media.mp4")!
+        guard let response = HTTPURLResponse(
+            url: remote, statusCode: 206, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes 10-25/26"]
+        ) else {
+            throw Failure(message: "cannot build recovery response")
+        }
+        let metadata: JSONObject = [
+            "kind": "direct",
+            "downloadId": id,
+            "finalFile": finalRelative,
+            "partialFile": partialRelative,
+            "resumeOffset": 10,
+            "needsCenc": false,
+            "keyHex": "",
+            "qualityLabel": "测试",
+        ]
+        await store.handleBackgroundRecovery(metadata: metadata, stagedURL: staged, response: response)
+        let restored = store.item(id: id)
+        try require(restored?.isCompleted == true, "background recovery did not complete")
+        try require(restored?.relativePath == finalRelative, "background recovery path mismatch")
+        let completed = try Data(contentsOf: finalURL)
+        try require(completed == full, "background recovery content mismatch")
+        try require(!fileManager.fileExists(atPath: partialURL.path),
+                    "background recovery left partial file")
     }
 
     private static func testProxyEchHelpers() async throws {

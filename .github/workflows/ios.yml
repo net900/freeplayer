@@ -143,6 +143,7 @@ jobs:
           grep -q '^PASS v2_login_cloud_favorites_follows$' selftest_result.txt
           grep -q '^PASS player_model_smoke$' selftest_result.txt
           grep -q '^PASS download_range_resume$' selftest_result.txt
+          grep -q '^PASS background_download_recovery$' selftest_result.txt
           grep -q '^PASS together_cross_source_join$' selftest_result.txt
           grep -q '^PASS proxy_ech_helpers$' selftest_result.txt
           if grep -qE '^(FAIL|ERROR)' selftest_result.txt; then exit 1; fi

@@ -277,7 +277,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         CrashLogger.install()
+        BackgroundDownloadManager.shared.start()
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        BackgroundDownloadManager.shared.handleBackgroundEvents(
+            identifier: identifier, completionHandler: completionHandler
+        )
     }
 
     func application(

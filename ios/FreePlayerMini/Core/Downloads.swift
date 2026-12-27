@@ -137,6 +137,13 @@ final class DownloadStore: ObservableObject {
         items.first { $0.id == id }
     }
 
+    /// Fixture hook for the simulator `-fp-selftest` background-recovery check.
+    func seedDownloadForSelfTest(_ record: DownloadItem) {
+        items.removeAll { $0.id == record.id }
+        items.insert(record, at: 0)
+        persist()
+    }
+
     func item(sourceId: String, itemId: String, episodeId: String) -> DownloadItem? {
         let key = Self.key(sourceId: sourceId, itemId: itemId, episodeId: episodeId)
         return items.first { $0.id == key }
@@ -301,10 +308,15 @@ final class DownloadStore: ObservableObject {
         backgroundTask = BackgroundTaskToken(name: "offline-download")
     }
 
+    var hasActiveDownloads: Bool {
+        !tasks.isEmpty || !pending.isEmpty
+    }
+
     private func finishBackgroundTaskIfIdle() {
         guard tasks.isEmpty, pending.isEmpty else { return }
         backgroundTask?.end()
         backgroundTask = nil
+        BackgroundDownloadManager.shared.downloadsStateChanged()
     }
 
     private func update(_ id: String, _ mutate: (inout DownloadItem) -> Void) {
@@ -417,10 +429,21 @@ final class DownloadStore: ObservableObject {
                 guard let partialURL else {
                     throw SourceError("无法创建离线下载文件", kind: .business)
                 }
+                let directMetadata: JSONObject = [
+                    "kind": "direct",
+                    "downloadId": id,
+                    "finalFile": "\(fileBase).mp4",
+                    "partialFile": partialRelative ?? "",
+                    "resumeOffset": resumeOffset,
+                    "needsCenc": needsCenc,
+                    "keyHex": needsCenc ? decryption.keyHex : "",
+                    "qualityLabel": picked.label,
+                ]
                 let temp = try await DownloadTaskRunner.run(
                     url: mediaURL, headers: headers,
                     resumeFile: partialURL, resumeOffset: resumeOffset,
-                    maxBytes: 4 * 1024 * 1024 * 1024
+                    maxBytes: 4 * 1024 * 1024 * 1024,
+                    metadata: directMetadata
                 ) { [weak self] written, expected in
                     let fraction = expected > 0 ? Double(written) / Double(expected) : 0
                     Task { @MainActor [weak self] in
@@ -482,6 +505,76 @@ final class DownloadStore: ObservableObject {
                 record.error = (error as? SourceError)?.message ?? error.localizedDescription
             }
             finishTask(id: id, token: token)
+            persist()
+        }
+    }
+
+    /// Called by BackgroundDownloadManager when a background URLSession task
+    /// finishes after the app was terminated and relaunched by iOS.
+    func handleBackgroundRecovery(metadata: JSONObject, stagedURL: URL,
+                                  response: HTTPURLResponse) async {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: stagedURL) }
+        let id = metadata.str("downloadId").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard metadata.str("kind") == "direct", !id.isEmpty,
+              let existing = item(id: id), !existing.isCompleted else { return }
+        let partialRelative = metadata.str("partialFile")
+        let finalRelative = metadata.str("finalFile")
+        guard !partialRelative.isEmpty, !finalRelative.isEmpty else { return }
+        let resumeFile = AppPaths.downloadsDirectory.appendingPathComponent(partialRelative)
+        let finalURL = AppPaths.downloadsDirectory.appendingPathComponent(finalRelative)
+        do {
+            guard (200...299).contains(response.statusCode) || response.statusCode == 416 else {
+                throw SourceError("下载请求失败 HTTP \(response.statusCode)", kind: .http)
+            }
+            let temp = try DownloadTaskRunner.processDownloaded(
+                staged: stagedURL, response: response, resumeFile: resumeFile,
+                resumeOffset: metadata.long("resumeOffset"),
+                maxBytes: 4 * 1024 * 1024 * 1024
+            )
+            if metadata.bool("needsCenc") {
+                if fm.fileExists(atPath: finalURL.path) {
+                    try fm.removeItem(at: finalURL)
+                }
+                let keyHex = metadata.str("keyHex")
+                try await Task.detached(priority: .utility) {
+                    try DownloadMediaDecoder.decodeCenc(input: temp, output: finalURL, keyHex: keyHex)
+                }.value
+                try? fm.removeItem(at: temp)
+            } else {
+                if fm.fileExists(atPath: finalURL.path) {
+                    try fm.removeItem(at: finalURL)
+                }
+                try fm.moveItem(at: temp, to: finalURL)
+            }
+            let bytes = (try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            update(id) { record in
+                record.container = "mp4"
+                record.relativePath = finalRelative
+                record.qualityLabel = metadata.str("qualityLabel")
+                record.status = "completed"
+                record.progress = 1
+                record.bytes = bytes
+                record.totalBytes = bytes
+                record.error = nil
+                record.partialFile = nil
+            }
+            persist()
+            enforceQuota()
+        } catch {
+            if let current = item(id: id) {
+                removeFiles(current)
+                removePartial(current)
+            }
+            update(id) { record in
+                record.status = "failed"
+                record.relativePath = ""
+                record.partialFile = nil
+                record.progress = 0
+                record.bytes = 0
+                record.totalBytes = 0
+                record.error = (error as? SourceError)?.message ?? error.localizedDescription
+            }
             persist()
         }
     }
@@ -752,20 +845,11 @@ final class DownloadStore: ObservableObject {
 
     private static func fetchData(_ url: URL, headers: [String: String], maxBytes: Int,
                                   range: String? = nil) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 30
-        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SourceError("下载请求失败", kind: .http)
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw SourceError("下载请求失败 HTTP \(http.statusCode)", kind: .http)
-        }
-        guard data.count <= maxBytes else {
-            throw SourceError("离线分片过大", kind: .parse)
-        }
+        var merged = headers
+        if let range { merged["Range"] = range }
+        let (data, _) = try await BackgroundDownloadManager.shared.downloadData(
+            url: url, headers: merged, maxBytes: maxBytes
+        )
         return data
     }
 
@@ -860,172 +944,64 @@ private struct DownloadHLSKey {
 
 /// Networking helpers for downloads.
 
-final class DownloadTaskRunner: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let headers: [String: String]
-    private let onProgress: (Int64, Int64) -> Void
-    private let resumeFile: URL
-    private let resumeOffset: Int64
-    private let maxBytes: Int64
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<URL, Error>?
-    private var session: URLSession?
-    private var task: URLSessionDownloadTask?
-    private var finished = false
-    private var savedURL: URL?
-    private var savedError: Error?
-    private var exceeded = false
-
-    private init(headers: [String: String], resumeFile: URL, resumeOffset: Int64, maxBytes: Int64,
-                 onProgress: @escaping (Int64, Int64) -> Void) {
-        self.headers = headers
-        self.resumeFile = resumeFile
-        self.resumeOffset = resumeOffset
-        self.maxBytes = maxBytes
-        self.onProgress = onProgress
-    }
-
+final class DownloadTaskRunner {
     static func run(url: URL, headers: [String: String],
                     resumeFile: URL, resumeOffset: Int64, maxBytes: Int64,
+                    metadata: JSONObject? = nil,
                     onProgress: @escaping (Int64, Int64) -> Void) async throws -> URL {
         try Task.checkCancellation()
-        let runner = DownloadTaskRunner(headers: headers, resumeFile: resumeFile,
-                                        resumeOffset: resumeOffset, maxBytes: maxBytes,
-                                        onProgress: onProgress)
-        return try await runner.start(url: url)
-    }
-
-    private func start(url: URL) async throws -> URL {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-                lock.lock()
-                if finished {
-                    lock.unlock()
-                    cont.resume(throwing: CancellationError())
-                    return
-                }
-                continuation = cont
-                lock.unlock()
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 60
-                for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-                if resumeOffset > 0 {
-                    request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
-                }
-                let config = URLSessionConfiguration.ephemeral
-                config.timeoutIntervalForRequest = 60
-                config.timeoutIntervalForResource = 60 * 60
-                let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-                let task = session.downloadTask(with: request)
-                lock.lock()
-                self.session = session
-                self.task = task
-                lock.unlock()
-                task.resume()
-            }
-        } onCancel: {
-            self.cancel()
-        }
-    }
-
-    private func finish(_ result: Result<URL, Error>) {
-        lock.lock()
-        if finished {
-            lock.unlock()
-            return
-        }
-        finished = true
-        let cont = continuation
-        continuation = nil
-        let active = session
-        session = nil
-        let temp = savedURL
-        lock.unlock()
-        active?.finishTasksAndInvalidate()
-        guard let cont else { return }
-        switch result {
-        case .success(let url):
-            cont.resume(returning: url)
-        case .failure(let error):
-            if let temp { try? FileManager.default.removeItem(at: temp) }
-            cont.resume(throwing: error)
-        }
-    }
-
-    private func cancel() {
-        lock.lock()
-        let task = self.task
-        lock.unlock()
-        task?.cancel()
-        finish(.failure(CancellationError()))
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                    totalBytesExpectedToWrite: Int64) {
-        let httpOffset: Int64 = {
-            if let response = downloadTask.response as? HTTPURLResponse,
-               response.statusCode == 206 {
-                return resumeOffset
-            }
-            return 0
-        }()
-        let written = httpOffset + totalBytesWritten
-        if written > maxBytes {
-            lock.lock()
-            exceeded = true
-            lock.unlock()
-            downloadTask.cancel()
-            return
-        }
-        let expected = totalBytesExpectedToWrite > 0 ? httpOffset + totalBytesExpectedToWrite : 0
-        onProgress(written, expected)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didFinishDownloadingTo location: URL) {
-        guard let http = downloadTask.response as? HTTPURLResponse else {
-            savedError = SourceError("下载响应无效", kind: .http)
-            return
-        }
-        let fm = FileManager.default
+        let result = try await BackgroundDownloadManager.shared.download(
+            url: url, headers: headers, resumeFile: resumeFile,
+            resumeOffset: resumeOffset, maxBytes: maxBytes,
+            metadata: metadata, onProgress: onProgress
+        )
         do {
-            if http.statusCode == 206, resumeOffset > 0 {
-                if let raw = http.value(forHTTPHeaderField: "Content-Range"),
-                   let parsed = Self.parseContentRange(raw) {
-                    guard parsed.start == resumeOffset else {
-                        throw SourceError("下载续传范围无效", kind: .parse)
-                    }
-                    if let total = parsed.total, total > maxBytes {
-                        throw SourceError("离线文件过大", kind: .parse)
-                    }
-                }
-                try append(location, to: resumeFile)
-                lock.lock()
-                savedURL = resumeFile
-                lock.unlock()
-            } else if (200...299).contains(http.statusCode) {
-                if fm.fileExists(atPath: resumeFile.path) {
-                    try fm.removeItem(at: resumeFile)
-                }
-                try fm.moveItem(at: location, to: resumeFile)
-                lock.lock()
-                savedURL = resumeFile
-                lock.unlock()
-            } else if http.statusCode == 416, resumeOffset > 0,
-                      let range = http.value(forHTTPHeaderField: "Content-Range"),
-                      let total = Self.totalFromContentRange(range), total == resumeOffset {
-                lock.lock()
-                savedURL = resumeFile
-                lock.unlock()
-            } else {
-                savedError = SourceError("下载请求失败 HTTP \(http.statusCode)", kind: .http)
-            }
+            return try processDownloaded(staged: result.stagedURL, response: result.response,
+                                         resumeFile: resumeFile, resumeOffset: resumeOffset,
+                                         maxBytes: maxBytes)
         } catch {
-            savedError = error
+            try? FileManager.default.removeItem(at: result.stagedURL)
+            throw error
         }
     }
 
-    private func append(_ source: URL, to destination: URL) throws {
+    static func processDownloaded(staged: URL, response http: HTTPURLResponse,
+                                  resumeFile: URL, resumeOffset: Int64,
+                                  maxBytes: Int64) throws -> URL {
+        let fm = FileManager.default
+        if http.statusCode == 206, resumeOffset > 0 {
+            if let raw = http.value(forHTTPHeaderField: "Content-Range"),
+               let parsed = parseContentRange(raw) {
+                guard parsed.start == resumeOffset else {
+                    throw SourceError("下载续传范围无效", kind: .parse)
+                }
+                if let total = parsed.total, total > maxBytes {
+                    throw SourceError("离线文件过大", kind: .parse)
+                }
+            }
+            try append(staged, to: resumeFile, maxBytes: maxBytes)
+            if fm.fileExists(atPath: staged.path) {
+                try? fm.removeItem(at: staged)
+            }
+            return resumeFile
+        } else if (200...299).contains(http.statusCode) {
+            if fm.fileExists(atPath: resumeFile.path) {
+                try fm.removeItem(at: resumeFile)
+            }
+            try fm.moveItem(at: staged, to: resumeFile)
+            return resumeFile
+        } else if http.statusCode == 416, resumeOffset > 0,
+                  let range = http.value(forHTTPHeaderField: "Content-Range"),
+                  let total = totalFromContentRange(range), total == resumeOffset {
+            if fm.fileExists(atPath: staged.path) {
+                try? fm.removeItem(at: staged)
+            }
+            return resumeFile
+        }
+        throw SourceError("下载请求失败 HTTP \(http.statusCode)", kind: .http)
+    }
+
+    private static func append(_ source: URL, to destination: URL, maxBytes: Int64) throws {
         let fm = FileManager.default
         let existing = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?
             .int64Value ?? 0
@@ -1076,23 +1052,6 @@ final class DownloadTaskRunner: NSObject, URLSessionDownloadDelegate, @unchecked
         let value = String(raw[raw.index(after: slash)...])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return Int64(value)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let saved = savedURL
-        let failure = savedError
-        let over = exceeded
-        lock.unlock()
-        if over {
-            finish(.failure(SourceError("离线文件过大（上限 4 GB）", kind: .parse)))
-        } else if let error {
-            finish(.failure(error))
-        } else if let saved {
-            finish(.success(saved))
-        } else {
-            finish(.failure(failure ?? SourceError("下载失败", kind: .http)))
-        }
     }
 }
 
