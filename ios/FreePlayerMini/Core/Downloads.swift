@@ -462,6 +462,7 @@ final class DownloadStore: ObservableObject {
             }
             finishTask(id: id, token: token)
             persist()
+            enforceQuota()
         } catch {
             if error is CancellationError || Task.isCancelled {
                 finishTask(id: id, token: token)
@@ -483,6 +484,22 @@ final class DownloadStore: ObservableObject {
             finishTask(id: id, token: token)
             persist()
         }
+    }
+
+    func enforceQuota() {
+        let gb = UserDefaults.standard.object(forKey: "download_quota_gb") as? Int ?? 20
+        let limit = Int64(min(200, max(5, gb))) * 1024 * 1024 * 1024
+        var completed = items.filter(\.isCompleted)
+        var total = completed.reduce(Int64(0)) { $0 + max(0, $1.bytes) }
+        guard total > limit else { return }
+        completed.sort { $0.createdAt < $1.createdAt }
+        for record in completed where total > limit {
+            removeFiles(record)
+            removePartial(record)
+            items.removeAll { $0.id == record.id }
+            total -= max(0, record.bytes)
+        }
+        persist()
     }
 
     private func removeFiles(_ record: DownloadItem) {

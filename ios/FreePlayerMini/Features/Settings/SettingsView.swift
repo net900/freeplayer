@@ -232,6 +232,14 @@ struct SettingsView: View {
                       value: settings.settings.downloadWifiOnly) { value in
                 settings.update { $0.downloadWifiOnly = value }
             }
+            settingMenu(title: "离线库配额", value: "\(settings.settings.downloadQuotaGb) GB",
+                        options: [("5", "5 GB"), ("10", "10 GB"), ("20", "20 GB"),
+                                  ("50", "50 GB"), ("100", "100 GB"), ("200", "200 GB")]) { value in
+                if let quota = Int(value) {
+                    settings.update { $0.downloadQuotaGb = quota }
+                    downloadStore.enforceQuota()
+                }
+            }
         }
     }
 

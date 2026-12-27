@@ -1663,42 +1663,50 @@ final class PlayerViewModel: ObservableObject {
         center.skipForwardCommand.preferredIntervals = [NSNumber(value: settings.settings.seekStepSec)]
         center.skipBackwardCommand.preferredIntervals = [NSNumber(value: settings.settings.seekStepSec)]
         addRemoteTarget(center.playCommand) { [weak self] _ in
-            Task { @MainActor in self?.resumePlayback() }
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
+            Task { @MainActor in self.resumePlayback() }
             return .success
         }
         addRemoteTarget(center.pauseCommand) { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
+            Task { @MainActor in self.pause() }
             return .success
         }
         addRemoteTarget(center.togglePlayPauseCommand) { [weak self] _ in
-            Task { @MainActor in self?.playPause() }
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
+            Task { @MainActor in self.playPause() }
             return .success
         }
         addRemoteTarget(center.changePlaybackPositionCommand) { [weak self] event in
-            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            guard let self, !self.isTogetherGuest,
+                  let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let target = event.positionTime
-            Task { @MainActor in self?.seek(to: target) }
+            Task { @MainActor in self.seek(to: target) }
             return .success
         }
         addRemoteTarget(center.skipForwardCommand) { [weak self] event in
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor in self?.seekDelta(interval) }
+            Task { @MainActor in self.seekDelta(interval) }
             return .success
         }
         addRemoteTarget(center.skipBackwardCommand) { [weak self] event in
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-            Task { @MainActor in self?.seekDelta(-interval) }
+            Task { @MainActor in self.seekDelta(-interval) }
             return .success
         }
         addRemoteTarget(center.nextTrackCommand) { [weak self] _ in
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
             Task { @MainActor in
-                guard let self, self.canGoNext else { return }
+                guard self.canGoNext else { return }
                 await self.nextEpisode(manual: true)
             }
             return .success
         }
         addRemoteTarget(center.previousTrackCommand) { [weak self] _ in
-            Task { @MainActor in self?.previousEpisode() }
+            guard let self, !self.isTogetherGuest else { return .commandFailed }
+            Task { @MainActor in self.previousEpisode() }
             return .success
         }
     }

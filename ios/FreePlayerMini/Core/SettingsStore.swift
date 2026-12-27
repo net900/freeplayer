@@ -42,6 +42,7 @@ struct AppSettings {
     var audioBoost: Int = -1
     var downloadWifiOnly: Bool = false
     var mobileDownloadNoticeSeen: Bool = false
+    var downloadQuotaGb: Int = 20
 
     var fontScaleValue: Double {
         min(1.6, max(0.85, Double(fontScale) / 100.0 * 1.0))
@@ -131,7 +132,8 @@ final class SettingsStore: ObservableObject {
             danmakuShowUser: defaults.object(forKey: "danmaku_show_user") as? Bool ?? false,
             audioBoost: min(2, max(-1, defaults.object(forKey: "audio_boost") as? Int ?? -1)),
             downloadWifiOnly: defaults.object(forKey: "download_wifi_only") as? Bool ?? false,
-            mobileDownloadNoticeSeen: defaults.object(forKey: "mobile_download_notice_seen") as? Bool ?? false
+            mobileDownloadNoticeSeen: defaults.object(forKey: "mobile_download_notice_seen") as? Bool ?? false,
+            downloadQuotaGb: min(200, max(5, defaults.object(forKey: "download_quota_gb") as? Int ?? 20))
         )
         if settings.clientId.isEmpty {
             settings.clientId = clientId
@@ -155,6 +157,7 @@ final class SettingsStore: ObservableObject {
         if !["fit", "zoom", "fill"].contains(next.playerAspect) { next.playerAspect = "fit" }
         if ![5, 10, 30].contains(next.seekStepSec) { next.seekStepSec = 10 }
         next.audioBoost = min(2, max(-1, next.audioBoost))
+        next.downloadQuotaGb = min(200, max(5, next.downloadQuotaGb))
         settings = next
         persist(next)
     }
@@ -251,6 +254,7 @@ final class SettingsStore: ObservableObject {
         defaults.set(value.audioBoost, forKey: "audio_boost")
         defaults.set(value.downloadWifiOnly, forKey: "download_wifi_only")
         defaults.set(value.mobileDownloadNoticeSeen, forKey: "mobile_download_notice_seen")
+        defaults.set(value.downloadQuotaGb, forKey: "download_quota_gb")
         defaults.set(value.activeSourceId, forKey: "active_source_id")
         defaults.set(value.sourceChosen, forKey: "source_chosen")
         defaults.set(value.diagnostics, forKey: "diagnostics")
