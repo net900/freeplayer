@@ -1707,6 +1707,7 @@ private struct PlayerTimeline: View {
     let onCommit: (Double) -> Void
     let onCancel: () -> Void
     @StateObject private var thumbStore = ThumbPreviewStore.shared
+    @State private var showRemaining = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1754,9 +1755,18 @@ private struct PlayerTimeline: View {
                     .transition(reduceMotion ? .identity : .opacity)
                 }
             }
-            Text(fpDuration(fpMillis(duration)))
-                .fpFont(.micro).monospacedDigit().foregroundStyle(FpColor.cinemaText2)
-                .lineLimit(1).minimumScaleFactor(0.6).frame(maxWidth: 60)
+            Button {
+                showRemaining.toggle()
+            } label: {
+                let remaining = max(0, duration - (seekScrub ?? clock.position))
+                Text(showRemaining ? "−" + fpDuration(fpMillis(remaining)) : fpDuration(fpMillis(duration)))
+                    .fpFont(.micro).monospacedDigit().foregroundStyle(FpColor.cinemaText2)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(maxWidth: 60, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel(showRemaining ? "切换为总时长" : "切换为剩余时长")
         }
         .onChange(of: thumbStore.revision) { _ in }
     }

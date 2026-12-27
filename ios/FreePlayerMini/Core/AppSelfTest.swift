@@ -318,6 +318,11 @@ enum AppSelfTest {
                     "ECH challenge presentation")
         EchChallengeCenter.shared.dismiss()
         try require(EchChallengeCenter.shared.challenge == nil, "ECH challenge dismiss")
+        CrashLogger.clear()
+        CrashLogger.record("selftest crash entry")
+        try require(CrashLogger.read().contains("selftest crash entry"), "crash log write/read")
+        CrashLogger.clear()
+        try require(CrashLogger.read().isEmpty, "crash log clear")
     }
 
     // MARK: - Together cross-source join

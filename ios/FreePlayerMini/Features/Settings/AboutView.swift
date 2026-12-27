@@ -8,6 +8,8 @@ struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showUpdate = false
     @State private var showLicenses = false
+    @State private var showCrashLog = false
+    @State private var crashText = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,6 +94,45 @@ struct AboutView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
+                    infoCard {
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text("诊断与日志").fpFont(.title).foregroundStyle(FpColor.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Button {
+                                let text = CrashLogger.read()
+                                if text.isEmpty {
+                                    toast.show("暂无崩溃日志")
+                                } else {
+                                    crashText = text
+                                    showCrashLog = true
+                                }
+                            } label: {
+                                HStack {
+                                    Text("查看崩溃日志").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                    Image(systemName: FpIcons.chevronRight)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(FpColor.text3)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            Button {
+                                CrashLogger.clear()
+                                toast.show("崩溃日志已清除")
+                            } label: {
+                                HStack {
+                                    Text("清除崩溃日志").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
                     Button {
                         showUpdate = true
                     } label: {
@@ -122,6 +163,21 @@ struct AboutView: View {
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showCrashLog) {
+            VStack(spacing: 0) {
+                FpSheetHeader(title: "最近崩溃日志", onClose: { showCrashLog = false })
+                ScrollView {
+                    Text(crashText)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(FpColor.text)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(FpSpacing.x4)
+                }
+            }
+            .background(FpCanvas())
+            .presentationDetents([.large])
+        }
         .sheet(isPresented: $showLicenses) {
             VStack(spacing: 0) {
                 FpSheetHeader(title: "开源许可", onClose: { showLicenses = false })
