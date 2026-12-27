@@ -144,15 +144,8 @@ private struct DiscoverCatalog: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .sheet(isPresented: $showTogether) {
             TogetherJoinSheet(together: together) { state in
-                let sourceId = state.sourceId.isEmpty ? source.record.id : state.sourceId
-                guard sourceId == source.record.id, state.itemId.count <= 256,
-                      state.episodeId.count <= 256 else { return false }
-                coordinator.open(PlaybackRequest(
-                    sourceId: source.record.id, itemId: state.itemId,
-                    title: state.title, cover: state.cover,
-                    episodeId: state.episodeId, startPositionMs: state.positionMs
-                ))
-                return true
+                await TogetherJoinRouter.open(state, fallbackSourceId: source.record.id,
+                                              registry: registry, coordinator: coordinator)
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)

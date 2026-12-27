@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 
 @main
 struct FreePlayerMiniApp: App {
@@ -19,7 +20,9 @@ struct FreePlayerMiniApp: App {
                 .environmentObject(container.navigation)
                 .environmentObject(container.together)
                 .task {
-                    container.start()
+                    if !ProcessInfo.processInfo.arguments.contains("-fp-selftest") {
+                        container.start()
+                    }
                 }
         }
     }
@@ -35,6 +38,11 @@ struct AppRootView: View {
             .preferredColorScheme(preferredScheme)
             .environment(\.fpFontScale, settings.settings.fontScaleValue)
             .environment(\.fpDisplay, registry.active?.uiManifest.display ?? UiDisplay())
+            .task {
+                if let code = await AppSelfTest.runIfRequested() {
+                    Darwin.exit(code)
+                }
+            }
     }
 
     private var preferredScheme: ColorScheme? {

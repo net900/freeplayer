@@ -125,10 +125,11 @@ struct TogetherRoomPanel: View {
 /// player with the host's current content.
 struct TogetherJoinSheet: View {
     @ObservedObject var together: TogetherSession
-    let onAccepted: (TogetherRemoteState) -> Bool
+    let onAccepted: (TogetherRemoteState) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var accepted = false
+    @State private var accepting = false
     @State private var localError = ""
 
     var body: some View {
@@ -151,12 +152,18 @@ struct TogetherJoinSheet: View {
     }
 
     private func tryAccept(_ state: TogetherRemoteState?) {
-        guard !accepted, together.isActive, !together.isHost, let state, !state.itemId.isEmpty else { return }
-        if onAccepted(state) {
-            accepted = true
-            dismiss()
-        } else {
-            localError = "请先切换到和房主相同的播放源"
+        guard !accepted, !accepting, together.isActive, !together.isHost,
+              let state, !state.itemId.isEmpty else { return }
+        accepting = true
+        Task { @MainActor in
+            let ok = await onAccepted(state)
+            accepting = false
+            if ok {
+                accepted = true
+                dismiss()
+            } else {
+                localError = "房主使用的播放源未安装，或切换源失败"
+            }
         }
     }
 }
