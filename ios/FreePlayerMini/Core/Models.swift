@@ -527,7 +527,7 @@ struct UIManifest {
         if page == PageType.listRank { return capabilities.has(Cap.rank) }
         if page == PageType.listNew { return capabilities.has(Cap.new) }
         if page == PageType.listCalendar { return capabilities.has(Cap.calendar) }
-        if page == PageType.listSearch || page == PageType.search { return capabilities.has(Cap.search) }
+        if page == "list.search" || page == PageType.search { return capabilities.has(Cap.search) }
         guard let required = PageType.requiredCapability(for: page) else { return true }
         return SourceManifest.matches(capability: required, in: capabilities)
     }
