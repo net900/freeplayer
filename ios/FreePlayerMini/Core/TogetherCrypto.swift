@@ -76,13 +76,8 @@ final class TogetherRelayCrypto: @unchecked Sendable {
     func seal(code: String, plaintext: String) -> String? {
         guard plaintext.utf8.count <= maxEnvelopeBytes, let derived = derive(code) else { return nil }
         do {
-            let nonce = AES.GCM.Nonce()
-            let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: derived.key, nonce: nonce)
-            var raw = Data()
-            nonce.withUnsafeBytes { raw.append(contentsOf: $0) }
-            raw.append(sealed.ciphertext)
-            raw.append(sealed.tag)
-            guard raw.count <= maxEnvelopeBytes else { return nil }
+            let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: derived.key)
+            guard let raw = sealed.combined, raw.count <= maxEnvelopeBytes else { return nil }
             return prefix + raw.base64EncodedString()
         } catch {
             return nil

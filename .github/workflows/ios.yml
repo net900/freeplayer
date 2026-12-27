@@ -33,6 +33,14 @@ jobs:
           shasum -a 256 FreePlayer-iOS-unsigned.ipa | awk '{print $1}' > ios-sha256.txt
           cat ios-sha256.txt
 
+      - name: Run pure parity checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$(mktemp -d)"
+          xcrun --sdk macosx swiftc -swift-version 5 -target "$(uname -m)-apple-macosx14.0"             ios/FreePlayerMini/Core/JSON.swift             ios/FreePlayerMini/Core/Models.swift             ios/FreePlayerMini/Core/SettingsStore.swift             ios/FreePlayerMini/Core/SubtitleSupport.swift             ios/FreePlayerMini/Core/TogetherCrypto.swift             ios/Tests/IosParityPureChecks.swift             -o "$build_dir/ios-parity-checks"
+          "$build_dir/ios-parity-checks"
+
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
