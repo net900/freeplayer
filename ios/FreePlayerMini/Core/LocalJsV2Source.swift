@@ -848,7 +848,9 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     func setReservation(itemId: String, reserve: Bool) async throws {
-        _ = try await operate(Cap.reservation, args: ["item_id": itemId, "reserve": reserve]) { _ in Void() }
+        _ = try await operateAs(Cap.reservation, operation: "reserve", args: [
+            "item_id": itemId, "reserve": reserve,
+        ]) { _ in Void() }
         clearCaches()
     }
 

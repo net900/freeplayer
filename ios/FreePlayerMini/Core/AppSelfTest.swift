@@ -148,7 +148,7 @@ enum AppSelfTest {
                         description: 'Self test', type: 'series', episode_count: 2 });
           }
           if (operation === 'favorite' || operation === 'follow' || operation === 'like' ||
-              operation === 'reservation') {
+              operation === 'reserve') {
             return ok({});
           }
           if (operation === 'comments') {

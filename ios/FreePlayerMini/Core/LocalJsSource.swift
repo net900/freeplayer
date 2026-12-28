@@ -800,7 +800,9 @@ final class LocalJsSource: SourceAdapter {
         try Task.checkCancellation()
         return objects(from: raw.arr("items")).compactMap { row in
             var item = Item.from(row)
-            let path = item.extraString("backdrop").trimmingCharacters(in: .whitespacesAndNewlines)
+            // Match Android Item.bannerUrl(): prefer extra.backdrop and fall
+            // back to the cover when a source's hero row omits a separate image.
+            let path = item.backdrop.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !path.isEmpty, path.utf8.count <= 4096, let url = try? resolve(path),
                   Self.isSafeMediaURL(url.absoluteString) else { return nil }
             item.extra?["backdrop"] = url.absoluteString

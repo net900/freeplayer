@@ -1611,15 +1611,16 @@ struct BrowserSmsStatus {
         let state = json.str("status").lowercased()
         status = state
         description = fpClamped(json.str("description"), 512)
-        var parsedUser = json.obj("user").map(AccountUser.from)
-        if let value = parsedUser, !value.loggedIn, !value.userId.isEmpty || !value.userName.isEmpty {
+        let confirmed = json.bool("logged_in") || state == "confirmed"
+        var parsedUser = confirmed ? json.obj("user").map(AccountUser.from) : nil
+        if confirmed, let value = parsedUser, !value.loggedIn,
+           !value.userId.isEmpty || !value.userName.isEmpty {
             var promoted = value
             promoted.loggedIn = true
             parsedUser = promoted
         }
-        let confirmed = json.bool("logged_in") || state == "confirmed" || parsedUser?.loggedIn == true
         loggedIn = confirmed
-        user = parsedUser?.loggedIn == true ? parsedUser : nil
+        user = confirmed ? parsedUser : nil
     }
 }
 

@@ -280,9 +280,9 @@ private struct EchWebView: UIViewRepresentable {
                   let scheme = original.scheme?.lowercased(),
                   scheme == "http" || scheme == "https",
                   original.host?.lowercased() == targetHost else { return nil }
-            var path = original.percentEncodedPath
+            var path = URLComponents(url: original, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
             if path.isEmpty { path = "/" }
-            if let query = original.percentEncodedQuery, !query.isEmpty { path += "?" + query }
+            if let query = URLComponents(url: original, resolvingAgainstBaseURL: false)?.percentEncodedQuery, !query.isEmpty { path += "?" + query }
             return URL(string: base + path)
         }
 

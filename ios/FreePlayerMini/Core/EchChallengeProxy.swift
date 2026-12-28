@@ -29,9 +29,9 @@ final class EchChallengeProxyServer: @unchecked Sendable {
         guard let scheme = original.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               original.host?.lowercased() == host else { return nil }
-        var path = original.percentEncodedPath
+        var path = URLComponents(url: original, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
         if path.isEmpty { path = "/" }
-        if let query = original.percentEncodedQuery, !query.isEmpty { path += "?" + query }
+        if let query = URLComponents(url: original, resolvingAgainstBaseURL: false)?.percentEncodedQuery, !query.isEmpty { path += "?" + query }
         return URL(string: baseURLString + path)
     }
 
@@ -74,9 +74,9 @@ final class EchChallengeProxyServer: @unchecked Sendable {
         listenFD = fd
         stateLock.unlock()
 
-        var path = initialURL.percentEncodedPath
+        var path = URLComponents(url: initialURL, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
         if path.isEmpty { path = "/" }
-        if let query = initialURL.percentEncodedQuery, !query.isEmpty { path += "?" + query }
+        if let query = URLComponents(url: initialURL, resolvingAgainstBaseURL: false)?.percentEncodedQuery, !query.isEmpty { path += "?" + query }
         guard let local = URL(string: baseURLString + path) else {
             stop()
             throw SourceError("验证代理地址无效", kind: .parse)
@@ -182,9 +182,9 @@ final class EchChallengeProxyServer: @unchecked Sendable {
                 resolved = "https://\(host)"
             } else if lower == "referer", let url = URL(string: value),
                       url.host == "127.0.0.1" || url.host == "localhost" {
-                var path = url.percentEncodedPath
+                var path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
                 if path.isEmpty { path = "/" }
-                if let query = url.percentEncodedQuery, !query.isEmpty { path += "?" + query }
+                if let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery, !query.isEmpty { path += "?" + query }
                 resolved = "https://\(host)\(path)"
             }
             guard HeaderPolicy.isValidName(name), HeaderPolicy.isValidValue(resolved, maxBytes: 16_384) else {
@@ -289,9 +289,9 @@ final class EchChallengeProxyServer: @unchecked Sendable {
         if target.hasPrefix("http://") || target.hasPrefix("https://") {
             guard let absolute = URL(string: target), absolute.scheme?.lowercased() == "https",
                   absolute.host?.lowercased() == host else { return nil }
-            path = absolute.percentEncodedPath
+            path = URLComponents(url: absolute, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
             if path.isEmpty { path = "/" }
-            if let query = absolute.percentEncodedQuery, !query.isEmpty { path += "?" + query }
+            if let query = URLComponents(url: absolute, resolvingAgainstBaseURL: false)?.percentEncodedQuery, !query.isEmpty { path += "?" + query }
         } else if target.hasPrefix("//") {
             return nil
         } else if !target.hasPrefix("/") {

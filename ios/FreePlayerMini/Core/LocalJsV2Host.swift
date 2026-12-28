@@ -209,11 +209,12 @@ struct V2HttpPolicy {
                 mediaHeaders[name] = text
             }
         }
+        let allRequestDomains = Set(requestDomains + metadataDomains)
         return try V2HttpPolicy(
             allowedOrigins: Set(origins + mediaOrigins),
             allowedHeaders: headers,
-            mediaDomains: Set(mediaDomains),
-            requestDomains: Set(requestDomains + metadataDomains),
+            mediaDomains: Set(mediaDomains).union(allRequestDomains),
+            requestDomains: allRequestDomains,
             allowAll: false,
             mediaHeaders: mediaHeaders
         )

@@ -53,7 +53,7 @@ actor PlaybackResolver {
 
     func resolve(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
                  refresh: Bool = false, contentType: String = "") async throws -> Resolved {
-        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)"
+        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)|\(preview ? "preview" : "full")"
         if !refresh, let cached = cache[key], Date().timeIntervalSince1970 - cached.at < 900 {
             return cached
         }
@@ -106,6 +106,25 @@ actor PlaybackResolver {
         )
         var plan = try await source.play(request: request)
         var options = try Self.playableStreams(in: plan)
+        if options.isEmpty, request.preview {
+            // V2 previews may return only a codec AVPlayer cannot decode (for
+            // example VVC) while the full play operation retries a decodable
+            // rendition. Re-resolve once without preview before giving up.
+            var full = request
+            full.preview = false
+            do {
+                let fullPlan = try await source.play(request: full)
+                let fullOptions = try Self.playableStreams(in: fullPlan)
+                if !fullOptions.isEmpty {
+                    plan = fullPlan
+                    options = fullOptions
+                }
+            } catch let error as SourceError where error.isPlaybackAccessDenied {
+                throw error
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
         if options.isEmpty {
             // Use the existing compatibility path only for media AVPlayer cannot use,
             // never to get another URL after an authorization refusal.
