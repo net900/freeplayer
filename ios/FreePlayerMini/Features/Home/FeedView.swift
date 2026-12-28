@@ -113,6 +113,12 @@ struct FeedView: View {
     }
 
     var body: some View {
+        feedSheets
+    }
+
+    // The body is split into stages so the type checker can handle the long
+    // modifier chain. Each stage only adds modifiers on top of the previous one.
+    private var feedCanvas: some View {
         GeometryReader { geo in
             let insets = geo.safeAreaInsets
             let height = max(1, geo.size.height + insets.top + insets.bottom)
@@ -153,6 +159,10 @@ struct FeedView: View {
             .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, down, _ in down = true })
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var feedLifecycle: some View {
+        feedCanvas
         .task {
             guard !configured else { return }
             let token = UUID()
@@ -209,6 +219,10 @@ struct FeedView: View {
             PlaybackEngine.deactivateAudioSession(owner: audioOwner)
             PlaybackEngine.releaseIdleTimer("feed-\(audioOwner)")
         }
+    }
+
+    private var feedObservers: some View {
+        feedLifecycle
         .onChange(of: active) { running in
             if running {
                 if configured {
@@ -328,6 +342,10 @@ struct FeedView: View {
         .onChange(of: navigation.homeReloadToken) { _ in
             vm.refresh()
         }
+    }
+
+    private var feedSheets: some View {
+        feedObservers
         .onReceive(timer) { _ in
             if active && pool.isPlaying { recordCurrent() }
         }
