@@ -199,19 +199,18 @@ struct ShowcaseView: View {
 
     @StateObject private var vm = ShowcaseViewModel()
     @State private var selectedBanner = ""
-    @ScaledMetric(relativeTo: .title) private var captionHeight: CGFloat = 142
 
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let preferredHeight = width < 640 ? width * 15 / 16 : width * 0.55
-            let height = min(preferredHeight, geo.size.height * 0.625, 520)
-            let safeTop = geo.safeAreaInsets.top
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: FpSpacing.x6) {
-                    if vm.hero.isEmpty { topBar(tint: FpColor.text).padding(.top, safeTop) }
+            let margin: CGFloat = width > 700 ? 24 : FpSpacing.x4
+            VStack(spacing: 0) {
+                topBar
+                    .padding(.top, FpSpacing.x1)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                     if vm.loading && vm.rows.isEmpty && vm.hero.isEmpty {
-                        skeleton(height: source.supports(Cap.hero) ? height : nil)
+                        skeleton(width: width, margin: margin)
                     } else if vm.rows.isEmpty && vm.hero.isEmpty {
                         FpStateView(
                             icon: vm.error == nil ? FpIcons.empty : FpIcons.warning,
@@ -220,26 +219,36 @@ struct ShowcaseView: View {
                             actionTitle: vm.error == nil ? "刷新" : "重试",
                             action: { navigation.homeReloadToken = UUID() }
                         )
-                        .padding(.top, 130)
+                        .padding(.top, 120)
                     } else {
                         if !vm.hero.isEmpty {
-                            stage(width: width, height: height, safeTop: safeTop)
+                            heroCarousel(width: width, margin: margin)
+                                .padding(.top, FpSpacing.x3)
                         }
-                        channelStrip
-                        if !continuing.isEmpty && source.supports(Cap.play) { continueShelf(width: width) }
+                        quickLinks(margin: margin)
+                            .padding(.top, vm.hero.isEmpty ? FpSpacing.x3 : FpSpacing.x4)
+                        if !continuing.isEmpty && source.supports(Cap.play) {
+                            continueShelf(width: width, margin: margin)
+                                .padding(.top, FpSpacing.x6)
+                        }
                         if let error = vm.error {
                             FpInlineError(message: error) { navigation.homeReloadToken = UUID() }
+                                .padding(.top, FpSpacing.x3)
                         }
                         ForEach(vm.rows) { row in
-                            shelf(row, items: row.items, width: width)
+                            shelf(row, items: row.items, width: width, margin: margin)
+                                .padding(.top, FpSpacing.x6)
                         }
                     }
                 }
-                .padding(.bottom, FpSpacing.x6)
+                    .padding(.bottom, FpSpacing.x12)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .refreshable { await vm.load(source: source) }
+                }
             }
-            .ignoresSafeArea(.container, edges: .top)
-            .refreshable { await vm.load(source: source) }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
         .task(id: navigation.homeReloadToken) { await vm.load(source: source) }
         .onAppear { Task { await refreshProgress() } }
@@ -276,22 +285,32 @@ struct ShowcaseView: View {
 
     private var bannerPaths: [String] { vm.hero.map { $0.bannerPath } }
 
-    private func topBar(tint: Color) -> some View {
+    private var topBar: some View {
         HStack(spacing: FpSpacing.x2) {
-            Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                V2NavButton(source: source, tint: tint)
-                if source.supports(Cap.search) {
-                    FpIconButton(icon: FpIcons.search, label: "搜索", tint: tint) {
-                        navigation.open(.search)
-                    }
-                }
-                FpIconButton(icon: FpIcons.settings, label: "设置", tint: tint) {
-                    navigation.open(.settings)
+            V2NavButton(source: source, tint: FpColor.text)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(source.record.name.isEmpty ? "首页" : source.record.name)
+                    .fpFont(.section)
+                    .foregroundStyle(FpColor.text)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                Text("精选推荐")
+                    .fpFont(.micro)
+                    .foregroundStyle(FpColor.text3)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: FpSpacing.x2)
+            if source.supports(Cap.search) {
+                FpIconButton(icon: FpIcons.search, label: "搜索") {
+                    navigation.open(.search)
                 }
             }
+            FpIconButton(icon: FpIcons.settings, label: "设置") {
+                navigation.open(.settings)
+            }
         }
-        .padding(.horizontal, FpSpacing.x4).padding(.vertical, FpSpacing.x1)
+        .padding(.horizontal, FpSpacing.x4)
+        .frame(minHeight: 52)
     }
 
     private var categoryShortcuts: [HomeTab] {
@@ -302,38 +321,44 @@ struct ShowcaseView: View {
     }
 
     @ViewBuilder
-    private var channelStrip: some View {
+    private func quickLinks(margin: CGFloat) -> some View {
         if source.supportsGenericCategoryBrowse || source.supports(Cap.calendar) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: FpSpacing.x4) {
+                HStack(spacing: FpSpacing.x2) {
                     if source.supportsGenericCategoryBrowse {
                         ForEach(categoryShortcuts) { tab in
-                            channelButton(tab.title.isEmpty ? tab.categoryTag : tab.title) {
+                            quickLink(tab.title.isEmpty ? tab.categoryTag : tab.title, icon: FpIcons.category) {
                                 navigation.open(.category(tag: tab.categoryTag))
                             }
                         }
-                        channelButton("分类") { navigation.open(.category(tag: "")) }
+                        quickLink("全部片库", icon: FpIcons.category) {
+                            navigation.open(.category(tag: ""))
+                        }
                     }
                     if source.supports(Cap.calendar) {
-                        channelButton("日历") { navigation.open(.calendar) }
+                        quickLink("追剧日历", icon: FpIcons.calendar) {
+                            navigation.open(.calendar)
+                        }
                     }
                 }
-                .padding(.horizontal, FpSpacing.x4)
+                .padding(.horizontal, margin)
             }
         }
     }
 
-    private func channelButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func quickLink(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .fpFont(.body).fontWeight(.semibold)
-                .foregroundStyle(FpColor.text)
-                .lineLimit(1)
-                .padding(.horizontal, 4)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+                Text(title).fpFont(.body).fontWeight(.medium).lineLimit(1)
+            }
+            .foregroundStyle(FpColor.text2)
+            .padding(.horizontal, FpSpacing.x2)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel(title)
     }
 
     private var rotationKey: String? {
@@ -343,129 +368,160 @@ struct ShowcaseView: View {
         return selectedBanner
     }
 
-    private func stage(width: CGFloat, height: CGFloat, safeTop: CGFloat) -> some View {
+    private func heroCarousel(width: CGFloat, margin: CGFloat) -> some View {
+        let cardWidth = max(200, width - margin * 2)
+        let cardHeight = max(196, min(330, cardWidth * 0.68))
         let paths = bannerPaths
         let index = paths.firstIndex(of: selectedBanner) ?? 0
-        return TabView(selection: Binding(
-            get: { paths.contains(selectedBanner) ? selectedBanner : paths.first ?? "" },
-            set: { selectedBanner = $0 }
-        )) {
-            ForEach(vm.hero, id: \.bannerPath) { item in
-                stageItem(item, width: width, height: height).tag(item.bannerPath)
+        return VStack(spacing: FpSpacing.x2) {
+            TabView(selection: Binding(
+                get: { paths.contains(selectedBanner) ? selectedBanner : paths.first ?? "" },
+                set: { selectedBanner = $0 }
+            )) {
+                ForEach(vm.hero, id: \.bannerPath) { item in
+                    heroCard(item, width: cardWidth, height: cardHeight)
+                        .padding(.horizontal, margin)
+                        .tag(item.bannerPath)
+                }
             }
-        }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .frame(width: width, height: height + captionHeight * CGFloat(fontScale) + (typeSize.isAccessibilitySize ? 60 : 0))
-        .overlay(alignment: .top) {
-            topBar(tint: FpColor.cinemaText)
-                .fpMediaShadow()
-                .padding(.top, safeTop)
-        }
-        .overlay(alignment: .topTrailing) {
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: cardHeight)
+            .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touchingBanner) { _, held, _ in held = true })
+            .task(id: rotationKey) {
+                guard let key = rotationKey else { return }
+                do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+                let paths = bannerPaths
+                guard !Task.isCancelled, rotationKey == key, let index = paths.firstIndex(of: key) else { return }
+                withAnimation(FpMotion.animation(FpMotion.page, reduceMotion: reduceMotion)) {
+                    selectedBanner = paths[(index + 1) % paths.count]
+                }
+            }
             if paths.count > 1 {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     ForEach(paths.indices, id: \.self) { page in
-                        Capsule().fill(page == index ? FpColor.cinemaAccent : Color.white.opacity(0.52))
-                            .frame(width: page == index ? 18 : 6, height: 3)
+                        Capsule()
+                            .fill(page == index ? FpColor.accent : FpColor.text3.opacity(0.45))
+                            .frame(width: page == index ? 18 : 6, height: 4)
                     }
                 }
                 .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: index)
-                .padding(.trailing, FpSpacing.x4).padding(.top, max(0, height - 17))
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("第 \(index + 1) 张，共 \(paths.count) 张")
-                .allowsHitTesting(false)
-            }
-        }
-        .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touchingBanner) { _, held, _ in held = true })
-        .task(id: rotationKey) {
-            guard let key = rotationKey else { return }
-            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
-            let paths = bannerPaths
-            guard !Task.isCancelled, rotationKey == key, let index = paths.firstIndex(of: key) else { return }
-            withAnimation(FpMotion.animation(FpMotion.page, reduceMotion: reduceMotion)) {
-                selectedBanner = paths[(index + 1) % paths.count]
+                .accessibilityHidden(true)
             }
         }
         .environment(\.colorScheme, .dark)
     }
 
-    private func stageItem(_ item: Item, width: CGFloat, height: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack {
-                let path = item.bannerPath
-                // The artwork loader rejects non-landscape images before the fill is shown.
-                FpFillImage(url: path, onInvalidBanner: { vm.removeUnavailableBanner(path) }, contentMode: .fill)
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.black.opacity(0.64), .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: min(104, height * 0.4))
+    private func heroCard(_ item: Item, width: CGFloat, height: CGFloat) -> some View {
+        let path = item.bannerPath
+        return ZStack(alignment: .bottomLeading) {
+            Button {
+                openItem(item)
+            } label: {
+                ZStack {
+                    FpFillImage(url: path, onInvalidBanner: { vm.removeUnavailableBanner(path) },
+                                contentMode: .fill)
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black.opacity(0.10), location: 0),
+                            .init(color: .black.opacity(0.08), location: 0.42),
+                            .init(color: .black.opacity(0.88), location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                }
+                .frame(width: width, height: height)
+                .clipped()
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel("查看\(item.title)详情")
+
+            VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                HStack(spacing: 6) {
+                    let badge = item.badges.first ?? ""
+                    if !badge.isEmpty {
+                        Text(badge)
+                            .fpFont(.micro).fontWeight(.semibold)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 24)
+                            .background(Color.white.opacity(0.18), in: Capsule())
+                    }
+                    ForEach(item.tags.prefix(2), id: \.self) { tag in
+                        Text(tag)
+                            .fpFont(.micro)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                }
+                Text(item.title)
+                    .fpFont(.section)
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                HStack(spacing: FpSpacing.x2) {
+                    if source.supports(Cap.play) {
+                        Button {
+                            openPlayer(item)
+                        } label: {
+                            Label("播放", systemImage: FpIcons.playFill)
+                                .fpFont(.body).fontWeight(.semibold)
+                                .foregroundStyle(FpColor.onAccent)
+                                .padding(.horizontal, FpSpacing.x4)
+                                .frame(minHeight: 42)
+                                .background(FpColor.accent, in: Capsule())
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                    } else if source.supports(Cap.detail) {
+                        Button {
+                            navigation.openDetail(item)
+                        } label: {
+                            Label("查看详情", systemImage: FpIcons.info)
+                                .fpFont(.body).fontWeight(.semibold)
+                                .foregroundStyle(FpColor.onAccent)
+                                .padding(.horizontal, FpSpacing.x4)
+                                .frame(minHeight: 42)
+                                .background(FpColor.accent, in: Capsule())
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                    }
                     Spacer(minLength: 0)
-                    LinearGradient(colors: [.clear, FpColor.cinemaBg], startPoint: .top, endPoint: .bottom)
-                        .frame(height: min(126, height * 0.45))
+                    if source.supports(Cap.play) && source.supports(Cap.detail) {
+                        FpIconButton(icon: FpIcons.info, label: "详情", tint: .white) {
+                            navigation.openDetail(item)
+                        }
+                    }
+                    if source.supportsCloudCollections || !source.usesCloudCollections {
+                        let saved = source.usesCloudCollections
+                            ? registry.isCloudFavorite(item) : favoriteIDs.contains(item.id)
+                        FpIconButton(icon: saved ? FpIcons.bookmarkFill : FpIcons.bookmark,
+                                     label: saved ? "取消收藏" : "收藏",
+                                     tint: saved ? FpColor.accent : .white) {
+                            Task { await favorite(item) }
+                        }
+                        .accessibilityAddTraits(saved ? .isSelected : [])
+                        .disabled(savingFavorite || (source.usesCloudCollections
+                            && registry.cloudFavoriteRequests[item.id] != nil))
+                    }
                 }
+                .padding(.top, 2)
+            }
+            .padding(FpSpacing.x4)
+            .frame(width: width, alignment: .leading)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
                 .allowsHitTesting(false)
-                if source.supports(Cap.detail) {
-                    Button { navigation.openDetail(item) } label: { Color.clear.contentShape(Rectangle()) }
-                        .buttonStyle(.plain).accessibilityLabel("查看\(item.title)详情")
-                }
-            }
-            .frame(width: width, height: height)
-            .clipped()
-            .background(alignment: .top) {
-                if scheme == .dark { FpInkAtmosphere() }
-            }
-            stageCaption(item)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.horizontal, width > 640 ? 36 : FpSpacing.x4)
-                .padding(.top, FpSpacing.x1)
         }
-        .background(FpColor.cinemaBg)
-        .clipped()
+        .accessibilityElement(children: .contain)
     }
 
-    private func stageCaption(_ item: Item) -> some View {
-        VStack(alignment: .leading, spacing: FpSpacing.x2) {
-            let title = Text(item.title).fpFont(.display).foregroundStyle(FpColor.cinemaText)
-                .lineLimit(2).multilineTextAlignment(.leading).accessibilityAddTraits(.isHeader)
-            if source.supports(Cap.detail) {
-                Button { navigation.openDetail(item) } label: {
-                    title.frame(minHeight: 44, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(FpCardButtonStyle()).accessibilityHint("查看作品详情")
-            } else { title }
-            HStack(spacing: FpSpacing.x2) {
-                if source.supports(Cap.play) {
-                    stagePrimary("播放", icon: FpIcons.playFill) { openPlayer(item) }
-                } else if source.supports(Cap.detail) {
-                    stagePrimary("查看详情", icon: FpIcons.info) { navigation.openDetail(item) }
-                }
-                Spacer(minLength: 0)
-                if source.supports(Cap.play) && source.supports(Cap.detail) {
-                    FpIconButton(icon: FpIcons.info, label: "详情", tint: FpColor.cinemaText) {
-                        navigation.openDetail(item)
-                    }
-                }
-                if source.supportsCloudCollections || !source.usesCloudCollections {
-                    let saved = source.usesCloudCollections ? registry.isCloudFavorite(item) : favoriteIDs.contains(item.id)
-                    FpIconButton(icon: saved ? FpIcons.bookmarkFill : FpIcons.bookmark,
-                                 label: saved ? "取消收藏" : "收藏", tint: saved ? FpColor.cinemaAccent : FpColor.cinemaText) {
-                        Task { await favorite(item) }
-                    }
-                    .accessibilityAddTraits(saved ? .isSelected : [])
-                    .disabled(savingFavorite || (source.usesCloudCollections && registry.cloudFavoriteRequests[item.id] != nil))
-                }
-            }
-        }
-    }
-
-    private func stagePrimary(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon).fontWeight(.bold).lineLimit(1).minimumScaleFactor(0.75)
-                .foregroundStyle(FpColor.cinemaBg).padding(.horizontal, FpSpacing.x4)
-                .frame(minWidth: 90, minHeight: 46)
-                .background(FpColor.cinemaText, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-        }.buttonStyle(FpCardButtonStyle())
-    }
-
-    private func shelf(_ row: ShowcaseRow, items: [Item], width: CGFloat) -> some View {
+    private func shelf(_ row: ShowcaseRow, items: [Item], width: CGFloat, margin: CGFloat) -> some View {
         let allAction: (() -> Void)? = row.isNew || source.supportsGenericCategoryBrowse ? {
             if row.isNew { navigation.open(.new) }
             else {
@@ -476,29 +532,61 @@ struct ShowcaseView: View {
                 navigation.open(.category(tag: tag))
             }
         } : nil
-        return VStack(alignment: .leading, spacing: 8) {
-            FpSectionHeader(title: row.tab.title, actionTitle: "查看全部", action: allAction)
+        let landscape = source.uiManifest.display.landscape()
+        let cardWidth = landscape
+            ? max(160, min(224, width * 0.38))
+            : max(110, min(154, width * 0.29))
+        return VStack(alignment: .leading, spacing: FpSpacing.x2) {
+            HStack(alignment: .firstTextBaseline, spacing: FpSpacing.x2) {
+                Text(row.tab.title)
+                    .fpFont(.section)
+                    .foregroundStyle(FpColor.text)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: FpSpacing.x2)
+                if let allAction {
+                    Button(action: allAction) {
+                        HStack(spacing: 2) {
+                            Text("查看全部").fpFont(.micro).foregroundStyle(FpColor.text3)
+                            Image(systemName: FpIcons.chevronRight)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(FpColor.text3)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("查看全部\(row.tab.title)")
+                }
+            }
+            .padding(.horizontal, margin)
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                     ForEach(items) { item in
-                        FpPosterCard(item: item, width: max(108, min(168, width * 0.31)), showBadge: false) {
+                        FpPosterCard(item: item, width: cardWidth, showBadge: false) {
                             openItem(item)
                         }
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, margin)
+                .padding(.vertical, 1)
                 .disabled(!source.supportsAny([Cap.detail, Cap.play]))
             }
         }
     }
 
-    private func continueShelf(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            FpSectionHeader(title: "继续观看")
+    private func continueShelf(width: CGFloat, margin: CGFloat) -> some View {
+        let cardWidth = max(184, min(268, width * 0.52))
+        return VStack(alignment: .leading, spacing: FpSpacing.x2) {
+            Text("继续观看")
+                .fpFont(.section)
+                .foregroundStyle(FpColor.text)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, margin)
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
+                LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                     ForEach(continuing) { entry in
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 6) {
                             let resume = {
                                 player.open(PlaybackRequest(sourceId: entry.sourceId, itemId: entry.itemId,
                                     title: entry.title, cover: entry.cover, episodeId: entry.episodeId,
@@ -507,27 +595,26 @@ struct ShowcaseView: View {
                             Button(action: resume) {
                                 FpRemoteImage(url: entry.cover, ratio: 16 / 9, fallbackTitle: entry.title)
                                     .overlay(alignment: .bottom) { FpProgressLine(progress: entry.progress) }
+                                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                                            .strokeBorder(FpColor.divider, lineWidth: 1)
+                                            .allowsHitTesting(false)
+                                    }
                             }
                             .buttonStyle(FpCardButtonStyle())
                             .accessibilityLabel("继续播放，\(entry.title)")
-                            Button {
-                                if source.supports(Cap.detail) { navigation.openDetail(entry.toItem()) }
-                                else { resume() }
-                            } label: {
-                                Text(entry.title).fpFont(.body).fontWeight(.semibold)
-                                    .foregroundStyle(FpColor.text).lineLimit(1)
-                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
-                            }
-                            .buttonStyle(FpCardButtonStyle())
-                            .accessibilityHint(source.supports(Cap.detail) ? "查看作品详情" : "继续播放")
+                            Text(entry.title).fpFont(.body).fontWeight(.semibold)
+                                .foregroundStyle(FpColor.text).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             let time = fpDuration(entry.positionMs)
-                            Text(entry.episodeIndex > 0 ? "第 \(entry.episodeIndex) 集   \(time)" : time)
+                            Text(entry.episodeIndex > 0 ? "第 \(entry.episodeIndex) 集 · \(time)" : time)
                                 .fpFont(.micro).foregroundStyle(FpColor.text3)
                         }
-                        .frame(width: min(280, max(160, width * 0.5)), alignment: .leading)
+                        .frame(width: cardWidth, alignment: .leading)
                     }
                 }
-                .padding(.horizontal, FpSpacing.x4)
+                .padding(.horizontal, margin)
             }
         }
     }
@@ -563,16 +650,33 @@ struct ShowcaseView: View {
         } catch { toast.show("收藏更新失败，请重试") }
     }
 
-    private func skeleton(height: CGFloat?) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if let height { FpSkeleton(height: height) }
-            FpSkeleton(height: 20).frame(width: 112).padding(.leading, 16)
-            HStack(spacing: 12) {
-                FpSkeleton(height: 148)
-                FpSkeleton(height: 148).frame(width: 84)
+    private func skeleton(width: CGFloat, margin: CGFloat) -> some View {
+        let cardWidth = max(200, width - margin * 2)
+        let heroHeight = max(196, min(330, cardWidth * 0.68))
+        return VStack(alignment: .leading, spacing: FpSpacing.x5) {
+            RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
+                .fill(FpColor.surfaceStrong)
+                .frame(height: heroHeight)
+                .padding(.horizontal, margin)
+            HStack(spacing: FpSpacing.x2) {
+                FpSkeleton(height: 38).frame(width: 92)
+                FpSkeleton(height: 38).frame(width: 92)
+                FpSkeleton(height: 38).frame(width: 92)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, margin)
+            ForEach(0..<2, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                    FpSkeleton(height: 20).frame(width: 116)
+                    HStack(spacing: FpSpacing.x3) {
+                        FpSkeleton(height: 154)
+                        FpSkeleton(height: 154)
+                        FpSkeleton(height: 154)
+                    }
+                }
+                .padding(.horizontal, margin)
+            }
         }
+        .padding(.top, FpSpacing.x4)
         .accessibilityElement().accessibilityLabel("正在加载片单")
     }
 

@@ -461,7 +461,7 @@ final class PlayerViewModel: ObservableObject {
                           fallbackEpisodeId: request.episodeId, feedHandoff: request.originIsFeed)
     }
 
-    private func matchingEpisode(_ id: String) -> Episode? {
+    func matchingEpisode(_ id: String) -> Episode? {
         guard !id.isEmpty else { return nil }
         return episodes.first { $0.id == id } ?? episodes.first {
             $0.extraString("nid") == id || $0.extraString("vid") == id

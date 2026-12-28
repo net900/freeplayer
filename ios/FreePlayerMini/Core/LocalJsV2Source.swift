@@ -563,7 +563,7 @@ final class LocalJsV2Source: SourceAdapter {
             for row in objects(from: rows) {
                 var entry = row
                 let fieldId = entry.str("id").isEmpty ? entry.str("episode_id") : entry.str("id")
-                guard !fieldId.isEmpty else { throw Self.invalidResult }
+                guard !fieldId.isEmpty else { continue }
                 entry["id"] = fieldId
                 episodes.append(Episode.from(entry))
             }
@@ -1348,10 +1348,13 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     private static func scriptError(_ step: JSONObject) -> SourceError {
-        guard let code = step["code"] as? String, let message = step["message"] as? String,
-              !code.isEmpty, code.count <= 64, message.count <= 512, !message.isEmpty else {
-            return invalidResult
-        }
+        let rawCode = (step["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawMessage = (step["message"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let code = rawCode.isEmpty ? "error" : String(rawCode.prefix(64))
+        let message = rawMessage.isEmpty
+            ? "源操作失败" + (code == "error" ? "" : "（\(code)）")
+            : String(rawMessage.prefix(512))
         let kind: SourceErrorKind = code == "unsupported" ? .unsupported : .business
         var numeric = 0
         switch code {
@@ -1416,11 +1419,25 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     private static func nextCursor(_ data: JSONObject, after cursor: String) throws -> String {
-        guard let more = boolean(data["has_more"]) else { throw invalidResult }
+        let more: Bool
+        if let flag = boolean(data["has_more"]) {
+            more = flag
+        } else if let number = integer(data["has_more"]) {
+            more = number != 0
+        } else {
+            // Missing has_more: let a valid next_cursor decide below instead
+            // of failing or truncating legacy pages.
+            more = true
+        }
         if !more { return "" }
-        guard let next = data["next_cursor"] as? String, !next.isEmpty, next.utf8.count <= 1024,
-              next != cursor else { throw invalidResult }
-        return next
+        guard let next = (data["next_cursor"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !next.isEmpty, next.utf8.count <= 1024 else {
+            return ""
+        }
+        // Some upstreams repeat the same continuation token at the end of a
+        // list; stop pagination instead of failing the whole page.
+        return next == cursor ? "" : next
     }
 
     private static func identifier(_ row: JSONObject, alias: String) throws -> String {

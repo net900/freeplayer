@@ -1088,9 +1088,14 @@ final class LocalJsSource: SourceAdapter {
                 return (sid.isEmpty ? "1" : sid, nid, extra.str("line_name"))
             }
         }
-        let parts = episodeId.split(separator: "-").map(String.init)
-        if parts.count >= 3 {
-            return (parts[1], parts[2], "")
+        let prefix = "\(itemId)-"
+        if episodeId.hasPrefix(prefix) {
+            let rest = String(episodeId.dropFirst(prefix.count))
+            if let dash = rest.firstIndex(of: "-"), dash > rest.startIndex {
+                let sid = String(rest[..<dash])
+                let nid = String(rest[rest.index(after: dash)...])
+                if !nid.isEmpty { return (sid, nid, "") }
+            }
         }
         return ("1", episodeId, "")
     }

@@ -559,6 +559,7 @@ final class FeedProgressModel: ObservableObject {
 @MainActor
 final class FeedPlayerPool: ObservableObject {
     @Published private(set) var states: [Int: FeedSlotState] = [:]
+    @Published private(set) var orientations: [Int: Bool] = [:]
     let progressModel = FeedProgressModel()
     @Published private(set) var durations: [Int: Double] = [:]
 
@@ -737,6 +738,10 @@ final class FeedPlayerPool: ObservableObject {
         states[index] ?? .idle
     }
 
+    func isLandscapeVideo(at index: Int) -> Bool? {
+        orientations[index]
+    }
+
     func positionMs(at index: Int) -> Int64 {
         let seconds = pendingSeeks[index] ?? player(at: index)?.currentTime().seconds ?? 0
         return fpMillis(seconds)
@@ -884,6 +889,7 @@ final class FeedPlayerPool: ObservableObject {
             progressModel.reset()
             durations.removeAll()
             plans.removeAll()
+            orientations.removeAll()
             recoveryAttempts.removeAll()
             prerolling.removeAll()
         }
@@ -964,6 +970,12 @@ final class FeedPlayerPool: ObservableObject {
         release(index)
         pendingSeeks[index] = pending
         plans[index] = resolved
+        let stream = resolved.stream
+        if stream.width > 0, stream.height > 0 {
+            orientations[index] = stream.width > stream.height
+        } else {
+            orientations[index] = nil
+        }
         guard let url = URL(string: resolved.stream.url) else {
             states[index] = .error("播放地址无效")
             return
@@ -1128,6 +1140,7 @@ final class FeedPlayerPool: ObservableObject {
         resolutionTokens.removeValue(forKey: index)
         players.removeValue(forKey: index)
         plans.removeValue(forKey: index)
+        orientations[index] = nil
         seeksInFlight.remove(index)
         pendingSeeks.removeValue(forKey: index)
         if current == index { progressModel.reset() }

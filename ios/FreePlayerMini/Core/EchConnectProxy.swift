@@ -128,17 +128,21 @@ final class EchConnectProxyServer: @unchecked Sendable {
         let server = tlsServer
         listenFD = -1
         tlsServer = nil
+        var freeNow = false
+        if let server {
+            if activeConnections == 0 {
+                freeNow = true
+            } else {
+                pendingServerFree = server
+            }
+        }
         stateLock.unlock()
         if fd >= 0 {
             shutdown(fd, SHUT_RDWR)
             close(fd)
         }
-        if let server {
-            if activeConnections == 0 {
-                fp_tls_server_free(server)
-            } else {
-                pendingServerFree = server
-            }
+        if freeNow, let server {
+            fp_tls_server_free(server)
         }
     }
 
@@ -683,6 +687,9 @@ struct EchTLSCertificate {
         let sha256RSAOID: [UInt8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
         let cnOID: [UInt8] = [0x55, 0x04, 0x03]
         let sanOID: [UInt8] = [0x55, 0x1d, 0x11]
+        let ekuOID: [UInt8] = [0x55, 0x1d, 0x25]
+        let keyUsageOID: [UInt8] = [0x55, 0x1d, 0x0f]
+        let serverAuthOID: [UInt8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
         let rsaAlgorithm = der.sequence([der.oid(rsaOID), der.null()])
         let signatureAlgorithm = der.sequence([der.oid(sha256RSAOID), der.null()])
         let name = der.sequence([
@@ -702,8 +709,13 @@ struct EchTLSCertificate {
             der.bitString(publicData),
         ])
         let sanValue = der.sequence([der.contextPrimitive(2, Data(host.utf8))])
+        let ekuValue = der.sequence([der.oid(serverAuthOID)])
+        // digitalSignature | keyEncipherment, 5 trailing unused bits.
+        let keyUsageValue = der.tlv(0x03, Data([0x05, 0xa0]))
         let extensions = der.explicit(3, der.sequence([
-            der.sequence([der.oid(sanOID), der.octetString(sanValue)])
+            der.sequence([der.oid(sanOID), der.octetString(sanValue)]),
+            der.sequence([der.oid(ekuOID), der.octetString(ekuValue)]),
+            der.sequence([der.oid(keyUsageOID), der.octetString(keyUsageValue)]),
         ]))
         let tbs = der.sequence([
             der.explicit(0, der.integer(2)),

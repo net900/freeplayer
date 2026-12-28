@@ -410,6 +410,7 @@ struct FeedView: View {
                     player: pool.player(at: index),
                     progressModel: index == vm.current ? pool.progressModel : nil,
                     episodeAvailable: ref != nil,
+                    landscapeVideo: pool.isLandscapeVideo(at: index),
                     canComment: ref?.episodeId.isEmpty == false,
                     engagement: engagement,
                     bookmarkLabel: item.id.isEmpty ? nil
@@ -928,6 +929,7 @@ struct FeedCardView: View {
     let player: AVPlayer?
     let progressModel: FeedProgressModel?
     let episodeAvailable: Bool
+    let landscapeVideo: Bool?
     let canComment: Bool
     let engagement: EpisodeInteractions
     let bookmarkLabel: String?
@@ -958,6 +960,7 @@ struct FeedCardView: View {
             ZStack(alignment: .bottom) {
                 Color.black
                 PlayerLayerView(player: player, gravity: gravity(for: geo.size))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if !hidden { FpMediaScrim().allowsHitTesting(false) }
                 videoGestures
                 if !hidden {
@@ -1001,9 +1004,12 @@ struct FeedCardView: View {
     }
 
     private func gravity(for size: CGSize) -> AVLayerVideoGravity {
-        let video = player?.currentItem?.presentationSize ?? .zero
-        // Do not crop a horizontal movie to a portrait strip (or vice versa on iPad).
-        return (video.width > video.height) == (size.width > size.height) ? .resizeAspectFill : .resizeAspect
+        // Use the resolved stream dimensions, not AVPlayerItem.presentationSize:
+        // presentationSize starts at .zero and then changes mid-playback, which
+        // made portrait and landscape cards visibly jump/scale when the first
+        // frame arrived.
+        guard let landscape = landscapeVideo else { return .resizeAspect }
+        return landscape == (size.width > size.height) ? .resizeAspectFill : .resizeAspect
     }
 
     private var videoGestures: some View {

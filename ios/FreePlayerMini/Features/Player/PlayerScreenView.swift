@@ -1545,7 +1545,9 @@ struct PlayerScreen: View {
         }
         let episodeId = vm.currentEpisode?.id ?? request.episodeId
         if !state.episodeId.isEmpty, state.episodeId != episodeId {
-            let target = vm.episodes.first(where: { $0.id == state.episodeId })
+            // Older Android hosts broadcast the raw upstream nid instead of
+            // the composite iOS/desktop episode id; match both forms.
+            let target = vm.matchingEpisode(state.episodeId)
                 ?? (state.episodeIndex > 0 ? vm.episodes.first(where: { $0.index == state.episodeIndex }) : nil)
             if let target {
                 if target.id != vm.currentEpisode?.id {

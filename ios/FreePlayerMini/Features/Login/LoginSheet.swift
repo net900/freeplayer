@@ -24,6 +24,10 @@ struct LoginSheet: View {
     @State private var updatingSource = false
     @State private var qrLoadTask: Task<Void, Never>?
     @State private var pollTask: Task<Void, Never>?
+    @State private var pollActive = false
+    @State private var pollRunID = UUID()
+    @State private var pollKick = 0
+    @State private var qrAutoRefreshAt = Date.distantPast
     @State private var savingQr = false
     @State private var photoMessage: String?
 
@@ -35,6 +39,7 @@ struct LoginSheet: View {
     @State private var smsStatus = ""
     @State private var smsError: String?
     @State private var loginFinished = false
+    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     @State private var fieldValues: [String: String] = [:]
     @State private var customBusy = false
@@ -59,7 +64,9 @@ struct LoginSheet: View {
     private var flow: LoginFlow? { auth?.login }
     private var isCurrentSource: Bool { registry.active === source && registry.isReady }
     private var smsPollKey: String? {
-        guard scenePhase == .active, methodKind == .sms, isCurrentSource, !loginFinished else { return nil }
+        // Keep polling while the system browser is in front; the login sheet
+        // holds a limited background assertion during the handoff.
+        guard methodKind == .sms, isCurrentSource, !loginFinished else { return nil }
         return smsSession?.id
     }
 
@@ -118,7 +125,33 @@ struct LoginSheet: View {
         .onChange(of: isCurrentSource) { current in
             if !current { closeLogin() }
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                endLoginBackgroundTask()
+                if methodKind == .qr, !qrLoading, !loginFinished {
+                    if qrExpired, qr != nil {
+                        // Returning to an expired code should show a fresh QR
+                        // instead of a dead-end screen.
+                        qrAutoRefreshAt = Date.distantPast
+                        requestQr()
+                    } else if let token = qr?.token {
+                        if pollActive {
+                            // Wake the existing loop without cancelling an in-flight
+                            // status check that may already carry a confirmed login.
+                            pollKick += 1
+                        } else {
+                            startPolling(token: token, immediate: true)
+                        }
+                    }
+                }
+            } else if !loginFinished {
+                // Start the assertion as soon as the app leaves active so a
+                // scan-and-confirm while another app is open is still polled.
+                beginLoginBackgroundTask()
+            }
+        }
         .onDisappear {
+            endLoginBackgroundTask()
             // Swiping the native sheet away must also clear the pending gated action.
             guard !loginFinished else { return }
             cancelLoginWork()
@@ -200,6 +233,9 @@ struct LoginSheet: View {
     private func requestQr() {
         guard isCurrentSource, !loginFinished, !qrLoading else { return }
         pollTask?.cancel()
+        pollTask = nil
+        pollRunID = UUID()
+        pollActive = false
         qrLoading = true
         qrError = nil
         qrUnsupported = false
@@ -295,14 +331,42 @@ struct LoginSheet: View {
         return qr.expireAt <= 0 || Date() < BrowserSmsSession.expiryDate(qr.expireAt)
     }
 
-    private func startPolling(token: String) {
+    private func startPolling(token: String, immediate: Bool = false) {
         pollTask?.cancel()
-        guard !token.isEmpty else { return }
+        guard !token.isEmpty else {
+            pollTask = nil
+            pollActive = false
+            pollRunID = UUID()
+            return
+        }
+        let runID = UUID()
+        pollRunID = runID
+        pollActive = true
+        let initialKick = pollKick
         pollTask = Task { @MainActor in
+            var observedKick = initialKick
+            defer {
+                if pollRunID == runID {
+                    pollActive = false
+                    pollTask = nil
+                }
+            }
             let deadline = Date().addingTimeInterval(600)
             var failures = 0
+            var firstPass = true
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 2_100_000_000) } catch { return }
+                if firstPass && immediate {
+                    firstPass = false
+                } else {
+                    // Sleep in short slices so a foreground nudge polls
+                    // promptly without cancelling an in-flight request.
+                    var slices = 0
+                    while slices < 16, !Task.isCancelled, pollKick == observedKick {
+                        do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                        slices += 1
+                    }
+                    observedKick = pollKick
+                }
                 guard !Task.isCancelled, methodKind == .qr, isCurrentSource, qr?.token == token else { return }
                 if Date() >= deadline {
                     qrExpired = true
@@ -314,8 +378,17 @@ struct LoginSheet: View {
                     guard !Task.isCancelled, methodKind == .qr, isCurrentSource, qr?.token == token else { return }
                     failures = 0
                     if status.expired {
-                        qrExpired = true
-                        qrStatus = "二维码已过期"
+                        // The upstream rotated or expired the code. Fetch a
+                        // fresh one automatically instead of leaving the sheet
+                        // stuck on an expired QR after returning from the scanner.
+                        let now = Date()
+                        if now.timeIntervalSince(qrAutoRefreshAt) > 8, !qrLoading, !loginFinished {
+                            qrAutoRefreshAt = now
+                            requestQr()
+                        } else {
+                            qrExpired = true
+                            qrStatus = status.description.isEmpty ? "二维码已过期" : status.description
+                        }
                         return
                     }
                     if !status.description.isEmpty { qrStatus = status.description }
@@ -680,14 +753,41 @@ struct LoginSheet: View {
     private func cancelLoginWork() {
         loginFinished = true
         pollTask?.cancel()
+        pollTask = nil
+        pollRunID = UUID()
+        pollActive = false
         qrLoadTask?.cancel()
         smsCreationTask?.cancel()
         smsSession = nil
+        endLoginBackgroundTask()
+    }
+
+    private func beginLoginBackgroundTask() {
+        guard backgroundTaskID == .invalid else { return }
+        var identifier = UIBackgroundTaskIdentifier.invalid
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "fp.login.poll") {
+            Task { @MainActor in
+                guard backgroundTaskID == identifier else { return }
+                backgroundTaskID = .invalid
+                UIApplication.shared.endBackgroundTask(identifier)
+            }
+        }
+        if identifier != .invalid { backgroundTaskID = identifier }
+    }
+
+    private func endLoginBackgroundTask() {
+        let identifier = backgroundTaskID
+        guard identifier != .invalid else { return }
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(identifier)
     }
 
     private func select(_ value: String) {
         guard method != value, !loginFinished else { return }
         pollTask?.cancel()
+        pollTask = nil
+        pollRunID = UUID()
+        pollActive = false
         qrLoadTask?.cancel()
         qrLoading = false
         smsCreationTask?.cancel()

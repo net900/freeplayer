@@ -339,7 +339,7 @@ struct SearchView: View {
                 .frame(minWidth: 48, minHeight: 44).fixedSize()
                 .buttonStyle(FpCardButtonStyle()).disabled(empty)
         }
-        .padding(.horizontal, FpSpacing.x2).padding(.bottom, FpSpacing.x3)
+        .padding(.horizontal, FpSpacing.x4).padding(.top, FpSpacing.x1).padding(.bottom, FpSpacing.x3)
     }
 
     @ViewBuilder

@@ -84,7 +84,9 @@ struct LibraryView: View {
     private var source: (any SourceAdapter)? { registry.active }
     private var sourceId: String { source?.record.id ?? "" }
     private var sourceDownloads: [DownloadItem] {
-        downloadStore.items
+        let current = sourceId
+        guard !current.isEmpty else { return [] }
+        return downloadStore.items.filter { $0.sourceId == current }
     }
     private var cloudCollections: Bool { source?.usesCloudCollections == true }
     private var visibleFavorites: [LibraryEntry] {
@@ -107,21 +109,27 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: FpSpacing.x3) {
-                header
-                if source?.supports(Cap.auth) == true {
-                    accountHeader
-                }
-                tabRow
-                switch availableTabs.contains(tab) ? tab : .history {
-                case .history: historyContent
-                case .favorites, .likes: shelfContent
-                case .following, .reservations: followingContent
-                case .downloads: downloadsContent
-                }
+        VStack(spacing: 0) {
+            header
+            if source?.supports(Cap.auth) == true {
+                accountHeader
+                    .padding(.bottom, FpSpacing.x1)
             }
-            .padding(.bottom, FpSpacing.x8)
+            tabRow
+                .padding(.bottom, FpSpacing.x1)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: FpSpacing.x3) {
+                    switch availableTabs.contains(tab) ? tab : .history {
+                    case .history: historyContent
+                    case .favorites, .likes: shelfContent
+                    case .following, .reservations: followingContent
+                    case .downloads: downloadsContent
+                    }
+                }
+                .padding(.top, FpSpacing.x2)
+                .padding(.bottom, FpSpacing.x8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
@@ -686,8 +694,12 @@ struct LibraryView: View {
                 Text("\(list.count) 条").fpFont(.micro).foregroundStyle(FpColor.text3)
                 Spacer()
                 if list.contains(where: { $0.isDownloading }) {
-                    Button("暂停全部") { downloadStore.pauseAll() }
-                        .buttonStyle(FpGhostButtonStyle())
+                    Button("暂停全部") {
+                        for item in list where item.isDownloading {
+                            downloadStore.pause(id: item.id)
+                        }
+                    }
+                    .buttonStyle(FpGhostButtonStyle())
                 }
                 if list.contains(where: { $0.isPaused }) {
                     Button("继续全部") {

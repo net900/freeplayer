@@ -125,22 +125,32 @@ extension View {
         shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
     }
 
-    /// Frosted glass reserved for the floating bottom navigation bar.
+    /// Transparent liquid glass reserved for the floating bottom navigation bar.
+    @ViewBuilder
     func fpFrostedNavigation<S: InsettableShape>(in shape: S) -> some View {
-        self
-            .background {
-                ZStack {
-                    shape.fill(.ultraThinMaterial)
-                    shape.fill(FpColor.dynamic(dark: 0x0B0C10, light: 0xFFFFFF, alpha: 0.18))
+        if #available(iOS 26.0, *) {
+            self
+                .glassEffect(.clear, in: AnyShape(shape))
+                .overlay {
+                    shape
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7)
+                        .allowsHitTesting(false)
                 }
-                .compositingGroup()
-                .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
-            }
-            .overlay {
-                shape.strokeBorder(FpColor.dynamic(dark: 0xFFFFFF, light: 0x15130F, alpha: 0.14),
-                                   lineWidth: 0.8)
-                    .allowsHitTesting(false)
-            }
+        } else {
+            self
+                .background {
+                    shape.fill(.ultraThinMaterial)
+                        .overlay {
+                            shape.fill(Color.white.opacity(0.06))
+                        }
+                        .compositingGroup()
+                        .shadow(color: Color.black.opacity(0.12), radius: 16, x: 0, y: 8)
+                }
+                .overlay {
+                    shape.strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7)
+                        .allowsHitTesting(false)
+                }
+        }
     }
 
     func fpSelection(_ selected: Bool) -> some View {
@@ -194,11 +204,11 @@ enum FpTouch {
 }
 
 enum FpRadius {
-    static let sm: CGFloat = 6
-    static let md: CGFloat = 10
-    static let lg: CGFloat = 12
-    static let xl: CGFloat = 14
-    static let sheet: CGFloat = 16
+    static let sm: CGFloat = 8
+    static let md: CGFloat = 12
+    static let lg: CGFloat = 16
+    static let xl: CGFloat = 20
+    static let sheet: CGFloat = 24
     static let full: CGFloat = 999
 }
 
@@ -1177,7 +1187,7 @@ struct FpTopBar<Actions: View>: View {
             actions
         }
         .padding(.horizontal, FpSpacing.x4)
-        .frame(minHeight: 60)
+        .frame(minHeight: 56)
     }
 }
 
@@ -1249,7 +1259,7 @@ struct FpSectionHeader: View {
 
     var body: some View {
         HStack(alignment: .center) {
-            Text(title).fpFont(.title).foregroundStyle(FpColor.text).accessibilityAddTraits(.isHeader)
+            Text(title).fpFont(.section).foregroundStyle(FpColor.text).accessibilityAddTraits(.isHeader)
             Spacer()
             if let action, !actionTitle.isEmpty {
                 Button(action: action) {
@@ -1260,7 +1270,7 @@ struct FpSectionHeader: View {
                     }
                     .foregroundStyle(FpColor.text2)
                     .padding(.leading, 8)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())

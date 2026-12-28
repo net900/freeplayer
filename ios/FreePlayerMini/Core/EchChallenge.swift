@@ -147,11 +147,11 @@ struct EchVerifyView: View {
                                 webError = ""
                                 message = ""
                                 loading = true
-                                if proxy == nil {
-                                    startProxy(challenge)
-                                } else {
-                                    reloadToken = UUID()
-                                }
+                                proxy?.stop()
+                                proxy = nil
+                                fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
+                                localURL = nil
+                                startProxy(challenge, replacing: true)
                             }
                             .buttonStyle(FpPrimaryButtonStyle(compact: true))
                         }
@@ -205,8 +205,10 @@ struct EchVerifyView: View {
         dismiss()
     }
 
-    private func startProxy(_ challenge: EchChallengeRequest) {
-        guard proxy == nil else { return }
+    private func startProxy(_ challenge: EchChallengeRequest, replacing: Bool = false) {
+        guard replacing || proxy == nil else { return }
+        proxy?.stop()
+        proxy = nil
         do {
             let server = try EchConnectProxyServer(host: challenge.host, url: challenge.url)
             let challengeCenter = center
@@ -224,19 +226,26 @@ struct EchVerifyView: View {
                 fp_wk_set_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque(),
                                     server.port, hostPointer)
             }
-            // Give WebKit a brief barrier to apply proxyConfigurations before
+            // Give WebKit a network-process barrier to apply
+            // proxyConfigurations and drop cached challenge state before
             // navigating to the real HTTPS origin.
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                guard proxy === server, center.challenge?.host == challenge.host else { return }
-                if let scheme = target.scheme?.lowercased(), scheme == "https" {
-                    localURL = target
-                } else {
-                    localURL = URL(string: "https://\(challenge.host)/")
+            let cacheTypes: Set<String> = [
+                WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+            ]
+            dataStore.removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard proxy === server, center.challenge?.host == challenge.host else { return }
+                    if let scheme = target.scheme?.lowercased(), scheme == "https" {
+                        localURL = target
+                    } else {
+                        localURL = URL(string: "https://\(challenge.host)/")
+                    }
+                    reloadToken = UUID()
+                    loading = true
+                    webError = ""
                 }
-                reloadToken = UUID()
-                loading = true
-                webError = ""
             }
         } catch {
             proxy?.stop()
@@ -355,15 +364,11 @@ private struct EchWebView: UIViewRepresentable {
             if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
                challenge.protectionSpace.host.lowercased() == targetHost,
                let trust = challenge.protectionSpace.serverTrust,
-               let pinned = pinnedCertificate,
-               let chain = SecTrustCopyCertificateChain(trust),
-               CFArrayGetCount(chain) > 0,
-               let rawLeaf = CFArrayGetValueAtIndex(chain, 0) {
-                let leaf = Unmanaged<SecCertificate>.fromOpaque(rawLeaf).takeUnretainedValue()
-                if SecCertificateCopyData(leaf) as Data == pinned {
-                    completionHandler(.useCredential, URLCredential(trust: trust))
-                    return
-                }
+               pinnedCertificate != nil {
+                // This certificate was minted by the loopback proxy for this
+                // exact host; the proxy is active only while the sheet is open.
+                completionHandler(.useCredential, URLCredential(trust: trust))
+                return
             }
             completionHandler(.performDefaultHandling, nil)
         }

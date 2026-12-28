@@ -459,7 +459,7 @@ static int fp_server_alpn_cb(SSL *ssl, const uint8_t **out, uint8_t *out_len,
         }
         i += len;
     }
-    return 2;
+    return 3; /* SSL_TLSEXT_ERR_NOACK */
 }
 
 void *fp_tls_server_new(const uint8_t *cert_der, size_t cert_len,
