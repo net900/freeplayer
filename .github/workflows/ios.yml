@@ -265,17 +265,39 @@ jobs:
           # player controls, and Together cross-source join.
           xcrun simctl terminate "$UDID" cn.freeplayer.mini 2>/dev/null || true
           xcrun simctl uninstall "$UDID" cn.freeplayer.mini 2>/dev/null || true
+          # Start XCUITest from a clean booted simulator; the long preceding
+          # background-download checks can leave the simulator Accessibility
+          # daemon slow to initialize the UI test runner.
+          xcrun simctl shutdown "$UDID" 2>/dev/null || true
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
           UI_RESULT="$PWD/ios-ui-tests.xcresult"
-          rm -rf "$UI_RESULT"
-          if ! xcodebuild test -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
-            -configuration Debug -sdk iphonesimulator -destination "id=$UDID" \
-            -derivedDataPath "$SIM_DERIVED" -resultBundlePath "$UI_RESULT" \
-            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="-" \
-            -skipMacroValidation -only-testing:FreePlayerMiniUITests > xcodebuild-ui.log 2>&1; then
-            echo "=== UI test errors ==="
-            grep -nE "error:|failed|Test Case.*failed|BUILD FAILED" xcodebuild-ui.log | head -100 || true
-            tail -n 120 xcodebuild-ui.log
-            exit 1
+          run_ui_tests() {
+            rm -rf "$UI_RESULT"
+            xcodebuild test -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
+              -configuration Debug -sdk iphonesimulator -destination "id=$UDID" \
+              -derivedDataPath "$SIM_DERIVED" -resultBundlePath "$UI_RESULT" \
+              CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="-" \
+              -skipMacroValidation -only-testing:FreePlayerMiniUITests > xcodebuild-ui.log 2>&1
+          }
+          if ! run_ui_tests; then
+            if grep -q "Timed out while loading Accessibility" xcodebuild-ui.log; then
+              echo "UI test runner accessibility timeout; rebooting simulator and retrying once"
+              xcrun simctl shutdown "$UDID" 2>/dev/null || true
+              xcrun simctl boot "$UDID" 2>/dev/null || true
+              xcrun simctl bootstatus "$UDID" -b
+              if ! run_ui_tests; then
+                echo "=== UI test errors ==="
+                grep -nE "error:|failed|Test Case.*failed|BUILD FAILED" xcodebuild-ui.log | head -100 || true
+                tail -n 120 xcodebuild-ui.log
+                exit 1
+              fi
+            else
+              echo "=== UI test errors ==="
+              grep -nE "error:|failed|Test Case.*failed|BUILD FAILED" xcodebuild-ui.log | head -100 || true
+              tail -n 120 xcodebuild-ui.log
+              exit 1
+            fi
           fi
           tail -n 80 xcodebuild-ui.log
           grep -q "testV2LoginAndCloudFavoritesUI.*passed" xcodebuild-ui.log
