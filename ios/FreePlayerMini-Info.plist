@@ -32,9 +32,15 @@
 		<true/>
 		<key>NSAllowsArbitraryLoadsForMedia</key>
 		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>连接用户自行配置的本地内容网关（SourceProtocol）以浏览与播放内容。</string>
+	<string>连接用户自行配置的本地内容网关（SourceProtocol），以及在同一 Wi-Fi 下发现“一起看”房间。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_freeplayer._tcp</string>
+	</array>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于把登录二维码保存到“照片”，不会读取你的相册。</string>
 	<key>NSHumanReadableCopyright</key>

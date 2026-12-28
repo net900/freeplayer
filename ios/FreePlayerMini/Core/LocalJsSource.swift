@@ -536,9 +536,8 @@ final class LocalJsSource: SourceAdapter {
         self.upstreamHost = URL(string: upstream)?.host?.lowercased() ?? ""
 
         var caps = Set(meta.capabilities.map { $0.lowercased() })
-        // jiguang declares neither hero nor suggest even though the script
-        // implements both. A capability backed by `urls.*` + `parse*` is real,
-        // so expose it instead of hiding a working feature.
+        // A capability backed by `urls.*` + `parse*` is real; expose it
+        // instead of hiding a working feature.
         if meta.flags.hero { caps.insert(Cap.hero) }
         if meta.flags.suggest { caps.insert(Cap.suggest) }
         if meta.flags.rankMeta { caps.insert(Cap.rankMeta) }
@@ -684,13 +683,14 @@ final class LocalJsSource: SourceAdapter {
         try upstream?.checkPlaybackAccess()
         let upstreamData = upstream?.obj("data")
         try upstreamData?.checkPlaybackAccess()
-        // Bundled Jiguang's parser omits login flags and deduplicates URLs; the
-        // upstream needLogin/flag markers are informational only and must never
-        // hide otherwise playable qualities (all real CDN URLs play without
-        // login). Only explicit protocol error codes gate playback.
-        let upstreamRows: [JSONObject]? = record.builtin && record.id == "jiguang"
-            ? upstreamData.map { Array($0.objects("list").prefix(128)) } : nil
-        let upstreamByURL = upstreamRows.map { Dictionary(grouping: $0, by: { $0.str("url") }) }
+        // Only explicit protocol error codes gate playback. The upstream row
+        // still carries container/MIME/codec and login hints that hand-written
+        // parsePlay implementations often omit; merge it by canonical URL.
+        var upstreamByURL: [String: JSONObject] = [:]
+        for row in objects(from: upstreamData?.arr("list")) {
+            guard let key = Self.mediaKey(row.str("url")), upstreamByURL[key] == nil else { continue }
+            upstreamByURL[key] = row
+        }
         guard let raw = try await parseObject("parsePlay", text: text, ctx: ctx) else {
             throw SourceError("源没有返回播放地址", kind: .business)
         }
@@ -705,35 +705,68 @@ final class LocalJsSource: SourceAdapter {
         var streams: [Stream] = []
         for (index, entry) in entries.enumerated() {
             let url = mediaURL(entry)
-            guard !url.isEmpty, Self.isSafeMediaURL(url) else { continue }
+            guard !url.isEmpty, Self.isSafeMediaURL(url), let key = Self.mediaKey(url) else { continue }
+            let original = upstreamByURL[key]
             var name = entry.str("quality", entry.str("name"))
-            var height = entry.int("height")
-            if let upstreamByURL, let original = upstreamByURL[url]?.first {
-                // Do not display the script's invented “高清” fallback for an unlabeled URL.
-                name = original.str("resolutionName")
-                height = original.int("resolution")
+            if let originalName = original?.str("resolutionName"), !originalName.isEmpty {
+                // Prefer the upstream row's real label over generic script
+                // fallbacks such as "高清" for an unlabeled URL.
+                name = originalName
             }
-            guard seen.insert(url).inserted else { continue }
+            var height = entry.int("height")
+            if let originalHeight = original?.int("resolution"), originalHeight > 0 {
+                height = originalHeight
+            } else if height <= 0, !name.isEmpty {
+                let label = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if label.hasSuffix("p") {
+                    let digits = String(label.dropLast())
+                    if (3...4).contains(digits.count) { height = Int(digits) ?? 0 }
+                } else if (3...4).contains(label.count), label.allSatisfy({ $0.isNumber }) {
+                    height = Int(label) ?? 0
+                }
+            }
+            let width = entry.int("width") > 0 ? entry.int("width") : (original?.int("width") ?? 0)
+            let bandwidth = entry.int("bandwidth") > 0 ? entry.int("bandwidth") : (original?.int("bandwidth") ?? 0)
+            let codec = entry.str("codec").isEmpty ? (original?.str("codec") ?? "") : entry.str("codec")
+            var container = entry.str("container").isEmpty ? (original?.str("container") ?? "") : entry.str("container")
+            var mime = entry.str("mime_type").isEmpty ? (original?.str("mime_type") ?? "") : entry.str("mime_type")
+            if Self.looksLikeHLS(url: url, container: container, mime: mime) {
+                container = container.isEmpty ? "hls" : container
+                if mime.isEmpty || !mime.lowercased().contains("mpegurl") {
+                    mime = "application/vnd.apple.mpegurl"
+                }
+            }
+            var extra = entry.obj("extra") ?? [:]
+            if entry.requiresPlaybackLogin || (original?.requiresPlaybackLogin ?? false) {
+                extra["need_login"] = true
+            }
+            if let original, original.bool("flag") { extra["flag"] = true }
+            guard seen.insert(key).inserted else { continue }
             streams.append(Stream(
                 id: index.description, quality: name, height: height,
-                width: entry.int("width"), bandwidth: entry.int("bandwidth"),
-                codec: entry.str("codec"), container: entry.str("container"),
-                url: url, mimeType: entry.str("mime_type"), extra: entry.obj("extra")
+                width: width, bandwidth: bandwidth,
+                codec: codec, container: container,
+                url: url, mimeType: mime, extra: extra.isEmpty ? nil : extra
             ))
         }
         guard !streams.isEmpty else {
             throw SourceError("源没有返回可用清晰度", kind: .business)
         }
-        streams.sort { $0.height > $1.height }
+        streams.sort { $0.effectiveHeight > $1.effectiveHeight }
         var next = ""
         if let cached, let index = cached.episodes.firstIndex(where: { $0.id == episodeId }),
            index + 1 < cached.episodes.count {
             next = cached.episodes[index + 1].id
         }
+        // V1 direct-media CDNs commonly enforce the upstream mobile client's
+        // User-Agent (the same host-owned media UA used by V2 direct playback).
+        // AVPlayer's AppleCoreMedia UA is rejected with HTTP 403 otherwise.
+        let mediaHeaders: [String: String] = meta?.directMedia == true ? Self.directMediaHeaders : [:]
         return MediaPlan(
             itemId: request.itemId, episodeId: episodeId, streams: streams,
             decryption: .none, expiresAt: "", nextEpisodeId: next,
-            downgraded: false, durationMs: raw.long("duration_ms"), extra: raw.obj("extra")
+            downgraded: false, durationMs: raw.long("duration_ms"), extra: raw.obj("extra"),
+            mediaHeaders: mediaHeaders
         )
     }
 
@@ -805,9 +838,11 @@ final class LocalJsSource: SourceAdapter {
         try Task.checkCancellation()
         return objects(from: raw.arr("items")).compactMap { row in
             var item = Item.from(row)
-            let path = item.extraString("backdrop").trimmingCharacters(in: .whitespacesAndNewlines)
+            // Match Android Item.bannerUrl(): prefer extra.backdrop and fall
+            // back to the cover when a source's hero row omits a separate image.
+            let path = item.backdrop.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !path.isEmpty, path.utf8.count <= 4096, let url = try? resolve(path),
-                  (try? ensureAllowed(url)) != nil else { return nil }
+                  Self.isSafeMediaURL(url.absoluteString) else { return nil }
             item.extra?["backdrop"] = url.absoluteString
             return item
         }
@@ -1109,6 +1144,44 @@ final class LocalJsSource: SourceAdapter {
               url.user == nil, url.password == nil, !HostPolicy.isPrivate(host) else { return false }
         return true
     }
+
+    /// Canonical URL key for matching a script's play entry with the raw
+    /// upstream row. Fragments are never sent on the wire and are dropped.
+    private static func mediaKey(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty, !HostPolicy.isPrivate(host) else { return nil }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.fragment = nil
+        components?.scheme = scheme
+        if let rawHost = components?.host {
+            components?.host = rawHost.lowercased()
+        }
+        if let port = components?.port,
+           (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+            components?.port = nil
+        }
+        return components?.url?.absoluteString ?? url.absoluteString
+    }
+
+    private static func looksLikeHLS(url: String, container: String, mime: String) -> Bool {
+        let rawMime = mime.lowercased()
+        if rawMime.contains("mpegurl") || rawMime.contains("m3u8") { return true }
+        if ["hls", "m3u8"].contains(container.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            return true
+        }
+        guard let components = URL(string: url) else { return false }
+        return components.path.lowercased().hasSuffix(".m3u8")
+    }
+
+    /// Host-owned request header for V1 direct media. Mirrors the Android
+    /// host's fixed media UA so both clients present the same client shape to
+    /// CDNs; scripts cannot override it.
+    private static let directMediaHeaders: [String: String] = [
+        "User-Agent": "com.phoenix.read/74532 (Linux; U; Android 10; zh_CN; MI 8 SE; Build/QKQ1.190828.002;tt-ok/3.12.13.20)",
+    ]
 
     private static let blockedHeaders: Set<String> = [
         "host", "connection", "content-length", "transfer-encoding", "upgrade",

@@ -111,7 +111,7 @@ struct QualitySheet: View {
     }
 
     private func qualityLabel(_ stream: Stream, index: Int, active: Bool) -> some View {
-        let resolution = stream.height > 0 ? "\(stream.height)P" : ""
+        let resolution = stream.effectiveHeight > 0 ? "\(stream.effectiveHeight)P" : ""
         let label = stream.quality.isEmpty && stream.height == 0 && streams.count > 1
             ? "线路 \(index + 1)" : stream.label
         let notes = [resolution.caseInsensitiveCompare(label) == .orderedSame ? "" : resolution,
@@ -140,7 +140,7 @@ struct SpeedSheet: View {
     let onCommit: () -> Void
     let onClose: () -> Void
 
-    private let options: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+    private let options: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0]
     private var stop: Binding<Double> {
         Binding(get: {
             let nearest = options.indices.min { abs(options[$0] - current) < abs(options[$1] - current) }
@@ -188,8 +188,10 @@ struct MoreSheet<Actions: View>: View {
     let canDanmaku: Bool
     let rate: Double
     let qualityLabel: String
+    let aspectLabel: String
     let episodeLabel: String
     let onQuality: () -> Void
+    let onAspect: () -> Void
     let onSpeed: () -> Void
     let onEpisodes: () -> Void
     let onDanmaku: () -> Void
@@ -204,27 +206,84 @@ struct MoreSheet<Actions: View>: View {
             ScrollView {
                 VStack(spacing: 0) {
                     if canQuality {
-                        row(icon: FpIcons.quality, title: "清晰度", subtitle: qualityLabel, action: onQuality)
+                        row(icon: FpIcons.quality, title: "清晰度", subtitle: qualityLabel,
+                            identifier: "player-option-quality", action: onQuality)
                     }
-                    row(icon: FpIcons.speed, title: "倍速", subtitle: String(format: "%.3g×", rate), action: onSpeed)
+                    row(icon: FpIcons.speed, title: "倍速", subtitle: String(format: "%.3g×", rate),
+                        identifier: "player-option-speed", action: onSpeed)
+                    row(icon: "aspectratio", title: "画面比例", subtitle: aspectLabel,
+                        identifier: "player-option-aspect", action: onAspect)
                     if canEpisodes {
-                        row(icon: FpIcons.list, title: "选集", subtitle: episodeLabel, action: onEpisodes)
+                        row(icon: FpIcons.list, title: "选集", subtitle: episodeLabel,
+                            identifier: "player-option-episodes", action: onEpisodes)
                     }
                     if canDanmaku {
-                        row(icon: FpIcons.danmaku, title: "弹幕列表", subtitle: "", action: onDanmaku)
+                        row(icon: FpIcons.danmaku, title: "弹幕列表", subtitle: "",
+                            identifier: "player-option-danmaku", action: onDanmaku)
                     }
                     actions.padding(.horizontal, FpSpacing.x2)
                 }
                 .padding(.horizontal, FpSpacing.x3)
             }
             Divider().overlay(FpColor.divider).padding(.horizontal, FpSpacing.x4)
-            row(icon: FpIcons.settings, title: "播放设置", subtitle: "", action: onSettings)
+            row(icon: FpIcons.settings, title: "播放设置", subtitle: "",
+                identifier: "player-option-settings", action: onSettings)
                 .padding(.horizontal, FpSpacing.x3).padding(.bottom, FpSpacing.x2)
         }
     }
 
-    private func row(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
-        PlayerOptionRow(icon: icon, title: title, value: subtitle, action: action)
+    private func row(icon: String, title: String, subtitle: String, identifier: String,
+                     action: @escaping () -> Void) -> some View {
+        PlayerOptionRow(icon: icon, title: title, value: subtitle, identifier: identifier, action: action)
+    }
+}
+
+struct AspectSheet: View {
+    let current: String
+    let onSelect: (String) -> Void
+    let onClose: () -> Void
+
+    private let options: [(value: String, label: String, note: String)] = [
+        ("fit", "适应", "完整显示画面，保留原始比例"),
+        ("zoom", "铺满", "裁切边缘填满屏幕"),
+        ("fill", "拉伸", "拉伸画面填满屏幕"),
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(title: "画面比例", onClose: onClose)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                        Button {
+                            onSelect(option.value)
+                            onClose()
+                        } label: {
+                            HStack(spacing: FpSpacing.x3) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(option.label).fpFont(.title).foregroundStyle(FpColor.text)
+                                    Text(option.note).fpFont(.micro).foregroundStyle(FpColor.text3)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: option.value == current ? FpIcons.checkCircleFill : FpIcons.circle)
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(option.value == current ? FpColor.accent : FpColor.text3)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, FpSpacing.x2).padding(.vertical, FpSpacing.x2)
+                            .frame(minHeight: 58).contentShape(Rectangle())
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .accessibilityAddTraits(option.value == current ? .isSelected : [])
+                        .accessibilityIdentifier("player-aspect-\(option.value)")
+                        if index + 1 < options.count {
+                            Rectangle().fill(FpColor.divider).frame(height: 1).accessibilityHidden(true)
+                        }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+            }
+        }
     }
 }
 
@@ -253,6 +312,25 @@ struct PlayerSettingsSheet: View {
                             ))
                         }
                     }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("画面比例").fpFont(.body).foregroundStyle(FpColor.text)
+                        HStack(spacing: FpSpacing.x2) {
+                            ForEach(["fit", "zoom", "fill"], id: \.self) { value in
+                                let label = value == "fit" ? "适应" : (value == "zoom" ? "铺满" : "拉伸")
+                                Button(label) {
+                                    settings.update { $0.playerAspect = value }
+                                }
+                                .fpFont(.body)
+                                .foregroundStyle(settings.settings.playerAspect == value ? FpColor.onAccent : FpColor.text)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(settings.settings.playerAspect == value ? FpColor.accent : FpColor.surfaceRaised,
+                                            in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                                .buttonStyle(FpCardButtonStyle())
+                                .accessibilityAddTraits(settings.settings.playerAspect == value ? .isSelected : [])
+                            }
+                        }
+                    }
+                    .padding(.horizontal, FpSpacing.x4)
                     VStack(alignment: .leading, spacing: 0) {
                         Text("播放器音量").fpFont(.body).foregroundStyle(FpColor.text)
                         Slider(value: Binding(get: { vm.volume }, set: vm.setVolume), in: 0...1)
@@ -260,7 +338,8 @@ struct PlayerSettingsSheet: View {
                             .accessibilityLabel("播放器音量")
                     }
                     if let onDanmakuSettings {
-                        PlayerOptionRow(icon: FpIcons.danmaku, title: "弹幕显示设置", value: "", action: onDanmakuSettings)
+                        PlayerOptionRow(icon: FpIcons.danmaku, title: "弹幕显示设置", value: "",
+                                        identifier: "player-option-danmaku-settings", action: onDanmakuSettings)
                     }
                 }
                 .padding(FpSpacing.x4)
@@ -273,6 +352,7 @@ private struct PlayerOptionRow: View {
     let icon: String
     let title: String
     let value: String
+    let identifier: String
     let action: () -> Void
 
     var body: some View {
@@ -298,6 +378,7 @@ private struct PlayerOptionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())
+        .accessibilityIdentifier(identifier)
     }
 }
 
@@ -305,8 +386,11 @@ struct DanmakuPanel: View {
     @ObservedObject var vm: PlayerViewModel
     @ObservedObject var clock: PlayerClock
     @ObservedObject var settings: SettingsStore
+    var initialDraft: String = ""
+    var onNeedLogin: ((String) -> Void)? = nil
     let onClose: () -> Void
     var onBack: (() -> Void)? = nil
+    @EnvironmentObject private var registry: SourceRegistry
     @State private var draft = ""
     @State private var sending = false
 
@@ -325,6 +409,9 @@ struct DanmakuPanel: View {
                 if vm.source.supports(Cap.danmakuSend) { inputBar }
             }
         }
+        .onAppear {
+            if draft.isEmpty, !initialDraft.isEmpty { draft = initialDraft }
+        }
     }
 
     private var listTab: some View {
@@ -336,18 +423,24 @@ struct DanmakuPanel: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(vm.danmakuLines) { line in
-                            HStack(alignment: .top, spacing: FpSpacing.x2) {
-                                Text(fpDuration(fpMillis(line.time)))
-                                    .fpFont(.micro).foregroundStyle(FpColor.text3)
-                                    
-                                    .frame(width: 44, alignment: .leading)
-                                Text(line.text)
-                                    .fpFont(.body).foregroundStyle(FpColor.text)
-                                Spacer(minLength: 0)
+                            Button {
+                                vm.seek(to: line.time)
+                            } label: {
+                                HStack(alignment: .top, spacing: FpSpacing.x2) {
+                                    Text(fpDuration(fpMillis(line.time)))
+                                        .fpFont(.micro).foregroundStyle(FpColor.text3)
+                                        .frame(width: 44, alignment: .leading)
+                                    Text(line.text)
+                                        .fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, FpSpacing.x4)
+                                .padding(.vertical, 6)
+                                .fontWeight(abs(line.time - clock.position) < 15 ? .bold : .regular)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, FpSpacing.x4)
-                            .padding(.vertical, 6)
-                            .fontWeight(abs(line.time - clock.position) < 15 ? .bold : .regular)
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel("跳转到弹幕 \(fpDuration(fpMillis(line.time)))")
                         }
                     }
                     .padding(.vertical, FpSpacing.x2)
@@ -380,6 +473,42 @@ struct DanmakuPanel: View {
                           suffix: "%") { value in
                     settings.update { $0.danmakuDensity = Int(value) }
                 }
+                sliderRow("显示区域", value: Double(settings.settings.danmakuArea), range: 25...100, step: 5,
+                          suffix: "%") { value in
+                    settings.update { $0.danmakuArea = Int(value) }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("弹幕颜色").fpFont(.body).foregroundStyle(FpColor.text2)
+                    HStack(spacing: FpSpacing.x2) {
+                        ForEach(danmakuColors, id: \.self) { value in
+                            let selected = settings.settings.danmakuColor.caseInsensitiveCompare(value) == .orderedSame
+                            Button {
+                                settings.update { $0.danmakuColor = value }
+                            } label: {
+                                Circle()
+                                    .fill(swatchColor(value))
+                                    .frame(width: 28, height: 28)
+                                    .overlay {
+                                        Circle().strokeBorder(selected ? FpColor.accent : FpColor.divider,
+                                                              lineWidth: selected ? 2 : 1)
+                                    }
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel("弹幕颜色 \(value)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+                FpSettingRow(title: "显示发送者", subtitle: "弹幕前显示用户名") {
+                    FpToggle(title: "显示发送者", isOn: Binding(
+                        get: { settings.settings.danmakuShowUser },
+                        set: { value in settings.update { $0.danmakuShowUser = value } }
+                    ))
+                }
+                .padding(.horizontal, FpSpacing.x4)
                 FpSettingRow(title: "隐藏重复", subtitle: "20 秒内相同内容只显示一次") {
                     FpToggle(title: "隐藏重复", isOn: Binding(
                         get: { settings.settings.danmakuDedupe },
@@ -418,6 +547,19 @@ struct DanmakuPanel: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
+    private var danmakuColors: [String] {
+        ["#FFFFFF", "#FF6B6B", "#FFD166", "#6BCB77", "#4D96FF", "#E066FF"]
+    }
+
+    private func swatchColor(_ raw: String) -> Color {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6, let number = UInt32(value, radix: 16) else { return .white }
+        return Color(red: Double((number >> 16) & 0xFF) / 255,
+                     green: Double((number >> 8) & 0xFF) / 255,
+                     blue: Double(number & 0xFF) / 255)
+    }
+
     private func sliderRow(_ title: String, value: Double, range: ClosedRange<Double>, step: Double,
                            suffix: String, onChange: @escaping (Double) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -446,11 +588,20 @@ struct DanmakuPanel: View {
                 }
                 .fpInputField()
             Button {
-                let text = draft
+                let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, !sending else { return }
+                if vm.source.supports(Cap.auth), !registry.account.loggedIn {
+                    onNeedLogin?(text)
+                    return
+                }
                 sending = true
                 Task {
                     let ok = await vm.sendDanmaku(text)
-                    if ok { draft = "" }
+                    if ok {
+                        draft = ""
+                    } else if vm.danmakuSendNeedsLogin {
+                        onNeedLogin?(text)
+                    }
                     sending = false
                 }
             } label: {

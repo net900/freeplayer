@@ -10,12 +10,16 @@ struct DanmakuLayer: View {
     let settings: AppSettings
     let playing: Bool
     let rate: Double
+    var emojiMap: [String: String] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var prepared: [DanmakuRun] = []
 
     var body: some View {
         let input = DanmakuInput(lines: lines, size: min(28, max(12, settings.danmakuFontSp)),
-                                 blocked: settings.danmakuBlockWords)
+                                 blocked: settings.danmakuBlockWords,
+                                 showUser: settings.danmakuShowUser,
+                                 defaultColor: settings.danmakuColor,
+                                 emojiMap: emojiMap)
         let interval = reduceMotion ? 0.25 : 1.0 / 60.0
         TimelineView(.animation(minimumInterval: interval, paused: !playing)) { _ in
             Canvas { context, size in
@@ -39,12 +43,15 @@ struct DanmakuLayer: View {
         // `now` is media time. Keep the wall-clock flight time constant when the
         // player runs at a non-1× rate (including the temporary 2× hold boost).
         let speed = min(2.5, max(0.5, Double(settings.danmakuSpeed) / 100))
-        let playbackRate = min(3.0, max(0.5, rate))
+        let playbackRate = min(5.0, max(0.25, rate))
         let travel = 8 / speed * playbackRate
-        let start = now - travel
+        let fixedLifetime = 4.0 * playbackRate
+        let start = now - max(travel, fixedLifetime)
         let top: CGFloat = settings.danmakuAvoidOverlay ? 70 : 8
         let bottom: CGFloat = settings.danmakuAvoidOverlay ? 182 : 24
-        let lanes = min(settings.danmakuLines, Int((size.height - top - bottom) / laneHeight))
+        let areaFactor = CGFloat(min(100, max(25, settings.danmakuArea))) / 100
+        let lanes = min(settings.danmakuLines,
+                        Int(((size.height - top - bottom) * areaFactor) / laneHeight))
         guard lanes > 0 else { return }
         let limit = reduceMotion ? lanes : max(20, settings.danmakuDensity * 2)
         var low = 0, high = prepared.count
@@ -62,14 +69,32 @@ struct DanmakuLayer: View {
             let run = prepared[index]
             if run.time > now || drawn >= limit || scanned >= maxScan { break }
             scanned += 1
+            if run.fixed {
+                if now - run.time > fixedLifetime { continue }
+            } else if now - run.time > travel {
+                continue
+            }
             if settings.danmakuDedupe && run.previous >= now - 20 { continue }
             let lane = CGFloat(reduceMotion ? drawn : index % lanes) * laneHeight
             let y = run.bottom ? size.height - bottom - laneHeight - lane : top + lane
             let x = run.fixed || reduceMotion
                 ? (size.width - run.width) / 2
                 : size.width - CGFloat((now - run.time) / travel) * (size.width + run.width)
-            cg.textPosition = CGPoint(x: x, y: y + laneHeight - 6)
-            CTLineDraw(run.glyphs, cg)
+            var cursorX = x
+            for piece in run.pieces {
+                if let line = piece.text {
+                    cg.textPosition = CGPoint(x: cursorX, y: y + laneHeight - 6)
+                    CTLineDraw(line, cg)
+                } else if let image = piece.image {
+                    let topY = y + (laneHeight - piece.height) / 2
+                    cg.saveGState()
+                    cg.translateBy(x: cursorX, y: topY + piece.height)
+                    cg.scaleBy(x: 1, y: -1)
+                    cg.draw(image, in: CGRect(x: 0, y: 0, width: piece.width, height: piece.height))
+                    cg.restoreGState()
+                }
+                cursorX += piece.width
+            }
             drawn += 1
         }
     }
@@ -80,39 +105,101 @@ private struct DanmakuRun {
     let previous: Double
     let fixed: Bool
     let bottom: Bool
-    let glyphs: CTLine
+    let pieces: [DanmakuPiece]
     let width: CGFloat
+}
+
+private struct DanmakuPiece {
+    let text: CTLine?
+    let image: CGImage?
+    let width: CGFloat
+    let height: CGFloat
 }
 
 private struct DanmakuInput: Equatable {
     let lines: [DanmakuLine]
     let size: Int
     let blocked: String
+    let showUser: Bool
+    let defaultColor: String
+    let emojiMap: [String: String]
 
+    @MainActor
     func prepare() async -> [DanmakuRun] {
         let words = blocked.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "，" })
             .map { $0.lowercased() }
-        let font = UIFont.systemFont(ofSize: CGFloat(size), weight: .semibold)
+        let fontSize = CGFloat(size)
+        let emojiSize = (fontSize * 1.12).rounded()
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
         var last: [String: Double] = [:]
         var result: [DanmakuRun] = []
+        var imageCache: [String: CGImage] = [:]
         for line in lines.sorted(by: { $0.time < $1.time }) {
             if Task.isCancelled { return [] }
-            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = showUser && !line.userName.isEmpty ? "\(line.userName): \(rawText)" : rawText
             guard !text.isEmpty, line.time.isFinite else { continue }
             if !words.isEmpty {
                 let folded = text.lowercased()
                 if words.contains(where: { folded.contains($0) }) { continue }
             }
-            let string = NSAttributedString(string: text, attributes: [
-                .font: font, .foregroundColor: UIColor.white
-            ])
-            let glyphs = CTLineCreateWithAttributedString(string as CFAttributedString)
+            let rawColor = line.color.trimmingCharacters(in: .whitespacesAndNewlines)
+            let color = Self.color(rawColor.isEmpty || rawColor.uppercased() == "#FFFFFF" ? defaultColor : rawColor)
+                ?? Self.color(defaultColor) ?? .white
+            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            func textPiece(_ value: String) -> DanmakuPiece? {
+                guard !value.isEmpty else { return nil }
+                let string = NSAttributedString(string: value, attributes: attributes)
+                let glyphs = CTLineCreateWithAttributedString(string as CFAttributedString)
+                let width = CGFloat(CTLineGetTypographicBounds(glyphs, nil, nil, nil))
+                return DanmakuPiece(text: glyphs, image: nil, width: width, height: fontSize)
+            }
+            var pieces: [DanmakuPiece] = []
+            if emojiMap.isEmpty {
+                if let piece = textPiece(text) { pieces.append(piece) }
+            } else {
+                let segments = EmojiStore.segments(text, map: emojiMap)
+                for segment in segments {
+                    if Task.isCancelled { return [] }
+                    if let url = segment.url, !url.isEmpty {
+                        let image: CGImage?
+                        if let cached = imageCache[url] {
+                            image = cached
+                        } else {
+                            let loaded = await EmojiStore.shared.image(for: url)?.cgImage
+                            if let loaded { imageCache[url] = loaded }
+                            image = loaded
+                        }
+                        if let image {
+                            pieces.append(DanmakuPiece(text: nil, image: image,
+                                                       width: emojiSize, height: emojiSize))
+                        } else if let piece = textPiece(segment.text) {
+                            pieces.append(piece)
+                        }
+                    } else if let piece = textPiece(segment.text) {
+                        pieces.append(piece)
+                    }
+                }
+            }
+            guard !pieces.isEmpty else { continue }
+            let width = pieces.reduce(CGFloat(0)) { $0 + $1.width }
             let mode = line.mode.lowercased()
-            result.append(DanmakuRun(time: line.time, previous: last[text] ?? -.infinity,
+            let isLocal = line.id.hasPrefix("local-")
+            result.append(DanmakuRun(time: line.time,
+                                     previous: isLocal ? -.infinity : (last[text] ?? -.infinity),
                                      fixed: mode == "top" || mode == "bottom", bottom: mode == "bottom",
-                                     glyphs: glyphs, width: CGFloat(CTLineGetTypographicBounds(glyphs, nil, nil, nil))))
-            last[text] = line.time
+                                     pieces: pieces, width: width))
+            if !isLocal { last[text] = line.time }
         }
         return result
+    }
+
+    private static func color(_ raw: String) -> UIColor? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6, let number = UInt32(value, radix: 16) else { return nil }
+        return UIColor(red: CGFloat((number >> 16) & 0xFF) / 255,
+                       green: CGFloat((number >> 8) & 0xFF) / 255,
+                       blue: CGFloat(number & 0xFF) / 255, alpha: 1)
     }
 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 
 @main
 struct FreePlayerMiniApp: App {
@@ -17,8 +18,13 @@ struct FreePlayerMiniApp: App {
                 .environmentObject(container.auth)
                 .environmentObject(container.switcher)
                 .environmentObject(container.navigation)
+                .environmentObject(container.together)
                 .task {
-                    container.start()
+                    if AppSelfTest.isUiFixtureLaunch {
+                        await UiTestFixture.configure(container: container)
+                    } else if !AppSelfTest.isSelfTestLaunch && !AppSelfTest.isLifecycleLaunch {
+                        container.start()
+                    }
                 }
         }
     }
@@ -26,12 +32,19 @@ struct FreePlayerMiniApp: App {
 
 struct AppRootView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var registry: SourceRegistry
 
     var body: some View {
         RootView()
             .tint(FpColor.accent)
             .preferredColorScheme(preferredScheme)
             .environment(\.fpFontScale, settings.settings.fontScaleValue)
+            .environment(\.fpDisplay, registry.active?.uiManifest.display ?? UiDisplay())
+            .task {
+                if let code = await AppSelfTest.runIfRequested() {
+                    Darwin.exit(code)
+                }
+            }
     }
 
     private var preferredScheme: ColorScheme? {

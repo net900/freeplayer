@@ -1,7 +1,21 @@
 import SwiftUI
 
+private struct FavoriteChoice: Identifiable {
+    let id: String
+    let item: Item
+    let group: CloudFavoriteGroup
+}
+
+private struct LikeChoice: Identifiable {
+    let id: String
+    let itemId: String
+    let title: String
+    let cover: String
+    let rows: [Item]
+}
+
 enum LibraryTab: String, CaseIterable, Identifiable, Hashable {
-    case history, favorites, likes, following, reservations
+    case history, favorites, likes, following, reservations, downloads
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -10,6 +24,7 @@ enum LibraryTab: String, CaseIterable, Identifiable, Hashable {
         case .likes: return "点赞"
         case .following: return "追更"
         case .reservations: return "预约"
+        case .downloads: return "下载"
         }
     }
 }
@@ -22,7 +37,10 @@ struct LibraryView: View {
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var toast: ToastCenter
     @EnvironmentObject private var coordinator: PlayerCoordinator
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var downloadStore = DownloadStore.shared
 
     @State private var tab: LibraryTab = .history
     @State private var historyFilter = 0
@@ -38,6 +56,11 @@ struct LibraryView: View {
     @State private var cloudFavoritesStalePages = 0
     @State private var cloudFavoritesCursor = ""
     @State private var cloudFavoritesCursors = Set<String>()
+    @State private var cloudFavoriteGroups: [String: CloudFavoriteGroup] = [:]
+    @State private var cloudLikeGroups: [String: [Item]] = [:]
+    @State private var cloudReservationIds: [String: String] = [:]
+    @State private var favoriteChoice: FavoriteChoice?
+    @State private var likeChoice: LikeChoice?
     @State private var loadingCloudFavorites = false
     @State private var removingFavorites = false
     @State private var likes: [LibraryEntry] = []
@@ -51,6 +74,8 @@ struct LibraryView: View {
     @State private var loading = true
     @State private var deleteConfirm: String?
     @State private var deleteTask: Task<Void, Never>?
+    @State private var showClearHistory = false
+    @State private var pendingDownloadAction: (() -> Void)?
     @State private var selecting = false
     @State private var selected: Set<String> = []
     @State private var showAccount = false
@@ -58,7 +83,10 @@ struct LibraryView: View {
 
     private var source: (any SourceAdapter)? { registry.active }
     private var sourceId: String { source?.record.id ?? "" }
-    private var cloudCollections: Bool { source?.usesHongguoCloudCollections == true }
+    private var sourceDownloads: [DownloadItem] {
+        downloadStore.items
+    }
+    private var cloudCollections: Bool { source?.usesCloudCollections == true }
     private var visibleFavorites: [LibraryEntry] {
         guard cloudCollections else { return favorites }
         return registry.account.loggedIn && cloudFavoritesAccount == registry.account.userId ? favorites : []
@@ -66,11 +94,14 @@ struct LibraryView: View {
 
     private var availableTabs: [LibraryTab] {
         var tabs: [LibraryTab] = [.history]
-        if !cloudCollections || source?.supportsHongguoCloudCollections == true { tabs.append(.favorites) }
+        if !cloudCollections || source?.supportsCloudCollections == true { tabs.append(.favorites) }
         if source?.usesLocalVideoLikes == true || source?.supports(Cap.likes) == true { tabs.append(.likes) }
         if source?.supports(Cap.auth) == true {
             if source?.supports(Cap.follow) == true { tabs.append(.following) }
             if source?.supports(Cap.reservation) == true { tabs.append(.reservations) }
+        }
+        if source?.supports(Cap.download) == true || !sourceDownloads.isEmpty {
+            tabs.append(.downloads)
         }
         return tabs
     }
@@ -87,6 +118,7 @@ struct LibraryView: View {
                 case .history: historyContent
                 case .favorites, .likes: shelfContent
                 case .following, .reservations: followingContent
+                case .downloads: downloadsContent
                 }
             }
             .padding(.bottom, FpSpacing.x8)
@@ -94,11 +126,26 @@ struct LibraryView: View {
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(sourceId)|\(registry.account.loggedIn)|\(registry.account.userId)") { await load() }
-        .onChange(of: tab) { _ in clearSelection() }
+        .onAppear {
+            if let requested = navigation.libraryTabRequest {
+                tab = requested
+                navigation.libraryTabRequest = nil
+            }
+        }
+        .onChange(of: navigation.libraryTabRequest) { requested in
+            if let requested {
+                tab = requested
+                navigation.libraryTabRequest = nil
+            }
+        }
+        .onChange(of: tab) { _ in
+            clearSelection()
+            Task { await load() }
+        }
         .onChange(of: sourceId) { _ in resetState() }
         .onChange(of: registry.account.loggedIn) { _ in clearSelection() }
         .onChange(of: registry.account.userId) { _ in clearSelection() }
-        .onChange(of: registry.hongguoFavoriteChanges) { _ in
+        .onChange(of: registry.cloudFavoriteChanges) { _ in
             if cloudCollections && !removingFavorites { Task { await loadCloudFavorites(reset: true) } }
         }
         .onChange(of: coordinator.request?.id) { id in
@@ -109,6 +156,43 @@ struct LibraryView: View {
         }
         .onChange(of: navigation.library.count) { count in
             if count == 0 { Task { await load() } }
+        }
+        .confirmationDialog("使用移动网络下载？", isPresented: Binding(
+            get: { pendingDownloadAction != nil },
+            set: { if !$0 { pendingDownloadAction = nil } }
+        )) {
+            Button("继续下载") {
+                settings.update { $0.mobileDownloadNoticeSeen = true }
+                let action = pendingDownloadAction
+                pendingDownloadAction = nil
+                action?()
+            }
+            Button("取消", role: .cancel) { pendingDownloadAction = nil }
+        } message: {
+            Text("当前未连接 Wi-Fi，继续下载会消耗移动数据流量。")
+        }
+        .confirmationDialog("清空观看记录？", isPresented: $showClearHistory) {
+            Button("清空", role: .destructive) {
+                Task {
+                    guard let source else { return }
+                    let id = source.record.id
+                    for entry in entries {
+                        try? await library.removeHistory(sourceId: id, itemId: entry.itemId)
+                    }
+                    guard sourceId == id else { return }
+                    entries = []
+                    progressByItem = [:]
+                    deleteConfirm = nil
+                    toast.show("观看记录已清空")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(item: $favoriteChoice) { choice in
+            cloudFavoriteSheet(choice)
+        }
+        .sheet(item: $likeChoice) { choice in
+            cloudLikeSheet(choice)
         }
         .sheet(isPresented: $showAccount) {
             if let source {
@@ -170,11 +254,21 @@ struct LibraryView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(FpColor.text3)
             }
-            .frame(minHeight: 52).contentShape(Rectangle())
+            .frame(minHeight: 52)
+            .padding(14)
+            .background(FpColor.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
             .padding(.horizontal, FpSpacing.x4)
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel(logged ? "账号信息" : "登录账号")
+        .accessibilityIdentifier("library-account-button")
     }
 
     private var tabRow: some View {
@@ -217,6 +311,11 @@ struct LibraryView: View {
                     .accessibilityLabel("筛选观看记录")
                     .accessibilityValue(["全部", "未看完", "已看完"][historyFilter])
                     .accessibilityHint("按观看进度筛选")
+                    if !cloudBackedHistory {
+                        Button("清空") { showClearHistory = true }
+                            .buttonStyle(FpGhostButtonStyle())
+                            .accessibilityLabel("清空观看记录")
+                    }
                 }
                 .padding(.horizontal, FpSpacing.x4)
             }
@@ -367,7 +466,8 @@ struct LibraryView: View {
             .padding(.horizontal, FpSpacing.x4)
 
             if cloudShelf && !registry.account.loggedIn {
-                FpStateView(icon: FpIcons.bookmark, title: "登录后查看收藏", message: "收藏由红果账号管理。",
+                FpStateView(icon: FpIcons.bookmark, title: "登录后查看收藏",
+                            message: "收藏由\(source?.record.name ?? "当前")账号管理。",
                             actionTitle: "登录", action: { if let source { auth.require(source) } })
             } else if tab == .likes && source?.videoLikeNeedsLogin == true && !registry.account.loggedIn {
                 FpStateView(icon: FpIcons.heart, title: "登录后查看点赞", message: "点赞由当前内容源管理。",
@@ -393,19 +493,41 @@ struct LibraryView: View {
                             entry: entry,
                             selecting: selecting,
                             selected: selected.contains(entry.itemId),
-                            episodeCaption: (cloudShelf || tab == .likes) && !entry.episodeId.isEmpty
-                                ? (entry.episodeIndex > 0 ? "第 \(entry.episodeIndex) 集" : "播放该集") : nil
+                            episodeCaption: shelfCaption(entry, cloudShelf: cloudShelf)
                         ) {
                             if selecting {
                                 if selected.contains(entry.itemId) { selected.remove(entry.itemId) }
                                 else { selected.insert(entry.itemId) }
-                            } else if (tab == .likes || cloudShelf), !entry.episodeId.isEmpty, source?.supports(Cap.play) == true {
+                            } else if tab == .favorites && cloudShelf {
+                                openCloudFavorite(entry)
+                            } else if tab == .likes {
+                                let rows = cloudLikeGroups[entry.itemId] ?? []
+                                if rows.count > 1, source?.supports(Cap.play) == true {
+                                    likeChoice = LikeChoice(id: entry.itemId, itemId: entry.itemId,
+                                                            title: entry.title, cover: entry.cover, rows: rows)
+                                } else if !entry.episodeId.isEmpty, source?.supports(Cap.play) == true {
+                                    continuePlayback(entry)
+                                } else {
+                                    openEntry(entry)
+                                }
+                            } else if cloudShelf, !entry.episodeId.isEmpty, source?.supports(Cap.play) == true {
                                 continuePlayback(entry)
                             } else {
                                 openEntry(entry)
                             }
                         }
                         .disabled(!selecting && source?.supportsAny([Cap.play, Cap.detail]) != true)
+                        .contextMenu {
+                            if !selecting, tab == .likes {
+                                Button("移除点赞", role: .destructive) {
+                                    Task { await remove(entry, table: "likes") }
+                                }
+                            } else if !selecting, tab == .favorites, !cloudShelf {
+                                Button("移除收藏", role: .destructive) {
+                                    Task { await remove(entry, table: "favorites") }
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, FpSpacing.x4)
@@ -461,34 +583,283 @@ struct LibraryView: View {
                 if let error {
                     FpInlineError(message: error) { Task { await load() } }
                 }
-                ForEach(list) { entry in
-                    HStack(spacing: FpSpacing.x3) {
-                        FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0,
-                                      fallbackTitle: entry.title)
-                            .frame(width: 56)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text)
-                                .lineLimit(2)
-                            Text(tab == .following ? "有更新时提醒" : "等待上线")
-                                .fpFont(.micro).fontWeight(.regular)
-                                .foregroundStyle(FpColor.text3)
-                        }
-                        Spacer()
-                        Button {
-                            Task { await remove(entry, table: tab == .following ? "follows" : "reservations") }
-                        } label: {
-                            Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
-                                .frame(width: 52, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(FpCardButtonStyle())
-                        .accessibilityLabel("移除\(entry.title)")
+                if tab == .reservations {
+                    let online = list.filter(\.online)
+                    let waiting = list.filter { !$0.online }
+                    if !waiting.isEmpty {
+                        sectionLabel("即将上线", count: waiting.count)
+                        ForEach(waiting) { entry in reservationRow(entry) }
                     }
-                    .padding(.horizontal, FpSpacing.x4)
-                    .padding(.vertical, FpSpacing.x1)
+                    if !online.isEmpty {
+                        sectionLabel("已上线", count: online.count)
+                        ForEach(online) { entry in reservationRow(entry) }
+                    }
+                } else {
+                    ForEach(list) { entry in followingRow(entry) }
                 }
             }
         }
+    }
+
+    private func sectionLabel(_ title: String, count: Int) -> some View {
+        HStack(spacing: 6) {
+            Text(title).fpFont(.title).foregroundStyle(FpColor.text)
+                .accessibilityAddTraits(.isHeader)
+            Text("\(count)").fpFont(.micro).foregroundStyle(FpColor.text3)
+            Spacer()
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.top, FpSpacing.x2)
+    }
+
+    private func followingRow(_ entry: LibraryEntry) -> some View {
+        HStack(spacing: FpSpacing.x3) {
+            Button {
+                openEntry(entry)
+            } label: {
+                HStack(spacing: FpSpacing.x3) {
+                    FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0, fallbackTitle: entry.title)
+                        .frame(width: 56)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text).lineLimit(2)
+                        Text(entry.reserveDate.isEmpty ? "有更新时提醒" : entry.reserveDate)
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .disabled(source?.supportsAny([Cap.detail, Cap.play]) != true)
+            Button {
+                Task { await remove(entry, table: "follows") }
+            } label: {
+                Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
+                    .frame(width: 52, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel("移除\(entry.title)")
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, FpSpacing.x1)
+    }
+
+    private func reservationRow(_ entry: LibraryEntry) -> some View {
+        HStack(spacing: FpSpacing.x3) {
+            Button {
+                openEntry(entry)
+            } label: {
+                HStack(spacing: FpSpacing.x3) {
+                    FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0, fallbackTitle: entry.title)
+                        .frame(width: 56)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text).lineLimit(2)
+                        Text(entry.reserveDate.isEmpty ? (entry.online ? "已上线" : "等待上线") : entry.reserveDate)
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .disabled(source?.supportsAny([Cap.detail, Cap.play]) != true)
+            Button {
+                Task { await remove(entry, table: "reservations") }
+            } label: {
+                Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
+                    .frame(width: 52, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel("移除\(entry.title)")
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, FpSpacing.x1)
+    }
+
+    @ViewBuilder
+    private var downloadsContent: some View {
+        let list = sourceDownloads
+        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+            HStack(spacing: FpSpacing.x2) {
+                Text("离线下载").fpFont(.title).foregroundStyle(FpColor.text)
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(list.count) 条").fpFont(.micro).foregroundStyle(FpColor.text3)
+                Spacer()
+                if list.contains(where: { $0.isDownloading }) {
+                    Button("暂停全部") { downloadStore.pauseAll() }
+                        .buttonStyle(FpGhostButtonStyle())
+                }
+                if list.contains(where: { $0.isPaused }) {
+                    Button("继续全部") {
+                        guard let source else { return }
+                        let paused = list.filter(\.isPaused)
+                        guard !paused.isEmpty else { return }
+                        guardedDownload {
+                            for entry in paused {
+                                downloadStore.resume(id: entry.id, source: source)
+                            }
+                        }
+                    }
+                    .buttonStyle(FpGhostButtonStyle())
+                }
+            }
+            .padding(.horizontal, FpSpacing.x4)
+            .padding(.top, FpSpacing.x2)
+            if list.isEmpty {
+                FpStateView(icon: FpIcons.download, title: "还没有离线内容",
+                            message: "在作品详情或播放页选择剧集下载，完成后可离线播放。")
+            } else {
+                ForEach(list) { entry in
+                    downloadRow(entry)
+                }
+            }
+        }
+    }
+
+    private func downloadRow(_ entry: DownloadItem) -> some View {
+        HStack(spacing: FpSpacing.x3) {
+            Button {
+                guard entry.isCompleted, let source else { return }
+                openDownload(entry, source: source)
+            } label: {
+                ZStack(alignment: .bottom) {
+                    FpRemoteImage(url: entry.cover,
+                                  ratio: source?.uiManifest.display.landscape() == true ? 16.0 / 9.0 : 3.0 / 4.0,
+                                  fallbackTitle: entry.title)
+                        .frame(width: source?.uiManifest.display.landscape() == true ? 96 : 64)
+                    if entry.isDownloading {
+                        FpProgressLine(progress: entry.progress)
+                    }
+                }
+                .frame(width: 64)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .disabled(!entry.isCompleted)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text).lineLimit(2)
+                Text(downloadSubtitle(entry)).fpFont(.micro).foregroundStyle(FpColor.text3).lineLimit(1)
+                if entry.isDownloading {
+                    ProgressView(value: min(1, max(0, entry.progress)))
+                        .tint(FpColor.accent)
+                    Text("\(Int(entry.progress * 100))%").fpFont(.micro).foregroundStyle(FpColor.text3)
+                } else if let error = entry.error, !entry.isCompleted {
+                    Text(error).fpFont(.micro).foregroundStyle(FpColor.danger).lineLimit(2)
+                }
+            }
+            Spacer(minLength: 4)
+            if entry.isDownloading {
+                Button {
+                    downloadStore.pause(id: entry.id)
+                } label: {
+                    Text("暂停").fpFont(.micro).foregroundStyle(FpColor.text)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("暂停下载\(entry.title)")
+                Button {
+                    downloadStore.cancel(id: entry.id)
+                } label: {
+                    Text("取消").fpFont(.micro).foregroundStyle(FpColor.text)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("取消下载\(entry.title)")
+            } else if entry.isPaused {
+                Button {
+                    guard let source else { return }
+                    guardedDownload { downloadStore.resume(id: entry.id, source: source) }
+                } label: {
+                    Text("继续").fpFont(.micro).foregroundStyle(FpColor.accent)
+                        .frame(width: 48, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .disabled(source == nil)
+                .accessibilityLabel("继续下载\(entry.title)")
+                Button {
+                    downloadStore.delete(id: entry.id)
+                } label: {
+                    Image(systemName: FpIcons.close).font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(FpColor.text3).frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("删除下载\(entry.title)")
+            } else if entry.isCompleted {
+                Button {
+                    guard let source else { return }
+                    openDownload(entry, source: source)
+                } label: {
+                    Text("播放").fpFont(.micro).fontWeight(.semibold).foregroundStyle(FpColor.accent)
+                        .frame(width: 48, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .disabled(source == nil)
+                .accessibilityLabel("离线播放\(entry.title)")
+                Menu {
+                    Button("删除下载", role: .destructive) { downloadStore.delete(id: entry.id) }
+                } label: {
+                    Image(systemName: FpIcons.more).font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(FpColor.text2).frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多下载操作")
+            } else {
+                Button {
+                    guard let source else { return }
+                    guardedDownload { downloadStore.retry(id: entry.id, source: source) }
+                } label: {
+                    Text("重试").fpFont(.micro).foregroundStyle(FpColor.accent)
+                        .frame(width: 48, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .disabled(source == nil)
+                Button {
+                    downloadStore.delete(id: entry.id)
+                } label: {
+                    Image(systemName: FpIcons.close).font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(FpColor.text3).frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("删除下载\(entry.title)")
+            }
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, FpSpacing.x1)
+    }
+
+    private func downloadSubtitle(_ entry: DownloadItem) -> String {
+        var parts: [String] = []
+        if !entry.episodeTitle.isEmpty { parts.append(entry.episodeTitle) }
+        else if entry.episodeIndex > 0 { parts.append("第 \(entry.episodeIndex) 集") }
+        if entry.isCompleted {
+            parts.append(entry.container == "hls" ? "HLS" : "MP4")
+            if entry.bytes > 0 { parts.append(ByteCountFormatter.string(fromByteCount: entry.bytes, countStyle: .file)) }
+        } else if entry.isDownloading {
+            parts.append("正在下载")
+        } else if entry.isPaused {
+            parts.append("已暂停")
+        } else {
+            parts.append("下载失败")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func guardedDownload(_ action: @escaping () -> Void) {
+        if settings.settings.downloadWifiOnly && !network.isWiFi {
+            toast.show("仅 Wi-Fi 下载已开启")
+            return
+        }
+        if !network.isWiFi && !settings.settings.mobileDownloadNoticeSeen {
+            pendingDownloadAction = action
+            return
+        }
+        action()
+    }
+
+    private func openDownload(_ entry: DownloadItem, source: any SourceAdapter) {
+        coordinator.open(entry.playbackRequest())
     }
 
     private var skeletonList: some View {
@@ -595,6 +966,11 @@ struct LibraryView: View {
         cloudFavoritesLoadID = UUID()
         cloudFavoritesCursor = ""
         cloudFavoritesCursors = []
+        cloudFavoriteGroups = [:]
+        cloudLikeGroups = [:]
+        cloudReservationIds = [:]
+        favoriteChoice = nil
+        likeChoice = nil
         cloudFavoritesError = nil
         cloudFavoritesResetFailed = false
         cloudFavoritesStalePages = 0
@@ -627,7 +1003,7 @@ struct LibraryView: View {
         loading = true
         let id = source.record.id
         let account = registry.account
-        let cloudCollections = source.usesHongguoCloudCollections
+        let cloudCollections = source.usesCloudCollections
         let historyResult = try? await library.history(sourceId: id)
         let progressResult = try? await library.allEpisodeProgress(sourceId: id)
         var savedResult: [LibraryEntry]? = []
@@ -678,20 +1054,183 @@ struct LibraryView: View {
             await loadRemoteLikes(source, revision: revision, accountId: account.userId, loggedIn: false)
         }
         if account.loggedIn {
-            async let remote: Void = mergeRemote(source, revision: revision, accountId: account.userId)
-            if cloudCollections { await loadCloudFavorites(reset: true) }
-            await remote
+            if tab == .favorites && cloudCollections {
+                await loadCloudFavorites(reset: true)
+            } else if let table = cloudShelfTable(for: tab) {
+                await loadCloudShelf(source, table: table, revision: revision,
+                                     accountId: account.userId, localHistory: entries)
+            } else {
+                await mergeRemote(source, revision: revision, accountId: account.userId)
+            }
+        }
+    }
+
+    private func cloudShelfTable(for tab: LibraryTab) -> String? {
+        guard let source, registry.account.loggedIn else { return nil }
+        switch tab {
+        case .history:
+            return source.supportsCloudShelf("history") ? "history" : nil
+        case .likes:
+            return !source.usesLocalVideoLikes && source.supportsCloudShelf("likes") ? "likes" : nil
+        case .following:
+            return source.supportsCloudShelf("follows") ? "follows" : nil
+        case .reservations:
+            return source.supportsCloudShelf("reservations") ? "reservations" : nil
+        default:
+            return nil
+        }
+    }
+
+    private func fetchCloudShelfPage(_ source: any SourceAdapter, table: String,
+                                     cursor: String) async throws -> ItemPage? {
+        switch table {
+        case "history": return try await source.history(cursor: cursor, limit: 100)
+        case "likes": return try await source.likes(cursor: cursor, limit: 100)
+        case "follows": return try await source.follows(cursor: cursor, limit: 100)
+        case "reservations": return try await source.reservations(cursor: cursor, limit: 100)
+        default: return nil
+        }
+    }
+
+    private func cloudShelfEntry(_ item: Item, sourceId: String, table: String) -> LibraryEntry {
+        if table == "history" { return LibraryEntry.fromCloudHistory(item, sourceId: sourceId) }
+        let info = item.extraString("sub_info")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let index = item.extraInt("episode_index") > 0
+            ? item.extraInt("episode_index") : item.extraInt("vid_index")
+        var detail = info.isEmpty ? item.extraString("online_time") : info
+        if table == "follows" {
+            let followIndex = item.extraInt("vid_index")
+            if item.extraBool("up_to_date") {
+                detail = "已看完"
+            } else if followIndex > 0 {
+                detail = "看到第 \(followIndex) 集"
+            }
+        }
+        let vid = item.collectionVideoId
+        return LibraryEntry(sourceId: sourceId, itemId: item.id, title: item.title, cover: item.cover,
+                            episodeId: vid.isEmpty ? item.extraString("episode_id") : vid,
+                            episodeIndex: index, updatedAt: now, episodeCount: item.episodeCount,
+                            reserveDate: detail, online: item.extraBool("is_online"))
+    }
+
+    private func loadCloudShelf(_ source: any SourceAdapter, table: String, revision: UUID,
+                                accountId: String, localHistory: [LibraryEntry]) async {
+        let sourceId = source.record.id
+        func current() -> Bool {
+            !Task.isCancelled && self.sourceId == sourceId && revision == loadID
+                && registry.account.loggedIn && registry.account.userId == accountId
+        }
+        switch table {
+        case "likes": loadingLikes = true
+        default: loading = true
+        }
+        var history = localHistory
+        var collected: [Item] = []
+        if table == "likes" { cloudLikeGroups = [:] }
+        if table == "reservations" { cloudReservationIds = [:] }
+        var cursor = ""
+        var seenCursors = Set<String>()
+        var pages = 0
+        var anyError: Error?
+        do {
+            var page = try await fetchCloudShelfPage(source, table: table, cursor: cursor)
+            while let currentPage = page {
+                guard current() else { return }
+                pages += 1
+                collected.append(contentsOf: currentPage.items)
+                if table == "history" {
+                    HistoryMerge.merge(currentPage.items, into: &history, sourceId: sourceId)
+                    entries = history
+                } else {
+                    let valid = collected.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    var unique: [Item]
+                    if table == "likes" {
+                        var order: [String] = []
+                        var buckets: [String: [Item]] = [:]
+                        for item in valid {
+                            if buckets[item.id] == nil { order.append(item.id) }
+                            buckets[item.id, default: []].append(item)
+                        }
+                        cloudLikeGroups = buckets
+                        unique = order.compactMap { id in
+                            guard let rows = buckets[id] else { return nil }
+                            return rows.first { !$0.collectionVideoId.isEmpty } ?? rows.first
+                        }
+                    } else {
+                        var seen = Set<String>()
+                        unique = valid.filter { seen.insert($0.id).inserted }
+                    }
+                    let mapped = unique.map { cloudShelfEntry($0, sourceId: sourceId, table: table) }
+                    switch table {
+                    case "likes":
+                        likes = mapped
+                        loadingLikes = false
+                    case "follows":
+                        follows = mapped
+                        followsError = nil
+                        loading = false
+                    case "reservations":
+                        cloudReservationIds = Dictionary(uniqueKeysWithValues: valid.compactMap { item in
+                            let reserveId = item.extraString("reserve_id")
+                            return reserveId.isEmpty ? nil : (item.id, reserveId)
+                        })
+                        reservations = mapped
+                        reservationsError = nil
+                        loading = false
+                    default: break
+                    }
+                }
+                let next = currentPage.next.trimmingCharacters(in: .whitespacesAndNewlines)
+                if next.isEmpty || next == cursor || !seenCursors.insert(next).inserted || pages >= 400 { break }
+                cursor = next
+                do { page = try await fetchCloudShelfPage(source, table: table, cursor: cursor) }
+                catch {
+                    anyError = error
+                    page = nil
+                }
+            }
+        } catch {
+            anyError = error
+        }
+        guard current() else { return }
+        switch table {
+        case "likes":
+            loadingLikes = false
+            if collected.isEmpty, let anyError {
+                likesError = (anyError as? SourceError)?.message ?? "点赞记录加载失败"
+            } else { likesError = nil }
+            loading = false
+        case "history":
+            loading = false
+            if history.isEmpty, let anyError {
+                historyError = (anyError as? SourceError)?.message ?? "云端观看记录加载失败"
+            } else { historyError = nil }
+        case "follows":
+            loading = false
+            if follows.isEmpty, let anyError {
+                followsError = (anyError as? SourceError)?.message ?? "追更读取失败"
+            } else { followsError = nil }
+        case "reservations":
+            loading = false
+            if reservations.isEmpty, let anyError {
+                reservationsError = (anyError as? SourceError)?.message ?? "预约读取失败"
+            } else { reservationsError = nil }
+        default:
+            loading = false
         }
     }
 
     private func loadCloudFavorites(reset: Bool) async {
-        guard let source, source.supportsHongguoCloudCollections, registry.account.loggedIn,
-              !removingFavorites, reset || (!loadingCloudFavorites && !cloudFavoritesCursor.isEmpty) else { return }
+        guard let source, source.supportsCloudCollections, registry.account.loggedIn,
+              !removingFavorites else { return }
         let revision = UUID()
         let accountID = registry.account.userId
-        let cursor = reset ? "" : cloudFavoritesCursor
         cloudFavoritesLoadID = revision
-        if cloudFavoritesAccount != accountID { favorites = [] }
+        if cloudFavoritesAccount != accountID {
+            favorites = []
+            cloudFavoriteGroups = [:]
+        }
         cloudFavoritesAccount = accountID
         cloudFavoritesError = nil
         if reset { cloudFavoritesResetFailed = false }
@@ -702,44 +1241,162 @@ struct LibraryView: View {
             return registry.account.loggedIn && registry.account.userId == accountID && cloudFavoritesLoadID == revision
         }
         do {
-            let page = try await source.favorites(cursor: cursor, limit: 50)
+            let groups = try await source.favoriteGroups()
             guard isCurrent() else { return }
-            if reset {
-                cloudFavoritesCursors = []
-                cloudFavoritesStalePages = 0
+            cloudFavoriteGroups = Dictionary(uniqueKeysWithValues: groups.map { ($0.item.id, $0) })
+            favorites = groups.map { group in
+                let item = group.item
+                let explicit = item.extraString("episode_id")
+                let episodeId = explicit.isEmpty ? item.extraString("vid") : explicit
+                return LibraryEntry(sourceId: source.record.id, itemId: item.id,
+                                    title: item.title, cover: item.cover,
+                                    episodeId: episodeId, episodeIndex: item.extraInt("episode_index"),
+                                    episodeCount: item.episodeCount)
             }
-            cloudFavoritesCursors.insert(cursor)
-            var list = reset ? [] : favorites
-            var seen = Set(list.map(\.episodeReference))
-            var added = 0
-            for item in page.items where !item.id.isEmpty {
-                let episodeId = item.collectionVideoId
-                let entry = LibraryEntry(sourceId: source.record.id, itemId: item.id, title: item.title, cover: item.cover,
-                                         episodeId: episodeId, episodeIndex: episodeId.isEmpty ? 0 : item.extraInt("episode_index"),
-                                         episodeCount: item.episodeCount)
-                if seen.insert(entry.episodeReference).inserted {
-                    list.append(entry)
-                    added += 1
-                }
-            }
-            favorites = list
-            let next: String
-            if page.next.isEmpty || cloudFavoritesCursors.contains(page.next) {
-                next = ""
-            } else if added == 0 {
-                cloudFavoritesStalePages += 1
-                next = reset || cloudFavoritesStalePages >= 3 ? "" : page.next
-            } else {
-                cloudFavoritesStalePages = 0
-                next = page.next
-            }
-            cloudFavoritesCursor = next
+            cloudFavoritesCursor = ""
+            cloudFavoritesCursors = []
+            cloudFavoritesStalePages = 0
             cloudFavoritesResetFailed = false
         } catch {
             guard isCurrent() else { return }
-            cloudFavoritesResetFailed = reset
+            cloudFavoritesResetFailed = true
             cloudFavoritesError = (error as? SourceError)?.message ?? "云端收藏加载失败"
         }
+    }
+
+    private func openCloudFavorite(_ entry: LibraryEntry) {
+        guard let source else { return }
+        guard let group = cloudFavoriteGroups[entry.itemId] else {
+            openEntry(entry)
+            return
+        }
+        let episodes = group.episodes
+        let canPlay = source.supports(Cap.play)
+        let canDetail = source.supports(Cap.detail)
+        if episodes.isEmpty || !canPlay {
+            if canDetail { navigation.openDetail(group.item) }
+            return
+        }
+        if episodes.count == 1 && !group.hasShowFavorite {
+            Task { await playCloudFavorite(group.item, episode: episodes[0]) }
+            return
+        }
+        favoriteChoice = FavoriteChoice(id: group.item.id, item: group.item, group: group)
+    }
+
+    private func cloudFavoriteSheet(_ choice: FavoriteChoice) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            FpSheetHeader(title: choice.item.title, subtitle: "选择要打开的内容",
+                          onClose: { favoriteChoice = nil })
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                    if choice.group.hasShowFavorite, source?.supports(Cap.detail) == true {
+                        Button {
+                            favoriteChoice = nil
+                            navigation.openDetail(choice.group.item)
+                        } label: {
+                            Text("查看作品详情").frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .padding(.horizontal, FpSpacing.x4)
+                    }
+                    ForEach(Array(choice.group.episodes.enumerated()), id: \.offset) { _, episode in
+                        Button {
+                            favoriteChoice = nil
+                            Task { await playCloudFavorite(choice.group.item, episode: episode) }
+                        } label: {
+                            Text(episode.index > 0 ? "第 \(episode.index) 集" : (episode.vid.isEmpty ? "播放" : episode.vid))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .padding(.horizontal, FpSpacing.x4)
+                    }
+                }
+                .padding(.vertical, FpSpacing.x2)
+            }
+        }
+        .background(FpCanvas())
+        .presentationDetents([.medium])
+    }
+
+    private func shelfCaption(_ entry: LibraryEntry, cloudShelf: Bool) -> String? {
+        if tab == .likes {
+            let rows = cloudLikeGroups[entry.itemId] ?? []
+            if rows.count > 1 { return "已赞 \(rows.count) 集" }
+            if entry.episodeIndex > 0 { return "第 \(entry.episodeIndex) 集" }
+            return rows.isEmpty && entry.episodeId.isEmpty ? nil : "播放该集"
+        }
+        if cloudShelf || tab == .favorites {
+            guard !entry.episodeId.isEmpty else { return nil }
+            return entry.episodeIndex > 0 ? "第 \(entry.episodeIndex) 集" : "播放该集"
+        }
+        return nil
+    }
+
+    private func cloudLikeSheet(_ choice: LikeChoice) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            FpSheetHeader(title: choice.title, subtitle: "选择要播放的点赞剧集",
+                          onClose: { likeChoice = nil })
+            ScrollView {
+                VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                    ForEach(Array(choice.rows.enumerated()), id: \.offset) { _, row in
+                        Button {
+                            likeChoice = nil
+                            playCloudLike(choice, row: row)
+                        } label: {
+                            Text(likeEpisodeLabel(row))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .padding(.horizontal, FpSpacing.x4)
+                    }
+                }
+                .padding(.vertical, FpSpacing.x2)
+            }
+        }
+        .background(FpCanvas())
+        .presentationDetents([.medium, .large])
+    }
+
+    private func likeEpisodeLabel(_ item: Item) -> String {
+        let title = item.extraString("video_title")
+        if !title.isEmpty { return title }
+        let index = item.extraInt("vid_index") > 0 ? item.extraInt("vid_index") : item.extraInt("episode_index")
+        if index > 0 { return "第 \(index) 集" }
+        let vid = item.collectionVideoId
+        return vid.isEmpty ? "播放该集" : "剧集 \(vid)"
+    }
+
+    private func playCloudLike(_ choice: LikeChoice, row: Item) {
+        guard let source, source.record.id == sourceId, source.supports(Cap.play) else { return }
+        let episodeId = row.collectionVideoId
+        guard !episodeId.isEmpty else {
+            toast.show("无法打开该点赞剧集")
+            return
+        }
+        coordinator.open(PlaybackRequest(
+            sourceId: source.record.id, itemId: choice.itemId, title: choice.title,
+            cover: choice.cover, episodeId: episodeId, episodeCount: row.episodeCount,
+            contentType: row.extraString("content_type")
+        ))
+    }
+
+    private func playCloudFavorite(_ item: Item, episode: FavoriteEpisode) async {
+        guard let source, source.record.id == sourceId, source.supports(Cap.play) else { return }
+        let vid: String?
+        do { vid = try await source.favoriteEpisodeVid(itemId: item.id, episode: episode) }
+        catch is CancellationError { return }
+        catch { vid = nil }
+        guard source.record.id == sourceId else { return }
+        guard let vid, !vid.isEmpty else {
+            toast.show("无法打开该收藏剧集，请更新或切换内容源")
+            return
+        }
+        coordinator.open(PlaybackRequest(
+            sourceId: source.record.id, itemId: item.id, title: item.title, cover: item.cover,
+            episodeId: vid, episodeCount: item.episodeCount,
+            contentType: item.extraString("content_type")
+        ))
     }
 
     private func loadRemoteLikes(_ source: any SourceAdapter, revision: UUID, accountId: String, loggedIn: Bool) async {
@@ -772,29 +1429,57 @@ struct LibraryView: View {
         }
         await loadRemoteLikes(source, revision: revision, accountId: accountId, loggedIn: true)
         guard current() else { return }
-        if source.supports(Cap.history),
-           let page = try? await source.history(cursor: "", limit: 50), current() {
-            var list = entries
-            HistoryMerge.merge(page.items, into: &list, sourceId: source.record.id)
-            entries = list
+        if source.supports(Cap.history) {
+            var cursor = "", seen = Set<String>()
+            for _ in 0..<4 {
+                guard current(), seen.insert(cursor).inserted,
+                      let page = try? await source.history(cursor: cursor, limit: 50), current() else { break }
+                var list = entries
+                HistoryMerge.merge(page.items, into: &list, sourceId: source.record.id)
+                entries = list
+                let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+                if next.isEmpty || next == cursor { break }
+                cursor = next
+            }
         }
-        if !source.usesHongguoCloudCollections, source.supports(Cap.favorites),
-           let page = try? await source.favorites(cursor: "", limit: 50), current() {
-            var list = favorites
-            Self.merge(page.items, into: &list, sourceId: source.record.id)
-            favorites = list
+        if !source.usesCloudCollections, source.supports(Cap.favorite) {
+            var cursor = "", seen = Set<String>()
+            for _ in 0..<4 {
+                guard current(), seen.insert(cursor).inserted,
+                      let page = try? await source.favorites(cursor: cursor, limit: 50), current() else { break }
+                var list = favorites
+                Self.merge(page.items, into: &list, sourceId: source.record.id)
+                favorites = list
+                let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+                if next.isEmpty || next == cursor { break }
+                cursor = next
+            }
         }
-        if source.supports(Cap.follow),
-           let page = try? await source.follows(cursor: "", limit: 50), current() {
-            var list = follows
-            Self.merge(page.items, into: &list, sourceId: source.record.id)
-            follows = list
+        if source.supports(Cap.follow) {
+            var cursor = "", seen = Set<String>()
+            for _ in 0..<4 {
+                guard current(), seen.insert(cursor).inserted,
+                      let page = try? await source.follows(cursor: cursor, limit: 50), current() else { break }
+                var list = follows
+                Self.merge(page.items, into: &list, sourceId: source.record.id)
+                follows = list
+                let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+                if next.isEmpty || next == cursor { break }
+                cursor = next
+            }
         }
-        if source.supports(Cap.reservation),
-           let page = try? await source.reservations(cursor: "", limit: 50), current() {
-            var list = reservations
-            Self.merge(page.items, into: &list, sourceId: source.record.id)
-            reservations = list
+        if source.supports(Cap.reservation) {
+            var cursor = "", seen = Set<String>()
+            for _ in 0..<4 {
+                guard current(), seen.insert(cursor).inserted,
+                      let page = try? await source.reservations(cursor: cursor, limit: 50), current() else { break }
+                var list = reservations
+                Self.merge(page.items, into: &list, sourceId: source.record.id)
+                reservations = list
+                let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+                if next.isEmpty || next == cursor { break }
+                cursor = next
+            }
         }
     }
 
@@ -802,9 +1487,12 @@ struct LibraryView: View {
         var seen = Set(list.map(\.itemId))
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for (offset, item) in items.enumerated() where !item.id.isEmpty && !seen.contains(item.id) {
+            let info = item.extraString("sub_info")
             list.append(LibraryEntry(sourceId: sourceId, itemId: item.id,
                                      title: item.title, cover: item.cover,
-                                     updatedAt: now - Int64(offset), episodeCount: item.episodeCount))
+                                     updatedAt: now - Int64(offset), episodeCount: item.episodeCount,
+                                     reserveDate: info.isEmpty ? item.extraString("online_time") : info,
+                                     online: item.extraBool("is_online")))
             seen.insert(item.id)
         }
         list.sort { $0.updatedAt > $1.updatedAt }
@@ -814,11 +1502,31 @@ struct LibraryView: View {
         guard let source, source.record.id == entry.sourceId else { return }
         let loggedIn = registry.account.loggedIn
         do {
+            if table == "likes", loggedIn, source.supports(Cap.like) {
+                let rows = cloudLikeGroups[entry.itemId] ?? []
+                var vids = Set<String>()
+                for item in rows {
+                    let vid = item.extraString("vid").isEmpty ? item.extraString("episode_id") : item.extraString("vid")
+                    if !vid.isEmpty { vids.insert(vid) }
+                }
+                if vids.isEmpty {
+                    try await source.setLike(itemId: entry.itemId, liked: false, episodeId: entry.episodeId)
+                } else {
+                    for vid in vids {
+                        try await source.setLike(itemId: entry.itemId, liked: false, episodeId: vid)
+                    }
+                }
+            }
+            if table == "favorites", loggedIn, source.supports(Cap.favorite) {
+                try await source.setFavorite(itemId: entry.itemId, favorite: false)
+            }
             if table == "follows", loggedIn, source.supports(Cap.follow) {
                 try await source.setFollow(itemId: entry.itemId, followed: false)
             }
-            if table == "reservations", loggedIn, source.supports(Cap.reservation) {
-                try await source.setReservation(itemId: entry.itemId, reserve: false)
+            if table == "reservations", loggedIn,
+               source.supports(Cap.reservation) || source.supports(Cap.reserve) {
+                let reserveId = cloudReservationIds[entry.itemId] ?? entry.itemId
+                try await source.deleteReservations(itemIds: [reserveId], online: entry.online)
             }
             try await library.remove(sourceId: entry.sourceId, itemId: entry.itemId, table: table)
             guard sourceId == entry.sourceId else { return }
@@ -827,6 +1535,7 @@ struct LibraryView: View {
                 entries.removeAll { $0.itemId == entry.itemId }
                 progressByItem.removeValue(forKey: entry.itemId)
             case "favorites": favorites.removeAll { $0.itemId == entry.itemId }
+            case "likes": likes.removeAll { $0.itemId == entry.itemId }
             case "follows": follows.removeAll { $0.itemId == entry.itemId }
             case "reservations": reservations.removeAll { $0.itemId == entry.itemId }
             default: break
@@ -838,8 +1547,8 @@ struct LibraryView: View {
         guard let source, !removingFavorites else { return }
         let ids = selected
         let requestSourceId = source.record.id
-        if source.usesHongguoCloudCollections {
-            guard source.supportsHongguoCloudCollections, registry.account.loggedIn else { return }
+        if source.usesCloudCollections {
+            guard source.supportsCloudCollections, registry.account.loggedIn else { return }
             let accountId = registry.account.userId
             func isCurrent() -> Bool {
                 guard let active = registry.active, active === source else { return false }
@@ -853,10 +1562,25 @@ struct LibraryView: View {
             for id in ids {
                 guard isCurrent(), !Task.isCancelled else { break }
                 do {
-                    if try await registry.setHongguoFavorite(source: source, itemId: id, favorite: false) {
-                        removed.insert(id)
-                    } else if isCurrent() {
-                        failed = true
+                    if source.usesCloudCollections {
+                        if let group = cloudFavoriteGroups[id],
+                           !group.hasShowFavorite || !group.episodes.isEmpty {
+                            failed = true
+                            continue
+                        }
+                        if try await registry.setCloudFavorite(source: source, itemId: id, favorite: false) {
+                            removed.insert(id)
+                        } else if isCurrent() {
+                            failed = true
+                        }
+                    } else {
+                        do {
+                            try await source.setFavorite(itemId: id, favorite: false)
+                            try? await library.remove(sourceId: source.record.id, itemId: id, table: "favorites")
+                            removed.insert(id)
+                        } catch {
+                            failed = true
+                        }
                     }
                 } catch { failed = true }
             }
@@ -965,6 +1689,7 @@ struct LibraryPosterCell: View {
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel([entry.title, episodeCaption].compactMap { $0 }.joined(separator: "，"))
+        .accessibilityIdentifier("library-entry-\(entry.itemId)")
         .accessibilityValue(selecting ? (selected ? "已选中" : "未选中") : "")
         .accessibilityHint(selecting ? (selected ? "轻点取消选择" : "轻点选择") : "")
         .accessibilityAddTraits(selecting && selected ? .isSelected : [])

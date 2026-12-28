@@ -20,6 +20,8 @@ struct LoginSheet: View {
     @State private var qrError: String?
     @State private var qrExpired = false
     @State private var qrFailure: String?
+    @State private var qrUnsupported = false
+    @State private var updatingSource = false
     @State private var qrLoadTask: Task<Void, Never>?
     @State private var pollTask: Task<Void, Never>?
     @State private var savingQr = false
@@ -40,10 +42,19 @@ struct LoginSheet: View {
 
     private var auth: AuthInfo? { source.manifest?.auth }
     private var methods: [String] {
-        var values = auth?.methodsOrDefault ?? ["qrcode"]
-        if !source.supportsBrowserSms { values.removeAll(where: BrowserSmsSession.isSmsMethod) }
-        else if !values.contains(where: BrowserSmsSession.isSmsMethod) { values.append("browser_sms") }
-        return values
+        let values = auth?.methodsOrDefault
+            ?? (source.supports(Cap.auth) ? ["qrcode", "browser"] : ["qrcode"])
+        var out: [String] = []
+        var kinds = Set<MethodKind>()
+        for value in values {
+            let kind = methodKind(for: value)
+            if kind == .sms && !source.supportsBrowserSms { continue }
+            guard kind != .unsupported else { continue }
+            guard kinds.insert(kind).inserted else { continue }
+            out.append(value)
+        }
+        if source.supportsBrowserSms, !kinds.contains(.sms) { out.append("browser_sms") }
+        return out.isEmpty ? values : out
     }
     private var flow: LoginFlow? { auth?.login }
     private var isCurrentSource: Bool { registry.active === source && registry.isReady }
@@ -122,10 +133,17 @@ struct LoginSheet: View {
             if let error = qrError {
                 FpStateView(
                     icon: FpIcons.warning,
-                    title: "二维码加载失败",
+                    title: qrUnsupported ? "登录脚本需要更新" : "二维码加载失败",
                     message: error,
-                    actionTitle: "重试",
-                    action: requestQr
+                    actionTitle: qrUnsupported && !source.record.packageUrl.isEmpty
+                        ? (updatingSource ? "正在更新…" : "更新源") : "重试",
+                    action: {
+                        if qrUnsupported, !source.record.packageUrl.isEmpty {
+                            updateSourceAndRetry()
+                        } else {
+                            requestQr()
+                        }
+                    }
                 )
             } else if let qr {
                 if qrExpired {
@@ -184,6 +202,7 @@ struct LoginSheet: View {
         pollTask?.cancel()
         qrLoading = true
         qrError = nil
+        qrUnsupported = false
         qrExpired = false
         qrFailure = nil
         qr = nil
@@ -203,7 +222,15 @@ struct LoginSheet: View {
             } catch {
                 guard !Task.isCancelled, methodKind == .qr, isCurrentSource else { return }
                 qrLoading = false
-                qrError = (error as? SourceError)?.message ?? "二维码加载失败，请刷新。"
+                let sourceError = error as? SourceError
+                let rawMessage = sourceError?.message ?? "二维码加载失败，请刷新。"
+                let unsupported = sourceError?.isUnsupported == true
+                    || rawMessage.lowercased().contains("not supported")
+                    || rawMessage.contains("不支持")
+                qrUnsupported = unsupported
+                qrError = unsupported
+                    ? "当前登录脚本版本过旧，不支持此登录操作。请更新源后重试。"
+                    : rawMessage
             }
         }
     }
@@ -322,13 +349,20 @@ struct LoginSheet: View {
 
     private var smsSection: some View {
         VStack(alignment: .leading, spacing: FpSpacing.x3) {
-            Text("通过浏览器验证手机号").fpFont(.section).foregroundStyle(FpColor.text)
+            Text("通过浏览器登录").fpFont(.section).foregroundStyle(FpColor.text)
                 .accessibilityAddTraits(.isHeader)
-            Text("请在系统浏览器中填写手机号、短信验证码并完成验证，然后返回此页面。应用不会收集你的验证码。")
+            Text("请在系统浏览器中完成登录验证，然后返回此页面。应用不会收集你的账号信息。")
                 .fpFont(.body).foregroundStyle(FpColor.text2)
             if let smsError {
-                Label(smsError, systemImage: FpIcons.warning).fpFont(.body).foregroundStyle(FpColor.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                    Label(smsError, systemImage: FpIcons.warning).fpFont(.body).foregroundStyle(FpColor.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if smsError.contains("更新源"), !source.record.packageUrl.isEmpty {
+                        Button(updatingSource ? "正在更新…" : "更新源") { updateSourceAndRetry() }
+                            .buttonStyle(FpGhostButtonStyle())
+                            .disabled(updatingSource)
+                    }
+                }
             } else if !smsStatus.isEmpty {
                 Text(smsStatus).fpFont(.body).foregroundStyle(FpColor.text2)
             }
@@ -376,7 +410,7 @@ struct LoginSheet: View {
                 let sourceError = error as? SourceError
                 if let sourceError, sourceError.isUnsupported || [400, 404, 405, 501, 40001, 50100].contains(sourceError.code)
                     || sourceError.message.contains("手机号") {
-                    failBrowserSms("此网关不支持浏览器短信登录，请更新网关或改用扫码。")
+                    failBrowserSms("当前源的登录脚本不支持浏览器登录，请更新源后重试。")
                 } else {
                     failBrowserSms(sourceError?.message ?? "无法创建登录会话，请重试。")
                 }
@@ -485,6 +519,7 @@ struct LoginSheet: View {
                     .accessibilityHidden(true)
                     fieldInput(field)
                         .accessibilityLabel(field.required ? "\(label)，必填" : label)
+                        .accessibilityIdentifier("login-field-\(field.key)")
                         .overlay(alignment: .bottom) { Rectangle().fill(FpColor.divider).frame(height: 1) }
                 }
             }
@@ -506,6 +541,7 @@ struct LoginSheet: View {
             }
             .loginPrimary()
             .disabled(customBusy)
+            .accessibilityIdentifier("login-submit")
         }
         .padding(.horizontal, FpSpacing.x4)
     }
@@ -573,12 +609,20 @@ struct LoginSheet: View {
 
     // MARK: - helpers
 
-    private enum MethodKind { case qr, sms, custom, unsupported }
+    private enum MethodKind: Hashable { case qr, sms, custom, unsupported }
 
-    private var methodKind: MethodKind {
-        let value = method.lowercased()
+    private var methodKind: MethodKind { methodKind(for: method) }
+
+    private static func isBrowserSmsValue(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "browser" || lower == "browser_sms" || lower == "sms_browser"
+            || BrowserSmsSession.isSmsMethod(lower)
+    }
+
+    private func methodKind(for raw: String) -> MethodKind {
+        let value = raw.lowercased()
         if value.contains("qr") || value.contains("scan") || value == "qrcode" { return .qr }
-        if BrowserSmsSession.isSmsMethod(value) { return .sms }
+        if Self.isBrowserSmsValue(value) { return source.supportsBrowserSms ? .sms : .unsupported }
         if value.contains("custom") || value.contains("password") || value.contains("login") { return .custom }
         return .unsupported
     }
@@ -586,7 +630,8 @@ struct LoginSheet: View {
     private func methodTitle(_ value: String) -> String {
         let lower = value.lowercased()
         if lower.contains("qr") || lower.contains("scan") { return "扫码" }
-        if BrowserSmsSession.isSmsMethod(lower) { return "浏览器短信" }
+        if lower == "browser" || lower == "browser_login" { return "浏览器登录" }
+        if Self.isBrowserSmsValue(lower) { return "浏览器验证" }
         return "账号"
     }
 
@@ -595,6 +640,35 @@ struct LoginSheet: View {
         cancelLoginWork()
         onCancel()
         dismiss()
+    }
+
+    private func updateSourceAndRetry() {
+        guard !updatingSource else { return }
+        updatingSource = true
+        let record = source.record
+        qrLoadTask?.cancel()
+        qrLoadTask = Task { @MainActor in
+            defer { updatingSource = false }
+            do {
+                let changed = try await registry.updateLocalJsSource(record)
+                if changed {
+                    if registry.activeRecord?.id == record.id {
+                        await registry.reloadActive()
+                    }
+                    qrError = nil
+                    qrUnsupported = false
+                    smsError = nil
+                } else {
+                    qrUnsupported = false
+                    qrError = "当前源脚本已是最新，但登录脚本仍不包含此登录方式，请更换内容源。"
+                    smsError = qrError
+                }
+            } catch {
+                qrUnsupported = false
+                qrError = (error as? SourceError)?.message ?? "更新源失败，请稍后重试。"
+                smsError = qrError
+            }
+        }
     }
 
     private func finishLogin() {

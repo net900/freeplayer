@@ -13,7 +13,7 @@ enum SourceStatus: Equatable {
     var message: String {
         switch self {
         case .error(let message): return message
-        case .needsRemoteGateway: return "红果需要远程网关"
+        case .needsRemoteGateway: return "需要远程网关"
         case .loading: return "正在连接内容源…"
         case .ready: return "已连接"
         case .idle: return ""
@@ -30,16 +30,19 @@ final class SourceRegistry: ObservableObject {
     @Published private(set) var active: (any SourceAdapter)?
     @Published private(set) var activeRecord: SourceRecord?
     @Published private(set) var status: SourceStatus = .idle
+    @Published private(set) var needsStartupChoice = false
     @Published private(set) var account: AccountUser = .guest {
         didSet {
             if oldValue.loggedIn != account.loggedIn || oldValue.userId != account.userId {
-                hongguoFavoriteChanges = [:]
-                hongguoFavoriteRequests = [:]
+                cloudFavoriteChanges = [:]
+                cloudFavoriteRequests = [:]
+                cloudFavoriteIds = []
             }
         }
     }
-    @Published private(set) var hongguoFavoriteChanges: [String: Bool] = [:]
-    @Published private(set) var hongguoFavoriteRequests: [String: UUID] = [:]
+    @Published private(set) var cloudFavoriteChanges: [String: Bool] = [:]
+    @Published private(set) var cloudFavoriteRequests: [String: UUID] = [:]
+    @Published private(set) var cloudFavoriteIds: Set<String> = []
 
     private let store: SourceStore
     private let settings: SettingsStore
@@ -47,6 +50,10 @@ final class SourceRegistry: ObservableObject {
     private let http: HTTPClient
     private var generation = 0
     private var activeV2Pilot: LocalJsV2Pilot?
+    private var recommendedCache: [RecommendedSource] = []
+    private var recommendedAt: TimeInterval = 0
+    private var uiTestAdapters: [String: any SourceAdapter] = [:]
+    private static let recommendedEndpoint = URL(string: "https://freeplayer.8a5.cn/api/sources?featured=1")!
 
     init(store: SourceStore, settings: SettingsStore, library: LibraryStore, http: HTTPClient) {
         self.store = store
@@ -62,11 +69,11 @@ final class SourceRegistry: ObservableObject {
     var activeManifest: SourceManifest? { active?.manifest }
 
     func supports(_ capability: String) -> Bool {
-        capabilities.has(capability)
+        SourceManifest.matches(capability: capability, in: capabilities)
     }
 
     func supportsAny(_ list: [String]) -> Bool {
-        capabilities.hasAny(list)
+        list.contains { supports($0) }
     }
 
     func recordState(_ record: SourceRecord) -> SourceStatus {
@@ -77,14 +84,14 @@ final class SourceRegistry: ObservableObject {
 
     func start() async {
         do {
-            try await store.seedBuiltins()
+            try await migrateLegacyBuiltins()
             await refreshList()
             let preferred = settings.settings.activeSourceId
-            let enabled = sources.filter(\.enabled)
-            let target = enabled.first(where: { $0.id == preferred })
-                ?? enabled.first(where: { $0.id == "jiguang" })
-                ?? enabled.first(where: { $0.id == "hongguo" && !$0.needsRemoteGateway })
-                ?? enabled.first
+            let enabled = sources.filter { $0.enabled && !$0.builtin }
+            let target = settings.settings.sourceChosen
+                ? (enabled.first(where: { $0.id == preferred }) ?? enabled.first)
+                : nil
+            needsStartupChoice = target == nil
             if let target {
                 await select(target.id, persist: true)
             } else {
@@ -95,13 +102,50 @@ final class SourceRegistry: ObservableObject {
         }
     }
 
+    /// Remove retired V1 local-gateway / DLL rows and built-in placeholders.
+    /// A previously selected, locally valid built-in JS file is retained as a
+    /// normal installed source; everything else is removed.
+    private func migrateLegacyBuiltins() async throws {
+        let records = try await store.all()
+        var removedActive = false
+        for record in records {
+            if isLegacyLocalGatewayRecord(record) {
+                try await store.delete(record.id)
+                if record.isLocalJs { Self.removeOwnedScript(record) }
+                if settings.settings.activeSourceId == record.id { removedActive = true }
+            } else if record.builtin {
+                let fileValid: Bool
+                if !record.jsPath.isEmpty,
+                   let values = try? URL(fileURLWithPath: record.jsPath)
+                    .resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                   values.isRegularFile == true, let size = values.fileSize,
+                   size > 0, size <= 2 * 1024 * 1024 {
+                    fileValid = true
+                } else {
+                    fileValid = !record.jsAsset.isEmpty
+                }
+                let keep = record.enabled && fileValid && settings.settings.activeSourceId == record.id
+                if keep {
+                    var updated = record
+                    updated.builtin = false
+                    try await store.upsert(updated)
+                } else {
+                    try await store.delete(record.id)
+                    if record.isLocalJs { Self.removeOwnedScript(record) }
+                    if settings.settings.activeSourceId == record.id { removedActive = true }
+                }
+            }
+        }
+        if removedActive { settings.setActiveSource("") }
+    }
+
     func recordedBaseUrl(for id: String) async -> String {
         (try? await store.find(id))?.baseUrl ?? ""
     }
 
     func refreshList() async {
         do {
-            sources = try await store.all()
+            sources = try await store.all().filter { !isLegacyLocalGatewayRecord($0) }
             if activeV2Pilot == nil, let current = activeRecord,
                let fresh = sources.first(where: { $0.id == current.id }) {
                 activeRecord = fresh
@@ -123,6 +167,19 @@ final class SourceRegistry: ObservableObject {
         await activate(record, persist: persist, generation: myGeneration)
     }
 
+    /// UI acceptance fixture injection. Only called by `-fp-ui-fixture` launch
+    /// arguments in `UiTestFixture`; adapters are never persisted as scripts.
+    func installUiTestSources(active: any SourceAdapter, others: [any SourceAdapter]) async throws {
+        let all = others + [active]
+        for adapter in all {
+            uiTestAdapters[adapter.record.id] = adapter
+            try await store.upsert(adapter.record)
+        }
+        await refreshList()
+        await select(active.record.id, persist: false)
+        needsStartupChoice = false
+    }
+
     /// Explicit opt-in for trusted host-provided code. It is never seeded,
     /// written to SQLite, or reconstructed from an installed source record.
     func selectTrustedV2Pilot(_ pilot: LocalJsV2Pilot) async {
@@ -131,7 +188,7 @@ final class SourceRegistry: ObservableObject {
         do {
             let existing = try await store.find(pilot.record.id)
             guard myGeneration == generation else { return }
-            guard existing == nil, pilot.record.id != "jiguang", pilot.record.id != "hongguo" else {
+            guard existing == nil else {
                 status = .error("V2 试点 ID 与已安装源冲突")
                 return
             }
@@ -163,8 +220,13 @@ final class SourceRegistry: ObservableObject {
         status = .loading
         let adapter: any SourceAdapter
         do {
-            if let pilot { adapter = LocalJsV2Source(pilot: pilot) }
-            else { adapter = try await makeAdapter(record) }
+            if let fixture = uiTestAdapters[record.id] {
+                adapter = fixture
+            } else if let pilot {
+                adapter = LocalJsV2Source(pilot: pilot)
+            } else {
+                adapter = try await makeAdapter(record)
+            }
         } catch {
             if myGeneration == generation {
                 active = nil
@@ -189,14 +251,53 @@ final class SourceRegistry: ObservableObject {
         active = adapter
         account = adapter.account
         status = .ready
+        let manifestPolicy = adapter.manifest?.raw?.obj("policy")
+        let mediaHeaders = manifestPolicy?.stringMap("media_headers") ?? [:]
+        var mediaDomains = manifestPolicy?.strList("media_domains") ?? []
+        let origins = manifestPolicy?.strList("origins") ?? []
+        if let imageHosts = try? SourceImageDecryptPolicy.validatedHosts(
+            images: adapter.manifest?.raw?.obj("images")
+        ) {
+            mediaDomains.append(contentsOf: imageHosts)
+        }
+        MediaRequestPolicy.shared.configure(headers: mediaHeaders, mediaDomains: mediaDomains, origins: origins)
+        FpArtwork.clear()
+        needsStartupChoice = false
         if persist {
-            settings.setActiveSource(record.id)
+            settings.setChosenSource(record.id)
         }
         await refreshList()
         if myGeneration == generation, pilot == nil,
            let fresh = sources.first(where: { $0.id == record.id }) {
             activeRecord = fresh
         }
+    }
+
+    /// Refresh the active protocol source manifest from its remote gateway.
+    func refreshActiveManifest() async throws {
+        guard let source = active as? ProtocolSource, activeRecord?.kind == .protocolSource else {
+            throw SourceError("仅远程网关源支持刷新清单", kind: .unsupported)
+        }
+        try await source.refreshManifest()
+        try? await store.upsert(source.record)
+        account = (try? await source.accountInfo()) ?? source.account
+        status = .ready
+        await refreshList()
+        if let fresh = sources.first(where: { $0.id == source.record.id }) {
+            activeRecord = fresh
+        }
+        let manifestPolicy = source.manifest?.raw?.obj("policy")
+        var mediaDomains = manifestPolicy?.strList("media_domains") ?? []
+        if let imageHosts = try? SourceImageDecryptPolicy.validatedHosts(
+            images: source.manifest?.raw?.obj("images")
+        ) {
+            mediaDomains.append(contentsOf: imageHosts)
+        }
+        MediaRequestPolicy.shared.configure(
+            headers: manifestPolicy?.stringMap("media_headers") ?? [:],
+            mediaDomains: mediaDomains,
+            origins: manifestPolicy?.strList("origins") ?? []
+        )
     }
 
     func reloadActive() async {
@@ -245,21 +346,48 @@ final class SourceRegistry: ObservableObject {
         active = nil
         activeV2Pilot = nil
         account = .guest
-        hongguoFavoriteChanges = [:]
-        hongguoFavoriteRequests = [:]
+        cloudFavoriteChanges = [:]
+        cloudFavoriteRequests = [:]
+        cloudFavoriteIds = []
+        MediaRequestPolicy.shared.clear()
+        SourceImageDecryptPolicy.shared.clear()
+        FpArtwork.clear()
     }
 
-    func isHongguoFavorite(_ item: Item) -> Bool {
-        account.loggedIn && (hongguoFavoriteChanges[item.id] ?? item.extraBool("favorited"))
+    func isCloudFavorite(_ item: Item) -> Bool {
+        account.loggedIn && (cloudFavoriteChanges[item.id]
+            ?? (cloudFavoriteIds.contains(item.id) || item.extraBool("favorited")))
     }
 
-    func setHongguoFavorite(source: any SourceAdapter, itemId: String, favorite: Bool) async throws -> Bool {
-        try await updateHongguoFavorite(source: source, item: .minimal(id: itemId, title: ""), target: favorite) != nil
+    /// Load show-level favorite IDs from the cloud so feed/showcase cards show
+    /// their state even when list rows omit the `favorited` flag.
+    func refreshCloudFavorites(source: any SourceAdapter) async {
+        guard let active, active === source, account.loggedIn,
+              source.usesCloudFavorites, source.supports(Cap.favorite) else { return }
+        let accountID = account.userId
+        guard let groups = try? await source.favoriteGroups() else { return }
+        guard self.active === source, account.loggedIn, account.userId == accountID else { return }
+        cloudFavoriteIds = Set(groups.filter(\.hasShowFavorite).map { $0.item.id })
     }
 
-    func toggleHongguoFavorite(source: any SourceAdapter, item: Item, toast: ToastCenter) async {
+    func refreshCloudFavorite(source: any SourceAdapter, itemId: String) async {
+        guard let active, active === source, account.loggedIn,
+              source.usesCloudFavorites, source.supports(Cap.favorite),
+              !itemId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let accountID = account.userId
+        guard let saved = try? await source.showFavoriteStatus(itemId: itemId) else { return }
+        guard self.active === source, account.loggedIn, account.userId == accountID else { return }
+        cloudFavoriteChanges[itemId] = saved
+        if saved { cloudFavoriteIds.insert(itemId) } else { cloudFavoriteIds.remove(itemId) }
+    }
+
+    func setCloudFavorite(source: any SourceAdapter, itemId: String, favorite: Bool) async throws -> Bool {
+        try await updateCloudFavorite(source: source, item: .minimal(id: itemId, title: ""), target: favorite) != nil
+    }
+
+    func toggleCloudFavorite(source: any SourceAdapter, item: Item, toast: ToastCenter) async {
         do {
-            if let target = try await updateHongguoFavorite(source: source, item: item, target: nil) {
+            if let target = try await updateCloudFavorite(source: source, item: item, target: nil) {
                 toast.show(target ? "已收藏" : "已取消收藏")
             }
         } catch {
@@ -267,41 +395,34 @@ final class SourceRegistry: ObservableObject {
         }
     }
 
-    private func updateHongguoFavorite(source: any SourceAdapter, item: Item, target: Bool?) async throws -> Bool? {
+    private func updateCloudFavorite(source: any SourceAdapter, item: Item, target: Bool?) async throws -> Bool? {
         let id = item.id
-        guard let active, active === source, source.supportsHongguoCloudCollections,
-              account.loggedIn, !id.isEmpty, hongguoFavoriteRequests[id] == nil else { return nil }
+        guard let active, active === source, source.supportsCloudCollections,
+              account.loggedIn, !id.isEmpty, cloudFavoriteRequests[id] == nil else { return nil }
         let requestID = UUID()
-        hongguoFavoriteRequests[id] = requestID
+        cloudFavoriteRequests[id] = requestID
         defer {
-            if hongguoFavoriteRequests[id] == requestID { hongguoFavoriteRequests[id] = nil }
+            if cloudFavoriteRequests[id] == requestID { cloudFavoriteRequests[id] = nil }
         }
         do {
             let favorite: Bool
             if let target { favorite = target }
-            else if let saved = hongguoFavoriteChanges[id] ?? item.extra?.optionalBool("favorited") { favorite = !saved }
+            else if let saved = cloudFavoriteChanges[id] ?? item.extra?.optionalBool("favorited") { favorite = !saved }
             else {
                 // Older/partial items may omit the account flag. Consult the cloud,
                 // never the preexisting SQLite row, before toggling an unknown state.
-                var cursor = ""
-                var seen = Set<String>()
-                var found = false
-                while seen.insert(cursor).inserted {
-                    let page = try await source.favorites(cursor: cursor, limit: 50)
-                    guard hongguoFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
-                    found = page.items.contains { $0.id == id }
-                    if found || page.next.isEmpty { break }
-                    cursor = page.next
-                }
+                let found = try await source.showFavoriteStatus(itemId: id)
+                guard cloudFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
                 favorite = !found
             }
-            guard hongguoFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
+            guard cloudFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
             try await source.setFavorite(itemId: id, favorite: favorite)
-            guard hongguoFavoriteRequests[id] == requestID else { return nil }
-            hongguoFavoriteChanges[id] = favorite
+            guard cloudFavoriteRequests[id] == requestID else { return nil }
+            cloudFavoriteChanges[id] = favorite
+            if favorite { cloudFavoriteIds.insert(id) } else { cloudFavoriteIds.remove(id) }
             return favorite
         } catch {
-            guard hongguoFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
+            guard cloudFavoriteRequests[id] == requestID, !Task.isCancelled else { return nil }
             throw error
         }
     }
@@ -321,23 +442,6 @@ final class SourceRegistry: ObservableObject {
             throw SourceError("该地址没有返回 SourceProtocol 源")
         }
         return manifests
-    }
-
-    func configureHongguo(url: String) async throws -> SourceManifest {
-        let manifests = try await gatewayManifests(url: url)
-        guard let manifest = manifests.first else {
-            throw SourceError("该地址没有返回 SourceProtocol 源")
-        }
-        guard var record = try await store.find("hongguo") else {
-            throw SourceError("内置源缺失，请重装应用")
-        }
-        record.baseUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        record.name = manifest.name.isEmpty ? record.name : manifest.name
-        record.packageVersion = manifest.version
-        record.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? ""
-        try await store.upsert(record)
-        await refreshList()
-        return manifest
     }
 
     @discardableResult
@@ -371,9 +475,27 @@ final class SourceRegistry: ObservableObject {
         return record
     }
 
-    func probeLocalJs(script: String) async throws -> SourceManifest {
-        guard script.utf8.count <= 2 * 1024 * 1024 else {
+    func probeLocalJs(script rawScript: String) async throws -> SourceManifest {
+        guard rawScript.utf8.count <= 2 * 1024 * 1024 else {
             throw SourceError("JS 源过大（上限 2 MB）")
+        }
+        let script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
+        if script.contains("__FP_SOURCE_V2") {
+            let probe = LocalJsV2Source(
+                record: SourceRecord(id: "probe", name: "预览", kind: .localJs),
+                script: script, http: http, probe: true, onRecordChanged: { _ in }
+            )
+            do {
+                try await probe.load()
+                guard let manifest = probe.manifest else {
+                    throw SourceError("脚本没有返回 manifest", kind: .js)
+                }
+                probe.close()
+                return manifest
+            } catch {
+                probe.close()
+                throw error
+            }
         }
         let probe = LocalJsSource(
             record: SourceRecord(id: "probe", name: "预览", kind: .localJs),
@@ -393,20 +515,15 @@ final class SourceRegistry: ObservableObject {
     }
 
     @discardableResult
-    func addLocalJs(script: String, packageUrl: String = "", replace: Bool = false) async throws -> SourceRecord {
-        guard script.utf8.count <= 2 * 1024 * 1024 else {
+    func addLocalJs(script rawScript: String, packageUrl: String = "", replace: Bool = false) async throws -> SourceRecord {
+        guard rawScript.utf8.count <= 2 * 1024 * 1024 else {
             throw SourceError("JS 源过大（上限 2 MB）")
         }
+        let script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
         let manifest = try await probeLocalJs(script: script)
         let baseId = manifest.id.isEmpty
             ? "js-\(Int(Date().timeIntervalSince1970) % 100000)" : manifest.id
-        if baseId == "jiguang" || baseId == "hongguo" {
-            throw SourceError("源 id 与内置源冲突，请修改脚本 id", kind: .business)
-        }
         let existing = try await store.find(baseId)
-        if existing?.builtin == true {
-            throw SourceError("内置源不能替换，可在源管理中禁用", kind: .business)
-        }
         if existing != nil && !replace {
             throw SourceError("同 id 的源已安装")
         }
@@ -417,11 +534,7 @@ final class SourceRegistry: ObservableObject {
         }
         let directory = AppPaths.jsSourceDirectory
         let file = directory.appendingPathComponent("\(recordId).js")
-        do {
-            try Data(script.utf8).write(to: file, options: .atomic)
-        } catch {
-            throw SourceError("写入源文件失败：\(error.localizedDescription)")
-        }
+        try writeScript(script, to: file)
         let previous = existing
         let record = SourceRecord(
             id: recordId,
@@ -431,7 +544,7 @@ final class SourceRegistry: ObservableObject {
             packageUrl: packageUrl,
             packageSha256: fpSHA256(Data(script.utf8)),
             packageVersion: manifest.version,
-            builtin: previous?.builtin ?? false,
+            builtin: false,
             enabled: true,
             order: previous?.order ?? ((sources.map(\.order).max() ?? 1) + 1),
             manifestJson: manifest.raw.flatMap { jsonStringify($0) } ?? ""
@@ -442,34 +555,61 @@ final class SourceRegistry: ObservableObject {
             if previous == nil { try? FileManager.default.removeItem(at: file) }
             throw error
         }
+        if let previous, previous.jsPath != file.path { Self.removeOwnedScript(previous) }
         await refreshList()
         return record
+    }
+
+    /// Removes account credentials, library state, cached media and user
+    /// preferences while keeping the installed source list.
+    func clearAllLocalData() async {
+        if let active { try? await active.logout() }
+        let current = activeRecord?.id ?? settings.settings.activeSourceId
+        closeActive()
+        let records = (try? await store.all()) ?? sources
+        for record in records {
+            try? await store.updateCredential(id: record.id, credentialJson: "")
+            CredentialStore.delete(sourceId: record.id)
+            CredentialStore.delete(sourceId: "v2auth-\(record.id)")
+            V2AuthStateStore.shared.clearSource(sourceId: record.id)
+            UserDefaults.standard.removeObject(forKey: "v2_device_\(record.id)")
+        }
+        V2AuthStateStore.shared.clearAll()
+        try? await library.clearAll()
+        settings.resetAllPreservingSources()
+        FpArtwork.clear()
+        URLCache.shared.removeAllCachedResponses()
+        await refreshList()
+        if let target = current ?? sources.first(where: { $0.enabled })?.id {
+            await select(target, persist: false)
+        } else {
+            status = .idle
+        }
     }
 
     func deleteSource(_ id: String) async throws {
         guard let record = try await store.find(id) else {
             throw SourceError("源不存在")
         }
-        guard !record.builtin else {
-            throw SourceError("内置源不能删除，可在源管理中禁用")
-        }
         if activeRecord?.id == id {
             closeActive()
             activeRecord = nil
         }
-        if !record.jsPath.isEmpty {
-            let target = URL(fileURLWithPath: record.jsPath).standardizedFileURL
-            if Self.isInsideSourcesDirectory(target) {
-                try? FileManager.default.removeItem(at: target)
-            }
-        } else if record.isLocalJs,
-                  id.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil {
-            let path = AppPaths.jsSourceDirectory.appendingPathComponent("\(id).js")
-            try? FileManager.default.removeItem(at: path)
-        }
+        Self.removeOwnedScript(record)
         try await store.delete(id)
         try? await library.deleteSourceData(sourceId: id)
         CredentialStore.delete(sourceId: id)
+        CredentialStore.delete(sourceId: "v2auth-\(id)")
+        V2AuthStateStore.shared.clearSource(sourceId: id)
+        UserDefaults.standard.removeObject(forKey: "v2_device_\(id)")
+        if !record.manifestJson.isEmpty, let manifest = parseJSONObject(record.manifestJson) {
+            let manifestId = manifest.str("id").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !manifestId.isEmpty, manifestId != id {
+                CredentialStore.delete(sourceId: "v2auth-\(manifestId)")
+                V2AuthStateStore.shared.clearSource(sourceId: manifestId)
+                UserDefaults.standard.removeObject(forKey: "v2_device_\(manifestId)")
+            }
+        }
         await refreshList()
         if activeRecord == nil {
             if let next = sources.first(where: { $0.enabled && !$0.needsRemoteGateway }) ?? sources.first(where: \.enabled) {
@@ -503,6 +643,404 @@ final class SourceRegistry: ObservableObject {
         }
     }
 
+    // MARK: - recommended sources
+
+    func cachedRecommended() -> [RecommendedSource] {
+        if !recommendedCache.isEmpty { return recommendedCache }
+        let file = AppPaths.applicationSupport.appendingPathComponent("recommended_sources.json")
+        guard let data = try? Data(contentsOf: file), data.count <= 512 * 1024,
+              let payload = parseJSONObject(data),
+              let rows = payload.arr("sources") else { return [] }
+        let list = objects(from: rows).compactMap(RecommendedSource.init)
+        if !list.isEmpty {
+            recommendedCache = list
+            recommendedAt = TimeInterval(payload.long("saved_at")) / 1000
+        }
+        return list
+    }
+
+    func fetchRecommended(force: Bool = false) async throws -> [RecommendedSource] {
+        let now = Date().timeIntervalSince1970
+        if !force {
+            if recommendedCache.isEmpty { _ = cachedRecommended() }
+            if !recommendedCache.isEmpty, now - recommendedAt >= 0, now - recommendedAt < 12 * 3600 {
+                return recommendedCache
+            }
+        }
+        do {
+            var request = URLRequest(url: Self.recommendedEndpoint)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await http.send(request, timeout: 20, cookieStore: nil, retries: 1)
+            guard (200...299).contains(response.statusCode) else {
+                throw SourceError("HTTP \(response.statusCode)", code: response.statusCode, kind: .http)
+            }
+            guard data.count <= 2 * 1024 * 1024 else { throw SourceError("推荐源数据过大", kind: .parse) }
+            guard let root = parseJSONObject(data) else {
+                throw SourceError("推荐源格式不正确", kind: .parse)
+            }
+            let rows = root.arr("sources") ?? root.obj("data")?.arr("sources") ?? []
+            let list = objects(from: rows).compactMap(RecommendedSource.init)
+            recommendedCache = list
+            recommendedAt = now
+            saveRecommendedDisk(list, savedAt: now)
+            return list
+        } catch {
+            if !recommendedCache.isEmpty { return recommendedCache }
+            throw error
+        }
+    }
+
+    private func saveRecommendedDisk(_ list: [RecommendedSource], savedAt: TimeInterval) {
+        let payload: JSONObject = [
+            "saved_at": Int64(savedAt * 1000),
+            "sources": list.map(\.rawJSON),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        try? data.write(to: AppPaths.applicationSupport.appendingPathComponent("recommended_sources.json"),
+                         options: .atomic)
+    }
+
+    @discardableResult
+    func installRecommended(_ source: RecommendedSource, updateOnly: SourceRecord? = nil) async throws -> SourceRecord {
+        switch source.kind {
+        case "local-js":
+            guard !source.packageUrl.isEmpty else { throw SourceError("推荐源没有下载地址") }
+            let bytes = try await downloadBytes(source.packageUrl, maxBytes: 2 * 1024 * 1024)
+            let sidecar = await fetchSidecarSha(source.packageUrl)
+            if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
+                throw SourceError("源包 SHA-256 与校验文件不匹配")
+            }
+            guard let script = String(data: bytes, encoding: .utf8) else {
+                throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
+            }
+            return try await installLocalScript(
+                sourceName: source.name, script: script,
+                packageUrl: source.packageUrl, packageSha256: fpSHA256(bytes),
+                packageVersion: source.packageVersion, updateOnly: updateOnly
+            )
+        case "gateway":
+            throw SourceError("旧版本地核心已停用，请安装本地 JS 源")
+        case "online":
+            guard !source.url.isEmpty else { throw SourceError("推荐源没有地址") }
+            return try await addProtocol(url: source.url)
+        default:
+            throw SourceError("未知的源类型 \(source.kind)")
+        }
+    }
+
+    func probeRemoteJs(url rawURL: String) async throws -> SourceManifest {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw SourceError("地址不能为空") }
+        let bytes = try await downloadBytes(trimmed, maxBytes: 2 * 1024 * 1024)
+        let sidecar = await fetchSidecarSha(trimmed)
+        if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
+            throw SourceError("源脚本 SHA-256 与校验文件不一致")
+        }
+        guard let script = String(data: bytes, encoding: .utf8) else {
+            throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
+        }
+        return try await probeLocalJs(script: script)
+    }
+
+    @discardableResult
+    func addJsUrl(_ rawURL: String) async throws -> SourceRecord {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw SourceError("地址不能为空") }
+        let bytes = try await downloadBytes(trimmed, maxBytes: 2 * 1024 * 1024)
+        let sidecar = await fetchSidecarSha(trimmed)
+        if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
+            throw SourceError("源脚本 SHA-256 与校验文件不一致")
+        }
+        guard let script = String(data: bytes, encoding: .utf8) else {
+            throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
+        }
+        return try await installLocalScript(
+            sourceName: "", script: script, packageUrl: trimmed,
+            packageSha256: fpSHA256(bytes), packageVersion: "", updateOnly: nil
+        )
+    }
+
+    /// Bundled official snapshots keep critical sources usable even when the
+    /// remote script distribution is temporarily stale. Matching is by the
+    /// manifest id (no source-specific branches) and only a strictly newer
+    /// semantic version may replace the installed/downloaded script.
+    private func bundledScript(manifestId: String) -> String? {
+        guard !manifestId.isEmpty,
+              manifestId.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        let candidates: [String?] = [nil, "BundledSources", "Resources/BundledSources"]
+        for directory in candidates {
+            guard let url = Bundle.main.url(forResource: manifestId, withExtension: "js",
+                                            subdirectory: directory),
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = values.fileSize, size > 0, size <= 2 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url),
+                  let text = String(data: data, encoding: .utf8) else { continue }
+            return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        }
+        return nil
+    }
+
+    private static func versionIsNewer(_ candidate: String, than current: String) -> Bool {
+        let left = candidate.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        let right = current.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        guard !left.isEmpty else { return false }
+        for index in 0..<max(left.count, right.count) {
+            let l = index < left.count ? left[index] : 0
+            let r = index < right.count ? right[index] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    private func writeScript(_ script: String, to file: URL) throws {
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data(script.utf8).write(to: file, options: .atomic)
+        } catch {
+            throw SourceError("写入源文件失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func applyBundledScript(_ bundled: String, manifest: SourceManifest,
+                                    to existing: SourceRecord) async throws {
+        let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(existing.id).js")
+        try writeScript(bundled, to: file)
+        var updated = existing
+        updated.jsPath = file.path
+        updated.packageSha256 = fpSHA256(Data(bundled.utf8))
+        updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
+        updated.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson
+        updated.enabled = true
+        updated.builtin = false
+        try await store.upsert(updated)
+        if existing.jsPath != file.path { Self.removeOwnedScript(existing) }
+        await refreshList()
+        if activeRecord?.id == existing.id { activeRecord = updated }
+    }
+
+    private func installLocalScript(sourceName: String, script rawScript: String, packageUrl: String,
+                                    packageSha256: String, packageVersion: String,
+                                    updateOnly: SourceRecord?) async throws -> SourceRecord {
+        var script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
+        let bytes = Data(script.utf8)
+        guard !bytes.isEmpty, bytes.count <= 2 * 1024 * 1024 else {
+            throw SourceError("JS 源过大或为空")
+        }
+        var sha = packageSha256.isEmpty ? fpSHA256(bytes) : packageSha256.lowercased()
+        var manifest = try await probeLocalJs(script: script)
+        if !manifest.id.isEmpty, let bundled = bundledScript(manifestId: manifest.id),
+           let bundledManifest = try? await probeLocalJs(script: bundled),
+           bundledManifest.id == manifest.id,
+           Self.versionIsNewer(bundledManifest.version, than: manifest.version) {
+            script = bundled
+            manifest = bundledManifest
+            sha = fpSHA256(Data(script.utf8))
+        }
+        let manifestId = manifest.id.isEmpty
+            ? "js-\(Int(Date().timeIntervalSince1970) % 100000)" : manifest.id
+        let metaName = sourceName.isEmpty
+            ? (manifest.name.isEmpty ? manifestId : manifest.name) : sourceName
+        let metaVersion = manifest.version.isEmpty ? packageVersion : manifest.version
+
+        var existing: SourceRecord?
+        var recordId: String
+        if let updateOnly {
+            guard let found = try await store.find(updateOnly.id), found.enabled else {
+                throw SourceError("该源已被卸载或更新")
+            }
+            existing = found
+            recordId = found.id
+        } else {
+            let all = try await store.all().filter { $0.enabled && $0.kind == .localJs }
+            let pkg = normalizedSourceURL(packageUrl)
+            if !pkg.isEmpty, let same = all.first(where: { normalizedSourceURL($0.packageUrl) == pkg }) {
+                existing = same
+                recordId = same.id
+            } else if let duplicate = try await store.find(manifestId), duplicate.enabled,
+                      duplicate.kind == .localJs,
+                      duplicate.packageSha256.lowercased() == sha.lowercased(),
+                      duplicate.packageUrl == packageUrl || duplicate.packageUrl.isEmpty || packageUrl.isEmpty {
+                return duplicate
+            } else {
+                recordId = try await uniqueSourceId(manifestId)
+            }
+        }
+        guard recordId.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil else {
+            throw SourceError("源 id 无效", kind: .js)
+        }
+        let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(recordId).js")
+        try writeScript(script, to: file)
+        let record = SourceRecord(
+            id: recordId,
+            name: metaName,
+            kind: .localJs,
+            jsPath: file.path,
+            packageUrl: packageUrl,
+            packageSha256: sha,
+            packageVersion: metaVersion,
+            builtin: false,
+            enabled: true,
+            order: existing?.order ?? ((sources.map(\.order).max() ?? 1) + 1),
+            manifestJson: manifest.raw.flatMap { jsonStringify($0) } ?? ""
+        )
+        do {
+            try await store.upsert(record)
+        } catch {
+            if existing == nil { try? FileManager.default.removeItem(at: file) }
+            throw error
+        }
+        if let existing, existing.jsPath != file.path { Self.removeOwnedScript(existing) }
+        await refreshList()
+        return record
+    }
+
+    private func uniqueSourceId(_ candidate: String) async throws -> String {
+        if (try? await store.find(candidate)) == nil { return candidate }
+        let base = String(candidate.prefix(40))
+        for _ in 0..<8 {
+            let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)
+            let next = "\(base)_\(suffix)"
+            if (try? await store.find(next)) == nil { return next }
+        }
+        throw SourceError("无法生成唯一源 id", kind: .business)
+    }
+
+    func updateLocalJsSource(_ record: SourceRecord) async throws -> Bool {
+        guard record.kind == .localJs else { throw SourceError("只有本地 JS 源支持脚本更新") }
+        guard !record.packageUrl.isEmpty else { throw SourceError("此源没有脚本地址，无法在线更新") }
+        guard let existing = try await store.find(record.id) else {
+            throw SourceError("该源已被卸载")
+        }
+        let existingManifest = parseJSONObject(existing.manifestJson).map(SourceManifest.from)
+        let manifestId = existingManifest?.id ?? ""
+        let existingVersion = existing.packageVersion
+        if !manifestId.isEmpty, let bundled = bundledScript(manifestId: manifestId),
+           let bundledManifest = try? await probeLocalJs(script: bundled),
+           bundledManifest.id == manifestId,
+           Self.versionIsNewer(bundledManifest.version, than: existingVersion) {
+            try await applyBundledScript(bundled, manifest: bundledManifest, to: existing)
+            return true
+        }
+        let current = currentScriptBytes(existing)
+        let announced = await fetchSidecarSha(record.packageUrl)
+        if let announced, let current, SourceHashes.matches(current, expected: announced) {
+            return false
+        }
+        let bytes = try await downloadBytes(record.packageUrl, maxBytes: 2 * 1024 * 1024)
+        if let announced, !SourceHashes.matches(bytes, expected: announced) {
+            throw SourceError("源脚本 SHA-256 与校验文件不一致")
+        }
+        if let current, SourceHashes.equivalent(bytes, current) { return false }
+        guard let scriptRaw = String(data: bytes, encoding: .utf8) else {
+            throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
+        }
+        let script = scriptRaw.hasPrefix("\u{FEFF}") ? String(scriptRaw.dropFirst()) : scriptRaw
+        var manifest = try await probeLocalJs(script: script)
+        if !manifest.id.isEmpty, let bundled = bundledScript(manifestId: manifest.id),
+           let bundledManifest = try? await probeLocalJs(script: bundled),
+           bundledManifest.id == manifest.id,
+           Self.versionIsNewer(bundledManifest.version, than: manifest.version) {
+            try await applyBundledScript(bundled, manifest: bundledManifest, to: existing)
+            return true
+        }
+        // Never downgrade a newer bundled/installed snapshot to an older remote script.
+        if !manifest.version.isEmpty, Self.versionIsNewer(existingVersion, than: manifest.version) {
+            return false
+        }
+        let finalBytes = Data(script.utf8)
+        let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(record.id).js")
+        try writeScript(script, to: file)
+        var updated = existing
+        updated.jsPath = file.path
+        updated.packageUrl = existing.packageUrl.isEmpty ? record.packageUrl : existing.packageUrl
+        updated.packageSha256 = fpSHA256(finalBytes)
+        updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
+        updated.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson
+        updated.enabled = true
+        updated.builtin = false
+        try await store.upsert(updated)
+        if existing.jsPath != file.path { Self.removeOwnedScript(existing) }
+        await refreshList()
+        if activeRecord?.id == record.id { activeRecord = updated }
+        return true
+    }
+
+    func checkJsUpdate(_ record: SourceRecord) async -> Bool {
+        guard record.kind == .localJs, !record.packageUrl.isEmpty else { return false }
+        let current = currentScriptBytes(record)
+        if let manifest = parseJSONObject(record.manifestJson).map(SourceManifest.from),
+           let current, let bundled = bundledScript(manifestId: manifest.id),
+           SourceHashes.equivalent(Data(bundled.utf8), current) {
+            return false
+        }
+        if let announced = await fetchSidecarSha(record.packageUrl) {
+            return current == nil || !SourceHashes.matches(current!, expected: announced)
+        }
+        guard let bytes = try? await downloadBytes(record.packageUrl, maxBytes: 2 * 1024 * 1024) else {
+            return false
+        }
+        return current == nil || !SourceHashes.equivalent(bytes, current!)
+    }
+
+    func syncInstalledLocalSources() async -> [String] {
+        let records = (try? await store.all())?.filter {
+            $0.enabled && $0.kind == .localJs && !$0.packageUrl.isEmpty
+        } ?? []
+        var updated: [String] = []
+        for record in records {
+            do {
+                if try await updateLocalJsSource(record) { updated.append(record.id) }
+            } catch {
+                continue
+            }
+        }
+        if let activeId = activeRecord?.id, updated.contains(activeId) {
+            await reloadActive()
+        }
+        return updated
+    }
+
+    private func currentScriptBytes(_ record: SourceRecord) -> Data? {
+        guard !record.jsPath.isEmpty else { return nil }
+        let target = URL(fileURLWithPath: record.jsPath).standardizedFileURL
+        guard Self.isInsideSourcesDirectory(target),
+              let values = try? target.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size > 0, size <= 2 * 1024 * 1024 else { return nil }
+        return try? Data(contentsOf: target)
+    }
+
+    private func downloadBytes(_ rawURL: String, maxBytes: Int) async throws -> Data {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty, !HostPolicy.isPrivate(host),
+              url.user == nil, url.password == nil else {
+            throw SourceError("源下载地址无效")
+        }
+        var request = URLRequest(url: url)
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        let (data, response) = try await http.send(request, timeout: 20, cookieStore: nil, retries: 1)
+        guard (200...299).contains(response.statusCode) else {
+            throw SourceError("下载失败（HTTP \(response.statusCode)）", code: response.statusCode, kind: .http)
+        }
+        guard !data.isEmpty else { throw SourceError("下载为空", kind: .parse) }
+        guard data.count <= maxBytes else { throw SourceError("下载内容过大", kind: .parse) }
+        return data
+    }
+
+    private func fetchSidecarSha(_ packageUrl: String) async -> String? {
+        guard let url = SourceHashes.sidecarURL(for: packageUrl) else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("text/plain, */*", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await http.send(request, timeout: 8, cookieStore: nil, retries: 0),
+              (200...299).contains(response.statusCode), data.count <= 8192,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return SourceHashes.parseSidecar(text)
+    }
+
     // MARK: - internals
 
     private func makeAdapter(_ record: SourceRecord) async throws -> any SourceAdapter {
@@ -512,7 +1050,9 @@ final class SourceRegistry: ObservableObject {
             }
         }
         switch record.kind {
-        case .gateway, .protocolSource:
+        case .gateway:
+            throw SourceError("旧版本地网关已停用，请安装本地 JS 源")
+        case .protocolSource:
             guard !record.baseUrl.isEmpty else {
                 throw SourceError("需要远程网关")
             }
@@ -523,6 +1063,21 @@ final class SourceRegistry: ObservableObject {
         case .localJs:
             guard let script = await loadScript(record) else {
                 throw SourceError("本地 JS 源文件缺失")
+            }
+            if script.contains("__FP_SOURCE_V2") {
+                let library = self.library
+                let localLibrary = V2LocalLibrary(
+                    followItems: { sourceId in
+                        ((try? await library.follows(sourceId: sourceId)) ?? []).map { $0.toItem() }
+                    },
+                    reservationItems: { sourceId in
+                        ((try? await library.reservations(sourceId: sourceId)) ?? []).map { $0.toItem() }
+                    }
+                )
+                return LocalJsV2Source(
+                    record: record, script: script, http: http,
+                    localLibrary: localLibrary, onRecordChanged: onChange
+                )
             }
             return LocalJsSource(record: record, script: script, http: http, onRecordChanged: onChange)
         }
@@ -568,6 +1123,21 @@ final class SourceRegistry: ObservableObject {
     private nonisolated static func isInsideSourcesDirectory(_ url: URL) -> Bool {
         let directory = AppPaths.jsSourceDirectory.standardizedFileURL.path
         return url.standardizedFileURL.path.hasPrefix(directory + "/")
+    }
+
+    private static func removeOwnedScript(_ record: SourceRecord) {
+        var candidates: [URL] = []
+        if !record.jsPath.isEmpty { candidates.append(URL(fileURLWithPath: record.jsPath)) }
+        if record.isLocalJs,
+           record.id.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil {
+            candidates.append(AppPaths.jsSourceDirectory.appendingPathComponent("\(record.id).js"))
+        }
+        for candidate in candidates {
+            let target = candidate.standardizedFileURL
+            if isInsideSourcesDirectory(target) {
+                try? FileManager.default.removeItem(at: target)
+            }
+        }
     }
 
     private func persistAdapterRecord(_ updated: SourceRecord) async {

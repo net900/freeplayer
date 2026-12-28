@@ -19,10 +19,21 @@ struct DiscoverView: View {
     }
 }
 
+private struct CatalogTabRoute: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let kind: String
+    let param: String
+}
+
 private struct DiscoverCatalog: View {
     let source: any SourceAdapter
     let selectionRevision: UInt64
+    @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var together: TogetherSession
+    @EnvironmentObject private var coordinator: PlayerCoordinator
+    @State private var showTogether = false
     @State private var items: [Item] = []
     @State private var next = ""
     @State private var visited = Set<String>()
@@ -44,40 +55,112 @@ private struct DiscoverCatalog: View {
     }
 
     private var caps: Set<String> { source.capabilities }
-    private var rankFirst: Bool { source.usesHongguoRankContract && caps.has(Cap.rank) }
-    private var hasPosters: Bool { caps.hasAny([Cap.new, Cap.category, Cap.feed]) }
+    private var rankFirst: Bool { source.supports(Cap.rankMeta) && caps.has(Cap.rank) }
+    private var hasPosters: Bool {
+        caps.hasAny([Cap.new, Cap.category, Cap.feed]) && (source.supportsGenericCategoryBrowse || caps.hasAny([Cap.new, Cap.feed]))
+    }
     private var categoryFirst: Bool {
-        caps.has(Cap.category) && (source.presentsShortDramaFeed || !caps.has(Cap.new))
+        source.supportsGenericCategoryBrowse && (source.presentsShortDramaFeed || !caps.has(Cap.new))
+    }
+
+    private var catalogTabs: [CatalogTabRoute] {
+        var tabs: [CatalogTabRoute] = []
+        var channels: [CatalogTabRoute] = []
+        var seen = Set<String>()
+        let loggedIn = registry.account.loggedIn
+        for tab in source.uiManifest.homeTabs where !tab.title.isEmpty {
+            if tab.requiresAuth && !loggedIn { continue }
+            let route: CatalogTabRoute?
+            if tab.channel.isEmpty && !tab.categoryTag.isEmpty {
+                route = caps.has(Cap.category)
+                    ? CatalogTabRoute(id: "category|" + tab.categoryTag, title: tab.title,
+                                      kind: "category", param: tab.categoryTag)
+                    : nil
+            } else if caps.has(Cap.feed) {
+                route = CatalogTabRoute(id: "feed|" + tab.channel, title: tab.title,
+                                        kind: "feed", param: tab.channel)
+            } else {
+                route = nil
+            }
+            if let route, seen.insert(route.id).inserted { channels.append(route) }
+        }
+        if caps.has(Cap.rank) {
+            tabs.append(CatalogTabRoute(id: "rank", title: "排行榜", kind: "rank", param: ""))
+        }
+        let browse: CatalogTabRoute?
+        if source.supportsGenericCategoryBrowse {
+            browse = CatalogTabRoute(id: "category|", title: "片库", kind: "category", param: "")
+        } else if source.hasCustomCategoryOverviewPage {
+            browse = nil
+        } else if let first = channels.first {
+            browse = CatalogTabRoute(id: first.id, title: "片库", kind: first.kind, param: first.param)
+        } else if caps.has(Cap.feed) {
+            browse = CatalogTabRoute(id: "feed|", title: "片库", kind: "feed", param: "")
+        } else {
+            browse = nil
+        }
+        if let browse { tabs.append(browse) }
+        if caps.has(Cap.new) {
+            tabs.append(CatalogTabRoute(id: "new", title: "新上", kind: "new", param: ""))
+        }
+        for route in channels where route.id != browse?.id {
+            tabs.append(route)
+        }
+        if tabs.isEmpty {
+            if caps.has(Cap.new) {
+                tabs.append(CatalogTabRoute(id: "new", title: "最近上新", kind: "new", param: ""))
+            } else if caps.has(Cap.feed) {
+                tabs.append(CatalogTabRoute(id: "feed|", title: "推荐", kind: "feed", param: ""))
+            } else if source.supportsGenericCategoryBrowse {
+                tabs.append(CatalogTabRoute(id: "category|", title: "全部作品", kind: "category", param: ""))
+            }
+        }
+        return tabs
+    }
+
+    private var currentTab: CatalogTabRoute? {
+        let tabs = catalogTabs
+        guard !tabs.isEmpty else { return nil }
+        return tabs[min(max(section, 0), tabs.count - 1)]
     }
 
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            if rankFirst && hasPosters {
-                FpTabRow(titles: ["排行榜", "片库"], selected: Binding(
-                    get: { section }, set: { value in
+            let tabs = catalogTabs
+            if tabs.count > 1 {
+                FpTabRow(titles: tabs.map(\.title), selected: Binding(
+                    get: { min(max(section, 0), tabs.count - 1) },
+                    set: { value in
                         section = value
                         sectionRevision &+= 1
                     }
                 ))
-            } else if rankFirst {
-                FpSectionHeader(title: "排行榜")
+            } else if let only = tabs.first, only.kind == "rank" {
+                FpSectionHeader(title: only.title)
             }
-            if rankFirst && section == 0 {
+            if let tab = currentTab, tab.kind == "rank" {
                 RankContent(source: source, embedded: true, model: rankModel, topRequest: topRequest)
             } else {
                 catalog
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
+        .sheet(isPresented: $showTogether) {
+            TogetherJoinSheet(together: together) { state in
+                await TogetherJoinRouter.open(state, fallbackSourceId: source.record.id,
+                                              registry: registry, coordinator: coordinator)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private var catalog: some View {
         DiscoverScroll(topRequest: topRequest) {
             LazyVStack(alignment: .leading, spacing: FpSpacing.x4) {
-                shortcuts(includeRank: !rankFirst)
                 if hasPosters {
-                    FpSectionHeader(title: categoryFirst ? "全部作品" : caps.has(Cap.new) ? "最近上新" : "推荐")
+                    FpSectionHeader(title: currentTab?.title ?? (categoryFirst ? "全部作品" : caps.has(Cap.new) ? "最近上新" : "推荐"))
                     if items.isEmpty && (loading || (!loaded && error == nil)) {
                         DiscoverSkeleton()
                     } else if items.isEmpty && next.isEmpty && error == nil {
@@ -97,14 +180,24 @@ private struct DiscoverCatalog: View {
             .padding(.bottom, FpSpacing.x8)
         }
         .refreshable { await load(reset: true) }
-        .task { if !loaded { await load(reset: true) } }
+        .task(id: "\(selectionRevision)|\(section)") {
+            loaded = false
+            items = []
+            next = ""
+            visited = []
+            error = nil
+            await load(reset: true)
+        }
     }
 
     private var titleBar: some View {
         FpTopBar(title: source.presentsShortDramaFeed ? "短剧库" : "发现") {
             HStack(spacing: 4) {
-                if caps.has(Cap.category) { tool("分类", FpIcons.category, .category(tag: "")) }
+                V2NavButton(source: source)
+                if source.supportsGenericCategoryBrowse { tool("分类", FpIcons.category, .category(tag: "")) }
                 if caps.has(Cap.calendar) { tool("日历", FpIcons.calendar, .calendar) }
+                FpIconButton(icon: "person.2", label: "一起看") { showTogether = true }
+                    .accessibilityIdentifier("together-entry")
                 if caps.has(Cap.search) {
                     FpIconButton(icon: FpIcons.search, label: "搜索") { navigation.open(.search) }
                 }
@@ -114,17 +207,21 @@ private struct DiscoverCatalog: View {
 
     private func tool(_ title: String, _ symbol: String, _ route: AppRoute) -> some View {
         Button { navigation.open(route) } label: {
-            VStack(spacing: 2) {
-                Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(FpColor.accent)
-                Text(title).fpFont(.micro).foregroundStyle(FpColor.text)
-            }.frame(minWidth: 44, minHeight: 48).contentShape(Rectangle())
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+                Text(title).fpFont(.micro)
+            }
+            .foregroundStyle(FpColor.text)
+            .padding(.horizontal, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }.buttonStyle(FpCardButtonStyle()).accessibilityLabel(title)
     }
 
     @ViewBuilder private func shortcuts(includeRank: Bool) -> some View {
         if (includeRank && caps.has(Cap.rank)) || caps.has(Cap.new) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: FpSpacing.x5) {
+                HStack(spacing: FpSpacing.x2) {
                     if includeRank && caps.has(Cap.rank) { link("排行榜", FpIcons.rankFill, .rank) }
                     if caps.has(Cap.new) { link("新上", FpIcons.new, .new) }
                 }
@@ -151,11 +248,21 @@ private struct DiscoverCatalog: View {
 
     private func link(_ title: String, _ icon: String, _ route: AppRoute) -> some View {
         Button { navigation.open(route) } label: {
-            VStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(FpColor.accent).accessibilityHidden(true)
-                Text(title).fpFont(.micro).foregroundStyle(FpColor.text2)
-            }.frame(minWidth: 54, minHeight: 58).contentShape(Rectangle())
+            HStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(FpColor.text).accessibilityHidden(true)
+                Text(title).fpFont(.body).fontWeight(.medium).foregroundStyle(FpColor.text)
+                Image(systemName: FpIcons.chevronRight).font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(FpColor.text3).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
         }.buttonStyle(FpCardButtonStyle())
     }
 
@@ -167,12 +274,25 @@ private struct DiscoverCatalog: View {
         let cursor = reset ? "" : next
         do {
             let page: ItemPage
-            if categoryFirst {
-                page = try await source.category(params: [:], cursor: cursor, limit: 24)
-            } else if caps.has(Cap.new) {
+            let tab = currentTab
+            switch tab?.kind ?? "" {
+            case "category":
+                let tag = tab?.param ?? ""
+                page = try await source.category(params: tag.isEmpty ? [:] : ["tag": tag],
+                                                 cursor: cursor, limit: 24)
+            case "feed":
+                page = try await source.feed(channel: tab?.param ?? "", cursor: cursor, limit: 24,
+                                             refresh: reset && loaded)
+            case "new":
                 page = try await source.newItems(gender: "2", cursor: cursor, limit: 24)
-            } else {
-                page = try await source.feed(channel: "", cursor: cursor, limit: 24, refresh: reset && loaded)
+            default:
+                if categoryFirst {
+                    page = try await source.category(params: [:], cursor: cursor, limit: 24)
+                } else if caps.has(Cap.new) {
+                    page = try await source.newItems(gender: "2", cursor: cursor, limit: 24)
+                } else {
+                    page = try await source.feed(channel: "", cursor: cursor, limit: 24, refresh: reset && loaded)
+                }
             }
             try Task.checkCancellation()
             if reset { visited.removeAll() }
@@ -227,13 +347,22 @@ struct DiscoverScroll<Content: View>: View {
 private let posterColumns = [GridItem(.adaptive(minimum: 90, maximum: 154), spacing: FpSpacing.x2, alignment: .top)]
 
 struct DiscoverSkeleton: View {
+    var ratio: CGFloat? = nil
+    var count: Int = 8
+    var minWidth: CGFloat = 90
+    var maxWidth: CGFloat = 154
+    @Environment(\.fpDisplay) private var display
+
+    private var resolvedRatio: CGFloat {
+        ratio ?? (display.landscape() ? 16.0 / 9.0 : 3.0 / 4.0)
+    }
+
     var body: some View {
-        LazyVGrid(columns: posterColumns, spacing: FpSpacing.x4) {
-            ForEach(0..<6, id: \.self) { _ in
-                VStack(spacing: 6) {
-                    FpSkeleton(height: 140)
-                    FpSkeleton(height: 12)
-                }
+        let columns = [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth),
+                                spacing: FpSpacing.x2, alignment: .top)]
+        LazyVGrid(columns: columns, alignment: .leading, spacing: FpSpacing.x4) {
+            ForEach(0..<count, id: \.self) { _ in
+                FpPosterSkeleton(ratio: resolvedRatio)
             }
         }
         .padding(.horizontal, FpSpacing.x4)
@@ -245,6 +374,8 @@ struct DiscoverSkeleton: View {
 struct DiscoverGrid: View {
     let items: [Item]
     var numbered = false
+    var reservedIds: Set<String> = []
+    var onReserve: ((Item) -> Void)? = nil
     var onLast: (() -> Void)? = nil
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var navigation: NavigationCoordinator
@@ -267,6 +398,21 @@ struct DiscoverGrid: View {
                         }
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if reservedIds.contains(item.id) {
+                        Text("已预约")
+                            .fpFont(.micro).foregroundStyle(FpColor.onAccent)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(FpColor.accent, in: Capsule())
+                            .padding(6)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contextMenu {
+                    if let onReserve {
+                        Button(reservedIds.contains(item.id) ? "取消预约" : "预约") { onReserve(item) }
+                    }
+                }
                 .onAppear { if index == items.count - 1 { onLast?() } }
             }
         }
@@ -279,7 +425,8 @@ struct DiscoverGrid: View {
             navigation.openDetail(item)
         } else if source.supports(Cap.play) {
             player.open(PlaybackRequest(sourceId: source.record.id, itemId: item.id,
-                                         title: item.title, cover: item.cover, episodeId: item.extraString("vid")))
+                                         title: item.title, cover: item.cover, episodeId: item.extraString("vid"),
+                                         contentType: item.extraString("content_type")))
         }
     }
 }

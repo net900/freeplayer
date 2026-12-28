@@ -9,6 +9,21 @@ extension Color {
         let blue = Double(hex & 0xFF) / 255
         self.init(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
     }
+
+    init?(hexString: String) {
+        var value = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("#") { value.removeFirst() }
+        guard value.count == 6 || value.count == 8, let number = UInt32(value, radix: 16) else { return nil }
+        if value.count == 6 {
+            self.init(hex: number)
+        } else {
+            let red = Double((number >> 24) & 0xFF) / 255
+            let green = Double((number >> 16) & 0xFF) / 255
+            let blue = Double((number >> 8) & 0xFF) / 255
+            let alpha = Double(number & 0xFF) / 255
+            self.init(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
+        }
+    }
 }
 
 extension UIColor {
@@ -20,23 +35,61 @@ extension UIColor {
     }
 }
 
-/// Ink-blue canvas and warm lettering; playback stays dark in either app theme.
+/// OpenUI Intelligent UI palette, spacing and radii. The app chrome and
+/// content surfaces share the same neutral ink washes, soft status accents and
+/// compact geometry so every screen reads as one system.
 enum FpColor {
-    static let bg = dynamic(dark: 0x0B0F17, light: 0xF7F4EF)
-    static let surfaceRaised = dynamic(dark: 0x171D28, light: 0xECE6DC)
-    static let text = dynamic(dark: 0xF8F3EA, light: 0x24211F)
-    static let text2 = dynamic(dark: 0xC5C0B7, light: 0x514841)
-    static let text3 = dynamic(dark: 0xADA294, light: 0x655B50)
+    private static func ui(_ pick: @escaping (IntelligentTheme) -> ThemeColor,
+                           alpha: Double = 1) -> Color {
+        Color(uiColor: UIColor { traits in
+            let theme = IntelligentTheme.forScheme(traits.userInterfaceStyle == .dark ? .dark : .light)
+            let color = pick(theme)
+            return UIColor(red: color.red, green: color.green, blue: color.blue,
+                           alpha: color.alpha * CGFloat(alpha))
+        })
+    }
+
+    private static func composite(_ pickBackground: @escaping (IntelligentTheme) -> ThemeColor,
+                                  _ pickOverlay: @escaping (IntelligentTheme) -> ThemeColor) -> Color {
+        Color(uiColor: UIColor { traits in
+            let theme = IntelligentTheme.forScheme(traits.userInterfaceStyle == .dark ? .dark : .light)
+            let background = pickBackground(theme)
+            let overlay = pickOverlay(theme)
+            let alpha = overlay.alpha
+            return UIColor(
+                red: overlay.red * alpha + background.red * (1 - alpha),
+                green: overlay.green * alpha + background.green * (1 - alpha),
+                blue: overlay.blue * alpha + background.blue * (1 - alpha),
+                alpha: 1
+            )
+        })
+    }
+
+    // A warm charcoal canvas with a sand-gold accent, matching the app icon.
+    // Flat surfaces and transparent icons keep content in focus; only the
+    // floating bottom navigation uses glass.
+    static let bg = dynamic(dark: 0x08090C, light: 0xF5F4F0)
+    static let surfaceRaised = dynamic(dark: 0x13151A, light: 0xFFFFFF)
+    static let surfaceStrong = dynamic(dark: 0x1B1E25, light: 0xEFEDE7)
+    static let text = dynamic(dark: 0xF5F3EE, light: 0x15130F)
+    static let text2 = dynamic(dark: 0xA7A7AE, light: 0x5C5A54)
+    static let text3 = dynamic(dark: 0x6F7078, light: 0x8A877F)
     static let accent = dynamic(dark: 0xE9C18E, light: 0x76562E)
-    static let onAccent = dynamic(dark: 0x211A13, light: 0xFFFFFF)
-    /// Error/destructive copy. Both values clear 4.5:1 on `bg` and `surfaceRaised`.
-    static let danger = dynamic(dark: 0xFF8A8A, light: 0xA92B3A)
-    static let divider = dynamic(dark: 0x30323A, light: 0xDAD1C5)
-    static let cinemaBg = Color(hex: 0x0B0F17)
-    static let cinemaPanel = Color(hex: 0x141A25)
-    static let cinemaText = Color(hex: 0xF8F3EA)
-    static let cinemaText2 = Color(hex: 0xC5C0B7)
-    static let cinemaAccent = Color(hex: 0xE9C18E)
+    static let onAccent = dynamic(dark: 0x1A130A, light: 0xFFFFFF)
+    static let danger = dynamic(dark: 0xF09A9A, light: 0xB23A3A)
+    static let success = dynamic(dark: 0x8FD9AE, light: 0x2D7A50)
+    static let warning = dynamic(dark: 0xF1C777, light: 0x9A6A17)
+    static let info = dynamic(dark: 0x8FC4F2, light: 0x2D6194)
+    static let purple = dynamic(dark: 0xC8A5EE, light: 0x6A3E9E)
+    static let pink = dynamic(dark: 0xF1A5C0, light: 0x9E3B65)
+    static let divider = dynamic(dark: 0x24262D, light: 0xE3E0D8)
+    static let borderStrong = dynamic(dark: 0x343741, light: 0xC9C5BB)
+    static let glass = dynamic(dark: 0x16181E, light: 0xFFFFFF)
+    static let cinemaBg = Color.black
+    static let cinemaPanel = dynamic(dark: 0x14161B, light: 0x14161B)
+    static let cinemaText = Color.white
+    static let cinemaText2 = Color.white.opacity(0.72)
+    static let cinemaAccent = dynamic(dark: 0xE9C18E, light: 0xE9C18E)
 
     static func dynamic(dark: UInt32, light: UInt32, alpha: Double = 1) -> Color {
         Color(uiColor: UIColor { traits in
@@ -45,31 +98,24 @@ enum FpColor {
     }
 }
 
-/// Static top light: cool blue across the canvas, a faint sand edge at the right.
-/// No animation, artwork sampling or backdrop blur.
+/// Flat OpenUI canvas. Only the floating bottom navigation uses frosted glass.
 struct FpInkAtmosphere: View {
     var body: some View {
-        ZStack(alignment: .top) {
-            LinearGradient(stops: [
-                .init(color: Color(hex: 0x172333), location: 0),
-                .init(color: Color(hex: 0x101925), location: 0.42),
-                .init(color: .clear, location: 1)
-            ], startPoint: .topLeading, endPoint: .bottomTrailing)
-            RadialGradient(colors: [FpColor.cinemaAccent.opacity(0.085), .clear],
-                           center: .topTrailing, startRadius: 4, endRadius: 235)
-        }
-        .allowsHitTesting(false).accessibilityHidden(true)
+        FpColor.cinemaBg
+            .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
 struct FpCanvas: View {
-    @Environment(\.colorScheme) private var scheme
-
     var body: some View {
-        FpColor.bg.overlay(alignment: .top) {
-            if scheme == .dark { FpInkAtmosphere().frame(height: 350) }
-        }
-        .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        FpColor.bg
+            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct FpSelectedPillBackground: View {
+    var body: some View {
+        Capsule().fill(FpColor.accent)
     }
 }
 
@@ -77,6 +123,24 @@ extension View {
     /// Only applied to text and symbols, never to the player layer or artwork.
     func fpMediaShadow() -> some View {
         shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
+    }
+
+    /// Frosted glass reserved for the floating bottom navigation bar.
+    func fpFrostedNavigation<S: InsettableShape>(in shape: S) -> some View {
+        self
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(FpColor.dynamic(dark: 0x0B0C10, light: 0xFFFFFF, alpha: 0.18))
+                }
+                .compositingGroup()
+                .shadow(color: Color.black.opacity(0.22), radius: 20, x: 0, y: 10)
+            }
+            .overlay {
+                shape.strokeBorder(FpColor.dynamic(dark: 0xFFFFFF, light: 0x15130F, alpha: 0.14),
+                                   lineWidth: 0.8)
+                    .allowsHitTesting(false)
+            }
     }
 
     func fpSelection(_ selected: Bool) -> some View {
@@ -130,10 +194,12 @@ enum FpTouch {
 }
 
 enum FpRadius {
-    static let sm: CGFloat = 8
+    static let sm: CGFloat = 6
     static let md: CGFloat = 10
     static let lg: CGFloat = 12
+    static let xl: CGFloat = 14
     static let sheet: CGFloat = 16
+    static let full: CGFloat = 999
 }
 
 enum FpMotion {
@@ -158,22 +224,31 @@ struct FpTextStyle {
     let uiStyle: UIFont.TextStyle
     var design: Font.Design = .default
 
-    static let marquee = FpTextStyle(size: 36, weight: .bold, lineSpacing: 2, tracking: -0.7, uiStyle: .largeTitle)
-    static let display = FpTextStyle(size: 29, weight: .bold, lineSpacing: 4, tracking: -0.2, uiStyle: .title1)
-    static let section = FpTextStyle(size: 22, weight: .bold, lineSpacing: 3, tracking: -0.1, uiStyle: .title2)
-    static let title = FpTextStyle(size: 17, weight: .semibold, lineSpacing: 5, tracking: 0, uiStyle: .headline)
+    static let marquee = FpTextStyle(size: 34, weight: .bold, lineSpacing: 2, tracking: -0.6, uiStyle: .largeTitle)
+    static let display = FpTextStyle(size: 28, weight: .bold, lineSpacing: 3, tracking: -0.4, uiStyle: .title1)
+    static let section = FpTextStyle(size: 20, weight: .bold, lineSpacing: 2, tracking: -0.2, uiStyle: .title2)
+    static let title = FpTextStyle(size: 16, weight: .semibold, lineSpacing: 3, tracking: 0, uiStyle: .headline)
     static let body = FpTextStyle(size: 15, weight: .regular, lineSpacing: 4, tracking: 0, uiStyle: .body)
-    static let micro = FpTextStyle(size: 12, weight: .semibold, lineSpacing: 2, tracking: 0.2, uiStyle: .caption2)
+    static let micro = FpTextStyle(size: 12, weight: .medium, lineSpacing: 2, tracking: 0.05, uiStyle: .caption2)
 }
 
 private struct FpFontScaleKey: EnvironmentKey {
     static let defaultValue: Double = 1.0
 }
 
+private struct FpDisplayKey: EnvironmentKey {
+    static let defaultValue = UiDisplay()
+}
+
 extension EnvironmentValues {
     var fpFontScale: Double {
         get { self[FpFontScaleKey.self] }
         set { self[FpFontScaleKey.self] = newValue }
+    }
+
+    var fpDisplay: UiDisplay {
+        get { self[FpDisplayKey.self] }
+        set { self[FpDisplayKey.self] = newValue }
     }
 }
 
@@ -197,14 +272,25 @@ extension View {
         modifier(FpFontModifier(style: style))
     }
 
-    /// Shared field surface: 48 pt minimum target, raised fill and a hairline border
-    /// so text inputs stay visible on both the sand light and ink dark canvases.
+    /// Shared OpenUI field: ink-wash surface, hairline border, compact radius.
     func fpInputField(minHeight: CGFloat = 48) -> some View {
         self.padding(.horizontal, FpSpacing.x3)
             .frame(minHeight: minHeight)
             .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    /// Shared flat OpenUI card/section surface.
+    func fpSurfaceCard(padding: CGFloat = FpSpacing.x4, radius: CGFloat = FpRadius.lg) -> some View {
+        self.padding(padding)
+            .background(FpColor.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(FpColor.divider, lineWidth: 1)
                     .allowsHitTesting(false)
             }
@@ -290,10 +376,14 @@ struct FpPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .fpFont(.title)
-            .foregroundStyle(FpColor.text)
-            .padding(.horizontal, compact ? 6 : 10)
-            .frame(minHeight: compact ? 44 : 50).contentShape(Rectangle())
-            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.55 : 1)
+            .fontWeight(.semibold)
+            .foregroundStyle(FpColor.onAccent)
+            .padding(.horizontal, compact ? 14 : 18)
+            .frame(minHeight: compact ? 40 : 46)
+            .background(FpColor.accent.opacity(!isEnabled ? 0.35 : configuration.isPressed ? 0.78 : 1),
+                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.985 : 1)
             .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }
@@ -305,10 +395,20 @@ struct FpSecondaryButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(FpColor.text2)
-            .padding(.horizontal, compact ? 6 : 10)
-            .frame(minHeight: compact ? 44 : 50).contentShape(Rectangle())
-            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.55 : 1)
+            .fpFont(.title)
+            .foregroundStyle(FpColor.text)
+            .padding(.horizontal, compact ? 14 : 18)
+            .frame(minHeight: compact ? 40 : 46)
+            .background(FpColor.surfaceRaised.opacity(configuration.isPressed ? 0.65 : 1),
+                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .opacity(!isEnabled ? 0.4 : 1)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.985 : 1)
             .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }
@@ -321,7 +421,7 @@ struct FpCardButtonStyle: ButtonStyle {
         configuration.label
             .contentShape(Rectangle())
             .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.74 : 1)
-            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.968 : 1)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.975 : 1)
             .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
             .hoverEffect(.highlight)
     }
@@ -369,7 +469,7 @@ struct FpIconButton: View {
     var body: some View {
         Button(action: action) {
             FpMarkedIcon(name: icon, selected: selected)
-                .font(.system(size: 20, weight: .regular))
+                .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(selected ? FpColor.accent : tint)
                 .frame(width: max(44, size), height: max(44, size))
                 .contentShape(Rectangle())
@@ -388,8 +488,10 @@ struct FpBadge: View {
         Text(text)
             .fpFont(.micro)
             .foregroundStyle(color)
-            .padding(.horizontal, 5)
-            .frame(minHeight: 22)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 24)
+            .background(color.opacity(0.12), in: Capsule())
+            .overlay { Capsule().strokeBorder(color.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
     }
 }
 
@@ -401,17 +503,25 @@ struct FpChip: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: FpSpacing.x1) {
+            HStack(spacing: 5) {
                 if let icon {
-                    Image(systemName: icon).font(.system(size: 14, weight: .semibold))
+                    Image(systemName: icon).font(.system(size: 13, weight: .semibold))
                 }
-                Text(text).fpFont(.body).fontWeight(selected ? .bold : .regular)
+                Text(text).fpFont(.body).fontWeight(selected ? .semibold : .regular)
             }
-            .foregroundStyle(selected ? FpColor.accent : FpColor.text3)
-            .padding(.horizontal, FpSpacing.x2)
-            .frame(minWidth: 44, minHeight: 44).fpSelection(selected)
+            .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 44, minHeight: 36)
+            .background(selected ? FpColor.accent : FpColor.surfaceRaised, in: Capsule())
+            .overlay {
+                if !selected {
+                    Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -424,16 +534,23 @@ struct FpTabRow: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: FpSpacing.x4) {
+                HStack(spacing: 6) {
                     ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
                         Button { selected = index } label: {
-                            Text(title).fpFont(.title).fontWeight(index == selected ? .bold : .regular)
-                                .foregroundStyle(index == selected ? FpColor.text : FpColor.text3)
-                                .frame(minWidth: 44, minHeight: FpTouch.tabHeight).fpSelection(index == selected)
+                            Text(title).fpFont(.body)
+                                .fontWeight(index == selected ? .semibold : .regular)
+                                .foregroundStyle(index == selected ? FpColor.onAccent : FpColor.text2)
+                                .padding(.horizontal, 14)
+                                .frame(minWidth: 44, minHeight: 36)
+                                .background {
+                                    if index == selected { FpSelectedPillBackground() }
+                                }
+                                .contentShape(Rectangle())
                         }.buttonStyle(FpCardButtonStyle()).id(index)
                     }
                 }
                 .padding(.horizontal, FpSpacing.x4)
+                .padding(.vertical, 3)
                 .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: selected)
             }
             .scrollDisabled(!scrollable)
@@ -455,17 +572,34 @@ struct FpSegmented<T: Hashable>: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                let active = selection == item.value
                 Button {
                     selection = item.value
                 } label: {
                     Text(item.label)
-                        .fpFont(.body).fontWeight(selection == item.value ? .bold : .regular)
-                        .foregroundStyle(selection == item.value ? FpColor.accent : FpColor.text3)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .fpSelection(selection == item.value)
+                        .fpFont(.body).fontWeight(active ? .semibold : .regular)
+                        .foregroundStyle(active ? FpColor.text : FpColor.text2)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(active ? FpColor.bg : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                        .overlay {
+                            if active {
+                                RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous)
+                                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
+        }
+        .padding(3)
+        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                .strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
         }
     }
 }
@@ -488,7 +622,7 @@ struct FpSettingRow<Content: View>: View {
     var body: some View {
         HStack(alignment: .center, spacing: FpSpacing.x3) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).fpFont(.title).fontWeight(.medium)
+                Text(title).fpFont(.title)
                     .foregroundStyle(FpColor.text)
                     .fixedSize(horizontal: false, vertical: true)
                 if !subtitle.isEmpty {
@@ -499,8 +633,8 @@ struct FpSettingRow<Content: View>: View {
             Spacer(minLength: FpSpacing.x2)
             content
         }
-        .padding(.vertical, FpSpacing.x3)
-        .frame(minHeight: 56)
+        .padding(.vertical, 12)
+        .frame(minHeight: 54)
     }
 }
 
@@ -515,13 +649,14 @@ struct FpStateView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(spacing: FpSpacing.x3) {
+        VStack(spacing: 14) {
             Image(systemName: icon)
-                .font(.system(size: 42, weight: .medium))
-                .foregroundStyle(FpColor.text)
+                .font(.system(size: 34, weight: .regular))
+                .foregroundStyle(FpColor.text3)
+                .frame(width: 56, height: 56)
                 .accessibilityHidden(true)
             Text(title)
-                .fpFont(.title)
+                .fpFont(.section)
                 .foregroundStyle(FpColor.text)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -537,14 +672,14 @@ struct FpStateView: View {
             if let action, !actionTitle.isEmpty {
                 Button(action: action) { Text(actionTitle) }
                     .buttonStyle(FpPrimaryButtonStyle(compact: true))
-                    .padding(.top, FpSpacing.x1)
+                    .padding(.top, 4)
             }
             if let secondaryAction, !secondaryTitle.isEmpty {
                 Button(action: secondaryAction) { Text(secondaryTitle) }
                     .buttonStyle(FpGhostButtonStyle())
             }
         }
-        .padding(FpSpacing.x8)
+        .padding(32)
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .contain)
     }
@@ -556,8 +691,8 @@ struct FpSkeleton: View {
     @State private var pulse = false
 
     var body: some View {
-        RoundedRectangle(cornerRadius: min(FpRadius.sm, height / 2), style: .continuous)
-            .fill(FpColor.surfaceRaised)
+        RoundedRectangle(cornerRadius: min(FpRadius.md, height / 2), style: .continuous)
+            .fill(FpColor.surfaceStrong)
             .frame(height: height)
             .opacity(reduceMotion ? 1 : (pulse ? 0.55 : 1))
             .onAppear {
@@ -567,6 +702,40 @@ struct FpSkeleton: View {
                 }
             }
             .accessibilityHidden(true)
+    }
+}
+
+/// Skeleton matching FpPosterCard's real cover aspect and text block.
+struct FpPosterSkeleton: View {
+    var ratio: CGFloat = 3.0 / 4.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Color.clear
+                .aspectRatio(ratio, contentMode: .fit)
+                .overlay {
+                    RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                        .fill(FpColor.surfaceStrong)
+                }
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(FpColor.surfaceStrong)
+                .frame(height: 13)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(FpColor.surfaceStrong.opacity(0.72))
+                .frame(height: 10)
+                .padding(.trailing, 28)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(reduceMotion ? 1 : (pulse ? 0.55 : 1))
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(FpMotion.animation(FpMotion.skeleton, reduceMotion: reduceMotion)?.repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -673,12 +842,14 @@ enum FpArtwork {
 
     fileprivate static func fetch(url: URL, key: String, pixels: Int) async -> UIImage? {
         let maxBytes = 12 * 1024 * 1024
-        guard let result = try? await BoundedHTTPFetcher.shared.fetch(url, limit: maxBytes, timeout: 20) else {
-            return nil
-        }
-        let (data, http) = result
-        guard (200...299).contains(http.statusCode), !data.isEmpty,
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let mediaHeaders = MediaRequestPolicy.shared.headers(for: url)
+        guard let result = try? await BoundedHTTPFetcher.shared.fetch(
+            url, limit: maxBytes, timeout: 20, headers: mediaHeaders
+        ) else { return nil }
+        let (rawData, http) = result
+        guard (200...299).contains(http.statusCode), !rawData.isEmpty else { return nil }
+        let data = SourceImageDecryptPolicy.shared.decryptIfNeeded(rawData, host: url.host ?? "")
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -764,30 +935,45 @@ struct FpPosterCard: View {
     var width: CGFloat? = 116
     var showBadge = true
     var action: () -> Void
+    @Environment(\.fpDisplay) private var display
+
+    private var landscape: Bool { display.landscape() }
 
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: FpSpacing.x1) {
-                FpRemoteImage(url: item.cover, ratio: 3.0 / 4.0,
+            VStack(alignment: .leading, spacing: 7) {
+                FpRemoteImage(url: item.cover,
+                              ratio: landscape ? 16.0 / 9.0 : 3.0 / 4.0,
                               fallbackTitle: item.title)
-                    .overlay(alignment: .top) {
-                        if showBadge, !badgeText.isEmpty {
-                            LinearGradient(colors: [.black.opacity(0.5), .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 44).allowsHitTesting(false)
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        if showBadge, !badgeText.isEmpty {
+                    .overlay(alignment: .topLeading) {
+                        if showBadge, display.showBadges, !badgeText.isEmpty {
                             Text(badgeText)
                                 .fpFont(.micro)
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .lineLimit(1).frame(minHeight: 21)
-                                .fpMediaShadow()
-                                .padding(6)
+                                .foregroundStyle(badgeForeground)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 23)
+                                .background(badgeBackground, in: Capsule())
+                                .lineLimit(1)
+                                .padding(7)
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if display.showDuration, item.durationSec > 0 {
+                            Text(fpDuration(Int64(item.durationSec) * 1000))
+                                .fpFont(.micro).monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .frame(minHeight: 22)
+                                .background(Color.black.opacity(0.62), in: Capsule())
+                                .padding(7)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                            .strokeBorder(FpColor.divider, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                 Text(item.title)
                     .fpFont(.body).fontWeight(.semibold)
                     .foregroundStyle(FpColor.text)
@@ -797,7 +983,7 @@ struct FpPosterCard: View {
                 let sub = subtitleText
                 if !sub.isEmpty {
                     Text(sub)
-                        .fpFont(.micro).fontWeight(.regular)
+                        .fpFont(.micro)
                         .foregroundStyle(FpColor.text3)
                         .lineLimit(1)
                 }
@@ -820,6 +1006,20 @@ struct FpPosterCard: View {
         if let badge = item.badges.first, !badge.isEmpty { return badge }
         if item.episodeCount > 0 { return "全 \(item.episodeCount) 集" }
         return item.scoreText.isEmpty ? "" : item.scoreText
+    }
+
+    private var badgeBackground: Color {
+        if let style = display.badgeStyles[badgeText], let color = Color(hexString: style.bg) {
+            return color
+        }
+        return Color.black.opacity(0.68)
+    }
+
+    private var badgeForeground: Color {
+        if let style = display.badgeStyles[badgeText], let color = Color(hexString: style.fg) {
+            return color
+        }
+        return .white
     }
 }
 
@@ -955,22 +1155,20 @@ struct FpTopBar<Actions: View>: View {
             if let onBack {
                 Button(action: onBack) {
                     Image(systemName: FpIcons.back)
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(FpColor.text)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
                 .accessibilityLabel("返回")
             }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).fpFont(onBack == nil ? .section : .title).foregroundStyle(FpColor.text).lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fpFont(onBack == nil ? .display : .section).foregroundStyle(FpColor.text).lineLimit(1)
                     .accessibilityAddTraits(title.isEmpty ? [] : .isHeader)
                 if !subtitle.isEmpty {
                     Text(subtitle)
                         .fpFont(.micro)
-                        .fontWeight(.medium)
-                        .tracking(0.18)
                         .foregroundStyle(FpColor.text3)
                         .lineLimit(1)
                 }
@@ -979,7 +1177,7 @@ struct FpTopBar<Actions: View>: View {
             actions
         }
         .padding(.horizontal, FpSpacing.x4)
-        .frame(minHeight: 56)
+        .frame(minHeight: 60)
     }
 }
 
@@ -996,14 +1194,13 @@ struct FpToastView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, FpSpacing.x4)
-        .padding(.vertical, 10)
+        .padding(.vertical, 11)
         .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                .strokeBorder(FpColor.divider, lineWidth: 1)
+                .strokeBorder(FpColor.borderStrong, lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.24), radius: 10, x: 0, y: 4)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1056,13 +1253,14 @@ struct FpSectionHeader: View {
             Spacer()
             if let action, !actionTitle.isEmpty {
                 Button(action: action) {
-                    HStack(spacing: 4) {
-                        Text(actionTitle).fpFont(.body)
-                        Image(systemName: FpIcons.chevronRight).font(.system(size: 11, weight: .semibold))
+                    HStack(spacing: 3) {
+                        Text(actionTitle).fpFont(.micro)
+                        Image(systemName: FpIcons.chevronRight).font(.system(size: 10, weight: .semibold))
                             .accessibilityHidden(true)
                     }
-                    .foregroundStyle(FpColor.accent)
-                    .frame(minHeight: 44)
+                    .foregroundStyle(FpColor.text2)
+                    .padding(.leading, 8)
+                    .frame(minHeight: 36)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -1090,9 +1288,9 @@ struct FpSheetHeader: View {
                 if let onClose {
                     Button(action: onClose) {
                         Image(systemName: FpIcons.close)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(FpColor.text2)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 40, height: 40)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())

@@ -13,7 +13,11 @@ protocol SourceAdapter: AnyObject {
     func load() async throws
     func feed(channel: String, cursor: String, limit: Int, refresh: Bool) async throws -> ItemPage
     func suggest(q: String) async throws -> SuggestResult
+    func hotSearch() async throws -> HotSearchResult
     func search(q: String, cursor: String, limit: Int, tabType: Int) async throws -> ItemPage
+    func searchFiltered(q: String, cursor: String, limit: Int, filter: String) async throws -> ItemPage
+    func person(userId: String) async throws -> PersonProfile
+    func personWorks(userId: String, cursor: String, limit: Int) async throws -> ItemPage
     func detail(id: String) async throws -> Item
     func episodes(id: String, cursor: String) async throws -> EpisodePage
     func play(request: PlayRequest) async throws -> MediaPlan
@@ -28,8 +32,11 @@ protocol SourceAdapter: AnyObject {
     func stats(ids: [String], vid: String) async throws -> [String: ItemStats]
     func album(itemId: String, albumId: String) async throws -> ItemPage
     func related(itemId: String) async throws -> ItemPage
+    func relatedWorks(item: Item) async throws -> RelatedWorks?
+    func uiPage(args: JSONObject) async throws -> JSONObject
     func hero() async throws -> [Item]
     func danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int) async throws -> DanmakuPage
+    func danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int, cursor: String) async throws -> DanmakuPage
     func sendDanmaku(itemId: String, episodeId: String, text: String, offsetSec: Int) async throws -> String
     func comments(itemId: String, episodeId: String, kind: String, cursor: String, limit: Int) async throws -> CommentPage
     func replies(itemId: String, commentId: String, episodeId: String, kind: String,
@@ -39,6 +46,12 @@ protocol SourceAdapter: AnyObject {
     func deleteComment(commentId: String, kind: String) async throws
     func likeComment(commentId: String, liked: Bool, kind: String, itemId: String, episodeId: String) async throws
     func emoticons() async throws -> [Emoticon]
+    func emojis() async throws -> [String: String]
+    func reportComment(commentId: String, kind: String, reasonId: String, reason: String) async throws
+    func uploadCommentPicture(filename: String, base64: String) async throws -> String
+    func shareLink(itemId: String, episodeId: String) async throws -> String
+    func saveProgress(itemId: String, episodeId: String, episodeIndex: Int,
+                      positionSec: Int64, durationSec: Int64) async
     func prefetchFeed(channel: String) async
     func setLike(itemId: String, liked: Bool, episodeId: String) async throws
     func setFavorite(itemId: String, favorite: Bool) async throws
@@ -50,6 +63,7 @@ protocol SourceAdapter: AnyObject {
     func likes(cursor: String, limit: Int) async throws -> ItemPage
     func follows(cursor: String, limit: Int) async throws -> ItemPage
     func reservations(cursor: String, limit: Int) async throws -> ItemPage
+    func reservationsByState(online: Bool, cursor: String, limit: Int) async throws -> ItemPage
     func loginQr() async throws -> LoginQr
     func loginQrStatus(token: String) async throws -> LoginStatus
     func accountInfo() async throws -> AccountUser
@@ -63,8 +77,10 @@ protocol SourceAdapter: AnyObject {
 }
 
 extension SourceAdapter {
-    func supports(_ capability: String) -> Bool { capabilities.has(capability) }
-    func supportsAny(_ list: [String]) -> Bool { capabilities.hasAny(list) }
+    func supports(_ capability: String) -> Bool {
+        SourceManifest.matches(capability: capability, in: capabilities)
+    }
+    func supportsAny(_ list: [String]) -> Bool { list.contains { supports($0) } }
 
     var usesLocalVideoLikes: Bool { supports(Cap.play) && !supports(Cap.like) }
     var videoLikeNeedsLogin: Bool { supports(Cap.like) && supports(Cap.auth) }
@@ -80,16 +96,30 @@ extension SourceAdapter {
         } else { throw SourceError.unsupported("like") }
     }
 
-    /// Hongguo feed rotates quickly; never show yesterday's snapshot before fresh rows.
-    var isHongguoFeedSource: Bool {
-        let id = record.id
-        if id == "hongguo" || id == "hongguo-v2" || id.hasPrefix("hongguo-v2_") { return true }
-        let package = record.packageUrl.lowercased()
-        return package.hasSuffix("/hongguo-v2.js") || package.contains("/hongguo-v2.js?")
+    /// Sources with a real account and favorites keep the cloud shelf as the
+    /// source of truth; local SQLite remains an offline write cache.
+    var usesCloudCollections: Bool {
+        supports(Cap.auth) && supports(Cap.favorite)
     }
-    var usesHongguoCloudCollections: Bool { record.builtin && record.isGateway && record.id == "hongguo" }
-    var supportsHongguoCloudCollections: Bool {
-        usesHongguoCloudCollections && supports(Cap.auth) && supports(Cap.favorites)
+    var supportsCloudCollections: Bool { usesCloudCollections }
+    /// Sources may declare that live feeds must not flash a stale snapshot.
+    var skipsFeedSnapshot: Bool {
+        manifest?.raw?.optionalBool("feed_snapshot") == false
+    }
+
+    /// Custom UI sources can expose their own category overview page. In that
+    /// case the generic untagged category browser is redundant (and some
+    /// sources reject untagged category requests by design).
+    var hasCustomCategoryOverviewPage: Bool {
+        uiManifest.navigation.flatMap(\.items).contains { item in
+            guard item.page.lowercased() == "page" else { return false }
+            let page = (item.params["page"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return page == "categories" || page == "category_overview" || page == "category_index"
+        }
+    }
+
+    var supportsGenericCategoryBrowse: Bool {
+        supports(Cap.category) && !hasCustomCategoryOverviewPage
     }
 
     func feed(channel: String, cursor: String, limit: Int, refresh: Bool) async throws -> ItemPage {
@@ -97,8 +127,17 @@ extension SourceAdapter {
     }
 
     func suggest(q: String) async throws -> SuggestResult { throw SourceError.unsupported("suggest") }
+    func hotSearch() async throws -> HotSearchResult { throw SourceError.unsupported("hot_search") }
     func search(q: String, cursor: String, limit: Int, tabType: Int) async throws -> ItemPage {
         throw SourceError.unsupported("search")
+    }
+    func searchFiltered(q: String, cursor: String, limit: Int, filter: String) async throws -> ItemPage {
+        if filter.isEmpty { return try await search(q: q, cursor: cursor, limit: limit, tabType: 0) }
+        throw SourceError.unsupported("search_filter")
+    }
+    func person(userId: String) async throws -> PersonProfile { throw SourceError.unsupported("person") }
+    func personWorks(userId: String, cursor: String, limit: Int) async throws -> ItemPage {
+        throw SourceError.unsupported("person_works")
     }
     func detail(id: String) async throws -> Item { throw SourceError.unsupported("detail") }
     func episodes(id: String, cursor: String) async throws -> EpisodePage { throw SourceError.unsupported("episodes") }
@@ -124,8 +163,16 @@ extension SourceAdapter {
     }
     func album(itemId: String, albumId: String) async throws -> ItemPage { throw SourceError.unsupported("album") }
     func related(itemId: String) async throws -> ItemPage { throw SourceError.unsupported("related") }
+    func relatedWorks(item: Item) async throws -> RelatedWorks? { nil }
+    func uiPage(args: JSONObject) async throws -> JSONObject { throw SourceError.unsupported("ui_page") }
     func hero() async throws -> [Item] { throw SourceError.unsupported("hero") }
     func danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int) async throws -> DanmakuPage {
+        throw SourceError.unsupported("danmaku")
+    }
+    func danmaku(itemId: String, episodeId: String, durationSec: Int, offsetSec: Int,
+                 cursor: String) async throws -> DanmakuPage {
+        if cursor.isEmpty { return try await danmaku(itemId: itemId, episodeId: episodeId,
+                                                    durationSec: durationSec, offsetSec: offsetSec) }
         throw SourceError.unsupported("danmaku")
     }
     func sendDanmaku(itemId: String, episodeId: String, text: String, offsetSec: Int) async throws -> String {
@@ -147,6 +194,18 @@ extension SourceAdapter {
         throw SourceError.unsupported("comments")
     }
     func emoticons() async throws -> [Emoticon] { throw SourceError.unsupported("comments") }
+    func emojis() async throws -> [String: String] { [:] }
+    func reportComment(commentId: String, kind: String, reasonId: String, reason: String) async throws {
+        throw SourceError.unsupported("report")
+    }
+    func uploadCommentPicture(filename: String, base64: String) async throws -> String {
+        throw SourceError.unsupported("upload_picture")
+    }
+    func shareLink(itemId: String, episodeId: String) async throws -> String {
+        throw SourceError.unsupported("share")
+    }
+    func saveProgress(itemId: String, episodeId: String, episodeIndex: Int,
+                      positionSec: Int64, durationSec: Int64) async {}
     func prefetchFeed(channel: String) async {}
     func setLike(itemId: String, liked: Bool, episodeId: String) async throws { throw SourceError.unsupported("like") }
     func setFavorite(itemId: String, favorite: Bool) async throws { throw SourceError.unsupported("favorite") }
@@ -161,6 +220,11 @@ extension SourceAdapter {
     func follows(cursor: String, limit: Int) async throws -> ItemPage { throw SourceError.unsupported("follow") }
     func reservations(cursor: String, limit: Int) async throws -> ItemPage {
         throw SourceError.unsupported("reservation")
+    }
+    func reservationsByState(online: Bool, cursor: String, limit: Int) async throws -> ItemPage {
+        let page = try await reservations(cursor: cursor, limit: limit)
+        return ItemPage(items: page.items.filter { $0.extraBool("is_online") == online },
+                        next: page.next, total: page.total)
     }
     func loginQr() async throws -> LoginQr { throw SourceError.unsupported("auth") }
     func loginQrStatus(token: String) async throws -> LoginStatus { throw SourceError.unsupported("auth") }

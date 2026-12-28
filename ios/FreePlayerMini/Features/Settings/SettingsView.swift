@@ -7,13 +7,27 @@ struct SettingsView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var toast: ToastCenter
+    @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.dismiss) private var dismiss
 
     @State private var showDanmakuSettings = false
     @State private var showClearLibrary = false
+    @State private var showClearDownloads = false
+    @State private var showClearAll = false
+    @State private var clearingAll = false
+    @StateObject private var downloadStore = DownloadStore.shared
     @State private var showUpdate = false
     @State private var showFeedback = false
     @State private var cacheBytes: Int64 = 0
+
+    private var audioBoostLabel: String {
+        switch settings.settings.audioBoost {
+        case 0: return "关闭"
+        case 1: return "标准 +4 dB"
+        case 2: return "强 +8 dB"
+        default: return "自动"
+        }
+    }
 
     private var themes: [(value: String, label: String)] {
         [(value: "system", label: "跟随系统"), (value: "light", label: "浅色"), (value: "dark", label: "深色")]
@@ -33,7 +47,7 @@ struct SettingsView: View {
         return options
     }
 
-    private let speeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+    private let speeds: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -72,6 +86,31 @@ struct SettingsView: View {
                 .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showFeedback) { FeedbackSheet().presentationDetents([.large]) }
+        .confirmationDialog("清理全部离线下载？", isPresented: $showClearDownloads) {
+            Button("全部删除", role: .destructive) {
+                for item in downloadStore.items {
+                    downloadStore.delete(id: item.id)
+                }
+                toast.show("离线下载已清理")
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("清除全部数据？", isPresented: $showClearAll) {
+            Button("确认清除", role: .destructive) {
+                guard !clearingAll else { return }
+                clearingAll = true
+                Task {
+                    for item in downloadStore.items { downloadStore.delete(id: item.id) }
+                    await registry.clearAllLocalData()
+                    cacheBytes = Int64(URLCache.shared.currentDiskUsage)
+                    clearingAll = false
+                    toast.show("全部数据已清除")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除历史、收藏、设置、缓存、下载与账号登录状态，已安装内容源会保留。")
+        }
         .confirmationDialog("清理本地图片缓存？", isPresented: $showClearLibrary) {
             Button("清理", role: .destructive) {
                 FpArtwork.clear()
@@ -91,6 +130,12 @@ struct SettingsView: View {
 
     private var appearance: some View {
         section("外观") {
+            settingMenu(title: "内容源翻页方式",
+                        value: [("source", "跟随内容源"), ("pages", "页码翻页"), ("load_more", "滚动加载")]
+                            .first { $0.0 == settings.settings.v2Paging }?.1 ?? "跟随内容源",
+                        options: [("source", "跟随内容源"), ("pages", "页码翻页"), ("load_more", "滚动加载")]) { value in
+                settings.update { $0.v2Paging = value }
+            }
             settingMenu(title: "主题", value: themes.first { $0.value == settings.settings.themeMode }?.label ?? "跟随系统",
                         options: themes.map { ($0.value, $0.label) }) { value in
                 settings.update { $0.themeMode = value }
@@ -128,6 +173,73 @@ struct SettingsView: View {
                       value: settings.settings.backgroundPlay) { value in
                 settings.update { $0.backgroundPlay = value }
             }
+            settingMenu(title: "画面比例",
+                        value: [("fit", "适应屏幕"), ("zoom", "裁剪填充"), ("fill", "拉伸填充")]
+                            .first { $0.0 == settings.settings.playerAspect }?.1 ?? "适应屏幕",
+                        options: [("fit", "适应屏幕"), ("zoom", "裁剪填充"), ("fill", "拉伸填充")]) { value in
+                settings.update { $0.playerAspect = value }
+            }
+            settingMenu(title: "快进快退步长",
+                        value: "\(settings.settings.seekStepSec) 秒",
+                        options: [("5", "5 秒"), ("10", "10 秒"), ("30", "30 秒")]) { value in
+                if let step = Int(value) { settings.update { $0.seekStepSec = step } }
+            }
+            settingMenu(title: "音量增强",
+                        value: audioBoostLabel,
+                        options: [("-1", "自动"), ("0", "关闭"), ("1", "标准 +4 dB"), ("2", "强 +8 dB")]) { value in
+                if let mode = Int(value) { settings.update { $0.audioBoost = mode } }
+            }
+            if registry.capabilities.has(Cap.episodes) {
+                toggleRow("自动跳过片头片尾", subtitle: "优先使用内容源 skips 标记，未提供时使用全局秒数",
+                          value: settings.settings.skipIntroOutro) { value in
+                    settings.update { $0.skipIntroOutro = value }
+                }
+                if settings.settings.skipIntroOutro {
+                    let seconds = [0, 5, 10, 15, 30, 60, 90, 120, 180]
+                    settingMenu(title: "片头跳过秒数",
+                                value: settings.settings.skipIntroSec == 0 ? "跟随内容源" : "\(settings.settings.skipIntroSec) 秒",
+                                options: seconds.map { (String($0), $0 == 0 ? "跟随内容源" : "\($0) 秒") }) { value in
+                        if let sec = Int(value) { settings.update { $0.skipIntroSec = sec } }
+                    }
+                    settingMenu(title: "片尾跳过秒数",
+                                value: settings.settings.skipOutroSec == 0 ? "跟随内容源" : "\(settings.settings.skipOutroSec) 秒",
+                                options: seconds.map { (String($0), $0 == 0 ? "跟随内容源" : "\($0) 秒") }) { value in
+                        if let sec = Int(value) { settings.update { $0.skipOutroSec = sec } }
+                    }
+                }
+            }
+            toggleRow("预加载后续内容", subtitle: "提前解析下一集/下一部，减少起播等待",
+                      value: settings.settings.preload) { value in
+                settings.update { $0.preload = value }
+            }
+            if settings.settings.preload {
+                toggleRow("仅 Wi-Fi 预加载", value: settings.settings.wifiOnlyPreload) { value in
+                    settings.update { $0.wifiOnlyPreload = value }
+                }
+                settingMenu(title: "预加载数量", value: "\(min(3, max(1, settings.settings.preloadCount))) 部",
+                            options: [("1", "1 部"), ("2", "2 部"), ("3", "3 部")]) { value in
+                    if let count = Int(value) { settings.update { $0.preloadCount = count } }
+                }
+            }
+            toggleRow("省流量模式", subtitle: "暂停预加载与预取；首次使用移动网络时默认开启",
+                      value: settings.dataSaverActive(isWiFi: network.isWiFi)) { value in
+                settings.update {
+                    $0.dataSaver = value
+                    $0.dataSaverUserSet = true
+                }
+            }
+            toggleRow("仅 Wi-Fi 下载", subtitle: "移动网络下不开始新的离线下载",
+                      value: settings.settings.downloadWifiOnly) { value in
+                settings.update { $0.downloadWifiOnly = value }
+            }
+            settingMenu(title: "离线库配额", value: "\(settings.settings.downloadQuotaGb) GB",
+                        options: [("5", "5 GB"), ("10", "10 GB"), ("20", "20 GB"),
+                                  ("50", "50 GB"), ("100", "100 GB"), ("200", "200 GB")]) { value in
+                if let quota = Int(value) {
+                    settings.update { $0.downloadQuotaGb = quota }
+                    downloadStore.enforceQuota()
+                }
+            }
         }
     }
 
@@ -141,18 +253,6 @@ struct SettingsView: View {
                 toggleRow("净屏时保留进度线",
                           value: settings.settings.feedKeepProgress) { value in
                     settings.update { $0.feedKeepProgress = value }
-                }
-            }
-            toggleRow("预加载后续短剧", value: settings.settings.preload) { value in
-                settings.update { $0.preload = value }
-            }
-            if settings.settings.preload {
-                toggleRow("仅 Wi-Fi 预加载", value: settings.settings.wifiOnlyPreload) { value in
-                    settings.update { $0.wifiOnlyPreload = value }
-                }
-                settingMenu(title: "预加载数量", value: "\(min(2, settings.settings.preloadCount)) 部",
-                            options: [("1", "1 部"), ("2", "2 部")]) { value in
-                    if let count = Int(value) { settings.update { $0.preloadCount = count } }
                 }
             }
         }
@@ -199,6 +299,21 @@ struct SettingsView: View {
                     .buttonStyle(FpGhostButtonStyle())
             }
             .frame(minHeight: 56)
+            if registry.capabilities.has(Cap.download) || !downloadStore.items.isEmpty {
+                let totalBytes = downloadStore.items.reduce(Int64(0)) { $0 + $1.bytes }
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("离线下载").fpFont(.title).foregroundStyle(FpColor.text)
+                        Text("\(downloadStore.items.count) 个任务 · \(FpFormat.bytes(totalBytes))")
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                    }
+                    Spacer()
+                    Button("清理") { showClearDownloads = true }
+                        .buttonStyle(FpGhostButtonStyle())
+                        .disabled(downloadStore.items.isEmpty)
+                }
+                .frame(minHeight: 56)
+            }
             if registry.capabilities.has(Cap.danmaku) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -217,6 +332,15 @@ struct SettingsView: View {
                 }
                 .frame(minHeight: 56)
             }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("将删除历史、收藏、设置、缓存与账号登录状态，已安装内容源会保留。")
+                    .fpFont(.micro).foregroundStyle(FpColor.text3)
+                Button(clearingAll ? "正在清除…" : "清除全部数据") { showClearAll = true }
+                    .buttonStyle(FpGhostButtonStyle())
+                    .disabled(clearingAll)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: 64)
         }
     }
 
@@ -285,8 +409,29 @@ struct SettingsView: View {
 
     private var diagnostics: some View {
         section("诊断") {
+            toggleRow("记录播放诊断", subtitle: "仅在本机保存最近一次播放状态与错误，不收集遥测",
+                      value: settings.settings.diagnostics) { value in
+                settings.update { $0.diagnostics = value }
+                if !value { PlaybackDiagnosticsStore.clear() }
+            }
+            if settings.settings.diagnostics, let snapshot = PlaybackDiagnosticsStore.load() {
+                infoRow("最近播放", snapshot.title)
+                if !snapshot.episode.isEmpty { infoRow("剧集", snapshot.episode) }
+                infoRow("清晰度", snapshot.quality.isEmpty ? snapshot.state : snapshot.quality)
+                infoRow("倍速", String(format: "%.3g×", snapshot.rate))
+                infoRow("缓冲", String(format: "%.0f%%", snapshot.buffered * 100))
+                if !snapshot.error.isEmpty {
+                    infoRow("错误", snapshot.error)
+                }
+                Button("清除诊断记录") {
+                    PlaybackDiagnosticsStore.clear()
+                    toast.show("播放诊断记录已清除")
+                }
+                .buttonStyle(FpGhostButtonStyle())
+                .frame(minHeight: 48)
+            }
             infoRow("当前源", registry.activeRecord?.name ?? "—")
-            infoRow("协议", "SourceProtocol v1 / 本地 JS api 1")
+            infoRow("协议", "SourceProtocol V1 / V2 · JavaScriptCore")
             Button {
                 UIPasteboard.general.string = settings.settings.clientId
                 toast.show("客户端 ID 已复制")
@@ -311,12 +456,23 @@ struct SettingsView: View {
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .fpFont(.title).foregroundStyle(FpColor.accent)
+                .fpFont(.micro)
+                .foregroundStyle(FpColor.text2)
+                .padding(.leading, 4)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 0) {
                 content()
+            }
+            .padding(.horizontal, FpSpacing.x4)
+            .padding(.vertical, 2)
+            .background(FpColor.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -474,6 +630,44 @@ struct DanmakuSettingsSheet: View {
                            suffix: "行") { value in settings.update { $0.danmakuLines = value } }
                     slider("密度", value: Double(settings.settings.danmakuDensity), range: 30...100,
                            suffix: "%") { value in settings.update { $0.danmakuDensity = value } }
+                    slider("显示区域", value: Double(settings.settings.danmakuArea), range: 25...100,
+                           suffix: "%") { value in settings.update { $0.danmakuArea = value } }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("默认颜色").fpFont(.body).foregroundStyle(FpColor.text2)
+                        HStack(spacing: 8) {
+                            ForEach(Array(Self.danmakuColors.enumerated()), id: \.offset) { _, option in
+                                let hex = option.0
+                                let name = option.1
+                                Button {
+                                    settings.update { $0.danmakuColor = hex }
+                                } label: {
+                                    Circle()
+                                        .fill(Color(hexString: hex) ?? .white)
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            Circle().strokeBorder(
+                                                settings.settings.danmakuColor.caseInsensitiveCompare(hex) == .orderedSame
+                                                    ? FpColor.accent : FpColor.divider,
+                                                lineWidth: settings.settings.danmakuColor.caseInsensitiveCompare(hex) == .orderedSame ? 3 : 1
+                                            )
+                                        }
+                                        .frame(width: 40, height: 40)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(FpCardButtonStyle())
+                                .accessibilityLabel(name)
+                                .accessibilityAddTraits(
+                                    settings.settings.danmakuColor.caseInsensitiveCompare(hex) == .orderedSame ? .isSelected : []
+                                )
+                            }
+                        }
+                    }
+                    .padding(.horizontal, FpSpacing.x4)
+                    .padding(.vertical, FpSpacing.x2)
+                    toggle("显示发送者", subtitle: "在弹幕前显示用户名",
+                           value: settings.settings.danmakuShowUser) { value in
+                        settings.update { $0.danmakuShowUser = value }
+                    }
                     toggle("隐藏重复", subtitle: "20 秒内相同内容只显示一次",
                            value: settings.settings.danmakuDedupe) { value in
                         settings.update { $0.danmakuDedupe = value }
@@ -504,6 +698,11 @@ struct DanmakuSettingsSheet: View {
         }
         .background(FpCanvas())
     }
+
+    private static let danmakuColors: [(String, String)] = [
+        ("#FFFFFF", "白色"), ("#FF6B6B", "红色"), ("#F2B84B", "金色"),
+        ("#6BB6FF", "蓝色"), ("#6BE39B", "绿色"), ("#C79BFF", "紫色"),
+    ]
 
     private func slider(_ title: String, value: Double, range: ClosedRange<Double>, suffix: String,
                         onChange: @escaping (Int) -> Void) -> some View {

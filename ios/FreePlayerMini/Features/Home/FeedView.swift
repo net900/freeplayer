@@ -29,7 +29,10 @@ struct FeedView: View {
     @State private var dragOffset: CGFloat = 0
     @State private var animating = false
     @State private var paused = false
+    @State private var speedLocked = false
     @State private var configured = false
+    @State private var dataSaverOptIn = false
+    @State private var dataSaverHintShown = false
     @State private var configureToken: UUID?
     @State private var audioOwner = "feed-\(UUID().uuidString)"
     @State private var interruptedWhilePlaying = false
@@ -55,12 +58,17 @@ struct FeedView: View {
 
     private var preloadAllowed: Bool {
         settings.settings.preload && network.isConnected
+            && !settings.dataSaverActive(isWiFi: network.isWiFi)
             && (!settings.settings.wifiOnlyPreload || network.isWiFi)
     }
 
     private var preloadWindow: Int {
         guard preloadAllowed else { return 0 }
-        return min(2, settings.settings.preloadCount)
+        return min(3, settings.settings.preloadCount)
+    }
+
+    private var dataSaverBlocking: Bool {
+        settings.dataSaverActive(isWiFi: network.isWiFi) && !dataSaverOptIn
     }
 
     private var active: Bool {
@@ -73,14 +81,14 @@ struct FeedView: View {
     }
 
     private var canHide: Bool {
-        active && settings.settings.feedAutoHide && !voiceOver && !paused && pool.isPlaying &&
-        !animating && !holding && pool.state(at: vm.current) == .ready
+        active && !dataSaverBlocking && settings.settings.feedAutoHide && !voiceOver && !paused
+            && pool.isPlaying && !animating && !holding && pool.state(at: vm.current) == .ready
     }
 
     private var hidden: Bool { navigation.feedChromeHidden && canHide }
 
     private var bufferingIndex: Int? {
-        active && !paused && pool.state(at: vm.current) == .buffering ? vm.current : nil
+        active && !paused && !dataSaverBlocking && pool.state(at: vm.current) == .buffering ? vm.current : nil
     }
 
     private func reveal() {
@@ -92,7 +100,7 @@ struct FeedView: View {
     }
 
     private func updatePlayback() {
-        let shouldPlay = active && !paused && !vm.items.isEmpty
+        let shouldPlay = active && !paused && !vm.items.isEmpty && !dataSaverBlocking
         if shouldPlay {
             PlaybackEngine.activateAudioSession(owner: audioOwner)
             PlaybackEngine.holdIdleTimer("feed-\(audioOwner)")
@@ -123,8 +131,19 @@ struct FeedView: View {
                 }
                 if !hidden { topChrome.fpMediaShadow().transition(.opacity) }
                 if holding && pool.isPlaying {
-                    Text("2× 快进中").fpFont(.title).foregroundStyle(.white)
-                        .fpMediaShadow().allowsHitTesting(false)
+                    Text(speedLocked ? "2× 已锁定 · 上下滑动解锁" : "2× 快进中 · 上下滑动锁定")
+                        .fpFont(.title).foregroundStyle(.white)
+                        .padding(.horizontal, FpSpacing.x3)
+                        .padding(.vertical, FpSpacing.x2)
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .allowsHitTesting(false)
+                } else if speedLocked && pool.isPlaying {
+                    Text("2× 已锁定")
+                        .fpFont(.micro).foregroundStyle(.white)
+                        .padding(.horizontal, FpSpacing.x3)
+                        .frame(minHeight: 28)
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .allowsHitTesting(false)
                 }
                 overlayStates
             }
@@ -143,16 +162,20 @@ struct FeedView: View {
                 allowPreload: preloadWindow > 0,
                 preloadCount: preloadWindow,
                 defaultSpeed: settings.settings.defaultSpeed,
-                muted: false
+                muted: source.uiManifest.display.previewMuted
             )
             pool.configure(source: source, sourceId: source.record.id,
                            quality: settings.settings.defaultQuality)
+            pool.setAudioBoost(db: settings.audioBoostGainDb(isShortDrama: source.presentsShortDramaFeed))
             await vm.configure(source: source, registry: registry, library: library, toast: toast,
                                settings: settings, network: network)
             guard !Task.isCancelled, configureToken == token else { return }
             if active {
                 syncPool()
                 updatePlayback()
+            }
+            if source.usesCloudCollections && registry.account.loggedIn {
+                Task { await registry.refreshCloudFavorites(source: source) }
             }
         }
         .onAppear {
@@ -166,6 +189,11 @@ struct FeedView: View {
                 syncPool()
             }
             updatePlayback()
+        }
+        .onChange(of: registry.account.loggedIn) { loggedIn in
+            if loggedIn, source.usesCloudCollections {
+                Task { await registry.refreshCloudFavorites(source: source) }
+            }
         }
         .onDisappear {
             visible = false
@@ -255,11 +283,30 @@ struct FeedView: View {
             reveal()
             heartVisible = false
             paused = false
+            dataSaverOptIn = false
             guard visible, active, vm.items.indices.contains(newValue) else { return }
-            pool.onSelected(newValue)
-            applyResume(to: newValue)
+            if dataSaverBlocking {
+                pool.releaseAll()
+            } else {
+                pool.onSelected(newValue)
+                applyResume(to: newValue)
+            }
             updatePlayback()
             vm.onCurrentChanged(newValue)
+        }
+        .onChange(of: network.isWiFi) { _ in
+            if active && configured {
+                if dataSaverBlocking { dataSaverOptIn = false; paused = true }
+                syncPool()
+                updatePlayback()
+            }
+        }
+        .onChange(of: settings.settings.dataSaver) { _ in
+            if active && configured {
+                if dataSaverBlocking { dataSaverOptIn = false; paused = true }
+                syncPool()
+                updatePlayback()
+            }
         }
         .onChange(of: preloadWindow) { _ in
             if active && configured { syncPool() }
@@ -268,6 +315,9 @@ struct FeedView: View {
             if active { refreshPlaybackPreferences() }
         }
         .onChange(of: settings.settings.defaultSpeed) { _ in
+            if active { refreshPlaybackPreferences() }
+        }
+        .onChange(of: settings.settings.audioBoost) { _ in
             if active { refreshPlaybackPreferences() }
         }
         .onChange(of: network.generation) { _ in
@@ -285,8 +335,10 @@ struct FeedView: View {
             guard active, let item = currentItem, item.description.isEmpty, source.supports(Cap.detail),
                   detailPreview?.id != item.id else { return }
             // Never hold up first frame or fetch detail for preloaded/offscreen cards.
+            // Wait until the current preview has claimed the V2 runtime and started.
             do {
-                try await Task.sleep(nanoseconds: 650_000_000)
+                try await Task.sleep(nanoseconds: 1_100_000_000)
+                guard !Task.isCancelled, active, currentItem?.id == item.id else { return }
                 let detail = try await source.detail(id: item.id)
                 guard !Task.isCancelled, active, currentItem?.id == item.id else { return }
                 detailPreview = detail
@@ -306,7 +358,9 @@ struct FeedView: View {
         .task(id: active ? currentItem.flatMap { reference(for: $0, slot: vm.current) } : nil) {
             guard active else { return }
             guard let item = currentItem, let ref = reference(for: item, slot: vm.current) else { return }
-            // Network metadata must not delay preview playback.
+            // Optional counters must not compete with the preview's play plan.
+            do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+            guard !Task.isCancelled, active, currentItem?.id == item.id else { return }
             await loadInteractions(for: ref, item: item)
         }
         .sheet(item: $commentsItem, onDismiss: {
@@ -340,9 +394,12 @@ struct FeedView: View {
                     episodeAvailable: ref != nil,
                     canComment: ref?.episodeId.isEmpty == false,
                     engagement: engagement,
-                    bookmarkLabel: source.supportsHongguoCloudCollections && !item.id.isEmpty ? "收藏作品" : nil,
-                    bookmarked: registry.isHongguoFavorite(item),
-                    bookmarkBusy: registry.hongguoFavoriteRequests[item.id] != nil,
+                    bookmarkLabel: item.id.isEmpty ? nil
+                        : (source.supportsCloudCollections ? "收藏作品" : "收藏"),
+                    bookmarked: source.supportsCloudCollections
+                        ? registry.isCloudFavorite(item) : vm.isFavorite(item),
+                    bookmarkBusy: source.supportsCloudCollections
+                        && registry.cloudFavoriteRequests[item.id] != nil,
                     likeBusy: ref.map { pendingLikes.contains($0) } ?? false,
                     capabilities: source.capabilities,
                     paused: paused,
@@ -354,11 +411,13 @@ struct FeedView: View {
                     onSynopsis: { synopsisItem = preview ?? item },
                     onLike: { if let ref { like(item, ref: ref) } },
                     onBookmark: {
-                        if source.supportsHongguoCloudCollections {
+                        if source.supportsCloudCollections {
                             gated {
                                 guard currentItem?.id == item.id else { return }
-                                Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                                Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
                             }
+                        } else {
+                            Task { await vm.toggleFavorite(item) }
                         }
                     },
                     onComment: { if let ref { comment(item, ref: ref) } },
@@ -368,10 +427,19 @@ struct FeedView: View {
                 )
                 .frame(height: height)
                 .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.35, maximumDistance: 18)
+                    LongPressGesture(minimumDuration: 0.35, maximumDistance: 28)
                         .sequenced(before: DragGesture(minimumDistance: 0))
                         .updating($holding) { value, state, _ in
                             if case .second(true, _) = value { state = true }
+                        }
+                        .onEnded { value in
+                            guard active, !paused, !dataSaverBlocking, pool.isPlaying,
+                                  case .second(true, let drag) = value,
+                                  let drag, abs(drag.translation.height) > 36 else { return }
+                            speedLocked.toggle()
+                            pool.setSpeedLocked(speedLocked)
+                            toast.show(speedLocked ? "已锁定为 2× 倍速" : "已恢复为正常倍速")
+                            reveal()
                         }
                 )
                 .accessibilityHidden(index != vm.current)
@@ -468,6 +536,7 @@ struct FeedView: View {
     }
 
     private func refreshPlaybackPreferences() {
+        pool.setAudioBoost(db: settings.audioBoostGainDb(isShortDrama: source.presentsShortDramaFeed))
         pool.updatePreferences(source: source, quality: settings.settings.defaultQuality,
                                speed: settings.settings.defaultSpeed)
     }
@@ -481,12 +550,13 @@ struct FeedView: View {
     }
 
     private func syncPool() {
-        guard visible, active, !vm.items.isEmpty else {
+        guard visible, active, !vm.items.isEmpty, !dataSaverBlocking else {
             pool.releaseAll()
             return
         }
         pool.setup(allowPreload: preloadWindow > 0, preloadCount: preloadWindow,
-                   defaultSpeed: settings.settings.defaultSpeed, muted: false)
+                   defaultSpeed: settings.settings.defaultSpeed,
+                   muted: source.uiManifest.display.previewMuted)
         refreshPlaybackPreferences()
         let current = min(vm.current, vm.items.count - 1)
         pool.update(items: vm.items, current: current)
@@ -498,26 +568,32 @@ struct FeedView: View {
     private var topChrome: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                if source.supports(Cap.search) {
+                if !source.uiManifest.usableNavigationGroups(capabilities: source.capabilities).isEmpty {
+                    V2NavButton(source: source, tint: .white)
+                } else if source.supports(Cap.search) {
                     Color.clear.frame(width: FpTouch.icon, height: FpTouch.icon)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
                 GeometryReader { geo in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: FpSpacing.x4) {
+                        HStack(spacing: 6) {
                             ForEach(Array(vm.tabs.enumerated()), id: \.offset) { index, tab in
                                 Button {
                                     recordCurrent()
                                     vm.selectTab(index)
                                 } label: {
-                                    Text(tab.title).fpFont(.title).lineLimit(1)
-                                        .fontWeight(index == vm.tabIndex ? .bold : .regular)
-                                        .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaAccent : FpColor.cinemaText2)
-                                        .frame(minWidth: 44, minHeight: 44).fpSelection(index == vm.tabIndex)
+                                    Text(tab.title).fpFont(.body).lineLimit(1)
+                                        .fontWeight(index == vm.tabIndex ? .semibold : .regular)
+                                        .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaBg : FpColor.cinemaText2)
+                                        .padding(.horizontal, 12)
+                                        .frame(minWidth: 44, minHeight: 34)
+                                        .background {
+                                            if index == vm.tabIndex { FpSelectedPillBackground() }
+                                        }
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }
-                            if source.supports(Cap.category) { channelLink("分类", .category(tag: "")) }
+                            if source.supportsGenericCategoryBrowse { channelLink("分类", .category(tag: "")) }
                             if source.supports(Cap.rank) { channelLink("排行", .rank) }
                             if source.supports(Cap.new) { channelLink("新上", .new) }
                         }
@@ -579,6 +655,14 @@ struct FeedView: View {
                     .padding(FpSpacing.x3)
                     .fpMediaShadow()
                     .padding(.horizontal, 32)
+                } else if dataSaverBlocking {
+                    VStack(spacing: 6) {
+                        Image(systemName: FpIcons.play).font(.system(size: 30, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("省流量模式：点击播放当前内容")
+                            .fpFont(.micro).foregroundStyle(.white.opacity(0.86))
+                    }
+                    .fpMediaShadow().allowsHitTesting(false)
                 } else if active && !paused && pool.state(at: vm.current).isLoading {
                     PlaybackWait(text: pool.state(at: vm.current) == .resolving ? "正在准备…" : "正在缓冲…")
                         .id(vm.current)
@@ -628,6 +712,17 @@ struct FeedView: View {
 
     private func togglePlayback() {
         if hidden { reveal(); return }
+        if dataSaverBlocking {
+            dataSaverOptIn = true
+            paused = false
+            if !dataSaverHintShown {
+                dataSaverHintShown = true
+                toast.show("正在使用移动网络播放，已关闭后续预加载")
+            }
+            syncPool()
+            updatePlayback()
+            return
+        }
         if case .error = pool.state(at: vm.current) { return }
         paused.toggle()
         updatePlayback()
@@ -726,7 +821,8 @@ struct FeedView: View {
         player.open(PlaybackRequest(
             sourceId: source.record.id, itemId: item.id, title: item.title,
             cover: item.cover, episodeId: episodeId, startPositionMs: position,
-            originIsFeed: true, episodeCount: item.episodeCount, albumId: item.albumId
+            originIsFeed: true, episodeCount: item.episodeCount, albumId: item.albumId,
+            contentType: item.extraString("content_type")
         ))
     }
 
@@ -834,6 +930,7 @@ struct FeedCardView: View {
     let onWatchFull: () -> Void
     let onNext: () -> Void
     let onPrevious: () -> Void
+    @State private var tapSuppressed = false
 
     var body: some View {
         GeometryReader { geo in
@@ -841,7 +938,7 @@ struct FeedCardView: View {
             let compact = usable < 510 || geo.size.width < 350
             let bottom = insets.bottom + FpTouch.bottomNav
             ZStack(alignment: .bottom) {
-                FpFillImage(url: item.backdrop, fallbackTitle: item.title)
+                Color.black
                 PlayerLayerView(player: player, gravity: gravity(for: geo.size))
                 if !hidden { FpMediaScrim().allowsHitTesting(false) }
                 videoGestures
@@ -876,6 +973,13 @@ struct FeedCardView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { _ in tapSuppressed = true }
+                .onEnded { _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { tapSuppressed = false }
+                }
+        )
     }
 
     private func gravity(for size: CGSize) -> AVLayerVideoGravity {
@@ -913,25 +1017,28 @@ struct FeedCardView: View {
 
     private func info(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if capabilities.has(Cap.detail) {
-                Button(action: onDetail) {
-                    HStack(spacing: 6) {
-                        title(compact: compact)
-                        Image(systemName: FpIcons.chevronRight).font(.system(size: 15, weight: .bold))
-                            .accessibilityHidden(true)
-                    }
-                    .foregroundStyle(FpColor.cinemaText)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(FpCardButtonStyle()).accessibilityHint("查看作品详情")
-            } else {
+            HStack(spacing: 4) {
                 title(compact: compact)
+                if capabilities.has(Cap.detail) {
+                    Button {
+                        guard !tapSuppressed else { return }
+                        onDetail()
+                    } label: {
+                        Image(systemName: FpIcons.chevronRight)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(FpColor.cinemaText)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("查看作品详情")
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             if !synopsis.isEmpty && synopsis != item.title {
                 ViewThatFits(in: .horizontal) {
                     Text(synopsis).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    Button(action: onSynopsis) {
+                    Button { if !tapSuppressed { onSynopsis() } } label: {
                         HStack(alignment: .lastTextBaseline, spacing: 6) {
                             Text(synopsis).lineLimit(compact ? 1 : 2).multilineTextAlignment(.leading)
                             Text("展开").fpFont(.micro).fixedSize()
@@ -946,7 +1053,7 @@ struct FeedCardView: View {
                     .fpFont(.body).foregroundStyle(FpColor.cinemaText2).lineLimit(1)
             }
             if capabilities.has(Cap.play) {
-                Button(action: onWatchFull) {
+                Button { if !tapSuppressed { onWatchFull() } } label: {
                     HStack(spacing: 8) {
                         let hasList = capabilities.has(Cap.episodes) && item.episodeCount != 1
                         Image(systemName: hasList ? FpIcons.list : FpIcons.play).font(.system(size: 14, weight: .medium))

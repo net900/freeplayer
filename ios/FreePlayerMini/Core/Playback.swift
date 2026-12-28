@@ -25,6 +25,8 @@ struct PlaybackRequest: Identifiable {
     var episodeCount: Int = 0
     var knownEpisodeCursor: String = ""
     var albumId: String = ""
+    var contentType: String = ""
+    var offlineItem: DownloadItem? = nil
 }
 
 /// Resolves card -> episode -> plan with in-flight de-duplication and a five
@@ -35,6 +37,8 @@ actor PlaybackResolver {
         var stream: Stream
         var at: TimeInterval
     }
+
+    private static let cacheTTL: TimeInterval = 300
 
     private let source: any SourceAdapter
     private let sourceId: String
@@ -50,9 +54,10 @@ actor PlaybackResolver {
     }
 
     func resolve(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
-                 refresh: Bool = false) async throws -> Resolved {
-        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)"
-        if !refresh, let cached = cache[key], Date().timeIntervalSince1970 - cached.at < 900 {
+                 refresh: Bool = false, contentType: String = "") async throws -> Resolved {
+        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)|\(preview ? "preview" : "full")"
+        if !refresh, let cached = cache[key],
+           Date().timeIntervalSince1970 - cached.at < Self.cacheTTL {
             return cached
         }
         if refresh {
@@ -67,7 +72,8 @@ actor PlaybackResolver {
         let token = UUID()
         tokens[key] = token
         let task = Task { try await self.fetch(itemId: itemId, episodeId: episodeId,
-                                                maxHeight: maxHeight, preview: preview) }
+                                                maxHeight: maxHeight, preview: preview,
+                                                contentType: contentType) }
         inflight[key] = task
         do {
             let value = try await task.value
@@ -86,7 +92,8 @@ actor PlaybackResolver {
         }
     }
 
-    private func fetch(itemId: String, episodeId: String, maxHeight: Int, preview: Bool) async throws -> Resolved {
+    private func fetch(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
+                       contentType: String = "") async throws -> Resolved {
         var targetEpisode = episodeId
         if targetEpisode.isEmpty, source.supports(Cap.episodes) {
             let page = try await source.episodes(id: itemId, cursor: "")
@@ -98,10 +105,29 @@ actor PlaybackResolver {
         let request = PlayRequest(
             itemId: itemId, episodeId: targetEpisode, quality: quality,
             maxHeight: maxHeight, prewarm: false, transcode: false,
-            skipWarm: false, preview: preview
+            skipWarm: false, preview: preview, contentType: contentType
         )
         var plan = try await source.play(request: request)
         var options = try Self.playableStreams(in: plan)
+        if options.isEmpty, request.preview {
+            // V2 previews may return only a codec AVPlayer cannot decode (for
+            // example VVC) while the full play operation retries a decodable
+            // rendition. Re-resolve once without preview before giving up.
+            var full = request
+            full.preview = false
+            do {
+                let fullPlan = try await source.play(request: full)
+                let fullOptions = try Self.playableStreams(in: fullPlan)
+                if !fullOptions.isEmpty {
+                    plan = fullPlan
+                    options = fullOptions
+                }
+            } catch let error as SourceError where error.isPlaybackAccessDenied {
+                throw error
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
         if options.isEmpty {
             // Use the existing compatibility path only for media AVPlayer cannot use,
             // never to get another URL after an authorization refusal.
@@ -116,8 +142,23 @@ actor PlaybackResolver {
             }
         }
         try Task.checkCancellation()
-        let within = maxHeight > 0 ? options.filter { $0.height == 0 || $0.height <= maxHeight } : options
-        guard let stream = (within.isEmpty ? options : within).max(by: { $0.height < $1.height }) else {
+        let within = maxHeight > 0
+            ? options.filter { $0.effectiveHeight == 0 || $0.effectiveHeight <= maxHeight }
+            : options
+        let pool = within.isEmpty ? options : within
+        let preferred = quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = pool.first { stream in
+            !preferred.isEmpty && preferred.lowercased() != "auto" && preferred.lowercased() != "highest"
+                && stream.quality.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(preferred) == .orderedSame
+                && (source.account.loggedIn || !stream.extraBool("need_login"))
+        }
+        // Some V1 catalogs (for example Jiguang) expose the free 480p rendition
+        // while marking 720/1080 as need_login without offering an auth
+        // capability. Auto/highest should pick the highest usable rendition
+        // instead of failing on a level the guest cannot authenticate.
+        let unlocked = pool.filter { !$0.extraBool("need_login") }
+        let automaticPool = source.account.loggedIn || unlocked.isEmpty ? pool : unlocked
+        guard let stream = requested ?? automaticPool.max(by: { $0.effectiveHeight < $1.effectiveHeight }) else {
             throw SourceError("当前线路没有 iOS 可播放的地址，请重试", kind: .business)
         }
         plan.streams = options
@@ -127,21 +168,36 @@ actor PlaybackResolver {
 
     private static func playableStreams(in plan: MediaPlan) throws -> [Stream] {
         try plan.extra?.checkPlaybackAccess()
-        let canDecrypt = !plan.decryption.required || plan.decryption.location.lowercased() == "server"
         var seen = Set<String>()
-        let candidates: [Stream] = canDecrypt ? plan.streams.compactMap { stream in
+        let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
             let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
+            let rebuild = stream.extraString("rebuild").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isVVC = codec.contains("vvc") || codec.contains("h266")
+                || codec.contains("vvi1") || codec.contains("vvc1") || codec.contains("bytevc2")
             guard path.utf8.count <= 4096,
-                  !codec.contains("vvc"), !codec.contains("h266"),
-                  !codec.contains("vvi1"), !codec.contains("vvc1"), let url = URL(string: path),
+                  !isVVC || rebuild == "h264", let url = URL(string: path),
                   let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
                   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                   seen.insert(path).inserted else { return nil }
+            let container = stream.container.lowercased()
+            let mime = stream.mimeType.lowercased()
+            let isHLS = container == "hls" || mime.contains("mpegurl")
+                || url.pathExtension.lowercased() == "m3u8"
+            let decryption = stream.decryption ?? plan.decryption
+            if decryption.required {
+                let key = decryption.keyHex.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !isHLS,
+                      decryption.location.lowercased() == "client",
+                      decryption.algorithm.lowercased() == "cenc-aes-ctr",
+                      key.range(of: #"\A[0-9a-fA-F]{32}\z"#, options: .regularExpression) != nil else {
+                    return nil
+                }
+            }
             var candidate = stream
             candidate.url = path
             return candidate
-        } : []
+        }
         return candidates
     }
 
@@ -158,7 +214,7 @@ actor PlaybackResolver {
         cache[key] = value
         guard cache.count > 24 else { return }
         let now = Date().timeIntervalSince1970
-        let expired = cache.filter { now - $0.value.at >= 900 }.map(\.key)
+        let expired = cache.filter { now - $0.value.at >= Self.cacheTTL }.map(\.key)
         for old in expired { cache.removeValue(forKey: old) }
         while cache.count > 24 {
             guard let oldest = cache.min(by: { $0.value.at < $1.value.at })?.key else { break }
@@ -257,11 +313,127 @@ enum PlaybackEngine {
     static func makeItem(url: URL, preview: Bool) -> AVPlayerItem {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
+        configure(item, preview: preview)
+        return item
+    }
+
+    /// Builds a player item that honours V2 media headers, clear HLS and
+    /// client-side CENC MP4 streams.
+    static func makeItem(stream: Stream, plan: MediaPlan?, preview: Bool,
+                         forceHLSResource: Bool = false) -> AVPlayerItem {
+        if stream.extraString("offline") == "1" {
+            return makeItem(offlinePath: stream.extraString("offline_path"),
+                            container: stream.extraString("offline_container"))
+        }
+        let raw = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return makeItem(url: URL(string: "about:blank")!, preview: preview)
+        }
+        var headers = MediaRequestPolicy.shared.headers(for: url)
+        if let planHeaders = plan?.mediaHeaders {
+            for (key, value) in planHeaders { headers[key] = value }
+        }
+        let decryption = stream.decryption ?? plan?.decryption ?? .none
+        let container = stream.container.lowercased()
+        let mime = stream.mimeType.lowercased()
+        let isHLS = container == "hls" || mime.contains("mpegurl")
+            || url.pathExtension.lowercased() == "m3u8"
+        if decryption.required, !isHLS,
+           decryption.location.lowercased() == "client",
+           decryption.algorithm.lowercased() == "cenc-aes-ctr" {
+            let resource = CencPlaybackResource(
+                remoteURL: url, keyHex: decryption.keyHex, headers: headers,
+                expires: plan?.expiresAt ?? ""
+            )
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.scheme = "fp-cenc"
+            let customURL = components?.url ?? url
+            let asset = AVURLAsset(url: customURL, options: [
+                "AVURLAssetOutOfBandMIMETypeKey": "video/mp4",
+                "AVURLAssetHTTPHeaderFieldsKey": headers,
+            ])
+            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
+            let item = AVPlayerItem(asset: asset)
+            CencResourceRegistry.retain(resource, for: item)
+            configure(item, preview: preview)
+            return item
+        }
+        // Prefer AVPlayer's native HLS loader with asset header fields: it
+        // streams variants/segments like the MyDouyin iOS client and avoids
+        // buffering whole segments. If that ever fails on a headed stream, the
+        // player retries the same stream through the custom resource loader.
+        // Preview feed items cannot retry through PlayerScreen's fallback, so
+        // headed HLS previews use the resource loader directly; full-screen
+        // playback prefers native HLS and falls back on failure.
+        if isHLS, (forceHLSResource || preview), !headers.isEmpty,
+           let customURL = HLSHeaderResource.customURL(for: url) {
+            let resource = HLSHeaderResource(headers: headers, expires: plan?.expiresAt ?? "")
+            let asset = AVURLAsset(url: customURL, options: [
+                "AVURLAssetOutOfBandMIMETypeKey": "application/vnd.apple.mpegurl",
+                "AVURLAssetHTTPHeaderFieldsKey": headers,
+            ])
+            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
+            let item = AVPlayerItem(asset: asset)
+            HLSHeaderResourceRegistry.retain(resource, for: item)
+            configure(item, preview: preview)
+            return item
+        }
+        var options: [String: Any] = [
+            "AVURLAssetOutOfBandMIMETypeKey": isHLS ? "application/vnd.apple.mpegurl"
+                : (mime.isEmpty ? "video/mp4" : mime),
+        ]
+        if !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        configure(item, preview: preview)
+        return item
+    }
+
+    static func makeItem(offlinePath: String, container: String) -> AVPlayerItem {
+        let url = URL(fileURLWithPath: offlinePath)
+        if container.lowercased() == "hls" {
+            let resource = OfflineHLSResource(directory: url.deletingLastPathComponent())
+            var components = URLComponents()
+            components.scheme = "fp-offline"
+            components.host = "local"
+            components.path = "/" + url.lastPathComponent
+            let asset = AVURLAsset(url: components.url ?? url)
+            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
+            let item = AVPlayerItem(asset: asset)
+            OfflineHLSResourceRegistry.retain(resource, for: item)
+            configure(item, preview: false)
+            return item
+        }
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        configure(item, preview: false)
+        return item
+    }
+
+    /// Prefer the highest rendition for auto/highest instead of leaving
+    /// AVFoundation's adaptive HLS heuristic free to start at a low variant.
+    static func applyPreferredResolution(to item: AVPlayerItem, quality: String) {
+        let height = AppSettings.qualityHeight(quality) ?? 0
+        if height > 0 {
+            // A square bound accepts both landscape and portrait renditions
+            // whose short side is at most |height| (1080x1920, 1920x1080).
+            let bound = CGFloat(height) * 2
+            item.preferredMaximumResolution = CGSize(width: bound, height: bound)
+        } else {
+            item.preferredMaximumResolution = CGSize(width: 4320, height: 4320)
+        }
+    }
+
+    private static func configure(_ item: AVPlayerItem, preview: Bool) {
         item.preferredForwardBufferDuration = preview ? 6 : 15
         if #available(iOS 14.0, *) {
-            item.startsOnFirstEligibleVariant = true
+            // Wait for the preferred (highest) variant instead of visibly
+            // starting low and switching up after playback begins.
+            item.startsOnFirstEligibleVariant = false
         }
-        return item
     }
 }
 
@@ -394,7 +566,8 @@ final class FeedPlayerPool: ObservableObject {
     @Published private(set) var isPlaying = false
     private var wantsPlayback = false
     private var boosting = false
-    private var playbackRate: Float { boosting ? 2 : defaultSpeed }
+    private var speedLocked = false
+    private var playbackRate: Float { (boosting || speedLocked) ? 2 : defaultSpeed }
 
     private var defaultSpeed: Float
     private var resolver: PlaybackResolver?
@@ -403,6 +576,7 @@ final class FeedPlayerPool: ObservableObject {
     private var items: [Item] = []
     private var current = -1
     private var muted = false
+    private var audioBoostDb = 0
     private var windowSize = 3
     private var released = false
 
@@ -444,7 +618,9 @@ final class FeedPlayerPool: ObservableObject {
 
     func updatePreferences(source: any SourceAdapter, quality: String, speed: Double) {
         defaultSpeed = Float(speed)
-        if isPlaying && !boosting && players[current]?.rate != defaultSpeed { players[current]?.rate = defaultSpeed }
+        if isPlaying && !boosting && !speedLocked && players[current]?.rate != defaultSpeed {
+            players[current]?.rate = defaultSpeed
+        }
         guard preferredQuality != quality else { return }
         let activeIndex = current
         configure(source: source, sourceId: source.record.id, quality: quality)
@@ -578,6 +754,15 @@ final class FeedPlayerPool: ObservableObject {
         }
     }
 
+    func setAudioBoost(db: Int) {
+        audioBoostDb = max(0, db)
+        for player in players.values {
+            if let item = player.currentItem {
+                AudioBoostProcessor.apply(to: item, gainDb: audioBoostDb)
+            }
+        }
+    }
+
     var isMuted: Bool { muted }
 
     func pause() {
@@ -597,6 +782,17 @@ final class FeedPlayerPool: ObservableObject {
         boosting = enabled && wantsPlayback && isPlaying
         // A stall during the hold makes isPlaying false; still restore the rate
         // so the player does not resume at 2× after buffering fills.
+        guard wantsPlayback, let player = players[current],
+              player.timeControlStatus == .playing
+                || player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+        player.rate = playbackRate
+    }
+
+    /// Long-press + vertical drag in the feed locks 2× until toggled again,
+    /// matching Android FeedSpeedLock across card changes and resumes.
+    func setSpeedLocked(_ locked: Bool) {
+        guard speedLocked != locked else { return }
+        speedLocked = locked
         guard wantsPlayback, let player = players[current],
               player.timeControlStatus == .playing
                 || player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
@@ -726,13 +922,18 @@ final class FeedPlayerPool: ObservableObject {
         states[index] = .resolving
         let itemId = item.id
         let videoId = item.extraString("vid")
-        let maxHeight = AppSettings.qualityHeight(preferredQuality) ?? (preferredQuality == "highest" ? 0 : 720)
+        // Auto and highest both resolve the best available rendition and let
+        // PlaybackResolver choose the maximum height; only an explicit height
+        // budget (for example 720p) caps the feed preview.
+        let maxHeight = AppSettings.qualityHeight(preferredQuality) ?? 0
         let token = UUID()
         resolutionTokens[index] = token
         tasks[index] = Task { [weak self] in
             do {
+                let contentType = item.extraString("content_type")
                 let resolved = try await resolver.resolve(
-                    itemId: itemId, episodeId: videoId, maxHeight: maxHeight, preview: true, refresh: refresh
+                    itemId: itemId, episodeId: videoId, maxHeight: maxHeight, preview: true,
+                    refresh: refresh, contentType: contentType
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
@@ -767,9 +968,16 @@ final class FeedPlayerPool: ObservableObject {
             states[index] = .error("播放地址无效")
             return
         }
-        let item = PlaybackEngine.makeItem(url: url, preview: true)
+        let item = PlaybackEngine.makeItem(stream: resolved.stream, plan: resolved.plan, preview: true)
+        PlaybackEngine.applyPreferredResolution(to: item, quality: preferredQuality)
+        AudioBoostProcessor.apply(to: item, gainDb: audioBoostDb)
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = false
+        // HLS needs AVPlayer's stall-wait enabled (same rule as MyDouyin's
+        // iOS playback engine); disabling it only helps progressive MP4 previews.
+        let streamIsHLS = resolved.stream.container.lowercased() == "hls"
+            || resolved.stream.mimeType.lowercased().contains("mpegurl")
+            || URL(string: resolved.stream.url)?.pathExtension.lowercased() == "m3u8"
+        player.automaticallyWaitsToMinimizeStalling = streamIsHLS
         player.isMuted = true
         player.volume = 0
         players[index] = player
@@ -793,6 +1001,7 @@ final class FeedPlayerPool: ObservableObject {
                 guard let self, let player, self.players[index] === player else { return }
                 switch item.status {
                 case .readyToPlay:
+                    AudioBoostProcessor.apply(to: item, gainDb: self.audioBoostDb)
                     if index == self.current {
                         if !self.wantsPlayback { self.states[index] = .ready }
                         if self.pendingSeeks[index] != nil {

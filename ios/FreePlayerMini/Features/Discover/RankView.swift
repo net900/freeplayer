@@ -1,9 +1,5 @@
 import SwiftUI
 
-extension SourceAdapter {
-    var usesHongguoRankContract: Bool { record.builtin && record.isGateway && record.id == "hongguo" }
-}
-
 @MainActor
 final class RankViewModel: ObservableObject {
     let source: any SourceAdapter
@@ -26,7 +22,7 @@ final class RankViewModel: ObservableObject {
     private var revision = 0
     private var visited = Set<String>()
     private var selectionTask: Task<Void, Never>?
-    private var isHongguo: Bool { source.usesHongguoRankContract }
+    private var usesRankGroups: Bool { source.supports(Cap.rankMeta) }
 
     init(source: any SourceAdapter) {
         self.source = source
@@ -39,7 +35,7 @@ final class RankViewModel: ObservableObject {
     }
     var canLoadMore: Bool { !next.isEmpty }
     var subOptions: [FilterOption] {
-        (subGroup?.options ?? []).filter { !isHongguo || $0.parent.isEmpty || $0.parent == outer }
+        (subGroup?.options ?? []).filter { !usesRankGroups || $0.parent.isEmpty || $0.parent == outer }
     }
     var hasFilters: Bool { filterGroups.contains { !options(in: $0).isEmpty } }
 
@@ -52,8 +48,8 @@ final class RankViewModel: ObservableObject {
         }
         let parents: Set<String>
         switch group.dependsOn {
-        case "outer" where isHongguo: parents = [outer]
-        case "sub" where isHongguo: parents = [sub]
+        case "outer" where usesRankGroups: parents = [outer]
+        case "sub" where usesRankGroups: parents = [sub]
         default: parents = selection[group.dependsOn] ?? []
         }
         return group.options.filter { $0.parent.isEmpty || parents.contains($0.parent) }
@@ -69,7 +65,7 @@ final class RankViewModel: ObservableObject {
     func selectOuter(_ id: String) {
         guard outer != id else { boardRevision &+= 1; return }
         outer = id
-        if isHongguo {
+        if usesRankGroups {
             let preferred = meta.defaults["sub"] ?? ""
             sub = subOptions.first(where: { $0.parent == id && !$0.id.isEmpty })?.id ?? validSub(preferred: preferred)
             resetBoardFilters()
@@ -82,7 +78,7 @@ final class RankViewModel: ObservableObject {
         guard subOptions.contains(where: { $0.id == id }) else { return }
         guard sub != id else { boardRevision &+= 1; return }
         sub = id
-        if isHongguo {
+        if usesRankGroups {
             resetBoardFilters()
             loadedMeta = false
         }
@@ -131,7 +127,7 @@ final class RankViewModel: ObservableObject {
         for dependent in filterGroups where dependent.dependsOn == key { selection[dependent.key] = [] }
     }
 
-    private func isPanel(_ group: FilterGroup) -> Bool { isHongguo && group.key.hasPrefix("panel_") }
+    private func isPanel(_ group: FilterGroup) -> Bool { usesRankGroups && group.key.hasPrefix("panel_") }
 
     private func resetBoardFilters() {
         panelOverridden = false
@@ -162,7 +158,7 @@ final class RankViewModel: ObservableObject {
         meta = result
         loadedMeta = true
         metaError = nil
-        if !isHongguo {
+        if !usesRankGroups {
             if outer.isEmpty { outer = meta.defaults["outer"] ?? outerGroup?.options.first?.id ?? "" }
             if sub.isEmpty { sub = meta.defaults["sub"] ?? subGroup?.options.first?.id ?? "" }
             return
@@ -209,7 +205,7 @@ final class RankViewModel: ObservableObject {
     private func filterQuery() -> String {
         var parts: [String] = []
         for group in filterGroups where !isPanel(group) {
-            let options = isHongguo ? options(in: group) : group.options
+            let options = usesRankGroups ? options(in: group) : group.options
             for option in options where !option.id.isEmpty && selection[group.key]?.contains(option.id) == true {
                 parts.append("\(group.key):\(option.id)")
             }
@@ -259,7 +255,7 @@ final class RankViewModel: ObservableObject {
         do {
             // Hongguo's sub identifies a board, not a time period. Other sources retain the legacy time alias.
             let page = try await source.rank(
-                type: outer, sub: sub, panel: panelQuery, time: isHongguo ? "" : sub,
+                type: outer, sub: sub, panel: panelQuery, time: usesRankGroups ? "" : sub,
                 filter: filterQuery(), cursor: cursor, limit: 30
             )
             guard token == revision, !Task.isCancelled else { return }
@@ -315,41 +311,49 @@ struct RankContent: View {
     }
 
     var body: some View {
+        let inlineFilter = embedded && vm.hasFilters
+        let hasOuter = !(vm.outerGroup?.options.isEmpty ?? true)
+        let hasSub = !vm.subOptions.isEmpty
         VStack(spacing: 0) {
             if !embedded {
                 FpTopBar(title: "排行榜", subtitle: source.record.name, onBack: { dismiss() }) { filterButton }
-            } else if vm.hasFilters {
-                HStack {
-                    Spacer()
-                    filterButton
-                }
-                .padding(.horizontal, FpSpacing.x4)
             }
             if let group = vm.outerGroup, !group.options.isEmpty {
-                FpTabRow(
-                    titles: group.options.map(\.label),
-                    selected: Binding(
-                        get: {
-                            max(0, group.options.firstIndex(where: { $0.id == vm.outer }) ?? 0)
-                        },
-                        set: { index in
-                            if group.options.indices.contains(index) {
-                                vm.selectOuter(group.options[index].id)
+                ZStack(alignment: .trailing) {
+                    FpTabRow(
+                        titles: group.options.map(\.label),
+                        selected: Binding(
+                            get: {
+                                max(0, group.options.firstIndex(where: { $0.id == vm.outer }) ?? 0)
+                            },
+                            set: { index in
+                                if group.options.indices.contains(index) {
+                                    vm.selectOuter(group.options[index].id)
+                                }
                             }
-                        }
+                        )
                     )
-                )
+                    .padding(.trailing, inlineFilter && !hasSub ? 82 : 0)
+                    if inlineFilter && !hasSub {
+                        filterButton.padding(.trailing, FpSpacing.x2)
+                    }
+                }
             }
             if !vm.subOptions.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: FpSpacing.x2) {
-                        ForEach(vm.subOptions) { option in
-                            FpChip(text: option.label, selected: option.id == vm.sub) {
-                                vm.selectSub(option.id)
+                HStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: FpSpacing.x2) {
+                            ForEach(vm.subOptions) { option in
+                                FpChip(text: option.label, selected: option.id == vm.sub) {
+                                    vm.selectSub(option.id)
+                                }
                             }
                         }
+                        .padding(.horizontal, FpSpacing.x4)
                     }
-                    .padding(.horizontal, FpSpacing.x4)
+                    if inlineFilter {
+                        filterButton.padding(.trailing, FpSpacing.x2)
+                    }
                 }
                 .padding(.bottom, FpSpacing.x1)
             }
@@ -367,6 +371,11 @@ struct RankContent: View {
                 .padding(.top, FpSpacing.x2)
                 .padding(.bottom, FpSpacing.x8)
             }
+            .overlay(alignment: .topTrailing) {
+                if inlineFilter && !hasOuter && !hasSub {
+                    filterButton.padding(FpSpacing.x2)
+                }
+            }
             .refreshable { await vm.load(force: true) }
         }
         .background { if !embedded { FpCanvas() } }
@@ -381,11 +390,18 @@ struct RankContent: View {
     @ViewBuilder private var filterButton: some View {
         if vm.hasFilters {
             Button { showFilters = true } label: {
-                Label("筛选", systemImage: FpIcons.filter)
-                    .fpFont(.body).foregroundStyle(FpColor.text2)
-                    .frame(minHeight: 44).contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Image(systemName: FpIcons.filter).font(.system(size: 13, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("筛选").fpFont(.body)
+                }
+                .foregroundStyle(FpColor.text2)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel("筛选")
         }
     }
 
@@ -477,7 +493,8 @@ struct RankPoster: View {
                         .padding(.horizontal, FpSpacing.x2).padding(.bottom, 4)
                         .accessibilityHidden(true)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 10, x: 0, y: 4)
             Text(item.title).fpFont(.body).fontWeight(.semibold).foregroundStyle(FpColor.text)
                 .lineLimit(2).multilineTextAlignment(.leading)
             if !item.displaySubtitle.isEmpty {

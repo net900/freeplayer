@@ -446,7 +446,8 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }
 
-    func fetch(_ url: URL, limit: Int, timeout: TimeInterval = 20) async throws -> (Data, HTTPURLResponse) {
+    func fetch(_ url: URL, limit: Int, timeout: TimeInterval = 20,
+               headers: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
         guard limit > 0, let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil else {
@@ -454,6 +455,9 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
         }
         var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: timeout)
         request.httpShouldHandleCookies = false
+        for (key, value) in headers where HeaderPolicy.isValidName(key) && HeaderPolicy.isValidValue(value) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         let task = session.dataTask(with: request)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -766,9 +770,9 @@ final class ProtocolClient {
         return try await get(nil, path, query: albumId.isEmpty ? [:] : ["album_id": albumId], preserveRouteQuery: true)
     }
 
-    func related(sourceId: String, itemId: String, useHongguoPlan: Bool) async throws -> JSONObject {
+    func related(sourceId: String, itemId: String, usePlanRoute: Bool) async throws -> JSONObject {
         let hasRelatedRoute = routes["related"]?.isEmpty == false
-        let usePlan = useHongguoPlan || (!hasRelatedRoute && routes["plan"]?.isEmpty == false)
+        let usePlan = usePlanRoute || (!hasRelatedRoute && routes["plan"]?.isEmpty == false)
         let base = "/v1/\(fpEncode(sourceId))"
         let fallback = usePlan ? base + "/plan" : base + "/related/\(fpEncode(itemId))"
         let path = routePath(usePlan && !hasRelatedRoute ? "plan" : "related", fallback,
@@ -879,6 +883,27 @@ final class ProtocolClient {
     func deleteReservations(sourceId: String, itemIds: [String], online: Bool) async throws -> JSONObject {
         try await post("reservations_delete", "/v1/\(fpEncode(sourceId))/reservations/delete",
                        body: ["item_ids": itemIds, "online": online])
+    }
+
+    func saveProgress(sourceId: String, itemId: String, episodeId: String,
+                      episodeIndex: Int, positionSec: Int64, durationSec: Int64) async throws -> JSONObject {
+        var body: JSONObject = [
+            "item_id": itemId, "episode_id": episodeId,
+            "episode_index": episodeIndex, "position_sec": positionSec, "duration_sec": durationSec,
+        ]
+        if episodeId.isEmpty { body.removeValue(forKey: "episode_id") }
+        return try await post("progress", "/v1/\(fpEncode(sourceId))/progress", body: body)
+    }
+
+    func shareLink(sourceId: String, itemId: String, episodeId: String) async throws -> String {
+        var body: JSONObject = ["item_id": itemId]
+        if !episodeId.isEmpty { body["episode_id"] = episodeId }
+        let data = try await post("share", "/v1/\(fpEncode(sourceId))/share", body: body)
+        for key in ["url", "link", "target"] {
+            let value = data.str(key).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty { return value }
+        }
+        throw SourceError("内容源没有返回分享链接", kind: .parse)
     }
 
     func loginQr(sourceId: String) async throws -> JSONObject {

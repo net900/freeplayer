@@ -29,7 +29,16 @@ struct SourcesView: View {
                 .accessibilityLabel("添加内容源")
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                    if registry.sources.isEmpty {
+                        FpStateView(
+                            icon: FpIcons.localSource,
+                            title: "还没有内容源",
+                            message: "从推荐源安装脚本，或手动添加远程地址 / 本地 JS。",
+                            actionTitle: "添加内容源",
+                            action: { showAdd = true }
+                        )
+                    }
                     ForEach(registry.enabledSources) { record in
                         sourceRow(record)
                     }
@@ -45,11 +54,13 @@ struct SourcesView: View {
                     }
                     Button { Task { await registry.refreshList() } } label: {
                         Label("刷新列表", systemImage: FpIcons.retry).fpFont(.body)
-                            .foregroundStyle(FpColor.text2).frame(minHeight: 44).contentShape(Rectangle())
+                            .foregroundStyle(FpColor.text2).frame(minHeight: 40).contentShape(Rectangle())
                     }
-                    .buttonStyle(FpCardButtonStyle()).padding(.horizontal, FpSpacing.x4)
+                    .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                    .padding(.horizontal, FpSpacing.x4)
+                    .padding(.top, 4)
                 }
-                .padding(.vertical, FpSpacing.x2)
+                .padding(.vertical, FpSpacing.x3)
                 .padding(.bottom, FpSpacing.x8)
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
@@ -128,6 +139,15 @@ struct SourcesView: View {
                 if record.isGateway && record.enabled {
                     Button("配置远程网关") { showGateway = true }
                 }
+                if active && record.enabled {
+                    Button("重新加载") { Task { await reloadActive(record) } }
+                }
+                if active && record.kind == .protocolSource && record.enabled {
+                    Button("刷新源清单") { Task { await refreshManifest(record) } }
+                }
+                if record.isLocalJs && !record.packageUrl.isEmpty {
+                    Button("检查并更新脚本") { Task { await updateScript(record) } }
+                }
                 Button(record.enabled ? "禁用" : "启用") {
                     Task {
                         do { try await registry.setEnabled(record.id, enabled: !record.enabled) }
@@ -151,7 +171,14 @@ struct SourcesView: View {
             }
             .accessibilityLabel("管理内容源").disabled(!busyId.isEmpty)
         }
-        .padding(.vertical, FpSpacing.x3)
+        .padding(14)
+        .background(FpColor.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                .strokeBorder(active ? FpColor.borderStrong : FpColor.divider, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
         .padding(.horizontal, FpSpacing.x4)
     }
 
@@ -190,6 +217,49 @@ struct SourcesView: View {
         }
     }
 
+    private func reloadActive(_ record: SourceRecord) async {
+        guard busyId.isEmpty else { return }
+        busyId = record.id
+        defer { busyId = "" }
+        await registry.reloadActive()
+        if registry.status == .ready {
+            toast.show("已重新加载 \(record.name)")
+        } else {
+            toast.show(registry.status.message.isEmpty ? "重新加载失败" : registry.status.message)
+        }
+    }
+
+    private func refreshManifest(_ record: SourceRecord) async {
+        guard busyId.isEmpty else { return }
+        busyId = record.id
+        defer { busyId = "" }
+        do {
+            try await registry.refreshActiveManifest()
+            toast.show("已刷新 \(record.name) 源清单")
+        } catch {
+            toast.show((error as? SourceError)?.message ?? "刷新失败")
+        }
+    }
+
+    private func updateScript(_ record: SourceRecord) async {
+        guard busyId.isEmpty else { return }
+        busyId = record.id
+        defer { busyId = "" }
+        do {
+            let changed = try await registry.updateLocalJsSource(record)
+            if changed {
+                toast.show("已更新 \(record.name)")
+                if registry.activeRecord?.id == record.id {
+                    await registry.reloadActive()
+                }
+            } else {
+                toast.show("\(record.name) 已是最新版本")
+            }
+        } catch {
+            toast.show((error as? SourceError)?.message ?? "更新失败")
+        }
+    }
+
     private func manifest(for record: SourceRecord) -> SourceManifest? {
         if registry.activeRecord?.id == record.id, let manifest = registry.activeManifest {
             return manifest
@@ -223,8 +293,7 @@ struct SourceSwitcherSheet: View {
                         } label: {
                             HStack(spacing: FpSpacing.x3) {
                                 ZStack {
-                                    Image(systemName: record.id == "jiguang" ? FpIcons.play
-                                          : (record.id == "hongguo" ? FpIcons.tv : FpIcons.network))
+                                    Image(systemName: FpIcons.network)
                                         .font(.system(size: 20, weight: .semibold))
                                         .foregroundStyle(registry.activeRecord?.id == record.id ? FpColor.accent : FpColor.text2)
                                         .accessibilityHidden(true)
@@ -378,11 +447,7 @@ struct RemoteGatewaySheet: View {
         }
         .background(FpCanvas())
         .interactiveDismissDisabled(validating || saving)
-        .task {
-            if url.isEmpty {
-                url = await registry.recordedBaseUrl(for: "hongguo")
-            }
-        }
+
     }
 
     private func validate() async {
@@ -404,11 +469,11 @@ struct RemoteGatewaySheet: View {
         saving = true
         error = nil
         do {
-            _ = try await registry.configureHongguo(url: url)
-            await registry.select("hongguo")
+            let record = try await registry.addProtocol(url: url)
+            await registry.select(record.id)
             if registry.status == .ready {
                 navigation.resetAll()
-                toast.show("红果远程网关已连接")
+                toast.show("远程网关已连接")
                 dismiss()
                 onConnected?()
             } else {
@@ -425,7 +490,7 @@ struct AddSourceView: View {
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
-    @State private var mode = 0
+    @State private var mode: Int
     @State private var url = ""
     @State private var script = ""
     @State private var manifest: SourceManifest?
@@ -435,6 +500,20 @@ struct AddSourceView: View {
     @State private var acknowledged = false
     @State private var showPicker = false
     @State private var showReplace = false
+    @State private var recommended: [RecommendedSource] = []
+    @State private var recommendedLoading = false
+    @State private var recommendedError: String?
+    @State private var installingId = ""
+
+    init(initialMode: Int = 0) {
+        _mode = State(initialValue: initialMode == 2 ? 2 : 0)
+    }
+
+    private var isJsURL: Bool {
+        let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = URL(string: value), parsed.scheme?.lowercased() == "https" else { return false }
+        return parsed.pathExtension.lowercased() == "js"
+    }
 
     private var headerCloseAction: (() -> Void)? {
         guard !validating, !installing else { return nil }
@@ -443,10 +522,10 @@ struct AddSourceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            FpSheetHeader(title: "添加内容源", subtitle: "SourceProtocol 或本地 JS",
+            FpSheetHeader(title: "添加内容源", subtitle: "SourceProtocol、本地 JS 或推荐源",
                           onClose: headerCloseAction)
             FpSegmented(
-                items: [(value: 0, label: "远程地址"), (value: 1, label: "本地 JS")],
+                items: [(value: 0, label: "远程地址"), (value: 1, label: "本地 JS"), (value: 2, label: "推荐源")],
                 selection: Binding(get: { mode }, set: { value in
                     mode = value
                     manifest = nil
@@ -457,17 +536,19 @@ struct AddSourceView: View {
             .padding(.horizontal, FpSpacing.x4)
             ScrollView {
                 VStack(alignment: .leading, spacing: FpSpacing.x3) {
-                    if mode == 0 {
-                        Text("填写 HTTPS SourceProtocol v1 地址。验证时会请求 /v1/meta 与 /v1/sources。")
+                    if mode == 2 {
+                        recommendedContent
+                    } else if mode == 0 {
+                        Text("填写 HTTPS SourceProtocol 网关地址，或直接填写以 .js 结尾的 V2/本地 JS 脚本地址；下载脚本时会校验同目录 .sha256 文件。")
                             .fpFont(.body).foregroundStyle(FpColor.text2)
-                        TextField("https://example.com", text: $url)
+                        TextField("https://example.com 或 https://…/source.js", text: $url)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .fpFont(.body)
                             .fpInputField()
-                    } else {
-                        Text("粘贴一个 `__FP_SOURCE` ES5 脚本，或从文件导入。脚本会在 JavaScriptCore 沙箱中执行，网络请求由 Swift 发起。")
+                    } else if mode == 1 {
+                        Text("粘贴一个 `__FP_SOURCE`（V1）或 `__FP_SOURCE_V2`（V2）ES5 脚本，或从文件导入。脚本会在 JavaScriptCore 沙箱中执行，网络请求由 Swift 发起。")
                             .fpFont(.body).foregroundStyle(FpColor.text2)
                         TextEditor(text: $script)
                             .fpFont(.body)
@@ -528,40 +609,45 @@ struct AddSourceView: View {
                             .accessibilityAddTraits(acknowledged ? .isSelected : [])
                         }
                     }
-                    Button {
-                        Task { await validate() }
-                    } label: {
-                        if validating {
-                            ProgressView().tint(FpColor.text)
-                        } else {
-                            Text(manifest == nil ? "验证源" : "重新验证")
+                    if mode != 2 {
+                        Button {
+                            Task { await validate() }
+                        } label: {
+                            if validating {
+                                ProgressView().tint(FpColor.text)
+                            } else {
+                                Text(manifest == nil ? "验证源" : "重新验证")
+                            }
                         }
-                    }
-                    .buttonStyle(FpSecondaryButtonStyle())
-                    .disabled(validating || installing || (mode == 0 ? url.trimmingCharacters(in: .whitespaces).isEmpty
-                                             : script.utf8.count < 16))
-                    .accessibilityLabel(manifest == nil ? "验证源" : "重新验证")
-                    .accessibilityValue(validating ? "正在验证" : "")
-                    Button {
-                        Task { await install(replace: false) }
-                    } label: {
-                        if installing {
-                            ProgressView().tint(FpColor.text)
-                        } else {
-                            Text("安装")
+                        .buttonStyle(FpSecondaryButtonStyle())
+                        .disabled(validating || installing || (mode == 0 ? url.trimmingCharacters(in: .whitespaces).isEmpty
+                                                 : script.utf8.count < 16))
+                        .accessibilityLabel(manifest == nil ? "验证源" : "重新验证")
+                        .accessibilityValue(validating ? "正在验证" : "")
+                        Button {
+                            Task { await install(replace: false) }
+                        } label: {
+                            if installing {
+                                ProgressView().tint(FpColor.text)
+                            } else {
+                                Text("安装")
+                            }
                         }
+                        .buttonStyle(FpPrimaryButtonStyle())
+                        .disabled(manifest == nil || installing || validating || (mode == 1 && !acknowledged))
+                        .accessibilityLabel("安装")
+                        .accessibilityValue(installing ? "正在安装" : "")
                     }
-                    .buttonStyle(FpPrimaryButtonStyle())
-                    .disabled(manifest == nil || installing || validating || (mode == 1 && !acknowledged))
-                    .accessibilityLabel("安装")
-                    .accessibilityValue(installing ? "正在安装" : "")
                 }
                 .padding(FpSpacing.x4)
             }
             .scrollDismissesKeyboard(.interactively)
         }
         .background(FpCanvas())
-        .interactiveDismissDisabled(validating || installing)
+        .interactiveDismissDisabled(validating || installing || !installingId.isEmpty)
+        .task(id: mode) {
+            if mode == 2 { await loadRecommended() }
+        }
         .onChange(of: url) { _ in
             guard mode == 0 else { return }
             manifest = nil
@@ -618,8 +704,12 @@ struct AddSourceView: View {
         manifest = nil
         do {
             if mode == 0 {
-                manifest = try await registry.gatewayManifests(url: url).first
-                if manifest == nil { error = "该地址没有返回 SourceProtocol 源" }
+                if isJsURL {
+                    manifest = try await registry.probeRemoteJs(url: url)
+                } else {
+                    manifest = try await registry.gatewayManifests(url: url).first
+                    if manifest == nil { error = "该地址没有返回 SourceProtocol 源" }
+                }
             } else {
                 manifest = try await registry.probeLocalJs(script: script)
             }
@@ -636,7 +726,7 @@ struct AddSourceView: View {
         error = nil
         do {
             if mode == 0 {
-                let record = try await registry.addProtocol(url: url)
+                let record = isJsURL ? try await registry.addJsUrl(url) : try await registry.addProtocol(url: url)
                 toast.show("已添加 \(record.name)")
             } else {
                 let record = try await registry.addLocalJs(script: script, replace: replace)
@@ -652,6 +742,175 @@ struct AddSourceView: View {
             }
         }
         installing = false
+    }
+
+    @ViewBuilder
+    private var recommendedContent: some View {
+        if recommendedLoading && recommended.isEmpty {
+            FpLoadingView(text: "正在加载推荐源…")
+                .frame(maxWidth: .infinity, minHeight: 120)
+        } else if let recommendedError, recommended.isEmpty {
+            FpStateView(
+                icon: FpIcons.warning,
+                title: "推荐源加载失败",
+                message: recommendedError,
+                actionTitle: "重试",
+                action: { Task { await loadRecommended(force: true) } }
+            )
+        } else if recommended.isEmpty {
+            FpStateView(icon: FpIcons.empty, title: "暂时没有推荐源",
+                        message: "请稍后刷新，或改用远程地址/本地 JS 安装。",
+                        actionTitle: "刷新",
+                        action: { Task { await loadRecommended(force: true) } })
+        } else {
+            if let recommendedError {
+                FpInlineError(message: "刷新失败，显示缓存列表：\(recommendedError)") {
+                    Task { await loadRecommended(force: true) }
+                }
+            }
+            ForEach(recommended) { source in
+                recommendedCard(source)
+            }
+            if recommendedLoading {
+                FpLoadingView(text: "正在刷新推荐源…")
+            }
+        }
+    }
+
+    private func recommendedCard(_ source: RecommendedSource) -> some View {
+        let installed = source.installedRecord(in: registry.sources,
+                                               activeId: registry.activeRecord?.id ?? "")
+        let active = installed != nil && installed?.id == registry.activeRecord?.id
+        let newer = installed.map { source.hasNewerBuildThan($0) } ?? false
+        let busyHere = installingId == source.stableIdentity
+        let anyBusy = !installingId.isEmpty
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text(source.name)
+                    .fpFont(.title)
+                    .foregroundStyle(FpColor.text)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if !source.packageVersion.isEmpty {
+                    FpBadge(text: "v\(source.packageVersion)")
+                }
+            }
+            if !source.displaySummary.isEmpty {
+                Text(source.displaySummary)
+                    .fpFont(.body)
+                    .foregroundStyle(FpColor.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                if installed != nil {
+                    Text(active ? "当前使用中" : "已安装")
+                        .fpFont(.micro)
+                        .foregroundStyle(active ? FpColor.success : FpColor.text3)
+                }
+                if newer {
+                    Text("有可用更新").fpFont(.micro).foregroundStyle(FpColor.warning)
+                }
+                if busyHere {
+                    ProgressView().tint(FpColor.text).scaleEffect(0.8)
+                }
+            }
+            HStack(spacing: 8) {
+                if installed == nil {
+                    Button("安装并使用") {
+                        Task { await installRecommended(source, updateOnly: nil) }
+                    }
+                    .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                    .disabled(anyBusy)
+                } else if newer {
+                    Button(active ? "更新" : "更新并使用") {
+                        Task { await installRecommended(source, updateOnly: installed) }
+                    }
+                    .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                    .disabled(anyBusy)
+                } else if let installed, !active {
+                    Button("使用") {
+                        Task { await useRecommended(installed) }
+                    }
+                    .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                    .disabled(anyBusy)
+                }
+                if let installed {
+                    Button("卸载") {
+                        Task { await uninstallRecommended(installed) }
+                    }
+                    .buttonStyle(FpGhostButtonStyle(destructive: true))
+                    .disabled(anyBusy)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fpSurfaceCard(padding: 14)
+    }
+
+    private func loadRecommended(force: Bool = false) async {
+        if !force, recommended.isEmpty {
+            let cached = registry.cachedRecommended()
+            if !cached.isEmpty { recommended = cached }
+        }
+        guard !recommendedLoading else { return }
+        recommendedLoading = true
+        recommendedError = nil
+        defer { recommendedLoading = false }
+        do {
+            recommended = try await registry.fetchRecommended(force: force)
+        } catch {
+            if recommended.isEmpty {
+                recommendedError = (error as? SourceError)?.message ?? "推荐源加载失败"
+            }
+        }
+    }
+
+    private func installRecommended(_ source: RecommendedSource, updateOnly: SourceRecord?) async {
+        guard installingId.isEmpty else { return }
+        installingId = source.stableIdentity
+        defer { installingId = "" }
+        do {
+            let record = try await registry.installRecommended(source, updateOnly: updateOnly)
+            if let updateOnly, registry.activeRecord?.id == record.id {
+                await registry.reloadActive()
+                toast.show("已更新 \(record.name)")
+            } else {
+                await registry.select(record.id, persist: true)
+                if registry.status == .ready {
+                    toast.show("已安装并切换 \(record.name)")
+                } else {
+                    toast.show("已安装 \(record.name)")
+                }
+                dismiss()
+            }
+        } catch {
+            toast.show((error as? SourceError)?.message ?? "安装失败")
+        }
+    }
+
+    private func useRecommended(_ record: SourceRecord) async {
+        guard installingId.isEmpty else { return }
+        installingId = "use-\(record.id)"
+        defer { installingId = "" }
+        await registry.select(record.id, persist: true)
+        if registry.status == .ready {
+            toast.show("已切换到 \(record.name)")
+            dismiss()
+        } else {
+            toast.show(registry.status.message.isEmpty ? "切换失败" : registry.status.message)
+        }
+    }
+
+    private func uninstallRecommended(_ record: SourceRecord) async {
+        guard installingId.isEmpty else { return }
+        installingId = "delete-\(record.id)"
+        defer { installingId = "" }
+        do {
+            try await registry.deleteSource(record.id)
+            toast.show("已卸载 \(record.name)")
+        } catch {
+            toast.show((error as? SourceError)?.message ?? "卸载失败")
+        }
     }
 }
 
@@ -697,6 +956,20 @@ private extension SourceManifest {
         for host in (raw?.strList("hosts") ?? []).map({ $0.lowercased() })
             where !host.isEmpty && !hosts.contains(host) && hosts.count < 32 {
             hosts.append(host)
+        }
+        if let policy = raw?.obj("policy") {
+            for origin in (policy.strList("origins") + policy.strList("media_origins"))
+                where hosts.count < 32 {
+                guard let host = URL(string: origin)?.host?.lowercased(), !host.isEmpty,
+                      !hosts.contains(host) else { continue }
+                hosts.append(host)
+            }
+            for suffix in (policy.strList("media_domains") + policy.strList("request_domains")
+                           + policy.strList("metadata_domains")) where hosts.count < 32 {
+                let host = suffix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !host.isEmpty, !hosts.contains(host) else { continue }
+                hosts.append(host)
+            }
         }
         return hosts.isEmpty ? "脚本声明的上游主机" : hosts.joined(separator: "、")
     }

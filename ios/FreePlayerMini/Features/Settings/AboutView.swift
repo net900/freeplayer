@@ -7,6 +7,9 @@ struct AboutView: View {
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
     @State private var showUpdate = false
+    @State private var showLicenses = false
+    @State private var showCrashLog = false
+    @State private var crashText = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,10 +28,10 @@ struct AboutView: View {
 
                     infoCard {
                         infoRow("当前内容源", registry.activeRecord?.name ?? "未选择")
-                        infoRow("源协议", "SourceProtocol v1")
-                        infoRow("本地脚本", "JavaScriptCore · __FP_SOURCE api 1")
+                        infoRow("源协议", "SourceProtocol V1 / V2")
+                        infoRow("脚本运行时", "JavaScriptCore · __FP_SOURCE_V2")
                         infoRow("客户端 ID", settings.settings.clientId)
-                        infoRow("内置源", "极光影院（本地 JS） · 红果短剧（远程网关）")
+                        infoRow("内容源", "由用户添加的 SourceProtocol 脚本或远程网关")
                     }
 
                     infoCard {
@@ -47,10 +50,85 @@ struct AboutView: View {
                         VStack(alignment: .leading, spacing: FpSpacing.x2) {
                             Text("技术栈").fpFont(.title).foregroundStyle(FpColor.text)
                                 .accessibilityAddTraits(.isHeader)
-                            Text("SwiftUI · AVPlayer/AVKit · JavaScriptCore · URLSession · SQLite3 · CoreImage（二维码）。无第三方 Swift 包。")
+                            Text("SwiftUI · AVPlayer/AVKit · JavaScriptCore · URLSession · SQLite3 · CoreImage（二维码）· OpenUI Intelligent UI。")
                                 .fpFont(.body).foregroundStyle(FpColor.text2)
                             Text("TV 端为 Android 独占；iOS 不构建 tvOS。")
                                 .fpFont(.body).foregroundStyle(FpColor.text2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    infoCard {
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text("链接与许可").fpFont(.title).foregroundStyle(FpColor.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Button {
+                                AppFeedback.openURL(URL(string: "https://github.com/net900/freeplayer")!)
+                            } label: {
+                                HStack {
+                                    Text("项目主页").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                    Image(systemName: FpIcons.external)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(FpColor.text3)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            Button {
+                                showLicenses = true
+                            } label: {
+                                HStack {
+                                    Text("开源许可").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                    Image(systemName: FpIcons.chevronRight)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(FpColor.text3)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    infoCard {
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text("诊断与日志").fpFont(.title).foregroundStyle(FpColor.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Button {
+                                let text = CrashLogger.read()
+                                if text.isEmpty {
+                                    toast.show("暂无崩溃日志")
+                                } else {
+                                    crashText = text
+                                    showCrashLog = true
+                                }
+                            } label: {
+                                HStack {
+                                    Text("查看崩溃日志").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                    Image(systemName: FpIcons.chevronRight)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(FpColor.text3)
+                                        .accessibilityHidden(true)
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            Button {
+                                CrashLogger.clear()
+                                toast.show("崩溃日志已清除")
+                            } label: {
+                                HStack {
+                                    Text("清除崩溃日志").fpFont(.body).foregroundStyle(FpColor.text)
+                                    Spacer()
+                                }
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -85,6 +163,41 @@ struct AboutView: View {
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showCrashLog) {
+            VStack(spacing: 0) {
+                FpSheetHeader(title: "最近崩溃日志", onClose: { showCrashLog = false })
+                ScrollView {
+                    Text(crashText)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(FpColor.text)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(FpSpacing.x4)
+                }
+            }
+            .background(FpCanvas())
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showLicenses) {
+            VStack(spacing: 0) {
+                FpSheetHeader(title: "开源许可", onClose: { showLicenses = false })
+                ScrollView {
+                    VStack(alignment: .leading, spacing: FpSpacing.x3) {
+                        Text("FreePlayer Mini 使用以下开源组件，并按各自许可证分发：")
+                            .fpFont(.body).foregroundStyle(FpColor.text2)
+                        licenseRow("OpenUI Intelligent UI", "MIT License")
+                        licenseRow("SwiftNIO SSL / BoringSSL", "Apache License 2.0 / OpenSSL License")
+                        licenseRow("SQLite3", "Public Domain")
+                        licenseRow("CoreImage / AVFoundation / JavaScriptCore", "Apple 系统框架")
+                        Text("完整许可证文本可在项目主页查看随仓库分发的许可文件。")
+                            .fpFont(.micro).foregroundStyle(FpColor.text3)
+                    }
+                    .padding(FpSpacing.x4)
+                }
+            }
+            .background(FpCanvas())
+            .presentationDetents([.medium, .large])
+        }
         .alert("应用更新", isPresented: $showUpdate) {
             Button("打开 App Store") { AppFeedback.openURL(AppInfo.appStoreURL) }
             Button("取消", role: .cancel) {}
@@ -94,11 +207,20 @@ struct AboutView: View {
     }
 
     private func infoCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+        VStack(alignment: .leading, spacing: FpSpacing.x3) {
             content()
         }
-        .padding(FpSpacing.x4)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fpSurfaceCard(padding: FpSpacing.x4)
+    }
+
+    private func licenseRow(_ name: String, _ license: String) -> some View {
+        HStack {
+            Text(name).fpFont(.body).foregroundStyle(FpColor.text)
+            Spacer(minLength: FpSpacing.x2)
+            Text(license).fpFont(.micro).foregroundStyle(FpColor.text3)
+                .multilineTextAlignment(.trailing)
+        }
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {

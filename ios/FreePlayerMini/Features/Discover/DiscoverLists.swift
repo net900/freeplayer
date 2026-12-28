@@ -143,13 +143,27 @@ struct CalendarView: View {
 struct CalendarContent: View {
     let source: any SourceAdapter
     var sectionRevision: UInt64 = 0
+    @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var toast: ToastCenter
+    @EnvironmentObject private var auth: AuthGate
     @State private var dates: [String] = []
     @State private var selected = ""
     @State private var items: [Item] = []
     @State private var loading = true
+    @State private var loadingMore = false
     @State private var error: String?
+    @State private var next = ""
+    @State private var visitedCursors = Set<String>()
     @State private var dateRevision: UInt64 = 0
     @State private var loadRevision: UInt64 = 0
+    @State private var reservedIds: Set<String> = []
+    @State private var reservationInFlight: Set<String> = []
+    @State private var pendingReservation: Item?
+
+    private var canReserve: Bool {
+        source.supports(Cap.reserve) || source.supports(Cap.reservation)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -160,32 +174,42 @@ struct CalendarContent: View {
                             message: error ?? "", actionTitle: "重试",
                             action: { Task { await load(date: selected.isEmpty ? "" : selected) } })
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: FpSpacing.x2) {
-                        ForEach(dates, id: \.self) { date in
-                            Button {
-                                dateRevision &+= 1
-                                guard selected != date else { return }
-                                selected = date
-                                Task { await load(date: date) }
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Text(dayLabel(date)).fpFont(.micro)
-                                    Text(dateLabel(date)).fpFont(.body).fontWeight(.semibold)
-                                    Rectangle().fill(FpColor.text).opacity(date == selected ? 1 : 0)
-                                        .frame(width: 24, height: 3)
+                HStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: FpSpacing.x2) {
+                            ForEach(dates, id: \.self) { date in
+                                Button {
+                                    dateRevision &+= 1
+                                    guard selected != date else { return }
+                                    selected = date
+                                    Task { await load(date: date) }
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        Text(dayLabel(date)).fpFont(.micro)
+                                        Text(dateLabel(date)).fpFont(.body).fontWeight(.semibold)
+                                        Rectangle().fill(FpColor.text).opacity(date == selected ? 1 : 0)
+                                            .frame(width: 24, height: 3)
+                                    }
+                                    .foregroundStyle(date == selected ? FpColor.accent : FpColor.text2)
+                                    .monospacedDigit()
+                                    .accessibilityAddTraits(date == selected ? .isSelected : [])
+                                    .padding(.horizontal, FpSpacing.x2)
+                                    .frame(minWidth: 58, minHeight: 56)
+                                    .contentShape(Rectangle())
                                 }
-                                .foregroundStyle(date == selected ? FpColor.accent : FpColor.text2)
-                                .monospacedDigit()
-                                .accessibilityAddTraits(date == selected ? .isSelected : [])
-                                .padding(.horizontal, FpSpacing.x2)
-                                .frame(minWidth: 58, minHeight: 56)
-                                .contentShape(Rectangle())
+                                .buttonStyle(FpCardButtonStyle())
                             }
-                            .buttonStyle(FpCardButtonStyle())
                         }
+                        .padding(.horizontal, FpSpacing.x4)
                     }
-                    .padding(.horizontal, FpSpacing.x4)
+                    if canReserve, let first = items.first {
+                        Button(reservedIds.contains(first.id) ? "取消预约" : "预约") {
+                            Task { await toggleReservation(first) }
+                        }
+                        .buttonStyle(FpSecondaryButtonStyle())
+                        .padding(.trailing, FpSpacing.x4)
+                        .accessibilityLabel(reservedIds.contains(first.id) ? "取消预约 \(first.title)" : "预约 \(first.title)")
+                    }
                 }
                 DiscoverScroll(topRequest: DiscoverTopRequest(section: sectionRevision, board: dateRevision)) {
                     Group {
@@ -197,7 +221,19 @@ struct CalendarContent: View {
                         } else if items.isEmpty {
                             FpStateView(icon: FpIcons.calendar, title: "这一天还没有内容")
                         } else {
-                            DiscoverGrid(items: items)
+                            DiscoverGrid(items: items, reservedIds: reservedIds,
+                                         onReserve: canReserve ? { item in Task { await toggleReservation(item) } } : nil,
+                                         onLast: {
+                                             guard !next.isEmpty, !loadingMore else { return }
+                                             Task { await loadMore(date: selected) }
+                                         })
+                            if loadingMore {
+                                FpLoadingView(text: "正在加载更多…")
+                            } else if !next.isEmpty {
+                                Button("加载更多") { Task { await loadMore(date: selected) } }
+                                    .buttonStyle(FpSecondaryButtonStyle())
+                                    .padding(.top, FpSpacing.x2)
+                            }
                         }
                     }
                     .padding(.top, FpSpacing.x2).padding(.bottom, FpSpacing.x8)
@@ -206,13 +242,78 @@ struct CalendarContent: View {
             }
         }
         .task { if dates.isEmpty { await load(date: "") } }
+        .task(id: "\(source.record.id)|\(registry.account.loggedIn)|\(registry.account.userId)|\(selected)|\(dateRevision)") {
+            await loadReservedIds()
+        }
+    }
+
+    private func loadReservedIds() async {
+        guard canReserve else { reservedIds = []; return }
+        let id = source.record.id
+        let cloud = source.supports(Cap.auth) && registry.account.loggedIn
+        let ids: Set<String>
+        if cloud {
+            ids = Set(((try? await source.reservations(cursor: "", limit: 100))?.items ?? []).map(\.id))
+        } else {
+            ids = Set(((try? await library.reservations(sourceId: id)) ?? []).map(\.itemId))
+        }
+        guard !Task.isCancelled, source.record.id == id, registry.active?.record.id == id else { return }
+        reservedIds = ids
+    }
+
+    private func toggleReservation(_ item: Item) async {
+        guard canReserve, !reservationInFlight.contains(item.id) else { return }
+        let cloud = source.supports(Cap.auth) && registry.account.loggedIn
+        if cloud == false, source.supports(Cap.auth), !registry.account.loggedIn {
+            pendingReservation = item
+            toast.show("请先登录后预约")
+            auth.require(source) {
+                guard let pending = pendingReservation else { return }
+                pendingReservation = nil
+                Task { await toggleReservation(pending) }
+            }
+            return
+        }
+        reservationInFlight.insert(item.id)
+        defer { reservationInFlight.remove(item.id) }
+        do {
+            let sourceId = source.record.id
+            let reserved: Bool
+            if cloud {
+                reserved = ((try? await source.reservations(cursor: "", limit: 100))?.items ?? [])
+                    .contains { $0.id == item.id }
+            } else {
+                reserved = (try? await library.isReserved(sourceId: sourceId, itemId: item.id)) ?? false
+            }
+            let target = !reserved
+            try await source.setReservation(itemId: item.id, reserve: target)
+            try? await library.setReservation(sourceId: sourceId, item: item, reserve: target, date: selected)
+            reservedIds = target ? reservedIds.union([item.id]) : reservedIds.subtracting([item.id])
+            toast.show(target ? "已预约" : "已取消预约")
+            await loadReservedIds()
+        } catch {
+            let sourceError = error as? SourceError
+            if sourceError?.needsLogin == true, source.supports(Cap.auth) {
+                pendingReservation = item
+                auth.require(source) {
+                    guard let pending = pendingReservation else { return }
+                    pendingReservation = nil
+                    Task { await toggleReservation(pending) }
+                }
+            } else {
+                toast.show(sourceError?.message ?? "预约操作失败，请重试")
+            }
+        }
     }
 
     private func load(date: String) async {
         loadRevision &+= 1
         let revision = loadRevision
         loading = true
+        loadingMore = false
         error = nil
+        next = ""
+        visitedCursors.removeAll()
         defer { if revision == loadRevision { loading = false } }
         do {
             let result = try await source.calendar(date: date, cursor: "")
@@ -223,17 +324,46 @@ struct CalendarContent: View {
                     ? (result.targetDate.isEmpty ? (dates.first ?? "") : result.targetDate)
                     : result.defaultDate
             }
+            let page: CalendarResult
             if date.isEmpty, !selected.isEmpty, result.targetDate != selected {
                 let second = try await source.calendar(date: selected, cursor: "")
                 guard revision == loadRevision, !Task.isCancelled else { return }
-                items = second.items
+                page = second
                 if dates.isEmpty { dates = second.dates }
             } else {
-                items = result.items
+                page = result
             }
+            var seen = Set<String>()
+            items = page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            let cursor = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            next = cursor.isEmpty ? "" : cursor
         } catch {
             guard revision == loadRevision, !Task.isCancelled else { return }
             self.error = (error as? SourceError)?.message ?? "日历加载失败"
+        }
+    }
+
+    private func loadMore(date: String) async {
+        guard !loading, !loadingMore, !next.isEmpty else { return }
+        let revision = loadRevision
+        let cursor = next
+        loadingMore = true
+        defer { if revision == loadRevision { loadingMore = false } }
+        do {
+            let result = try await source.calendar(date: date, cursor: cursor)
+            guard revision == loadRevision, !Task.isCancelled else { return }
+            visitedCursors.insert(cursor)
+            var seen = Set(items.map(\.id))
+            items.append(contentsOf: result.items.filter {
+                !$0.id.isEmpty && seen.insert($0.id).inserted
+            })
+            let nextCursor = result.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            next = nextCursor.isEmpty || nextCursor == cursor || visitedCursors.contains(nextCursor)
+                ? "" : nextCursor
+            error = nil
+        } catch {
+            guard revision == loadRevision, !Task.isCancelled else { return }
+            toast.show((error as? SourceError)?.message ?? "日历加载更多失败")
         }
     }
 
@@ -282,7 +412,7 @@ struct CategoryView: View {
     private var source: (any SourceAdapter)? { registry.active }
 
     var body: some View {
-        if source?.supports(Cap.category) != true {
+        if source?.supportsGenericCategoryBrowse != true {
             FpStateView(icon: FpIcons.category, title: "当前源没有分类",
                         actionTitle: "返回", action: { dismiss() })
         } else {
@@ -398,22 +528,13 @@ struct CategoryView: View {
     @ViewBuilder
     private var content: some View {
         if loading {
-            VStack(spacing: FpSpacing.x2) {
-                ForEach(0..<6, id: \.self) { _ in
-                    HStack(spacing: FpSpacing.x2) {
-                        ForEach(0..<3, id: \.self) { _ in
-                            VStack(spacing: 6) {
-                                FpSkeleton(height: 150)
-                                FpSkeleton(height: 12)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, FpSpacing.x4)
-                }
+            ScrollView {
+                DiscoverSkeleton(count: 9)
+                    .padding(.top, FpSpacing.x2)
+                    .padding(.bottom, FpSpacing.x8)
             }
-            .padding(.top, FpSpacing.x2)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("正在加载")
+            .refreshable { await load(reset: true) }
+            .accessibilityLabel("正在加载分类")
         } else if let error, items.isEmpty {
             FpStateView(icon: FpIcons.warning, title: "分类暂不可用", message: error,
                         actionTitle: "重试", action: { Task { await load(reset: true) } })
@@ -432,6 +553,10 @@ struct CategoryView: View {
                 }
                 if let error { FpInlineError(message: error) { Task { await load(reset: false) } } }
                 if loadingMore { FpLoadingView(text: "加载更多…") }
+            }
+            .refreshable {
+                await ensureMeta(force: true)
+                await load(reset: true)
             }
             .padding(.bottom, FpSpacing.x8)
         }
@@ -463,7 +588,7 @@ struct CategoryView: View {
     }
 
     private func ensureMeta(force: Bool = false) async {
-        guard let source, source.supports(Cap.category) else { return }
+        guard let source, source.supportsGenericCategoryBrowse else { return }
         let key = metaRequestKey
         if !force && key == loadedMetaKey { return }
         if !force, let pending = metaTask, metaTaskKey == key {
@@ -507,7 +632,7 @@ struct CategoryView: View {
     }
 
     private func load(reset: Bool) async {
-        guard let source, source.supports(Cap.category) else {
+        guard let source, source.supportsGenericCategoryBrowse else {
             loading = false
             return
         }

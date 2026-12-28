@@ -5,10 +5,21 @@ extension SourceAdapter {
     /// default to home.feed even when they do not represent short dramas.
     var presentsShortDramaFeed: Bool {
         guard supports(Cap.feed), supports(Cap.play) else { return false }
-        if record.id == "hongguo" || record.id == "hongguo-v2" { return true }
-        if let raw = manifest?.raw,
-           raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true { return true }
-        return record.isGateway && uiManifest.defaultPage.hasPrefix(PageType.homeFeed)
+        guard let manifest, let raw = manifest.raw else { return false }
+        // Explicit manifest declarations always win (including an explicit
+        // false for a non-short-drama catalog).
+        if let value = raw.optionalBool("short_drama") { return value }
+        if let extra = raw.obj("extra"), let value = extra.optionalBool("short_drama") { return value }
+        // Only legacy SourceProtocol V2 manifests predating `short_drama` use
+        // this fallback (for example older Hongguo packages). V1 scripts and
+        // manifests with a JS ui_page or a landscape shelf keep showcase.
+        guard manifest.protocolVersion == "2" else { return false }
+        let ui = raw.obj("ui")
+        let defaultPage = ui?.str("default_page") ?? ""
+        let display = ui?.obj("display")
+        let coverAspect = (display?.str("cover_aspect") ?? "").lowercased()
+        let landscape = ["landscape", "horizontal", "16:9"].contains(coverAspect)
+        return defaultPage == "home.feed" && !supports(Cap.uiPage) && !landscape
     }
 }
 
@@ -47,7 +58,7 @@ struct HomeRootView: View {
         case .needsRemoteGateway:
             FpStateView(
                 icon: FpIcons.server,
-                title: "红果需要远程网关",
+                title: "需要远程网关",
                 message: "在设置中填写 HTTPS 远程网关地址后即可观看。",
                 actionTitle: "去设置", action: { navigation.open(.settings) }
             )

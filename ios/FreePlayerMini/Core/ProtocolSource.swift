@@ -1,7 +1,7 @@
 import Foundation
 
-/// SourceProtocol v1 over HTTP. Used by a configured Hongguo remote gateway and
-/// every user-added gateway URL. The manifest decides what the UI may render.
+/// SourceProtocol v1 over HTTP for user-configured gateway URLs. The manifest
+/// decides what the UI may render.
 final class ProtocolSource: SourceAdapter {
     private(set) var record: SourceRecord
     private(set) var manifest: SourceManifest?
@@ -13,6 +13,7 @@ final class ProtocolSource: SourceAdapter {
     private let clientId: String
     private let onRecordChanged: (SourceRecord) -> Void
     private var client: ProtocolClient?
+    private var forceManifestRefresh = false
 
     init(record: SourceRecord, http: HTTPClient, clientId: String,
          onRecordChanged: @escaping (SourceRecord) -> Void) {
@@ -21,7 +22,7 @@ final class ProtocolSource: SourceAdapter {
         self.clientId = clientId
         self.onRecordChanged = onRecordChanged
         if let raw = record.manifestJson.isEmpty ? nil : parseJSONObject(record.manifestJson) {
-            let parsed = effectiveManifest(SourceManifest.from(raw))
+            let parsed = SourceManifest.from(raw)
             manifest = parsed
             capabilities = parsed.capabilities
             uiManifest = Self.fallbackUI(parsed, raw: raw)
@@ -42,7 +43,7 @@ final class ProtocolSource: SourceAdapter {
 
         // Startup must not rediscover the manifest when the source record already
         // carries it; mirror Android and only fill a missing UI tab list.
-        if let cached = manifest {
+        if let cached = manifest, !forceManifestRefresh {
             let needsUI = cached.raw?.obj("ui")?.arr("home_tabs") == nil
                 && (supports(Cap.uiManifest) || cached.endpoints["ui"]?.isEmpty == false)
             if needsUI {
@@ -87,7 +88,7 @@ final class ProtocolSource: SourceAdapter {
         guard var chosen else {
             throw SourceError("源没有返回 manifest", kind: .business)
         }
-        chosen = effectiveManifest(chosen)
+        
         let cachedUI = manifest?.id == chosen.id ? manifest?.raw?.obj("ui") : nil
         manifest = chosen
         capabilities = chosen.capabilities
@@ -121,6 +122,14 @@ final class ProtocolSource: SourceAdapter {
         if changed { onRecordChanged(updated) }
     }
 
+    /// Re-fetch the remote manifest even when this source already has a
+    /// cached copy, preserving UI metadata when the new manifest is partial.
+    func refreshManifest() async throws {
+        forceManifestRefresh = true
+        defer { forceManifestRefresh = false }
+        try await load()
+    }
+
     private func makeClient(credential: String, header: String, prefix: String) throws -> ProtocolClient {
         try ProtocolClient(
             baseUrl: record.baseUrl,
@@ -134,61 +143,13 @@ final class ProtocolSource: SourceAdapter {
     }
 
     private var sourceVars: [String: String] { ["source_id": sourceId] }
-    private var isBuiltinHongguo: Bool { record.builtin && record.isGateway && record.id == "hongguo" }
-
-    private func effectiveManifest(_ manifest: SourceManifest) -> SourceManifest {
-        guard isBuiltinHongguo, manifest.id == "hongguo" else { return manifest }
-        var manifest = manifest
-        // Older cores omit these known base routes. Optional routes must be declared or have an explicit endpoint.
-        manifest.capabilities.formUnion([Cap.feed, Cap.detail, Cap.episodes, Cap.play])
-        let routeCapabilities: [String: String] = [
-            "ui": Cap.uiManifest, "search": Cap.search, "rank": Cap.rank, "rank_meta": Cap.rankMeta,
-            "new": Cap.new, "category": Cap.category, "category_meta": Cap.categoryMeta, "calendar": Cap.calendar,
-            "stats": Cap.stats, "album": Cap.album, "related": Cap.related, "plan": Cap.related,
-            "like": Cap.like, "likes": Cap.likes, "favorite": Cap.favorite, "favorites": Cap.favorites,
-            "comments": Cap.comments, "comments_reply": Cap.commentsReply, "comments_like": Cap.commentsLike,
-            "comments_delete": Cap.commentsDelete, "auth_qrcode": Cap.auth, "auth_login": Cap.auth,
-            "auth_sms_status": Cap.auth, "follow": Cap.follow, "subscribe": Cap.subscribe,
-        ]
-        for (route, cap) in routeCapabilities where manifest.endpoints[route]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-            manifest.capabilities.insert(cap)
-        }
-        if manifest.auth != nil { manifest.capabilities.insert(Cap.auth) }
-        return manifest
-    }
-
     // MARK: - content
 
     func feed(channel: String, cursor: String, limit: Int, refresh: Bool) async throws -> ItemPage {
         var data = try await requireClient().feed(
             sourceId: sourceId, channel: channel, cursor: cursor, limit: limit, refresh: refresh
         )
-        if isBuiltinHongguo {
-            let rows = data.arr("items") ?? data.arr("seasons") ?? data.arr("list")
-            data["items"] = objects(from: rows).map { Self.normalizeHongguoItem($0) }
-        }
         return ItemPage.from(data)
-    }
-
-    // Legacy remote gateways can supply a preview episode at the top level.
-    // Normalize the wire data, without inferring UI capabilities from it.
-    private static func normalizeHongguoItem(_ row: JSONObject) -> JSONObject {
-        var item = row
-        var extra = row.obj("extra") ?? [:]
-        if extra.str("vid").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let id = [row.str("vid"), row.str("episode_id")]
-                .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
-                extra["vid"] = id
-            }
-        }
-        if row.int("episode_count") <= 0, extra.int("episode_cnt") <= 0, row.int("episode_cnt") > 0 {
-            item["episode_count"] = row.int("episode_cnt")
-        }
-        if extra.int("episode_index") <= 0, row.int("episode_index") > 0 {
-            extra["episode_index"] = row.int("episode_index")
-        }
-        if !extra.isEmpty { item["extra"] = extra }
-        return item
     }
 
     func album(itemId: String, albumId: String) async throws -> ItemPage {
@@ -200,7 +161,7 @@ final class ProtocolSource: SourceAdapter {
     func related(itemId: String) async throws -> ItemPage {
         guard supports(Cap.related) else { throw SourceError.unsupported("related") }
         let data = try await requireClient().related(sourceId: sourceId, itemId: itemId,
-                                                     useHongguoPlan: isBuiltinHongguo)
+                                                     usePlanRoute: false)
         return ItemPage.from(data)
     }
 
@@ -221,28 +182,11 @@ final class ProtocolSource: SourceAdapter {
 
     func detail(id: String) async throws -> Item {
         let row = try await requireClient().detail(sourceId: sourceId, itemId: id)
-        return Item.from(isBuiltinHongguo ? Self.normalizeHongguoItem(row) : row)
+        return Item.from(row)
     }
 
     func episodes(id: String, cursor: String) async throws -> EpisodePage {
         var data = try await requireClient().episodes(sourceId: sourceId, itemId: id, cursor: cursor)
-        if isBuiltinHongguo {
-            data["episodes"] = data.objects("episodes").map { row -> JSONObject in
-                var episode = row
-                let vid = row.str("vid").trimmingCharacters(in: .whitespacesAndNewlines)
-                if row.str("id").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   let id = [row.str("episode_id").trimmingCharacters(in: .whitespacesAndNewlines), vid]
-                       .first(where: { !$0.isEmpty }) {
-                    episode["id"] = id
-                }
-                if !vid.isEmpty {
-                    var extra = row.obj("extra") ?? [:]
-                    if extra.str("vid").isEmpty { extra["vid"] = vid }
-                    episode["extra"] = extra
-                }
-                return episode
-            }
-        }
         return EpisodePage.from(data)
     }
 
@@ -386,6 +330,19 @@ final class ProtocolSource: SourceAdapter {
         _ = try await requireClient().deleteReservations(sourceId: sourceId, itemIds: itemIds, online: online)
     }
 
+    func saveProgress(itemId: String, episodeId: String, episodeIndex: Int,
+                      positionSec: Int64, durationSec: Int64) async {
+        guard !itemId.isEmpty else { return }
+        _ = try? await requireClient().saveProgress(
+            sourceId: sourceId, itemId: itemId, episodeId: episodeId,
+            episodeIndex: episodeIndex, positionSec: positionSec, durationSec: durationSec
+        )
+    }
+
+    func shareLink(itemId: String, episodeId: String) async throws -> String {
+        try await requireClient().shareLink(sourceId: sourceId, itemId: itemId, episodeId: episodeId)
+    }
+
     func favorites(cursor: String, limit: Int) async throws -> ItemPage {
         ItemPage.from(try await requireClient().favorites(sourceId: sourceId, cursor: cursor, limit: limit))
     }
@@ -396,7 +353,7 @@ final class ProtocolSource: SourceAdapter {
 
     func likes(cursor: String, limit: Int) async throws -> ItemPage {
         var data = try await requireClient().likes(sourceId: sourceId, cursor: cursor, limit: limit)
-        if isBuiltinHongguo { data["items"] = data.objects("items").map(Self.normalizeHongguoItem) }
+        
         return ItemPage.from(data)
     }
 

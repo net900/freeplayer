@@ -10,8 +10,11 @@ struct RootView: View {
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var switcher: SourceSwitcher
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var together: TogetherSession
+    @ObservedObject private var echChallenge = EchChallengeCenter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var discoverSelectionRevision: UInt64 = 0
+    @State private var showStartupChooser = false
     // Keep visited tabs alive so switching back does not recreate the feed,
     // players, or refetch every list. Tabs are mounted lazily on first use.
     @State private var mountedTabs: Set<AppTab> = [.home]
@@ -49,6 +52,30 @@ struct RootView: View {
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [navigation.selectedTab]
         }
+        .sheet(item: Binding(
+            get: { echChallenge.challenge },
+            set: { next in
+                if let next { echChallenge.challenge = next }
+                else { echChallenge.dismiss() }
+            }
+        )) { _ in
+            EchVerifyView(center: echChallenge)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showStartupChooser) {
+            AddSourceView(initialMode: 2)
+                .environmentObject(registry)
+                .environmentObject(toast)
+                .presentationDetents([.large])
+        }
+        .onAppear {
+            if registry.needsStartupChoice { showStartupChooser = true }
+        }
+        .onChange(of: registry.needsStartupChoice) { needed in
+            if needed { showStartupChooser = true }
+            else if showStartupChooser { showStartupChooser = false }
+        }
         .sheet(isPresented: $switcher.isPresented) {
             SourceSwitcherSheet()
                 .environmentObject(registry)
@@ -73,6 +100,7 @@ struct RootView: View {
         .fullScreenCover(item: $player.request) { request in
             if let source = registry.active {
                 PlayerScreen(source: source, library: library, settings: settings, request: request)
+                    .id(request.id)
                     .environmentObject(registry)
                     .environmentObject(settings)
                     .environmentObject(library)
@@ -82,6 +110,7 @@ struct RootView: View {
                     .environmentObject(navigation)
                     .environmentObject(switcher)
                     .environmentObject(network)
+                    .environmentObject(together)
             } else {
                 VStack(spacing: FpSpacing.x4) {
                     FpStateView(
@@ -145,7 +174,7 @@ struct RootView: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach(AppTab.allCases) { tab in
                 Button {
                     mountedTabs.insert(tab)
@@ -164,20 +193,22 @@ struct RootView: View {
                     }
                 } label: {
                     let selected = navigation.selectedTab == tab
-                    VStack(spacing: 3) {
-                        if !immersiveFeed {
-                            let name = tab == .home ? FpIcons.home : tab == .discover ? FpIcons.discover : FpIcons.library
-                            Image(systemName: selected ? name + ".fill" : name)
-                                .font(.system(size: 20, weight: .medium))
-                                .scaleEffect(selected && !reduceMotion ? 1.08 : 1)
-                                .accessibilityHidden(true)
-                        }
-                        Text(tab.title).fpFont(immersiveFeed ? .body : .micro)
-                            .fontWeight(selected ? .bold : .regular)
+                    HStack(spacing: 6) {
+                        let name = tab == .home ? FpIcons.home : tab == .discover ? FpIcons.discover : FpIcons.library
+                        Image(systemName: selected ? name + ".fill" : name)
+                            .font(.system(size: 17, weight: .medium))
+                            .accessibilityHidden(true)
+                        Text(tab.title)
+                            .fpFont(.body)
+                            .fontWeight(selected ? .semibold : .regular)
+                            .lineLimit(1)
                     }
                     .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: selected)
-                    .foregroundStyle(selected ? FpColor.accent : immersiveFeed ? FpColor.cinemaText2 : FpColor.text3)
-                    .frame(maxWidth: .infinity, minHeight: FpTouch.bottomNav)
+                    .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background {
+                        if selected { FpSelectedPillBackground() }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -185,8 +216,11 @@ struct RootView: View {
                 .accessibilityAddTraits(navigation.selectedTab == tab ? [.isSelected] : [])
             }
         }
-        .frame(maxWidth: 520)
+        .padding(6)
+        .frame(maxWidth: 440)
+        .fpFrostedNavigation(in: Capsule())
         .padding(.horizontal, FpSpacing.x4)
+        .padding(.bottom, 6)
         .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }
     }
 }
@@ -215,7 +249,52 @@ struct RouteDestination: View {
             }
         case .search:
             if let source = registry.active, source.supports(Cap.search) {
-                SearchView(source: source, library: library, toast: toast)
+                if source.supports(Cap.uiPage) {
+                    V2PageView(source: source, title: "搜索", args: ["page": "search", "title": "搜索"])
+                } else {
+                    SearchView(source: source, library: library, toast: toast)
+                }
+            } else {
+                FpStateView(
+                    icon: FpIcons.warning,
+                    title: "内容源未就绪",
+                    message: "请返回并重新选择内容源。",
+                    actionTitle: "返回",
+                    action: { dismiss() }
+                )
+            }
+        case .searchQuery(let query):
+            if let source = registry.active, source.supports(Cap.search) {
+                if source.supports(Cap.uiPage) {
+                    V2PageView(source: source, title: query,
+                               args: ["page": "search", "q": query, "title": query])
+                } else {
+                    SearchView(source: source, library: library, toast: toast, initialQuery: query)
+                }
+            } else {
+                FpStateView(
+                    icon: FpIcons.warning,
+                    title: "内容源未就绪",
+                    message: "请返回并重新选择内容源。",
+                    actionTitle: "返回",
+                    action: { dismiss() }
+                )
+            }
+        case let .person(userId, name):
+            if let source = registry.active, source.supports(Cap.person) {
+                PersonView(source: source, userId: userId, initialName: name)
+            } else {
+                FpStateView(
+                    icon: FpIcons.warning,
+                    title: "用户主页不可用",
+                    message: "当前内容源不支持查看用户主页。",
+                    actionTitle: "返回",
+                    action: { dismiss() }
+                )
+            }
+        case let .page(title, args):
+            if let source = registry.active {
+                V2PageView(source: source, title: title, args: args)
             } else {
                 FpStateView(
                     icon: FpIcons.warning,

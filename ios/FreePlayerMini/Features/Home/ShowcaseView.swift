@@ -1,7 +1,9 @@
 import SwiftUI
 
 private extension Item {
-    var bannerPath: String { extraString("backdrop").trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// Same fallback as Android's Item.bannerUrl(): prefer extra.backdrop and
+    /// fall back to cover when a catalog hero omits a separate wide image.
+    var bannerPath: String { backdrop.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
 struct ShowcaseRow: Identifiable {
@@ -34,7 +36,7 @@ final class ShowcaseViewModel: ObservableObject {
         error = nil
         if !restoredSnapshot, rows.isEmpty, hero.isEmpty {
             restoredSnapshot = true
-            if !source.isHongguoFeedSource,
+            if !source.skipsFeedSnapshot,
                let snapshot = await ShowcaseSnapshotStore.shared.load(sourceId: source.record.id),
                !Task.isCancelled, token == generation {
                 hero = snapshot.hero
@@ -52,7 +54,7 @@ final class ShowcaseViewModel: ObservableObject {
         guard !Task.isCancelled, token == generation else { return }
         if rows.isEmpty { error = shelfError ?? (hero.isEmpty ? heroError : nil) }
         loading = false
-        if !hero.isEmpty || !rows.isEmpty, !source.isHongguoFeedSource {
+        if !hero.isEmpty || !rows.isEmpty, !source.skipsFeedSnapshot {
             ShowcaseSnapshotStore.shared.save(
                 sourceId: source.record.id, hero: hero,
                 rows: rows.map { ShowcaseRowSnapshot(tab: $0.tab, items: $0.items, isNew: $0.isNew) }
@@ -70,11 +72,12 @@ final class ShowcaseViewModel: ObservableObject {
             let banners = try await source.hero()
             guard !Task.isCancelled, token == generation else { return nil }
             var seen = Set<String>()
-            // The convenience backdrop property falls back to a portrait cover.
+            // Sources that only expose landscape covers (or reuse the cover
+            // as backdrop) still get a hero; portrait images are rejected after
+            // decoding by the banner view, matching Android.
             hero = banners.filter { item in
                 let path = item.bannerPath
-                guard !item.id.isEmpty, !path.isEmpty, path != item.cover, let url = URL(string: path), url.host != nil,
-                      ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return false }
+                guard !item.id.isEmpty, !path.isEmpty, FpArtwork.validURL(path) != nil else { return false }
                 return seen.insert(path).inserted
             }
             if !hero.isEmpty { loading = false }
@@ -128,7 +131,7 @@ final class ShowcaseViewModel: ObservableObject {
         }
         let initial = rows.isEmpty
         let supportsFeed = source.supports(Cap.feed)
-        let supportsCategory = source.supports(Cap.category)
+        let supportsCategory = source.supportsGenericCategoryBrowse
         var results = [ShowcaseShelfResult?](repeating: nil, count: shelves.count)
         var firstError: String?
         let maxConcurrent = 3
@@ -175,6 +178,8 @@ struct ShowcaseView: View {
     let source: any SourceAdapter
 
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -220,6 +225,7 @@ struct ShowcaseView: View {
                         if !vm.hero.isEmpty {
                             stage(width: width, height: height, safeTop: safeTop)
                         }
+                        channelStrip
                         if !continuing.isEmpty && source.supports(Cap.play) { continueShelf(width: width) }
                         if let error = vm.error {
                             FpInlineError(message: error) { navigation.homeReloadToken = UUID() }
@@ -245,7 +251,10 @@ struct ShowcaseView: View {
         .onChange(of: navigation.home.count) { count in
             if count == 0 { Task { await refreshProgress() } }
         }
-        .onChange(of: registry.hongguoFavoriteChanges) { _ in
+        .onChange(of: registry.cloudFavoriteChanges) { _ in
+            Task { await refreshProgress() }
+        }
+        .onChange(of: registry.account.userId) { _ in
             Task { await refreshProgress() }
         }
         .onChange(of: bannerPaths) { paths in
@@ -255,8 +264,11 @@ struct ShowcaseView: View {
 
     private func refreshProgress() async {
         let id = source.record.id
+        if source.usesCloudCollections && registry.account.loggedIn {
+            await registry.refreshCloudFavorites(source: source)
+        }
         let entries = (try? await library.history(sourceId: id, limit: 24)) ?? []
-        let favorites = source.usesHongguoCloudCollections ? [] : ((try? await library.favorites(sourceId: id)) ?? [])
+        let favorites = source.usesCloudCollections ? [] : ((try? await library.favorites(sourceId: id)) ?? [])
         guard !Task.isCancelled, source.record.id == id else { return }
         continuing = entries.filter { $0.positionMs >= 5_000 && $0.progress < 0.98 }
         favoriteIDs = Set(favorites.map(\.itemId))
@@ -268,6 +280,7 @@ struct ShowcaseView: View {
         HStack(spacing: FpSpacing.x2) {
             Spacer(minLength: 0)
             HStack(spacing: 0) {
+                V2NavButton(source: source, tint: tint)
                 if source.supports(Cap.search) {
                     FpIconButton(icon: FpIcons.search, label: "搜索", tint: tint) {
                         navigation.open(.search)
@@ -281,9 +294,52 @@ struct ShowcaseView: View {
         .padding(.horizontal, FpSpacing.x4).padding(.vertical, FpSpacing.x1)
     }
 
+    private var categoryShortcuts: [HomeTab] {
+        var seen = Set<String>()
+        return source.uiManifest.homeTabs.filter { tab in
+            !tab.categoryTag.isEmpty && seen.insert(tab.categoryTag).inserted
+        }
+    }
+
+    @ViewBuilder
+    private var channelStrip: some View {
+        if source.supportsGenericCategoryBrowse || source.supports(Cap.calendar) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: FpSpacing.x4) {
+                    if source.supportsGenericCategoryBrowse {
+                        ForEach(categoryShortcuts) { tab in
+                            channelButton(tab.title.isEmpty ? tab.categoryTag : tab.title) {
+                                navigation.open(.category(tag: tab.categoryTag))
+                            }
+                        }
+                        channelButton("分类") { navigation.open(.category(tag: "")) }
+                    }
+                    if source.supports(Cap.calendar) {
+                        channelButton("日历") { navigation.open(.calendar) }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+            }
+        }
+    }
+
+    private func channelButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .fpFont(.body).fontWeight(.semibold)
+                .foregroundStyle(FpColor.text)
+                .lineLimit(1)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+    }
+
     private var rotationKey: String? {
         guard vm.hero.count > 1, !touchingBanner, !reduceMotion, !voiceOver,
-              scenePhase == .active, navigation.selectedTab == .home, player.request == nil else { return nil }
+              scenePhase == .active, navigation.selectedTab == .home, player.request == nil,
+              !settings.dataSaverActive(isWiFi: network.isWiFi) else { return nil }
         return selectedBanner
     }
 
@@ -387,14 +443,14 @@ struct ShowcaseView: View {
                         navigation.openDetail(item)
                     }
                 }
-                if source.supportsHongguoCloudCollections || !source.usesHongguoCloudCollections {
-                    let saved = source.usesHongguoCloudCollections ? registry.isHongguoFavorite(item) : favoriteIDs.contains(item.id)
+                if source.supportsCloudCollections || !source.usesCloudCollections {
+                    let saved = source.usesCloudCollections ? registry.isCloudFavorite(item) : favoriteIDs.contains(item.id)
                     FpIconButton(icon: saved ? FpIcons.bookmarkFill : FpIcons.bookmark,
                                  label: saved ? "取消收藏" : "收藏", tint: saved ? FpColor.cinemaAccent : FpColor.cinemaText) {
                         Task { await favorite(item) }
                     }
                     .accessibilityAddTraits(saved ? .isSelected : [])
-                    .disabled(savingFavorite || (source.usesHongguoCloudCollections && registry.hongguoFavoriteRequests[item.id] != nil))
+                    .disabled(savingFavorite || (source.usesCloudCollections && registry.cloudFavoriteRequests[item.id] != nil))
                 }
             }
         }
@@ -410,7 +466,7 @@ struct ShowcaseView: View {
     }
 
     private func shelf(_ row: ShowcaseRow, items: [Item], width: CGFloat) -> some View {
-        let allAction: (() -> Void)? = row.isNew || source.supports(Cap.category) ? {
+        let allAction: (() -> Void)? = row.isNew || source.supportsGenericCategoryBrowse ? {
             if row.isNew { navigation.open(.new) }
             else {
                 let tag: String
@@ -478,14 +534,14 @@ struct ShowcaseView: View {
 
     @MainActor
     private func favorite(_ item: Item) async {
-        if source.usesHongguoCloudCollections {
-            guard source.supportsHongguoCloudCollections else { return }
+        if source.usesCloudCollections {
+            guard source.supportsCloudCollections else { return }
             if !registry.account.loggedIn {
                 auth.require(source) {
-                    Task { await registry.toggleHongguoFavorite(source: source, item: item, toast: toast) }
+                    Task { await registry.toggleCloudFavorite(source: source, item: item, toast: toast) }
                 }
             } else {
-                await registry.toggleHongguoFavorite(source: source, item: item, toast: toast)
+                await registry.toggleCloudFavorite(source: source, item: item, toast: toast)
             }
             return
         }
@@ -533,7 +589,8 @@ struct ShowcaseView: View {
             guard !Task.isCancelled, player.request == nil, registry.active?.record.id == id,
                   navigation.selectedTab == .home else { return }
             var request = PlaybackRequest(sourceId: id, itemId: item.id, title: item.title,
-                                          cover: item.cover, episodeId: item.extraString("vid"))
+                                          cover: item.cover, episodeId: item.extraString("vid"),
+                                          contentType: item.extraString("content_type"))
             if let entry, !entry.episodeId.isEmpty, entry.positionMs > 0,
                entry.durationMs <= 0 || entry.positionMs < entry.durationMs {
                 request.episodeId = entry.episodeId
