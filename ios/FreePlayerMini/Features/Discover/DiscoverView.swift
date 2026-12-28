@@ -345,13 +345,22 @@ struct DiscoverScroll<Content: View>: View {
 private let posterColumns = [GridItem(.adaptive(minimum: 90, maximum: 154), spacing: FpSpacing.x2, alignment: .top)]
 
 struct DiscoverSkeleton: View {
+    var ratio: CGFloat? = nil
+    var count: Int = 8
+    var minWidth: CGFloat = 90
+    var maxWidth: CGFloat = 154
+    @Environment(\.fpDisplay) private var display
+
+    private var resolvedRatio: CGFloat {
+        ratio ?? (display.landscape() ? 16.0 / 9.0 : 3.0 / 4.0)
+    }
+
     var body: some View {
-        LazyVGrid(columns: posterColumns, spacing: FpSpacing.x4) {
-            ForEach(0..<6, id: \.self) { _ in
-                VStack(spacing: 6) {
-                    FpSkeleton(height: 140)
-                    FpSkeleton(height: 12)
-                }
+        let columns = [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth),
+                                spacing: FpSpacing.x2, alignment: .top)]
+        LazyVGrid(columns: columns, alignment: .leading, spacing: FpSpacing.x4) {
+            ForEach(0..<count, id: \.self) { _ in
+                FpPosterSkeleton(ratio: resolvedRatio)
             }
         }
         .padding(.horizontal, FpSpacing.x4)

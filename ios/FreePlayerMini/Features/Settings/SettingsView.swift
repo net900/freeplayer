@@ -467,13 +467,8 @@ struct SettingsView: View {
             }
             .padding(.horizontal, FpSpacing.x4)
             .padding(.vertical, 2)
-            .background(FpColor.surfaceRaised,
-                        in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                    .strokeBorder(FpColor.divider, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous),
+                           elevated: false)
         }
     }
 

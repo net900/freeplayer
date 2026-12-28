@@ -528,22 +528,13 @@ struct CategoryView: View {
     @ViewBuilder
     private var content: some View {
         if loading {
-            VStack(spacing: FpSpacing.x2) {
-                ForEach(0..<6, id: \.self) { _ in
-                    HStack(spacing: FpSpacing.x2) {
-                        ForEach(0..<3, id: \.self) { _ in
-                            VStack(spacing: 6) {
-                                FpSkeleton(height: 150)
-                                FpSkeleton(height: 12)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, FpSpacing.x4)
-                }
+            ScrollView {
+                DiscoverSkeleton(count: 9)
+                    .padding(.top, FpSpacing.x2)
+                    .padding(.bottom, FpSpacing.x8)
             }
-            .padding(.top, FpSpacing.x2)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("正在加载")
+            .refreshable { await load(reset: true) }
+            .accessibilityLabel("正在加载分类")
         } else if let error, items.isEmpty {
             FpStateView(icon: FpIcons.warning, title: "分类暂不可用", message: error,
                         actionTitle: "重试", action: { Task { await load(reset: true) } })
@@ -562,6 +553,10 @@ struct CategoryView: View {
                 }
                 if let error { FpInlineError(message: error) { Task { await load(reset: false) } } }
                 if loadingMore { FpLoadingView(text: "加载更多…") }
+            }
+            .refreshable {
+                await ensureMeta(force: true)
+                await load(reset: true)
             }
             .padding(.bottom, FpSpacing.x8)
         }

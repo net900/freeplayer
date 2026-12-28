@@ -136,6 +136,7 @@ final class PlayerViewModel: ObservableObject {
     private var skippedOutroRevision = -1
     private var skippedSegments = Set<String>()
     private var failedStreamURLs = Set<String>()
+    private var hlsResourceFallbackURLs = Set<String>()
     private var preferredAudioTrackID = ""
     private var preferredSubtitleTrackID = ""
     private var effectiveSkipEnabled: Bool {
@@ -559,13 +560,17 @@ final class PlayerViewModel: ObservableObject {
     private func openEpisode(_ episode: Episode?, fallbackPosition: Double = 0,
                              fallbackEpisodeId: String = "", refresh: Bool = false,
                              feedHandoff: Bool = false, resumePlayback: Bool? = nil,
-                             softTransition: Bool = false) async {
+                             softTransition: Bool = false,
+                             preserveFailedStreams: Bool = false) async {
         guard didSetup else { return }
         loadRevision += 1
         let revision = loadRevision
         skippedOutroRevision = -1
         skippedSegments.removeAll()
-        failedStreamURLs.removeAll()
+        if !preserveFailedStreams {
+            failedStreamURLs.removeAll()
+            hlsResourceFallbackURLs.removeAll()
+        }
         qualityTask?.cancel()
         pendingQuality = nil
         renderedSize = nil
@@ -679,8 +684,25 @@ final class PlayerViewModel: ObservableObject {
             guard revision == loadRevision, !Task.isCancelled else { return }
             plan = resolved.plan
             streams = resolved.plan.streams
+            // A recovery refresh may return the same signed URL that just
+            // failed. Keep the failed set across recovery and immediately move
+            // to the next decodable quality instead of retrying it blindly.
+            var chosen = resolved.stream
+            if failedStreamURLs.contains(chosen.url) {
+                let remaining = resolved.plan.streams
+                    .filter { !$0.url.isEmpty && !failedStreamURLs.contains($0.url) }
+                let unlocked = remaining.filter { !$0.extraBool("need_login") }
+                let alternativePool = source.account.loggedIn || unlocked.isEmpty ? remaining : unlocked
+                if let alternative = alternativePool.max(by: {
+                    let left = $0.height == 0 ? Int.max : $0.height
+                    let right = $1.height == 0 ? Int.max : $1.height
+                    return left < right
+                }) {
+                    chosen = alternative
+                }
+            }
             let introEnd = Double(SkipSegment.introEndMs(
-                plan: resolved.plan, stream: resolved.stream,
+                plan: resolved.plan, stream: chosen,
                 enabled: effectiveSkipEnabled, introSec: effectiveIntroSec
             )) / 1000
             var skippedIntro = false
@@ -691,7 +713,7 @@ final class PlayerViewModel: ObservableObject {
                     toast?.show("已跳过片头")
                 } else {
                     let resumeMs = fpMillis(resume)
-                    let segments = SkipSegment.list(plan: resolved.plan, stream: resolved.stream)
+                    let segments = SkipSegment.list(plan: resolved.plan, stream: chosen)
                     if let segment = segments.first(where: {
                         ($0.isOpening || $0.type == "middle") && !$0.isToEnd && $0.contains(resumeMs)
                     }) {
@@ -708,12 +730,12 @@ final class PlayerViewModel: ObservableObject {
             if !feedHandoff && resume >= 5 && !skippedIntro {
                 toast?.show("已续播 \(fpDuration(fpMillis(resume)))")
             }
-            try loadStream(resolved.stream)
+            try loadStream(chosen)
             preloadNextEpisodeIfNeeded()
             engagementTask = Task { [weak self] in await self?.loadEpisodeInteractions() }
             danmakuTask = Task { [weak self] in await self?.loadDanmaku() }
             subtitleTask = Task { [weak self] in
-                await self?.prepareSubtitleTracks(plan: resolved.plan, stream: resolved.stream)
+                await self?.prepareSubtitleTracks(plan: resolved.plan, stream: chosen)
             }
         } catch {
             guard revision == loadRevision else { return }
@@ -728,17 +750,12 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func applyPreferredResolution(to item: AVPlayerItem, preference: String?) {
-        let quality = preference ?? settings.settings.defaultQuality
-        let height = AppSettings.qualityHeight(quality) ?? 0
-        if height > 0 {
-            item.preferredMaximumResolution = CGSize(width: CGFloat(height * 16 / 9),
-                                                      height: CGFloat(height))
-        } else {
-            item.preferredMaximumResolution = .zero
-        }
+        PlaybackEngine.applyPreferredResolution(to: item,
+                                                quality: preference ?? settings.settings.defaultQuality)
     }
 
-    private func loadStream(_ stream: Stream, preference: String? = nil) throws {
+    private func loadStream(_ stream: Stream, preference: String? = nil,
+                            forceHLSResource: Bool = false) throws {
         let offline = stream.extraString("offline") == "1"
         if offline {
             let path = stream.extraString("offline_path")
@@ -757,7 +774,8 @@ final class PlayerViewModel: ObservableObject {
         ensurePlayer()
         guard let player else { return }
         removeItemObservers()
-        let newItem = PlaybackEngine.makeItem(stream: stream, plan: plan, preview: false)
+        let newItem = PlaybackEngine.makeItem(stream: stream, plan: plan, preview: false,
+                                              forceHLSResource: forceHLSResource)
         applyPreferredResolution(to: newItem, preference: preference)
         AudioBoostProcessor.apply(to: newItem, gainDb: audioBoostGainDb)
         renderedSize = nil
@@ -1025,28 +1043,62 @@ final class PlayerViewModel: ObservableObject {
         let episodeId = playbackEpisodeID
         let resume = pendingSeek ?? (position > 0 ? position : requestedPosition)
         let episode = currentEpisode ?? matchingEpisode(episodeId)
-        if didSetup, (!episodeId.isEmpty || !source.supports(Cap.episodes)), playbackRecoveryAttempts < 1 {
-            // Any playback error re-resolves a fresh plan at the same position
-            // instead of retrying the signed stream that just failed.
-            playbackRecoveryAttempts += 1
-            Task {
-                await openEpisode(episode, fallbackPosition: resume, fallbackEpisodeId: episodeId,
-                                  refresh: true, feedHandoff: true, resumePlayback: keepPlayback)
+        if let current = selectedStream, !current.url.isEmpty,
+           !hlsResourceFallbackURLs.contains(current.url) {
+            let hls = current.container.lowercased() == "hls"
+                || current.mimeType.lowercased().contains("mpegurl")
+                || URL(string: current.url)?.pathExtension.lowercased() == "m3u8"
+            var mediaHeaders = URL(string: current.url).map {
+                MediaRequestPolicy.shared.headers(for: $0)
+            } ?? [:]
+            for (key, value) in plan?.mediaHeaders ?? [:] {
+                mediaHeaders[key] = value
             }
-            return
+            if hls, !mediaHeaders.isEmpty {
+                // Native HLS header forwarding can be ignored by some iOS
+                // builds; retry the same stream once through the resource
+                // loader before abandoning the rendition.
+                hlsResourceFallbackURLs.insert(current.url)
+                state = .opening
+                error = nil
+                pendingSeek = resume > 0 ? resume : nil
+                do {
+                    try loadStream(current, forceHLSResource: true)
+                    return
+                } catch {
+                    // Fall through to the normal recovery path.
+                }
+            }
         }
         if let currentURL = selectedStream?.url, !currentURL.isEmpty {
             failedStreamURLs.insert(currentURL)
         }
-        if let fallback = streams
-            .filter({ !failedStreamURLs.contains($0.url) && !$0.url.isEmpty })
+        if didSetup, (!episodeId.isEmpty || !source.supports(Cap.episodes)), playbackRecoveryAttempts < 1 {
+            // Any playback error re-resolves a fresh plan at the same position
+            // instead of retrying the signed stream that just failed. Keep the
+            // failed URL so a refreshed plan that returns it again skips to the
+            // next quality instead of looping.
+            playbackRecoveryAttempts += 1
+            Task {
+                await openEpisode(episode, fallbackPosition: resume, fallbackEpisodeId: episodeId,
+                                  refresh: true, feedHandoff: true, resumePlayback: keepPlayback,
+                                  preserveFailedStreams: true)
+            }
+            return
+        }
+        let remaining = streams.filter { !failedStreamURLs.contains($0.url) && !$0.url.isEmpty }
+        let unlocked = remaining.filter { !$0.extraBool("need_login") }
+        let fallbackPool = source.account.loggedIn || unlocked.isEmpty ? remaining : unlocked
+        if let fallback = fallbackPool
             .sorted(by: { $0.height > $1.height })
             .first {
             state = .opening
             error = nil
             pendingSeek = resume > 0 ? resume : nil
             do {
-                try loadStream(fallback, preference: fallback.height > 0 ? "\(fallback.height)p" : "auto")
+                // A failure fallback must not overwrite the user's saved
+                // default quality; only an explicit quality-sheet choice does.
+                try loadStream(fallback)
                 return
             } catch {
                 // Fall through to the user-visible error below.

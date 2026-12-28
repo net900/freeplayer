@@ -426,13 +426,17 @@ final class V2EchClient: @unchecked Sendable {
         let key = host.lowercased()
         lock.lock()
         var current = cookies[key] ?? [:]
+        var changed = false
         for (name, value) in values
         where Self.validCookieName(name) && Self.validHeaderToken(value) {
-            current[name] = value
+            if current[name] != value {
+                current[name] = value
+                changed = true
+            }
         }
-        cookies[key] = current
+        if changed { cookies[key] = current }
         lock.unlock()
-        persistCookies()
+        if changed { persistCookies() }
     }
 
     private func clearCloudflareCookies(host: String) {

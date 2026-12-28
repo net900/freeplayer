@@ -104,9 +104,12 @@ struct EchVerifyView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var loading = true
     @State private var message = ""
+    @State private var webError = ""
+    @State private var reloadToken = UUID()
     @State private var saving = false
     @State private var proxy: EchChallengeProxyServer?
     @State private var localURL: URL?
+    @State private var dataStore = WKWebsiteDataStore.nonPersistent()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -116,9 +119,12 @@ struct EchVerifyView: View {
             if let challenge = center.challenge {
                 ZStack {
                     if let localURL {
-                        EchWebView(url: localURL, loading: $loading,
+                        EchWebView(url: localURL, reloadToken: reloadToken,
+                                   loading: $loading, failure: $webError,
+                                   dataStore: dataStore,
                                    targetHost: challenge.host,
                                    proxyBase: proxy?.baseURLString)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     if loading || localURL == nil {
                         ProgressView("正在加载验证页面…")
@@ -126,8 +132,34 @@ struct EchVerifyView: View {
                             .padding(FpSpacing.x4)
                             .background(FpColor.surfaceRaised,
                                         in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                    } else if !webError.isEmpty {
+                        VStack(spacing: FpSpacing.x3) {
+                            Text("验证页面加载失败")
+                                .fpFont(.body).fontWeight(.semibold)
+                                .foregroundStyle(FpColor.text)
+                            Text(webError)
+                                .fpFont(.micro).foregroundStyle(FpColor.text3)
+                                .multilineTextAlignment(.center)
+                            Button("重新加载") {
+                                webError = ""
+                                message = ""
+                                loading = true
+                                if proxy == nil {
+                                    startProxy(challenge)
+                                } else {
+                                    reloadToken = UUID()
+                                }
+                            }
+                            .buttonStyle(FpPrimaryButtonStyle(compact: true))
+                        }
+                        .padding(FpSpacing.x4)
+                        .background(FpColor.surfaceRaised,
+                                    in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                        .padding(FpSpacing.x4)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(1)
                 if !message.isEmpty {
                     Text(message)
                         .fpFont(.micro).foregroundStyle(FpColor.danger)
@@ -188,6 +220,9 @@ struct EchVerifyView: View {
             server.stop()
             proxy = nil
             localURL = challenge.url
+            loading = false
+            webError = ""
+            reloadToken = UUID()
             message = (error as? SourceError)?.message ?? "验证代理启动失败，请重试"
         }
     }
@@ -206,7 +241,7 @@ struct EchVerifyView: View {
             }
             return
         }
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+        dataStore.httpCookieStore.getAllCookies { cookies in
             var values: [String: String] = [:]
             for cookie in cookies {
                 let domain = cookie.domain
@@ -235,22 +270,32 @@ struct EchVerifyView: View {
 
 private struct EchWebView: UIViewRepresentable {
     let url: URL
+    let reloadToken: UUID
     @Binding var loading: Bool
+    @Binding var failure: String
+    let dataStore: WKWebsiteDataStore
     let targetHost: String
     let proxyBase: String?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(loading: $loading, targetHost: targetHost, proxyBase: proxyBase)
+        Coordinator(loading: $loading, failure: $failure,
+                    targetHost: targetHost, proxyBase: proxyBase)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = dataStore
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.allowsInlineMediaPlayback = true
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.customUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.isOpaque = false
+        view.backgroundColor = .clear
         context.coordinator.loadedURL = url
+        context.coordinator.loadedToken = reloadToken
         view.load(URLRequest(url: url))
         return view
     }
@@ -258,19 +303,23 @@ private struct EchWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.targetHost = targetHost.lowercased()
         context.coordinator.proxyBase = proxyBase
-        guard context.coordinator.loadedURL != url else { return }
+        guard context.coordinator.loadedURL != url || context.coordinator.loadedToken != reloadToken else { return }
         context.coordinator.loadedURL = url
+        context.coordinator.loadedToken = reloadToken
         uiView.load(URLRequest(url: url))
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var loading: Binding<Bool>
+        var failure: Binding<String>
         var targetHost: String
         var proxyBase: String?
         var loadedURL: URL?
+        var loadedToken: UUID?
 
-        init(loading: Binding<Bool>, targetHost: String, proxyBase: String?) {
+        init(loading: Binding<Bool>, failure: Binding<String>, targetHost: String, proxyBase: String?) {
             self.loading = loading
+            self.failure = failure
             self.targetHost = targetHost.lowercased()
             self.proxyBase = proxyBase
         }
@@ -304,15 +353,35 @@ private struct EchWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             loading.wrappedValue = false
+            failure.wrappedValue = ""
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             loading.wrappedValue = false
+            failure.wrappedValue = error.localizedDescription
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                      withError error: Error) {
             loading.wrappedValue = false
+            failure.wrappedValue = error.localizedDescription
+        }
+
+        // Cloudflare Turnstile may open a helper popup. Keep navigation inside
+        // this sheet instead of silently dropping target=_blank clicks.
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            guard let url = navigationAction.request.url,
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                return nil
+            }
+            if let local = localURL(for: url), local != url {
+                webView.load(URLRequest(url: local))
+            } else if url.host?.lowercased() == targetHost {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
         }
     }
 }

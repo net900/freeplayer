@@ -1493,6 +1493,8 @@ struct EpisodeBrowser: View {
     @Environment(\.fpFontScale) private var fontScale
     @State private var group = 0
     @State private var sortedDesc = false
+    @State private var scrollToTopToken = 0
+    @State private var centerCurrentToken = 0
     @ScaledMetric(relativeTo: .body) private var cellWidth: CGFloat = 52
     private let groupSize = 24
     private var scaledCellWidth: CGFloat { cellWidth * CGFloat(fontScale) }
@@ -1558,6 +1560,7 @@ struct EpisodeBrowser: View {
             }
             ScrollViewReader { proxy in
                 ScrollView {
+                    Color.clear.frame(height: 0).id("episode-grid-top")
                     if !episodes.isEmpty {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: scaledCellWidth), spacing: FpSpacing.x2)],
                                   spacing: FpSpacing.x2) {
@@ -1583,14 +1586,24 @@ struct EpisodeBrowser: View {
                 }
                 .onAppear {
                     jumpToCurrent()
+                }
+                .onChange(of: current?.id) { _ in
+                    jumpToCurrent()
+                }
+                .onChange(of: scrollToTopToken) { _ in
+                    // Only an explicit range-chip tap scrolls to the range
+                    // start. Locating the current episode must center its cell.
                     DispatchQueue.main.async {
-                        if let current, currentGroup == group { proxy.scrollTo(current.id, anchor: .center) }
+                        proxy.scrollTo("episode-grid-top", anchor: .top)
                     }
                 }
-                .onChange(of: current?.id) { id in
-                    jumpToCurrent()
+                .onChange(of: centerCurrentToken) { _ in
                     DispatchQueue.main.async {
-                        if let id, currentGroup == group { proxy.scrollTo(id, anchor: .center) }
+                        DispatchQueue.main.async {
+                            if let current, currentGroup == group {
+                                proxy.scrollTo(current.id, anchor: .center)
+                            }
+                        }
                     }
                 }
                 .onChange(of: episodes.count) { _ in
@@ -1600,12 +1613,14 @@ struct EpisodeBrowser: View {
                 }
                 .onChange(of: sortedDesc) { _ in group = 0 }
             }
-            .id(group)
         }
-        .onAppear { jumpToCurrent() }
-        .onChange(of: current?.id) { _ in jumpToCurrent() }
         .onChange(of: groupCount) { count in group = min(group, max(0, count - 1)) }
-        .onChange(of: currentGroup) { target in if let target { group = target } }
+        .onChange(of: currentGroup) { target in
+            if let target {
+                group = target
+                centerCurrentToken &+= 1
+            }
+        }
     }
 
     private var rangeSelector: some View {
@@ -1615,7 +1630,10 @@ struct EpisodeBrowser: View {
                     ForEach(0..<groupCount, id: \.self) { index in
                         let first = index * groupSize + 1
                         let last = min(episodes.count, first + groupSize - 1)
-                        Button { group = index } label: {
+                        Button {
+                            group = index
+                            scrollToTopToken &+= 1
+                        } label: {
                             Text("\(first)–\(last)").fpFont(.body).monospacedDigit()
                                 .foregroundStyle(index == group ? FpColor.accent : FpColor.text2)
                                 .padding(.horizontal, 12).frame(minHeight: 44)
@@ -1637,6 +1655,9 @@ struct EpisodeBrowser: View {
     }
 
     private func jumpToCurrent() {
-        if let currentGroup { group = currentGroup }
+        if let currentGroup {
+            group = currentGroup
+            centerCurrentToken &+= 1
+        }
     }
 }

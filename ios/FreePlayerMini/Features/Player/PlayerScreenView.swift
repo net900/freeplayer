@@ -67,6 +67,7 @@ struct PlayerScreen: View {
     @State private var resumeAfterLogin = false
     @State private var resumeAfterComments = false
     @State private var seekScrub: Double?
+    @State private var seekPastStart = false
     @GestureState private var boosting = false
     @State private var speedLocked = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -199,6 +200,10 @@ struct PlayerScreen: View {
         }
         .onChange(of: together.isActive) { active in
             vm.isTogetherGuest = active && !together.isHost
+            if active && !together.isHost {
+                speedLocked = false
+                vm.setTemporaryRate(nil)
+            }
             if !active {
                 togetherStateInitialized = false
                 pendingTogetherSeekMs = -1
@@ -286,6 +291,7 @@ struct PlayerScreen: View {
                 backgroundPauseTask = nil
                 if pip.isActive, !pip.lastStopWasRestore { pip.stop() }
                 vm.setSceneActive(true)
+                reapplySpeedLockIfNeeded()
             } else if phase == .background {
                 hideTask?.cancel()
                 hudTask?.cancel()
@@ -320,6 +326,7 @@ struct PlayerScreen: View {
                 seekScrub = nil
                 vm.showChrome()
             }
+            reapplySpeedLockIfNeeded()
         }
         .onChange(of: pip.isActive) { active in
             vm.setPictureInPictureActive(active)
@@ -337,6 +344,7 @@ struct PlayerScreen: View {
             } else {
                 vm.setSceneActive(true)
             }
+            reapplySpeedLockIfNeeded()
         }
         .onChange(of: pip.failureCount) { _ in
             toast.show("无法进入画中画")
@@ -352,6 +360,7 @@ struct PlayerScreen: View {
         }
         .onChange(of: vm.isPlaying) { playing in
             if playing {
+                reapplySpeedLockIfNeeded()
                 if vm.takeAutomaticTransition() {
                     // Seamless auto-next keeps the chrome hidden.
                     hideTask?.cancel()
@@ -367,7 +376,7 @@ struct PlayerScreen: View {
             if held && vm.isPlaying && !vm.isTogetherGuest {
                 hideTask?.cancel()
                 vm.setTemporaryRate(2)
-                showHUD(speedLocked ? "2× 已锁定" : "2× 快进中", icon: FpIcons.speed)
+                showHUD(speedLocked ? "2× 已锁定 · 上下滑动解锁" : "2× 快进中 · 上下滑动锁定", icon: FpIcons.speed)
             } else if speedLocked, !vm.isTogetherGuest {
                 vm.setTemporaryRate(2)
                 hideHUDSoon()
@@ -379,10 +388,10 @@ struct PlayerScreen: View {
             }
         }
         .onChange(of: vm.currentEpisode?.id) { _ in
-            if speedLocked {
-                speedLocked = false
-                vm.setTemporaryRate(nil)
-            }
+            // Android keeps the 2× lock across episode changes; only the
+            // temporary seek/past-end state belongs to the old episode.
+            seekPastStart = false
+            reapplySpeedLockIfNeeded()
         }
         .onChange(of: vm.state) { state in
             if state == .error || state == .ended || state == .opening {
@@ -395,6 +404,9 @@ struct PlayerScreen: View {
                     }
                     vm.showChrome()
                 }
+            }
+            if state == .buffering || state == .ready || state == .playing {
+                reapplySpeedLockIfNeeded()
             }
         }
         .onChange(of: sheet) { value in
@@ -516,7 +528,7 @@ struct PlayerScreen: View {
                         hudText = nil
                         seekScrub = nil
                         dragMode = nil
-                        vm.setTemporaryRate(nil)
+                        if !speedLocked { vm.setTemporaryRate(nil) }
                         locked = true
                     }
                     Spacer()
@@ -540,6 +552,7 @@ struct PlayerScreen: View {
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
+                        .fpLiquidGlass(in: Circle(), elevated: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -575,6 +588,7 @@ struct PlayerScreen: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
+                            .fpLiquidGlass(in: Circle(), elevated: false)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
@@ -589,6 +603,7 @@ struct PlayerScreen: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(vm.danmakuEnabled ? FpColor.cinemaAccent : .white.opacity(0.55))
                             .frame(width: 44, height: 44)
+                            .fpLiquidGlass(in: Circle(), elevated: false)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
@@ -603,6 +618,7 @@ struct PlayerScreen: View {
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
+                        .fpLiquidGlass(in: Circle(), elevated: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -713,6 +729,8 @@ struct PlayerScreen: View {
         }
         .fpFont(.body).foregroundStyle(.white).buttonStyle(FpCardButtonStyle())
         .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 6)
+        .fpLiquidGlass(in: Capsule(), elevated: false)
     }
 
     @ViewBuilder
@@ -822,7 +840,7 @@ struct PlayerScreen: View {
                     }
             )
             .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.35, maximumDistance: 18)
+                LongPressGesture(minimumDuration: 0.35, maximumDistance: 28)
                     .sequenced(before: DragGesture(minimumDistance: 0))
                     .updating($boosting) { value, state, _ in
                         if case .second(true, _) = value { state = true }
@@ -843,16 +861,23 @@ struct PlayerScreen: View {
             )
     }
 
-    /// Status-bar / notch band reserved for iOS system gestures. Keeping it
-    /// out of player gestures stops a pull-down for the clock from changing episodes.
+    /// Status-bar / notch and home-indicator bands reserved for iOS system
+    /// gestures. Keeping them out of player gestures stops system swipes from
+    /// changing brightness, seeking or switching episodes.
     private var topGestureGuard: CGFloat {
         let inset = (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows).first { $0.isKeyWindow }?.safeAreaInsets.top) ?? 0
         return max(44, inset + 12)
     }
 
+    private var bottomGestureGuard: CGFloat {
+        let inset = (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first { $0.isKeyWindow }?.safeAreaInsets.bottom) ?? 0
+        return max(20, inset + 12)
+    }
+
     private func handleDoubleTap(_ point: CGPoint, size: CGSize) {
-        if point.y < topGestureGuard {
+        if point.y < topGestureGuard || point.y > size.height - bottomGestureGuard {
             toggleChrome()
             return
         }
@@ -874,19 +899,22 @@ struct PlayerScreen: View {
     private func handleDragChanged(_ value: DragGesture.Value, size: CGSize) {
         guard !boosting else { return }
         if dragMode == nil {
-            if value.startLocation.y < topGestureGuard { return }
-            let x = value.startLocation.x
-            if x < size.width * 0.28 {
-                dragMode = .brightness
-                dragStart = Double(UIScreen.main.brightness)
-            } else if x > size.width * 0.72 {
-                dragMode = .volume
-                dragStart = Double(vm.volume)
-            } else if abs(value.translation.height) > abs(value.translation.width) {
-                dragMode = .episode
-            } else {
+            if value.startLocation.y < topGestureGuard
+                || value.startLocation.y > size.height - bottomGestureGuard { return }
+            let dx = value.translation.width
+            let dy = value.translation.height
+            if abs(dx) > abs(dy) {
                 dragMode = .seek
                 dragStart = vm.position
+                seekPastStart = false
+            } else if source.presentsShortDramaFeed {
+                dragMode = .episode
+            } else if value.startLocation.x < size.width / 2 {
+                dragMode = .brightness
+                dragStart = Double(UIScreen.main.brightness)
+            } else {
+                dragMode = .volume
+                dragStart = Double(vm.volume)
             }
             if vm.chromeVisible { vm.hideChrome() }
         }
@@ -906,13 +934,21 @@ struct PlayerScreen: View {
         case .seek:
             let span = min(180, max(30, vm.duration * 0.5))
             let delta = Double(dx / size.width) * span
-            dragSeekTarget = min(max(0, dragStart + delta), max(0, vm.duration))
-            showHUD(
-                "\(fpDuration(fpMillis(dragSeekTarget))) / \(fpDuration(fpMillis(vm.duration)))",
-                icon: FpIcons.forward
-            )
+            let raw = dragStart + delta
+            if raw < 0, vm.canGoPrevious {
+                seekPastStart = true
+                dragSeekTarget = 0
+                showHUD("松开切换上一集", icon: FpIcons.previous)
+            } else {
+                seekPastStart = false
+                dragSeekTarget = min(max(0, raw), max(0, vm.duration))
+                showHUD(
+                    "\(fpDuration(fpMillis(dragSeekTarget))) / \(fpDuration(fpMillis(vm.duration)))",
+                    icon: FpIcons.forward
+                )
+            }
         case .episode:
-            if abs(dy) > 36 {
+            if abs(dy) > 42 {
                 showHUD(dy < 0 ? "松开切换下一集" : "松开切换上一集", icon: dy < 0 ? FpIcons.next : FpIcons.previous)
             }
         }
@@ -920,13 +956,19 @@ struct PlayerScreen: View {
 
     private func handleDragEnded(_ value: DragGesture.Value, size: CGSize) {
         let mode = dragMode
+        let pastStart = seekPastStart
         dragMode = nil
+        seekPastStart = false
         if !boosting { hideHUDSoon() }
         if !vm.isPlaying { vm.showChrome() }
         guard let mode else { return }
         switch mode {
         case .seek:
-            vm.seek(to: dragSeekTarget)
+            if pastStart, vm.canGoPrevious {
+                vm.previousEpisode()
+            } else {
+                vm.seek(to: dragSeekTarget)
+            }
         case .episode:
             if value.translation.height < -60, vm.canGoNext {
                 Task { await vm.nextEpisode(manual: true) }
@@ -935,6 +977,13 @@ struct PlayerScreen: View {
             }
         default:
             break
+        }
+    }
+
+    private func reapplySpeedLockIfNeeded() {
+        guard speedLocked, !vm.isTogetherGuest else { return }
+        if abs(vm.playbackSpeed - 2) > 0.01 {
+            vm.setTemporaryRate(2)
         }
     }
 

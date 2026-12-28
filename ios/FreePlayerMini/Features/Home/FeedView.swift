@@ -29,6 +29,7 @@ struct FeedView: View {
     @State private var dragOffset: CGFloat = 0
     @State private var animating = false
     @State private var paused = false
+    @State private var speedLocked = false
     @State private var configured = false
     @State private var dataSaverOptIn = false
     @State private var dataSaverHintShown = false
@@ -130,8 +131,19 @@ struct FeedView: View {
                 }
                 if !hidden { topChrome.fpMediaShadow().transition(.opacity) }
                 if holding && pool.isPlaying {
-                    Text("2× 快进中").fpFont(.title).foregroundStyle(.white)
-                        .fpMediaShadow().allowsHitTesting(false)
+                    Text(speedLocked ? "2× 已锁定 · 上下滑动解锁" : "2× 快进中 · 上下滑动锁定")
+                        .fpFont(.title).foregroundStyle(.white)
+                        .padding(.horizontal, FpSpacing.x3)
+                        .padding(.vertical, FpSpacing.x2)
+                        .fpLiquidGlass(in: Capsule(), strong: true, elevated: false)
+                        .allowsHitTesting(false)
+                } else if speedLocked && pool.isPlaying {
+                    Text("2× 已锁定")
+                        .fpFont(.micro).foregroundStyle(.white)
+                        .padding(.horizontal, FpSpacing.x3)
+                        .frame(minHeight: 28)
+                        .fpLiquidGlass(in: Capsule(), strong: true, elevated: false)
+                        .allowsHitTesting(false)
                 }
                 overlayStates
             }
@@ -323,8 +335,10 @@ struct FeedView: View {
             guard active, let item = currentItem, item.description.isEmpty, source.supports(Cap.detail),
                   detailPreview?.id != item.id else { return }
             // Never hold up first frame or fetch detail for preloaded/offscreen cards.
+            // Wait until the current preview has claimed the V2 runtime and started.
             do {
-                try await Task.sleep(nanoseconds: 650_000_000)
+                try await Task.sleep(nanoseconds: 1_100_000_000)
+                guard !Task.isCancelled, active, currentItem?.id == item.id else { return }
                 let detail = try await source.detail(id: item.id)
                 guard !Task.isCancelled, active, currentItem?.id == item.id else { return }
                 detailPreview = detail
@@ -344,7 +358,9 @@ struct FeedView: View {
         .task(id: active ? currentItem.flatMap { reference(for: $0, slot: vm.current) } : nil) {
             guard active else { return }
             guard let item = currentItem, let ref = reference(for: item, slot: vm.current) else { return }
-            // Network metadata must not delay preview playback.
+            // Optional counters must not compete with the preview's play plan.
+            do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+            guard !Task.isCancelled, active, currentItem?.id == item.id else { return }
             await loadInteractions(for: ref, item: item)
         }
         .sheet(item: $commentsItem, onDismiss: {
@@ -411,10 +427,19 @@ struct FeedView: View {
                 )
                 .frame(height: height)
                 .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.35, maximumDistance: 18)
+                    LongPressGesture(minimumDuration: 0.35, maximumDistance: 28)
                         .sequenced(before: DragGesture(minimumDistance: 0))
                         .updating($holding) { value, state, _ in
                             if case .second(true, _) = value { state = true }
+                        }
+                        .onEnded { value in
+                            guard active, !paused, !dataSaverBlocking, pool.isPlaying,
+                                  case .second(true, let drag) = value,
+                                  let drag, abs(drag.translation.height) > 36 else { return }
+                            speedLocked.toggle()
+                            pool.setSpeedLocked(speedLocked)
+                            toast.show(speedLocked ? "已锁定为 2× 倍速" : "已恢复为正常倍速")
+                            reveal()
                         }
                 )
                 .accessibilityHidden(index != vm.current)
@@ -562,8 +587,9 @@ struct FeedView: View {
                                         .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaBg : FpColor.cinemaText2)
                                         .padding(.horizontal, 12)
                                         .frame(minWidth: 44, minHeight: 34)
-                                        .background(index == vm.tabIndex ? FpColor.cinemaAccent : Color.clear,
-                                                    in: Capsule())
+                                        .background {
+                                            if index == vm.tabIndex { FpSelectedPillBackground() }
+                                        }
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }

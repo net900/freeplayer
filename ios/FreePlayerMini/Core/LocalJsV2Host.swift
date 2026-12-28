@@ -291,10 +291,39 @@ struct V2HttpPolicy {
 
 // MARK: - Transport
 
-/// One isolated URLSession per request path. No cookies, no cache, no automatic
-/// redirects, and bounded response collection. Same-origin redirects are
-/// followed manually with V2 method-switch semantics.
+/// One isolated URLSession shared by a source's request path. No cookies, no
+/// cache, no automatic redirects, and bounded response collection. Same-origin
+/// redirects are followed manually with V2 method-switch semantics.
 final class V2HTTPTransport: @unchecked Sendable {
+    private let delegate: Delegate
+    private let session: URLSession
+
+    init() {
+        // Keep HTTP/2 connections alive between V2 steps. Creating and
+        // invalidating a URLSession for every request forced a fresh TLS
+        // handshake for each of Hongguo's three sequential play steps.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 300
+        configuration.timeoutIntervalForResource = 300
+        configuration.waitsForConnectivity = false
+        configuration.connectionProxyDictionary = [:]
+        configuration.httpAdditionalHeaders = [:]
+        configuration.httpMaximumConnectionsPerHost = 6
+        let delegate = Delegate()
+        self.delegate = delegate
+        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     private final class Transfer {
         let continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
         let limit: Int
@@ -477,22 +506,6 @@ final class V2HTTPTransport: @unchecked Sendable {
                 request, timeout: timeout, maxResponseBytes: maxResponseBytes
             )
         }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = max(0.1, timeout)
-        configuration.timeoutIntervalForResource = max(0.1, timeout)
-        configuration.waitsForConnectivity = false
-        configuration.connectionProxyDictionary = [:]
-        configuration.httpAdditionalHeaders = [:]
-        let delegate = Delegate()
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
         var outgoing = URLRequest(url: request.url, timeoutInterval: max(0.1, timeout))
         outgoing.httpMethod = request.method
         outgoing.httpShouldHandleCookies = false

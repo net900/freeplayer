@@ -311,41 +311,49 @@ struct RankContent: View {
     }
 
     var body: some View {
+        let inlineFilter = embedded && vm.hasFilters
+        let hasOuter = !(vm.outerGroup?.options.isEmpty ?? true)
+        let hasSub = !vm.subOptions.isEmpty
         VStack(spacing: 0) {
             if !embedded {
                 FpTopBar(title: "排行榜", subtitle: source.record.name, onBack: { dismiss() }) { filterButton }
-            } else if vm.hasFilters {
-                HStack {
-                    Spacer()
-                    filterButton
-                }
-                .padding(.horizontal, FpSpacing.x4)
             }
             if let group = vm.outerGroup, !group.options.isEmpty {
-                FpTabRow(
-                    titles: group.options.map(\.label),
-                    selected: Binding(
-                        get: {
-                            max(0, group.options.firstIndex(where: { $0.id == vm.outer }) ?? 0)
-                        },
-                        set: { index in
-                            if group.options.indices.contains(index) {
-                                vm.selectOuter(group.options[index].id)
+                ZStack(alignment: .trailing) {
+                    FpTabRow(
+                        titles: group.options.map(\.label),
+                        selected: Binding(
+                            get: {
+                                max(0, group.options.firstIndex(where: { $0.id == vm.outer }) ?? 0)
+                            },
+                            set: { index in
+                                if group.options.indices.contains(index) {
+                                    vm.selectOuter(group.options[index].id)
+                                }
                             }
-                        }
+                        )
                     )
-                )
+                    .padding(.trailing, inlineFilter && !hasSub ? 82 : 0)
+                    if inlineFilter && !hasSub {
+                        filterButton.padding(.trailing, FpSpacing.x2)
+                    }
+                }
             }
             if !vm.subOptions.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: FpSpacing.x2) {
-                        ForEach(vm.subOptions) { option in
-                            FpChip(text: option.label, selected: option.id == vm.sub) {
-                                vm.selectSub(option.id)
+                HStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: FpSpacing.x2) {
+                            ForEach(vm.subOptions) { option in
+                                FpChip(text: option.label, selected: option.id == vm.sub) {
+                                    vm.selectSub(option.id)
+                                }
                             }
                         }
+                        .padding(.horizontal, FpSpacing.x4)
                     }
-                    .padding(.horizontal, FpSpacing.x4)
+                    if inlineFilter {
+                        filterButton.padding(.trailing, FpSpacing.x2)
+                    }
                 }
                 .padding(.bottom, FpSpacing.x1)
             }
@@ -363,6 +371,11 @@ struct RankContent: View {
                 .padding(.top, FpSpacing.x2)
                 .padding(.bottom, FpSpacing.x8)
             }
+            .overlay(alignment: .topTrailing) {
+                if inlineFilter && !hasOuter && !hasSub {
+                    filterButton.padding(FpSpacing.x2)
+                }
+            }
             .refreshable { await vm.load(force: true) }
         }
         .background { if !embedded { FpCanvas() } }
@@ -377,11 +390,19 @@ struct RankContent: View {
     @ViewBuilder private var filterButton: some View {
         if vm.hasFilters {
             Button { showFilters = true } label: {
-                Label("筛选", systemImage: FpIcons.filter)
-                    .fpFont(.body).foregroundStyle(FpColor.text2)
-                    .frame(minHeight: 44).contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Image(systemName: FpIcons.filter).font(.system(size: 13, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text("筛选").fpFont(.body)
+                }
+                .foregroundStyle(FpColor.text2)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .fpLiquidGlass(in: Capsule(), elevated: false)
+                .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel("筛选")
         }
     }
 
@@ -473,7 +494,8 @@ struct RankPoster: View {
                         .padding(.horizontal, FpSpacing.x2).padding(.bottom, 4)
                         .accessibilityHidden(true)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 10, x: 0, y: 4)
             Text(item.title).fpFont(.body).fontWeight(.semibold).foregroundStyle(FpColor.text)
                 .lineLimit(2).multilineTextAlignment(.leading)
             if !item.displaySubtitle.isEmpty {

@@ -4,7 +4,7 @@ import Combine
 struct AppSettings {
     var themeMode: String = "dark"
     var fontScale: Int = 100
-    var defaultQuality: String = "auto"
+    var defaultQuality: String = "highest"
     var defaultSpeed: Double = 1.0
     var autoNext: Bool = true
     var autoPip: Bool = false
@@ -93,7 +93,7 @@ final class SettingsStore: ObservableObject {
         settings = AppSettings(
             themeMode: ["dark", "light", "system"].contains(theme) ? theme : "dark",
             fontScale: min(130, max(85, font)),
-            defaultQuality: defaults.string(forKey: "default_quality") ?? "auto",
+            defaultQuality: defaults.string(forKey: "default_quality") ?? "highest",
             defaultSpeed: min(5.0, max(0.25, speed)),
             autoNext: defaults.object(forKey: "auto_next") as? Bool ?? true,
             autoPip: defaults.object(forKey: "auto_pip") as? Bool ?? false,

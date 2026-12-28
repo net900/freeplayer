@@ -367,7 +367,9 @@ final class DownloadStore: ObservableObject {
                 maxHeight: initial.preferredMaxHeight ?? 0, contentType: initial.contentType
             )
             let plan = try await source.play(request: request)
-            guard let picked = Self.pickDownloadStream(plan: plan, maxHeight: initial.preferredMaxHeight ?? 0) else {
+            guard let picked = Self.pickDownloadStream(plan: plan,
+                                                       maxHeight: initial.preferredMaxHeight ?? 0,
+                                                       allowLocked: source.account.loggedIn) else {
                 throw SourceError("当前内容没有可离线保存的线路", kind: .business)
             }
             guard let mediaURL = URL(string: picked.url) else {
@@ -634,7 +636,8 @@ final class DownloadStore: ObservableObject {
         return container == "hls" || mime.contains("mpegurl") || url.pathExtension.lowercased() == "m3u8"
     }
 
-    private static func pickDownloadStream(plan: MediaPlan, maxHeight: Int = 0) -> Stream? {
+    private static func pickDownloadStream(plan: MediaPlan, maxHeight: Int = 0,
+                                           allowLocked: Bool = false) -> Stream? {
         let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
             let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
@@ -665,9 +668,14 @@ final class DownloadStore: ObservableObject {
             return playable ? stream : nil
         }
         guard !candidates.isEmpty else { return nil }
-        let cap = maxHeight > 0 ? maxHeight : 1080
-        let capped = candidates.filter { $0.height <= 0 || $0.height <= cap }
-        let pool = capped.isEmpty ? candidates : capped
+        let unlocked = candidates.filter { !$0.extraBool("need_login") }
+        let selectable = allowLocked || unlocked.isEmpty ? candidates : unlocked
+        // No explicit budget means the user's default/highest preference:
+        // do not silently cap downloads at 1080p.
+        let capped = maxHeight > 0
+            ? selectable.filter { $0.height <= 0 || $0.height <= maxHeight }
+            : selectable
+        let pool = capped.isEmpty ? selectable : capped
         return pool.sorted { lhs, rhs in
             if lhs.height != rhs.height { return lhs.height > rhs.height }
             let lhls = DownloadStore.isHLS(stream: lhs, url: URL(string: lhs.url)!)
@@ -687,8 +695,9 @@ final class DownloadStore: ObservableObject {
         while text.contains("#EXT-X-STREAM-INF"), depth < 2 {
             depth += 1
             let variants = parseVariants(text, base: baseURL)
-            let cap = maxHeight > 0 ? maxHeight : 1080
-            let within = variants.filter { $0.height <= 0 || $0.height <= cap }
+            let within = maxHeight > 0
+                ? variants.filter { $0.height <= 0 || $0.height <= maxHeight }
+                : variants
             let pool = within.isEmpty ? variants : within
             guard let best = pool.max(by: { lhs, rhs in
                 if lhs.height != rhs.height { return lhs.height < rhs.height }

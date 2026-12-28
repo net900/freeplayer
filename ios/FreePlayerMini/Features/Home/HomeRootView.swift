@@ -5,11 +5,21 @@ extension SourceAdapter {
     /// default to home.feed even when they do not represent short dramas.
     var presentsShortDramaFeed: Bool {
         guard supports(Cap.feed), supports(Cap.play) else { return false }
-        // Mirrors Android isShortDramaHome(): only an explicit manifest flag
-        // opts into the immersive vertical feed. Catalogs that merely default
-        // to home.feed keep the showcase shelves/hero layout.
-        guard let raw = manifest?.raw else { return false }
-        return raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true
+        guard let manifest, let raw = manifest.raw else { return false }
+        // Explicit manifest declarations always win (including an explicit
+        // false for a non-short-drama catalog).
+        if let value = raw.optionalBool("short_drama") { return value }
+        if let extra = raw.obj("extra"), let value = extra.optionalBool("short_drama") { return value }
+        // Only legacy SourceProtocol V2 manifests predating `short_drama` use
+        // this fallback (for example older Hongguo packages). V1 scripts and
+        // manifests with a JS ui_page or a landscape shelf keep showcase.
+        guard manifest.protocolVersion == "2" else { return false }
+        let ui = raw.obj("ui")
+        let defaultPage = ui?.str("default_page") ?? ""
+        let display = ui?.obj("display")
+        let coverAspect = (display?.str("cover_aspect") ?? "").lowercased()
+        let landscape = ["landscape", "horizontal", "16:9"].contains(coverAspect)
+        return defaultPage == "home.feed" && !supports(Cap.uiPage) && !landscape
     }
 }
 

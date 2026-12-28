@@ -373,7 +373,7 @@ struct CencIndex {
 /// the signed encrypted CDN file. AVPlayer sees normal byte ranges and sample
 /// decryption happens per fetched span.
 final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
-    private static let initialProbe: Int64 = 256 * 1024
+    private static let initialProbe: Int64 = 512 * 1024
     private static let headWindow: Int64 = 4 * 1024 * 1024
     private static let maxHeadFetch: Int64 = 8 * 1024 * 1024
     private static let tailWindow: Int64 = 4 * 1024 * 1024
@@ -381,11 +381,16 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
     private static let maxChunk: Int64 = 2 * 1024 * 1024
     private static let maxFetch: Int64 = 16 * 1024 * 1024
 
-    let queue = DispatchQueue(label: "fp.cenc.loader", qos: .userInitiated)
+    // AVPlayer may issue overlapping range requests while starting, seeking or
+    // buffering. Serve them concurrently instead of serializing every network
+    // fetch behind one queue; only index construction is serialized.
+    let queue = DispatchQueue(label: "fp.cenc.loader", qos: .userInitiated, attributes: .concurrent)
     private let remoteURL: URL
     private let keyHex: String
     private let headers: [String: String]
     private let expiresAt: Date?
+    private let indexLock = NSLock()
+    private let sizeLock = NSLock()
     private var index: CencIndex?
     private var fileSize: Int64 = -1
 
@@ -463,11 +468,13 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
     }
 
     private func ensureIndex() throws -> CencIndex {
+        indexLock.lock()
+        defer { indexLock.unlock() }
         if let index { return index }
         let probe = try fetchRange(from: 0, to: Self.initialProbe - 1)
         let total = probe.1
         guard total > 0 else { throw CencIndexError(message: "V2 media has no length") }
-        fileSize = total
+        rememberSize(total)
         if let parsed = try? CencIndex.parse(window: probe.0, base: 0, fileSize: total, keyHex: keyHex) {
             index = parsed
             return parsed
@@ -476,7 +483,11 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
         let headEnd = (moovEnd ?? min(total, Self.headWindow))
             .coerceAtMost(min(total, Self.maxHeadFetch))
         if headEnd > Int64(probe.0.count), headEnd > 0 {
-            let head = try fetchRange(from: 0, to: headEnd - 1).0
+            // Fetch only the missing tail of the initial probe instead of
+            // downloading offset 0..probe.count a second time.
+            let extra = try fetchRange(from: Int64(probe.0.count), to: headEnd - 1).0
+            var head = probe.0
+            head.append(extra)
             if let parsed = try? CencIndex.parse(window: head, base: 0, fileSize: total, keyHex: keyHex) {
                 index = parsed
                 return parsed
@@ -558,13 +569,27 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
         }
     }
 
+    private func cachedSize() -> Int64 {
+        sizeLock.lock()
+        defer { sizeLock.unlock() }
+        return fileSize
+    }
+
+    private func rememberSize(_ value: Int64) {
+        guard value > 0 else { return }
+        sizeLock.lock()
+        if value > fileSize { fileSize = value }
+        sizeLock.unlock()
+    }
+
     private func fetchRange(from: Int64, to: Int64) throws -> (Data, Int64) {
         try checkExpiry()
         guard from >= 0, to >= from, to - from + 1 <= Self.maxFetch else {
             throw CencIndexError(message: "V2 media range is invalid")
         }
         var cursor = from
-        var total: Int64 = fileSize > 0 ? fileSize : 0
+        let known = cachedSize()
+        var total: Int64 = known > 0 ? known : 0
         var output = Data()
         var rounds = 0
         while true {
@@ -584,7 +609,7 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
                 if let cr = parseContentRange(header("Content-Range", in: response)),
                    let size = cr.total, size > 0, cursor < size {
                     total = size
-                    fileSize = size
+                    rememberSize(size)
                     continue
                 }
                 throw CencIndexError(message: "V2 media range is outside the file")
@@ -595,11 +620,11 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
             let parsed = parseContentRange(header("Content-Range", in: response))
             if let parsedTotal = parsed?.total, parsedTotal > 0 {
                 total = parsedTotal
-                fileSize = parsedTotal
+                rememberSize(parsedTotal)
             } else if status == 200, total <= 0 {
                 let length = response.expectedContentLength > 0 ? response.expectedContentLength : Int64(data.count)
                 total = length
-                fileSize = length
+                rememberSize(length)
             }
             if total <= 0 {
                 throw CencIndexError(message: "V2 media has no length")

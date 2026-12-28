@@ -95,18 +95,53 @@ enum FpColor {
     }
 }
 
-/// Flat OpenUI canvas: no decorative gradient or artificial glow.
+/// OpenUI canvas with a restrained ambient wash so translucent glass chrome
+/// has depth without introducing decorative gradients behind content.
 struct FpInkAtmosphere: View {
     var body: some View {
-        FpColor.cinemaBg
-            .allowsHitTesting(false).accessibilityHidden(true)
+        ZStack {
+            FpColor.cinemaBg
+            RadialGradient(colors: [Color.white.opacity(0.06), .clear],
+                           center: .topLeading, startRadius: 0, endRadius: 520)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
 struct FpCanvas: View {
     var body: some View {
-        FpColor.bg
-            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        ZStack {
+            FpColor.bg
+            RadialGradient(colors: [FpColor.info.opacity(0.055), .clear],
+                           center: .topLeading, startRadius: 0, endRadius: 520)
+            RadialGradient(colors: [FpColor.purple.opacity(0.045), .clear],
+                           center: .bottomTrailing, startRadius: 0, endRadius: 480)
+        }
+        .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+/// Liquid-glass surface used by navigation, primary controls and icon buttons.
+/// `ultraThinMaterial` lets the OpenUI canvas/artwork show through; the two
+/// specular gradients and inset ring produce the liquid highlight without
+/// depending on a specific iOS SDK.
+struct FpSelectedPillBackground: View {
+    var body: some View {
+        Capsule()
+            .fill(LinearGradient(colors: [FpColor.accent.opacity(0.98), FpColor.accent.opacity(0.84)],
+                                 startPoint: .top, endPoint: .bottom))
+            .overlay {
+                Capsule().fill(LinearGradient(colors: [Color.white.opacity(0.34), .clear],
+                                              startPoint: .top, endPoint: .center))
+            }
+            .overlay {
+                Capsule().strokeBorder(
+                    LinearGradient(colors: [Color.white.opacity(0.72), Color.white.opacity(0.16)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 1
+                )
+            }
+            .shadow(color: FpColor.accent.opacity(0.18), radius: 8, x: 0, y: 3)
     }
 }
 
@@ -114,6 +149,45 @@ extension View {
     /// Only applied to text and symbols, never to the player layer or artwork.
     func fpMediaShadow() -> some View {
         shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
+    }
+
+    func fpLiquidGlass<S: InsettableShape>(
+        in shape: S,
+        glassTint: Color? = nil,
+        tintStrength: Double = 0.16,
+        strong: Bool = false,
+        elevated: Bool = true
+    ) -> some View {
+        self
+            .background {
+                ZStack {
+                    if strong {
+                        shape.fill(.thickMaterial)
+                    } else {
+                        shape.fill(.ultraThinMaterial)
+                    }
+                    if let glassTint {
+                        shape.fill(glassTint.opacity(tintStrength))
+                    }
+                    shape.fill(LinearGradient(
+                        colors: [Color.white.opacity(0.22), Color.white.opacity(0.03), Color.black.opacity(0.08)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
+                }
+                .compositingGroup()
+                .shadow(color: Color.black.opacity(elevated ? 0.16 : 0),
+                        radius: elevated ? 14 : 0, x: 0, y: elevated ? 6 : 0)
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.55), Color.white.opacity(0.12), Color.white.opacity(0.26)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+            }
     }
 
     func fpSelection(_ selected: Bool) -> some View {
@@ -260,12 +334,8 @@ extension View {
     /// Shared OpenUI card/section surface.
     func fpSurfaceCard(padding: CGFloat = FpSpacing.x4, radius: CGFloat = FpRadius.lg) -> some View {
         self.padding(padding)
-            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(FpColor.divider, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .fpLiquidGlass(in: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                           elevated: false)
     }
 }
 
@@ -351,8 +421,12 @@ struct FpPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(FpColor.onAccent)
             .padding(.horizontal, compact ? 14 : 18)
             .frame(minHeight: compact ? 40 : 46)
-            .background(FpColor.accent.opacity(!isEnabled ? 0.35 : configuration.isPressed ? 0.78 : 1),
-                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .fpLiquidGlass(
+                in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous),
+                glassTint: FpColor.accent,
+                tintStrength: !isEnabled ? 0.36 : configuration.isPressed ? 0.78 : 0.94,
+                strong: true
+            )
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.985 : 1)
             .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
@@ -370,15 +444,9 @@ struct FpSecondaryButtonStyle: ButtonStyle {
             .foregroundStyle(FpColor.text)
             .padding(.horizontal, compact ? 14 : 18)
             .frame(minHeight: compact ? 40 : 46)
-            .background(FpColor.surfaceRaised.opacity(configuration.isPressed ? 0.65 : 1),
-                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
-                    .strokeBorder(FpColor.divider, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
             .contentShape(Rectangle())
-            .opacity(!isEnabled ? 0.4 : 1)
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.82 : 1)
             .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.985 : 1)
             .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
     }
@@ -443,8 +511,12 @@ struct FpIconButton: View {
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(selected ? FpColor.onAccent : tint)
                 .frame(width: max(44, size), height: max(44, size))
-                .background(selected ? FpColor.accent : Color.clear,
-                            in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                .fpLiquidGlass(
+                    in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous),
+                    glassTint: selected ? FpColor.accent : nil,
+                    tintStrength: selected ? 0.92 : 0,
+                    elevated: false
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())
@@ -485,12 +557,13 @@ struct FpChip: View {
             .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
             .padding(.horizontal, 12)
             .frame(minWidth: 44, minHeight: 36)
-            .background(selected ? FpColor.accent : FpColor.surfaceRaised, in: Capsule())
-            .overlay {
-                if !selected {
-                    Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
-                }
-            }
+            .fpLiquidGlass(
+                in: Capsule(),
+                glassTint: selected ? FpColor.accent : nil,
+                tintStrength: selected ? 0.92 : 0,
+                strong: selected,
+                elevated: false
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(FpCardButtonStyle())
@@ -515,7 +588,15 @@ struct FpTabRow: View {
                                 .foregroundStyle(index == selected ? FpColor.onAccent : FpColor.text2)
                                 .padding(.horizontal, 14)
                                 .frame(minWidth: 44, minHeight: 36)
-                                .background(index == selected ? FpColor.accent : Color.clear, in: Capsule())
+                                .background {
+                                    if index == selected { FpSelectedPillBackground() }
+                                }
+                                .overlay {
+                                    if index != selected {
+                                        Capsule().strokeBorder(FpColor.divider.opacity(0.7), lineWidth: 1)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
                                 .contentShape(Rectangle())
                         }.buttonStyle(FpCardButtonStyle()).id(index)
                     }
@@ -551,13 +632,15 @@ struct FpSegmented<T: Hashable>: View {
                         .fpFont(.body).fontWeight(active ? .semibold : .regular)
                         .foregroundStyle(active ? FpColor.text : FpColor.text2)
                         .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(active ? FpColor.bg : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
-                        .overlay {
+                        .background {
                             if active {
                                 RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous)
-                                    .strokeBorder(FpColor.divider, lineWidth: 1)
-                                    .allowsHitTesting(false)
+                                    .fill(FpColor.bg.opacity(0.80))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous)
+                                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                                    }
+                                    .shadow(color: .black.opacity(0.10), radius: 4, y: 2)
                             }
                         }
                         .contentShape(Rectangle())
@@ -567,11 +650,8 @@ struct FpSegmented<T: Hashable>: View {
             }
         }
         .padding(3)
-        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                .strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
-        }
+        .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous),
+                       elevated: false)
     }
 }
 
@@ -625,8 +705,7 @@ struct FpStateView: View {
                 .font(.system(size: 26, weight: .medium))
                 .foregroundStyle(FpColor.text2)
                 .frame(width: 56, height: 56)
-                .background(FpColor.surfaceRaised, in: Circle())
-                .overlay { Circle().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false) }
+                .fpLiquidGlass(in: Circle(), elevated: false)
                 .accessibilityHidden(true)
             Text(title)
                 .fpFont(.section)
@@ -675,6 +754,40 @@ struct FpSkeleton: View {
                 }
             }
             .accessibilityHidden(true)
+    }
+}
+
+/// Skeleton matching FpPosterCard's real cover aspect and text block.
+struct FpPosterSkeleton: View {
+    var ratio: CGFloat = 3.0 / 4.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Color.clear
+                .aspectRatio(ratio, contentMode: .fit)
+                .overlay {
+                    RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                        .fill(FpColor.surfaceStrong)
+                }
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(FpColor.surfaceStrong)
+                .frame(height: 13)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(FpColor.surfaceStrong.opacity(0.72))
+                .frame(height: 10)
+                .padding(.trailing, 28)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(reduceMotion ? 1 : (pulse ? 0.55 : 1))
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(FpMotion.animation(FpMotion.skeleton, reduceMotion: reduceMotion)?.repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -908,6 +1021,7 @@ struct FpPosterCard: View {
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                    .shadow(color: .black.opacity(0.14), radius: 10, x: 0, y: 4)
                     .overlay {
                         RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
                             .strokeBorder(FpColor.divider, lineWidth: 1)
@@ -1097,8 +1211,7 @@ struct FpTopBar<Actions: View>: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(FpColor.text)
                         .frame(width: 40, height: 40)
-                        .background(FpColor.surfaceRaised, in: Circle())
-                        .overlay { Circle().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false) }
+                        .fpLiquidGlass(in: Circle(), elevated: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -1136,13 +1249,7 @@ struct FpToastView: View {
         }
         .padding(.horizontal, FpSpacing.x4)
         .padding(.vertical, 11)
-        .background(FpColor.glass, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                .strokeBorder(FpColor.borderStrong, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
+        .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous), strong: true)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1203,8 +1310,7 @@ struct FpSectionHeader: View {
                     .foregroundStyle(FpColor.text2)
                     .padding(.horizontal, 10)
                     .frame(minHeight: 32)
-                    .background(FpColor.surfaceRaised, in: Capsule())
-                    .overlay { Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false) }
+                    .fpLiquidGlass(in: Capsule(), elevated: false)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -1235,8 +1341,7 @@ struct FpSheetHeader: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(FpColor.text2)
                             .frame(width: 36, height: 36)
-                            .background(FpColor.surfaceRaised, in: Circle())
-                            .overlay { Circle().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false) }
+                            .fpLiquidGlass(in: Circle(), elevated: false)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())

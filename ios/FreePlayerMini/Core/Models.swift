@@ -872,6 +872,11 @@ struct Stream: Identifiable {
         return extra.str(key)
     }
 
+    func extraBool(_ key: String) -> Bool {
+        guard let extra else { return false }
+        return extra.bool(key)
+    }
+
     static func from(_ json: JSONObject) -> Stream {
         var extra = json.obj("extra")
         if json.requiresPlaybackLogin {

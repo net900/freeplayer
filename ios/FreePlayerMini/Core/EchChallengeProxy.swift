@@ -173,8 +173,27 @@ final class EchChallengeProxyServer: @unchecked Sendable {
         var forwarded: [String: String] = [:]
         for (name, value) in request.headers {
             let lower = name.lowercased()
+            if lower == "cookie" {
+                // WKWebView may hold cookies set by the challenge page (or
+                // document.cookie). Merge them into the ECH jar so the retried
+                // source request sees the same clearance.
+                var values: [String: String] = [:]
+                for pair in value.split(separator: ";") {
+                    guard let equals = pair.firstIndex(of: "=") else { continue }
+                    let cookieName = pair[..<equals].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cookieValue = pair[pair.index(after: equals)...]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cookieName.isEmpty, !cookieValue.isEmpty {
+                        values[cookieName] = cookieValue
+                    }
+                }
+                if !values.isEmpty {
+                    V2EchClient.shared.importCookies(host: host, values: values)
+                }
+                continue
+            }
             if ["host", "connection", "proxy-connection", "accept-encoding", "content-length",
-                "transfer-encoding", "upgrade", "keep-alive", "cookie", "if-none-match",
+                "transfer-encoding", "upgrade", "keep-alive", "if-none-match",
                 "if-modified-since"].contains(lower) { continue }
             var resolved = value
             if lower == "origin", let url = URL(string: value),

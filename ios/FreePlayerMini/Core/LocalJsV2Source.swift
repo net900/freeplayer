@@ -589,9 +589,13 @@ final class LocalJsV2Source: SourceAdapter {
             for (name, value) in req.headers {
                 let canonical: String
                 switch name.lowercased() {
+                // API `Accept: application/json` headers must never leak onto
+                // media/CDN requests: besides being wrong for HLS/MP4, any
+                // non-empty media header switches AVPlayer to the Swift
+                // resource-loader proxy and slows every segment down. Only
+                // origin/referer/UA hints are safe to carry when the manifest
+                // did not declare explicit media_headers.
                 case "user-agent": canonical = "User-Agent"
-                case "accept": canonical = "Accept"
-                case "accept-language": canonical = "Accept-Language"
                 case "referer": canonical = "Referer"
                 case "origin": canonical = "Origin"
                 default: continue

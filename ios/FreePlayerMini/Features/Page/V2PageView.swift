@@ -328,17 +328,12 @@ struct V2PageView: View {
             }
             if vm.request.page == "search" { searchBar }
             if !vm.tabs.isEmpty { tabBar }
-            if !vm.sorts.isEmpty {
-                optionRow(label: "排序", options: vm.sorts, active: vm.activeSort) { id in
-                    Task { await vm.selectSort(id) }
-                }
+            if !vm.sorts.isEmpty || !vm.filters.isEmpty || !vm.filterGroups.isEmpty {
+                pageOptionsBar
             }
-            if !vm.filters.isEmpty {
-                optionRow(label: "筛选", options: vm.filters, active: vm.activeFilter) { id in
-                    Task { await vm.selectFilter(id) }
-                }
+            if !vm.filterGroups.isEmpty && filtersExpanded {
+                filterGroupsPanel
             }
-            if !vm.filterGroups.isEmpty { filterPanel }
             ScrollViewReader { proxy in
                 ScrollView {
                     Color.clear.frame(height: 0).id("top")
@@ -412,15 +407,56 @@ struct V2PageView: View {
         )
     }
 
-    private func optionRow(label: String, options: [V2PageOption], active: String,
-                           action: @escaping (String) -> Void) -> some View {
+    private var pageOptionsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Text(label).fpFont(.micro).foregroundStyle(FpColor.text2)
-                ForEach(options) { option in
-                    FpChip(text: option.label, selected: option.id == active) {
-                        action(option.id)
+                if !vm.sorts.isEmpty {
+                    Text("排序").fpFont(.micro).foregroundStyle(FpColor.text2)
+                    ForEach(vm.sorts) { option in
+                        FpChip(text: option.label, selected: option.id == vm.activeSort) {
+                            Task { await vm.selectSort(option.id) }
+                        }
                     }
+                }
+                if !vm.filters.isEmpty {
+                    if !vm.sorts.isEmpty {
+                        Rectangle().fill(FpColor.divider).frame(width: 1, height: 18)
+                            .accessibilityHidden(true)
+                    }
+                    Text("筛选").fpFont(.micro).foregroundStyle(FpColor.text2)
+                    ForEach(vm.filters) { option in
+                        FpChip(text: option.label, selected: option.id == vm.activeFilter) {
+                            Task { await vm.selectFilter(option.id) }
+                        }
+                    }
+                }
+                if !vm.filterGroups.isEmpty {
+                    if !vm.sorts.isEmpty || !vm.filters.isEmpty {
+                        Rectangle().fill(FpColor.divider).frame(width: 1, height: 18)
+                            .accessibilityHidden(true)
+                    }
+                    let count = vm.filterGroups.filter { !$0.active.isEmpty }.count
+                    Button {
+                        filtersExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("更多筛选").fpFont(.body).fontWeight(filtersExpanded ? .semibold : .regular)
+                            if count > 0 { FpBadge(text: "\(count)", color: FpColor.onAccent) }
+                            Image(systemName: filtersExpanded ? FpIcons.chevronDown : FpIcons.chevronRight)
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(filtersExpanded ? FpColor.onAccent : FpColor.text2)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .fpLiquidGlass(in: Capsule(),
+                                       glassTint: filtersExpanded ? FpColor.accent : nil,
+                                       tintStrength: filtersExpanded ? 0.92 : 0,
+                                       elevated: false)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("更多筛选")
+                    .accessibilityValue(count > 0 ? "已选 \(count) 项" : "未选择")
                 }
             }
             .padding(.horizontal, FpSpacing.x4)
@@ -428,45 +464,27 @@ struct V2PageView: View {
         }
     }
 
-    private var filterPanel: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                filtersExpanded.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Text("更多筛选").fpFont(.micro).foregroundStyle(FpColor.text)
-                    let count = vm.filterGroups.filter { !$0.active.isEmpty }.count
-                    if count > 0 { FpBadge(text: "\(count)", color: FpColor.accent) }
-                    Spacer()
-                    Image(systemName: filtersExpanded ? FpIcons.chevronDown : FpIcons.chevronRight)
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(FpColor.text3)
-                }
-                .frame(minHeight: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(FpCardButtonStyle())
-            if filtersExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(vm.filterGroups) { group in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(group.title).fpFont(.micro).foregroundStyle(FpColor.text2)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(group.options) { option in
-                                        FpChip(text: option.label, selected: group.active == option.id) {
-                                            Task { await vm.selectGroupOption(group, option: option) }
-                                        }
-                                    }
+    private var filterGroupsPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(vm.filterGroups) { group in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.title).fpFont(.micro).foregroundStyle(FpColor.text2)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(group.options) { option in
+                                FpChip(text: option.label, selected: group.active == option.id) {
+                                    Task { await vm.selectGroupOption(group, option: option) }
                                 }
                             }
                         }
                     }
                 }
-                .padding(.top, 2)
             }
         }
         .padding(.horizontal, FpSpacing.x4)
-        .padding(.bottom, 4)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+        .transition(.opacity)
     }
 
     @ViewBuilder
@@ -476,7 +494,11 @@ struct V2PageView: View {
            !vm.hotSearch.guesses.isEmpty || !vm.hotSearch.boards.isEmpty {
             hotSearchContent
         } else if vm.loading && vm.items.isEmpty && vm.dataRows.isEmpty {
-            DiscoverSkeleton()
+            DiscoverSkeleton(ratio: vm.layout == "data"
+                             ? (source.uiManifest.display.landscape() ? 16.0 / 9.0 : 1.0)
+                             : nil,
+                             minWidth: vm.layout == "data" ? 132 : 100,
+                             maxWidth: vm.layout == "data" ? 220 : 176)
         } else if let error = vm.error, vm.items.isEmpty && vm.dataRows.isEmpty {
             FpStateView(
                 icon: FpIcons.warning, title: "页面加载失败", message: error,

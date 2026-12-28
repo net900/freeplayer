@@ -32,6 +32,8 @@
 		<true/>
 		<key>NSAllowsArbitraryLoadsForMedia</key>
 		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接用户自行配置的本地内容网关（SourceProtocol），以及在同一 Wi-Fi 下发现“一起看”房间。</string>

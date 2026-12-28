@@ -206,7 +206,9 @@ struct RootView: View {
                     .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: selected)
                     .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(selected ? FpColor.accent : Color.clear, in: Capsule())
+                    .background {
+                        if selected { FpSelectedPillBackground() }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -216,13 +218,7 @@ struct RootView: View {
         }
         .padding(6)
         .frame(maxWidth: 480)
-        .background(FpColor.glass, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(FpColor.borderStrong, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.16), radius: 18, x: 0, y: 8)
+        .fpLiquidGlass(in: Capsule(), strong: true)
         .padding(.horizontal, FpSpacing.x4)
         .padding(.bottom, 6)
         .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }

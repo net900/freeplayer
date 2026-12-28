@@ -38,6 +38,8 @@ actor PlaybackResolver {
         var at: TimeInterval
     }
 
+    private static let cacheTTL: TimeInterval = 300
+
     private let source: any SourceAdapter
     private let sourceId: String
     private let quality: String
@@ -54,7 +56,8 @@ actor PlaybackResolver {
     func resolve(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
                  refresh: Bool = false, contentType: String = "") async throws -> Resolved {
         let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)|\(preview ? "preview" : "full")"
-        if !refresh, let cached = cache[key], Date().timeIntervalSince1970 - cached.at < 900 {
+        if !refresh, let cached = cache[key],
+           Date().timeIntervalSince1970 - cached.at < Self.cacheTTL {
             return cached
         }
         if refresh {
@@ -145,8 +148,15 @@ actor PlaybackResolver {
         let requested = pool.first { stream in
             !preferred.isEmpty && preferred.lowercased() != "auto" && preferred.lowercased() != "highest"
                 && stream.quality.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(preferred) == .orderedSame
+                && (source.account.loggedIn || !stream.extraBool("need_login"))
         }
-        guard let stream = requested ?? pool.max(by: { $0.height < $1.height }) else {
+        // Some V1 catalogs (for example Jiguang) expose the free 480p rendition
+        // while marking 720/1080 as need_login without offering an auth
+        // capability. Auto/highest should pick the highest usable rendition
+        // instead of failing on a level the guest cannot authenticate.
+        let unlocked = pool.filter { !$0.extraBool("need_login") }
+        let automaticPool = source.account.loggedIn || unlocked.isEmpty ? pool : unlocked
+        guard let stream = requested ?? automaticPool.max(by: { $0.height < $1.height }) else {
             throw SourceError("当前线路没有 iOS 可播放的地址，请重试", kind: .business)
         }
         plan.streams = options
@@ -202,7 +212,7 @@ actor PlaybackResolver {
         cache[key] = value
         guard cache.count > 24 else { return }
         let now = Date().timeIntervalSince1970
-        let expired = cache.filter { now - $0.value.at >= 900 }.map(\.key)
+        let expired = cache.filter { now - $0.value.at >= Self.cacheTTL }.map(\.key)
         for old in expired { cache.removeValue(forKey: old) }
         while cache.count > 24 {
             guard let oldest = cache.min(by: { $0.value.at < $1.value.at })?.key else { break }
@@ -307,7 +317,8 @@ enum PlaybackEngine {
 
     /// Builds a player item that honours V2 media headers, clear HLS and
     /// client-side CENC MP4 streams.
-    static func makeItem(stream: Stream, plan: MediaPlan?, preview: Bool) -> AVPlayerItem {
+    static func makeItem(stream: Stream, plan: MediaPlan?, preview: Bool,
+                         forceHLSResource: Bool = false) -> AVPlayerItem {
         if stream.extraString("offline") == "1" {
             return makeItem(offlinePath: stream.extraString("offline_path"),
                             container: stream.extraString("offline_container"))
@@ -346,7 +357,14 @@ enum PlaybackEngine {
             configure(item, preview: preview)
             return item
         }
-        if isHLS, !headers.isEmpty,
+        // Prefer AVPlayer's native HLS loader with asset header fields: it
+        // streams variants/segments like the MyDouyin iOS client and avoids
+        // buffering whole segments. If that ever fails on a headed stream, the
+        // player retries the same stream through the custom resource loader.
+        // Preview feed items cannot retry through PlayerScreen's fallback, so
+        // headed HLS previews use the resource loader directly; full-screen
+        // playback prefers native HLS and falls back on failure.
+        if isHLS, (forceHLSResource || preview), !headers.isEmpty,
            let customURL = HLSHeaderResource.customURL(for: url) {
             let resource = HLSHeaderResource(headers: headers, expires: plan?.expiresAt ?? "")
             let asset = AVURLAsset(url: customURL, options: [
@@ -393,10 +411,25 @@ enum PlaybackEngine {
         return item
     }
 
+    /// Prefer the highest rendition for auto/highest instead of leaving
+    /// AVFoundation's adaptive HLS heuristic free to start at a low variant.
+    static func applyPreferredResolution(to item: AVPlayerItem, quality: String) {
+        let height = AppSettings.qualityHeight(quality) ?? 0
+        if height > 0 {
+            item.preferredMaximumResolution = CGSize(width: CGFloat(height * 16 / 9),
+                                                     height: CGFloat(height))
+        } else {
+            item.preferredMaximumResolution = CGSize(width: 3840, height: 2160)
+        }
+    }
+
     private static func configure(_ item: AVPlayerItem, preview: Bool) {
         item.preferredForwardBufferDuration = preview ? 6 : 15
         if #available(iOS 14.0, *) {
-            item.startsOnFirstEligibleVariant = true
+            // Previews may start on the first eligible variant for fast feed
+            // first frames; full playback waits for the preferred (highest)
+            // variant instead of visibly starting low and switching.
+            item.startsOnFirstEligibleVariant = preview
         }
     }
 }
@@ -530,7 +563,8 @@ final class FeedPlayerPool: ObservableObject {
     @Published private(set) var isPlaying = false
     private var wantsPlayback = false
     private var boosting = false
-    private var playbackRate: Float { boosting ? 2 : defaultSpeed }
+    private var speedLocked = false
+    private var playbackRate: Float { (boosting || speedLocked) ? 2 : defaultSpeed }
 
     private var defaultSpeed: Float
     private var resolver: PlaybackResolver?
@@ -581,7 +615,9 @@ final class FeedPlayerPool: ObservableObject {
 
     func updatePreferences(source: any SourceAdapter, quality: String, speed: Double) {
         defaultSpeed = Float(speed)
-        if isPlaying && !boosting && players[current]?.rate != defaultSpeed { players[current]?.rate = defaultSpeed }
+        if isPlaying && !boosting && !speedLocked && players[current]?.rate != defaultSpeed {
+            players[current]?.rate = defaultSpeed
+        }
         guard preferredQuality != quality else { return }
         let activeIndex = current
         configure(source: source, sourceId: source.record.id, quality: quality)
@@ -749,6 +785,17 @@ final class FeedPlayerPool: ObservableObject {
         player.rate = playbackRate
     }
 
+    /// Long-press + vertical drag in the feed locks 2× until toggled again,
+    /// matching Android FeedSpeedLock across card changes and resumes.
+    func setSpeedLocked(_ locked: Bool) {
+        guard speedLocked != locked else { return }
+        speedLocked = locked
+        guard wantsPlayback, let player = players[current],
+              player.timeControlStatus == .playing
+                || player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+        player.rate = playbackRate
+    }
+
     private func updatePlaybackState(_ player: AVPlayer) {
         let playing = wantsPlayback && player.timeControlStatus == .playing &&
             player.currentItem?.status == .readyToPlay && player.currentItem?.isPlaybackBufferEmpty == false
@@ -872,7 +919,10 @@ final class FeedPlayerPool: ObservableObject {
         states[index] = .resolving
         let itemId = item.id
         let videoId = item.extraString("vid")
-        let maxHeight = AppSettings.qualityHeight(preferredQuality) ?? (preferredQuality == "highest" ? 0 : 720)
+        // Auto and highest both resolve the best available rendition and let
+        // PlaybackResolver choose the maximum height; only an explicit height
+        // budget (for example 720p) caps the feed preview.
+        let maxHeight = AppSettings.qualityHeight(preferredQuality) ?? 0
         let token = UUID()
         resolutionTokens[index] = token
         tasks[index] = Task { [weak self] in
@@ -916,9 +966,15 @@ final class FeedPlayerPool: ObservableObject {
             return
         }
         let item = PlaybackEngine.makeItem(stream: resolved.stream, plan: resolved.plan, preview: true)
+        PlaybackEngine.applyPreferredResolution(to: item, quality: preferredQuality)
         AudioBoostProcessor.apply(to: item, gainDb: audioBoostDb)
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = false
+        // HLS needs AVPlayer's stall-wait enabled (same rule as MyDouyin's
+        // iOS playback engine); disabling it only helps progressive MP4 previews.
+        let streamIsHLS = resolved.stream.container.lowercased() == "hls"
+            || resolved.stream.mimeType.lowercased().contains("mpegurl")
+            || URL(string: resolved.stream.url)?.pathExtension.lowercased() == "m3u8"
+        player.automaticallyWaitsToMinimizeStalling = streamIsHLS
         player.isMuted = true
         player.volume = 0
         players[index] = player
