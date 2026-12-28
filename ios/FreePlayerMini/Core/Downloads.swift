@@ -60,6 +60,59 @@ struct DownloadItem: Codable, Identifiable, Hashable {
 /// Offline media manager. Records are persisted as JSON and media lives in
 /// `AppPaths.downloadsDirectory`. Playback of an offline entry never touches
 /// the network or the source plan cache.
+enum DownloadFileOps {
+    static func prepareDirectory(_ url: URL) throws {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDirectory) {
+            if isDirectory.boolValue { return }
+            try? fm.removeItem(at: url)
+            if fm.fileExists(atPath: url.path) {
+                throw SourceError("下载目录路径被同名文件占用：\(url.lastPathComponent)", kind: .business)
+            }
+        }
+        do {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch {
+            throw SourceError("无法创建下载目录：\(error.localizedDescription)", kind: .business)
+        }
+    }
+
+    static func move(_ source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        try prepareDirectory(destination.deletingLastPathComponent())
+        if fm.fileExists(atPath: destination.path) {
+            var isDirectory: ObjCBool = false
+            fm.fileExists(atPath: destination.path, isDirectory: &isDirectory)
+            if isDirectory.boolValue { try? fm.removeItem(at: destination) }
+            else { try fm.removeItem(at: destination) }
+        }
+        do {
+            try fm.moveItem(at: source, to: destination)
+        } catch {
+            do {
+                try fm.copyItem(at: source, to: destination)
+                try? fm.removeItem(at: source)
+            } catch {
+                throw SourceError("无法写入下载文件：\(error.localizedDescription)", kind: .business)
+            }
+        }
+    }
+
+    static func write(_ data: Data, to target: URL) throws {
+        try prepareDirectory(target.deletingLastPathComponent())
+        do {
+            try data.write(to: target, options: .atomic)
+        } catch {
+            if FileManager.default.fileExists(atPath: target.path) {
+                try? FileManager.default.removeItem(at: target)
+            }
+            do { try data.write(to: target, options: []) }
+            catch { throw SourceError("无法写入下载文件：\(error.localizedDescription)", kind: .business) }
+        }
+    }
+}
+
 @MainActor
 final class DownloadStore: ObservableObject {
     static let shared = DownloadStore()
@@ -357,6 +410,7 @@ final class DownloadStore: ObservableObject {
         }
         let fileBase = UUID().uuidString
         do {
+            try DownloadFileOps.prepareDirectory(AppPaths.downloadsDirectory)
             update(id) { record in
                 record.status = "downloading"
                 record.error = nil
@@ -432,7 +486,7 @@ final class DownloadStore: ObservableObject {
             var bytes: Int64 = 0
             if container == "hls" {
                 let directory = AppPaths.downloadsDirectory.appendingPathComponent(hlsBase, isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try DownloadFileOps.prepareDirectory(directory)
                 bytes = try await Self.downloadHLS(
                     playlistURL: mediaURL, headers: headers, directory: directory,
                     maxHeight: initial.preferredMaxHeight ?? 0
@@ -472,18 +526,16 @@ final class DownloadStore: ObservableObject {
                     }
                 }
                 let final = AppPaths.downloadsDirectory.appendingPathComponent("\(fileBase).mp4")
-                if FileManager.default.fileExists(atPath: final.path) {
-                    try FileManager.default.removeItem(at: final)
-                }
                 if needsCenc {
                     updateProgress(id: id, progress: 0.82, bytes: nil, total: nil)
                     let keyHex = decryption.keyHex
+                    try DownloadFileOps.prepareDirectory(final.deletingLastPathComponent())
                     try await Task.detached(priority: .utility) {
                         try DownloadMediaDecoder.decodeCenc(input: temp, output: final, keyHex: keyHex)
                     }.value
                     try? FileManager.default.removeItem(at: temp)
                 } else {
-                    try FileManager.default.moveItem(at: temp, to: final)
+                    try DownloadFileOps.move(temp, to: final)
                 }
                 bytes = (try? FileManager.default.attributesOfItem(atPath: final.path)[.size] as? NSNumber)?.int64Value ?? 0
                 finalURL = final
@@ -560,10 +612,7 @@ final class DownloadStore: ObservableObject {
                 }.value
                 try? fm.removeItem(at: temp)
             } else {
-                if fm.fileExists(atPath: finalURL.path) {
-                    try fm.removeItem(at: finalURL)
-                }
-                try fm.moveItem(at: temp, to: finalURL)
+                try DownloadFileOps.move(temp, to: finalURL)
             }
             let bytes = (try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value ?? 0
             update(id) { record in
@@ -673,11 +722,11 @@ final class DownloadStore: ObservableObject {
         // No explicit budget means the user's default/highest preference:
         // do not silently cap downloads at 1080p.
         let capped = maxHeight > 0
-            ? selectable.filter { $0.height <= 0 || $0.height <= maxHeight }
+            ? selectable.filter { $0.effectiveHeight <= 0 || $0.effectiveHeight <= maxHeight }
             : selectable
         let pool = capped.isEmpty ? selectable : capped
         return pool.sorted { lhs, rhs in
-            if lhs.height != rhs.height { return lhs.height > rhs.height }
+            if lhs.effectiveHeight != rhs.effectiveHeight { return lhs.effectiveHeight > rhs.effectiveHeight }
             let lhls = DownloadStore.isHLS(stream: lhs, url: URL(string: lhs.url)!)
             let rhls = DownloadStore.isHLS(stream: rhs, url: URL(string: rhs.url)!)
             return !lhls && rhls
@@ -696,11 +745,11 @@ final class DownloadStore: ObservableObject {
             depth += 1
             let variants = parseVariants(text, base: baseURL)
             let within = maxHeight > 0
-                ? variants.filter { $0.height <= 0 || $0.height <= maxHeight }
+                ? variants.filter { $0.effectiveHeight <= 0 || $0.effectiveHeight <= maxHeight }
                 : variants
             let pool = within.isEmpty ? variants : within
             guard let best = pool.max(by: { lhs, rhs in
-                if lhs.height != rhs.height { return lhs.height < rhs.height }
+                if lhs.effectiveHeight != rhs.effectiveHeight { return lhs.effectiveHeight < rhs.effectiveHeight }
                 return lhs.bandwidth < rhs.bandwidth
             }) else {
                 throw SourceError("多码率播放列表无法解析", kind: .parse)
@@ -800,7 +849,7 @@ final class DownloadStore: ObservableObject {
                     continue
                 }
                 let data = try await fetchData(safe, headers: headers, maxBytes: 128 * 1024 * 1024)
-                try data.write(to: target, options: .atomic)
+                try DownloadFileOps.write(data, to: target)
                 totalBytes += Int64(data.count)
                 let rewritten = "#EXT-X-MAP:URI=\"\(name)\""
                 output.append(rewritten)
@@ -848,14 +897,14 @@ final class DownloadStore: ObservableObject {
                 let iv = key.explicitIV ?? sequenceIV(sequence + ordinal)
                 data = try DownloadMediaDecoder.decryptAES128(data, key: key.data, iv: iv)
             }
-            try data.write(to: target, options: .atomic)
+            try DownloadFileOps.write(data, to: target)
             totalBytes += Int64(data.count)
             output.append(name)
             ordinal += 1
             progress(Double(ordinal) / Double(max(1, segmentCount)), totalBytes, 0)
         }
         let playlist = output.joined(separator: "\n") + "\n"
-        try playlist.write(to: directory.appendingPathComponent("index.m3u8"), atomically: true, encoding: .utf8)
+        try DownloadFileOps.write(Data(playlist.utf8), to: directory.appendingPathComponent("index.m3u8"))
         totalBytes += Int64(playlist.utf8.count)
         return totalBytes
     }
@@ -885,10 +934,19 @@ final class DownloadStore: ObservableObject {
         return url
     }
 
-    private static func parseVariants(_ text: String, base: URL) -> [(url: URL, bandwidth: Int, height: Int)] {
-        var out: [(url: URL, bandwidth: Int, height: Int)] = []
+    private struct HLSVariant {
+        let url: URL
+        let bandwidth: Int
+        let width: Int
+        let height: Int
+        var effectiveHeight: Int { width > 0 && height > 0 ? min(width, height) : max(0, height) }
+    }
+
+    private static func parseVariants(_ text: String, base: URL) -> [HLSVariant] {
+        var out: [HLSVariant] = []
         let lines = text.components(separatedBy: CharacterSet.newlines)
         var pendingBandwidth = 0
+        var pendingWidth = 0
         var pendingHeight = 0
         for raw in lines {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -897,17 +955,22 @@ final class DownloadStore: ObservableObject {
                 pendingBandwidth = Int(attrs["BANDWIDTH"] ?? "") ?? 0
                 let resolution = (attrs["RESOLUTION"] ?? "").lowercased()
                 if let x = resolution.lastIndex(of: "x"),
+                   let width = Int(resolution[..<x]),
                    let height = Int(resolution[resolution.index(after: x)...]) {
+                    pendingWidth = width
                     pendingHeight = height
                 } else {
+                    pendingWidth = 0
                     pendingHeight = 0
                 }
             } else if !line.isEmpty, !line.hasPrefix("#"), pendingBandwidth >= 0 {
                 if let url = URL(string: line, relativeTo: base)?.absoluteURL,
                    validMediaURL(url) != nil {
-                    out.append((url, pendingBandwidth, pendingHeight))
+                    out.append(HLSVariant(url: url, bandwidth: pendingBandwidth,
+                                          width: pendingWidth, height: pendingHeight))
                 }
                 pendingBandwidth = 0
+                pendingWidth = 0
                 pendingHeight = 0
             }
         }
@@ -1010,10 +1073,7 @@ final class DownloadTaskRunner {
             }
             return resumeFile
         } else if (200...299).contains(http.statusCode) {
-            if fm.fileExists(atPath: resumeFile.path) {
-                try fm.removeItem(at: resumeFile)
-            }
-            try fm.moveItem(at: staged, to: resumeFile)
+            try DownloadFileOps.move(staged, to: resumeFile)
             return resumeFile
         } else if http.statusCode == 416, resumeOffset > 0,
                   let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -1031,10 +1091,7 @@ final class DownloadTaskRunner {
         let existing = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?
             .int64Value ?? 0
         if existing == 0 {
-            if fm.fileExists(atPath: destination.path) {
-                try fm.removeItem(at: destination)
-            }
-            try fm.moveItem(at: source, to: destination)
+            try DownloadFileOps.move(source, to: destination)
             return
         }
         let input = try FileHandle(forReadingFrom: source)
@@ -1128,9 +1185,11 @@ enum DownloadMediaDecoder {
         }
         guard let idx = index else { throw SourceError("CENC 索引无效", kind: .parse) }
         let fm = FileManager.default
+        try DownloadFileOps.prepareDirectory(output.deletingLastPathComponent())
         if fm.fileExists(atPath: output.path) { try fm.removeItem(at: output) }
         guard fm.createFile(atPath: output.path, contents: nil) else {
-            throw SourceError("无法写入离线文件", kind: .business)
+            let reason = String(cString: strerror(errno))
+            throw SourceError("无法写入离线文件：\(reason)", kind: .business)
         }
         let inputHandle = try FileHandle(forReadingFrom: input)
         let outputHandle = try FileHandle(forWritingTo: output)

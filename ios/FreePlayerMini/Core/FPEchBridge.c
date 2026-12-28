@@ -38,6 +38,8 @@ extern SSL *CNIOBoringSSL_SSL_new(SSL_CTX *ctx);
 extern void CNIOBoringSSL_SSL_free(SSL *ssl);
 extern int CNIOBoringSSL_SSL_set_min_proto_version(SSL *ssl, uint16_t version);
 extern int CNIOBoringSSL_SSL_set_max_proto_version(SSL *ssl, uint16_t version);
+extern int CNIOBoringSSL_SSL_CTX_set_min_proto_version(SSL_CTX *ctx, uint16_t version);
+extern int CNIOBoringSSL_SSL_CTX_set_max_proto_version(SSL_CTX *ctx, uint16_t version);
 extern void CNIOBoringSSL_SSL_set_custom_verify(
     SSL *ssl, int mode,
     fp_ssl_verify_result_t (*callback)(SSL *ssl, uint8_t *out_alert));
@@ -415,4 +417,216 @@ void fp_ech_free(FpEchResponse *out) {
         out->data = NULL;
     }
     out->length = 0;
+}
+
+extern void *CNIOBoringSSL_d2i_AutoPrivateKey(void **out, const uint8_t **inp, long len);
+extern void CNIOBoringSSL_EVP_PKEY_free(void *pkey);
+extern int CNIOBoringSSL_SSL_CTX_use_certificate_ASN1(SSL_CTX *ctx, size_t der_len,
+                                                       const uint8_t *der);
+extern int CNIOBoringSSL_SSL_CTX_use_PrivateKey(SSL_CTX *ctx, void *pkey);
+extern int CNIOBoringSSL_SSL_CTX_check_private_key(const SSL_CTX *ctx);
+extern void CNIOBoringSSL_SSL_CTX_set_alpn_select_cb(
+    SSL_CTX *ctx,
+    int (*cb)(SSL *ssl, const uint8_t **out, uint8_t *out_len,
+              const uint8_t *in, unsigned in_len, void *arg),
+    void *arg);
+extern int CNIOBoringSSL_SSL_accept(SSL *ssl);
+
+typedef struct FpEchTlsServer FpEchTlsServer;
+typedef struct FpEchTlsConn FpEchTlsConn;
+
+struct FpEchTlsServer {
+    SSL_CTX *ctx;
+};
+
+struct FpEchTlsConn {
+    SSL *ssl;
+};
+
+static int fp_server_alpn_cb(SSL *ssl, const uint8_t **out, uint8_t *out_len,
+                             const uint8_t *in, unsigned in_len, void *arg) {
+    (void)ssl;
+    (void)arg;
+    static const uint8_t http11[] = {'h', 't', 't', 'p', '/', '1', '.', '1'};
+    unsigned i = 0;
+    while (i < in_len) {
+        unsigned len = in[i++];
+        if (len == 0 || i + len > in_len) break;
+        if (len == sizeof(http11) && memcmp(in + i, http11, len) == 0) {
+            *out = in + i;
+            *out_len = (uint8_t)len;
+            return 0;
+        }
+        i += len;
+    }
+    return 2;
+}
+
+void *fp_tls_server_new(const uint8_t *cert_der, size_t cert_len,
+                                  const uint8_t *key_der, size_t key_len,
+                                  char *error, size_t error_len) {
+    if (error && error_len > 0) error[0] = '\0';
+    if (!cert_der || cert_len == 0 || !key_der || key_len == 0) {
+        if (error && error_len > 0) snprintf(error, error_len, "missing certificate or key");
+        return NULL;
+    }
+    CNIOBoringSSL_ERR_clear_error();
+    FpEchTlsServer *server = (FpEchTlsServer *)calloc(1, sizeof(FpEchTlsServer));
+    if (!server) {
+        if (error && error_len > 0) snprintf(error, error_len, "out of memory");
+        return NULL;
+    }
+    server->ctx = CNIOBoringSSL_SSL_CTX_new(CNIOBoringSSL_TLS_method());
+    if (!server->ctx) {
+        free(server);
+        if (error && error_len > 0) snprintf(error, error_len, "TLS context failed");
+        return NULL;
+    }
+    CNIOBoringSSL_SSL_CTX_set_min_proto_version(server->ctx, FP_TLS1_2_VERSION);
+    CNIOBoringSSL_SSL_CTX_set_max_proto_version(server->ctx, FP_TLS1_3_VERSION);
+    CNIOBoringSSL_SSL_CTX_set_alpn_select_cb(server->ctx, fp_server_alpn_cb, NULL);
+    if (CNIOBoringSSL_SSL_CTX_use_certificate_ASN1(server->ctx, cert_len, cert_der) != 1) {
+        char detail[256];
+        detail[0] = '\0';
+        uint32_t packed = CNIOBoringSSL_ERR_get_error();
+        if (packed) CNIOBoringSSL_ERR_error_string_n(packed, detail, sizeof(detail));
+        if (error && error_len > 0) snprintf(error, error_len, "certificate rejected: %s", detail);
+        CNIOBoringSSL_SSL_CTX_free(server->ctx);
+        free(server);
+        return NULL;
+    }
+    const uint8_t *cursor = key_der;
+    void *pkey = CNIOBoringSSL_d2i_AutoPrivateKey(NULL, &cursor, (long)key_len);
+    if (!pkey) {
+        if (error && error_len > 0) snprintf(error, error_len, "private key rejected");
+        CNIOBoringSSL_SSL_CTX_free(server->ctx);
+        free(server);
+        return NULL;
+    }
+    int keyOk = CNIOBoringSSL_SSL_CTX_use_PrivateKey(server->ctx, pkey);
+    CNIOBoringSSL_EVP_PKEY_free(pkey);
+    if (keyOk != 1 || CNIOBoringSSL_SSL_CTX_check_private_key(server->ctx) != 1) {
+        if (error && error_len > 0) snprintf(error, error_len, "private key mismatch");
+        CNIOBoringSSL_SSL_CTX_free(server->ctx);
+        free(server);
+        return NULL;
+    }
+    return server;
+}
+
+void fp_tls_server_free(void *rawServer) {
+    FpEchTlsServer *server = (FpEchTlsServer *)rawServer;
+    if (!server) return;
+    if (server->ctx) CNIOBoringSSL_SSL_CTX_free(server->ctx);
+    free(server);
+}
+
+void *fp_tls_server_accept(void *rawServer, int fd, int timeout_ms,
+                                   char *error, size_t error_len) {
+    if (error && error_len > 0) error[0] = '\0';
+    FpEchTlsServer *server = (FpEchTlsServer *)rawServer;
+    if (!server || !server->ctx || fd < 0) return NULL;
+    if (timeout_ms > 0) {
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    SSL *ssl = CNIOBoringSSL_SSL_new(server->ctx);
+    if (!ssl) {
+        if (error && error_len > 0) snprintf(error, error_len, "TLS session failed");
+        return NULL;
+    }
+    if (CNIOBoringSSL_SSL_set_fd(ssl, fd) != 1) {
+        CNIOBoringSSL_SSL_free(ssl);
+        if (error && error_len > 0) snprintf(error, error_len, "TLS fd setup failed");
+        return NULL;
+    }
+    if (CNIOBoringSSL_SSL_accept(ssl) != 1) {
+        char detail[256];
+        detail[0] = '\0';
+        uint32_t packed = CNIOBoringSSL_ERR_get_error();
+        if (packed) CNIOBoringSSL_ERR_error_string_n(packed, detail, sizeof(detail));
+        if (error && error_len > 0) snprintf(error, error_len, "TLS accept failed: %s", detail);
+        CNIOBoringSSL_SSL_free(ssl);
+        return NULL;
+    }
+    FpEchTlsConn *conn = (FpEchTlsConn *)calloc(1, sizeof(FpEchTlsConn));
+    if (!conn) {
+        CNIOBoringSSL_SSL_shutdown(ssl);
+        CNIOBoringSSL_SSL_free(ssl);
+        if (error && error_len > 0) snprintf(error, error_len, "out of memory");
+        return NULL;
+    }
+    conn->ssl = ssl;
+    return conn;
+}
+
+void fp_tls_conn_free(void *rawConn) {
+    FpEchTlsConn *conn = (FpEchTlsConn *)rawConn;
+    if (!conn) return;
+    if (conn->ssl) {
+        CNIOBoringSSL_SSL_shutdown(conn->ssl);
+        CNIOBoringSSL_SSL_free(conn->ssl);
+    }
+    free(conn);
+}
+
+int fp_tls_conn_read(void *rawConn, uint8_t *buffer, int capacity,
+                     char *error, size_t error_len) {
+    if (error && error_len > 0) error[0] = '\0';
+    FpEchTlsConn *conn = (FpEchTlsConn *)rawConn;
+    if (!conn || !conn->ssl || !buffer || capacity <= 0) return -1;
+    for (;;) {
+        int got = CNIOBoringSSL_SSL_read(conn->ssl, buffer, capacity);
+        if (got > 0) return got;
+        int err = CNIOBoringSSL_SSL_get_error(conn->ssl, got);
+        if (err == FP_SSL_ERROR_ZERO_RETURN) return 0;
+        if (err == FP_SSL_ERROR_WANT_READ || err == FP_SSL_ERROR_WANT_WRITE) {
+            if (error && error_len > 0) snprintf(error, error_len, "TLS read would block");
+            return -1;
+        }
+        if (err == FP_SSL_ERROR_SYSCALL) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+                if (error && error_len > 0) snprintf(error, error_len, "TLS read timed out");
+            } else if (got == 0 || errno == 0 || errno == ECONNRESET) {
+                return 0;
+            } else if (error && error_len > 0) {
+                snprintf(error, error_len, "TLS read failed");
+            }
+            return -1;
+        }
+        if (error && error_len > 0) {
+            char detail[192];
+            detail[0] = '\0';
+            uint32_t packed = CNIOBoringSSL_ERR_get_error();
+            if (packed) CNIOBoringSSL_ERR_error_string_n(packed, detail, sizeof(detail));
+            snprintf(error, error_len, "TLS read failed: %s", detail);
+        }
+        return -1;
+    }
+}
+
+int fp_tls_conn_write(void *rawConn, const uint8_t *buffer, int length,
+                      char *error, size_t error_len) {
+    if (error && error_len > 0) error[0] = '\0';
+    FpEchTlsConn *conn = (FpEchTlsConn *)rawConn;
+    if (!conn || !conn->ssl || !buffer || length < 0) return -1;
+    int written = 0;
+    while (written < length) {
+        int moved = CNIOBoringSSL_SSL_write(conn->ssl, buffer + written, length - written);
+        if (moved > 0) {
+            written += moved;
+            continue;
+        }
+        int err = CNIOBoringSSL_SSL_get_error(conn->ssl, moved);
+        if (err == FP_SSL_ERROR_WANT_READ || err == FP_SSL_ERROR_WANT_WRITE) {
+            if (error && error_len > 0) snprintf(error, error_len, "TLS write would block");
+            return -1;
+        }
+        if (error && error_len > 0) snprintf(error, error_len, "TLS write failed");
+        return -1;
+    }
+    return 0;
 }

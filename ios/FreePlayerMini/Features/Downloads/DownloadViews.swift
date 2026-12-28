@@ -20,6 +20,7 @@ struct DownloadEpisodeSheet: View {
     @State private var showPicker = false
     @State private var pickedIds: Set<String> = []
     @State private var pickedMaxHeight = 0
+    @State private var qualityInitialized = false
 
     private var rows: [Episode] {
         if !episodes.isEmpty { return Episode.ordered(episodes) }
@@ -36,7 +37,7 @@ struct DownloadEpisodeSheet: View {
     }
 
     private let qualityOptions: [(height: Int, label: String)] = [
-        (0, "自动"), (1080, "1080P"), (720, "720P"), (480, "480P"),
+        (0, "最高可用"), (1080, "1080P"), (720, "720P"), (480, "480P"),
     ]
 
     var body: some View {
@@ -169,6 +170,11 @@ struct DownloadEpisodeSheet: View {
             }
         } message: {
             Text("当前未连接 Wi-Fi，下载会消耗移动数据流量。")
+        }
+        .onAppear {
+            guard !qualityInitialized else { return }
+            qualityInitialized = true
+            pickedMaxHeight = settings.settings.defaultMaxHeight
         }
         .sheet(isPresented: $showPicker) {
             pickerSheet

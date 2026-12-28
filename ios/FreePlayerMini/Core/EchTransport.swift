@@ -130,8 +130,10 @@ final class V2EchClient: @unchecked Sendable {
                                                            body: parsed.body) {
                         clearCloudflareCookies(host: host)
                         let challengeURL = request.url.absoluteString
+                        let userAgent = request.headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
+                            ?? Self.defaultUserAgent
                         let verified = await EchChallengeCenter.shared.presentAndWait(
-                            host: host, urlString: challengeURL
+                            host: host, urlString: challengeURL, userAgent: userAgent
                         )
                         if verified {
                             challengeVerified = true
@@ -233,6 +235,12 @@ final class V2EchClient: @unchecked Sendable {
             if hasVersion { return decoded }
         }
         throw SourceError("ECH 配置获取失败", kind: .network)
+    }
+
+    /// Clean DoH IPv4 candidates used by the challenge proxy for transparent
+    /// third-party tunnels (for example Cloudflare's Turnstile hosts).
+    func resolveTunnelIPs(host: String) async -> [String] {
+        await resolveIPs(host: host)
     }
 
     private func resolveIPs(host: String) async -> [String] {

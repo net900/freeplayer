@@ -135,14 +135,14 @@ struct FeedView: View {
                         .fpFont(.title).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .padding(.vertical, FpSpacing.x2)
-                        .fpLiquidGlass(in: Capsule(), strong: true, elevated: false)
+                        .background(Color.black.opacity(0.68), in: Capsule())
                         .allowsHitTesting(false)
                 } else if speedLocked && pool.isPlaying {
                     Text("2× 已锁定")
                         .fpFont(.micro).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .frame(minHeight: 28)
-                        .fpLiquidGlass(in: Capsule(), strong: true, elevated: false)
+                        .background(Color.black.opacity(0.68), in: Capsule())
                         .allowsHitTesting(false)
                 }
                 overlayStates
@@ -593,7 +593,7 @@ struct FeedView: View {
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }
-                            if source.supports(Cap.category) { channelLink("分类", .category(tag: "")) }
+                            if source.supportsGenericCategoryBrowse { channelLink("分类", .category(tag: "")) }
                             if source.supports(Cap.rank) { channelLink("排行", .rank) }
                             if source.supports(Cap.new) { channelLink("新上", .new) }
                         }
@@ -930,6 +930,7 @@ struct FeedCardView: View {
     let onWatchFull: () -> Void
     let onNext: () -> Void
     let onPrevious: () -> Void
+    @State private var tapSuppressed = false
 
     var body: some View {
         GeometryReader { geo in
@@ -937,7 +938,7 @@ struct FeedCardView: View {
             let compact = usable < 510 || geo.size.width < 350
             let bottom = insets.bottom + FpTouch.bottomNav
             ZStack(alignment: .bottom) {
-                FpFillImage(url: item.backdrop, fallbackTitle: item.title)
+                Color.black
                 PlayerLayerView(player: player, gravity: gravity(for: geo.size))
                 if !hidden { FpMediaScrim().allowsHitTesting(false) }
                 videoGestures
@@ -972,6 +973,13 @@ struct FeedCardView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { _ in tapSuppressed = true }
+                .onEnded { _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { tapSuppressed = false }
+                }
+        )
     }
 
     private func gravity(for size: CGSize) -> AVLayerVideoGravity {
@@ -1009,25 +1017,28 @@ struct FeedCardView: View {
 
     private func info(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if capabilities.has(Cap.detail) {
-                Button(action: onDetail) {
-                    HStack(spacing: 6) {
-                        title(compact: compact)
-                        Image(systemName: FpIcons.chevronRight).font(.system(size: 15, weight: .bold))
-                            .accessibilityHidden(true)
-                    }
-                    .foregroundStyle(FpColor.cinemaText)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(FpCardButtonStyle()).accessibilityHint("查看作品详情")
-            } else {
+            HStack(spacing: 4) {
                 title(compact: compact)
+                if capabilities.has(Cap.detail) {
+                    Button {
+                        guard !tapSuppressed else { return }
+                        onDetail()
+                    } label: {
+                        Image(systemName: FpIcons.chevronRight)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(FpColor.cinemaText)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("查看作品详情")
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             if !synopsis.isEmpty && synopsis != item.title {
                 ViewThatFits(in: .horizontal) {
                     Text(synopsis).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    Button(action: onSynopsis) {
+                    Button { if !tapSuppressed { onSynopsis() } } label: {
                         HStack(alignment: .lastTextBaseline, spacing: 6) {
                             Text(synopsis).lineLimit(compact ? 1 : 2).multilineTextAlignment(.leading)
                             Text("展开").fpFont(.micro).fixedSize()
@@ -1042,7 +1053,7 @@ struct FeedCardView: View {
                     .fpFont(.body).foregroundStyle(FpColor.cinemaText2).lineLimit(1)
             }
             if capabilities.has(Cap.play) {
-                Button(action: onWatchFull) {
+                Button { if !tapSuppressed { onWatchFull() } } label: {
                     HStack(spacing: 8) {
                         let hasList = capabilities.has(Cap.episodes) && item.episodeCount != 1
                         Image(systemName: hasList ? FpIcons.list : FpIcons.play).font(.system(size: 14, weight: .medium))

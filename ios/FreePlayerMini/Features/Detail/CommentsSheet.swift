@@ -1140,10 +1140,10 @@ struct CommentImageViewer: View {
                     Spacer()
                     Button { dismiss() } label: {
                         Image(systemName: FpIcons.close)
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
-                            .background(Color.black.opacity(0.45), in: Circle())
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
                     .accessibilityLabel("关闭图片")

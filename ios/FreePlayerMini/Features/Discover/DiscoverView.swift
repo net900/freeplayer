@@ -56,9 +56,11 @@ private struct DiscoverCatalog: View {
 
     private var caps: Set<String> { source.capabilities }
     private var rankFirst: Bool { source.supports(Cap.rankMeta) && caps.has(Cap.rank) }
-    private var hasPosters: Bool { caps.hasAny([Cap.new, Cap.category, Cap.feed]) }
+    private var hasPosters: Bool {
+        caps.hasAny([Cap.new, Cap.category, Cap.feed]) && (source.supportsGenericCategoryBrowse || caps.hasAny([Cap.new, Cap.feed]))
+    }
     private var categoryFirst: Bool {
-        caps.has(Cap.category) && (source.presentsShortDramaFeed || !caps.has(Cap.new))
+        source.supportsGenericCategoryBrowse && (source.presentsShortDramaFeed || !caps.has(Cap.new))
     }
 
     private var catalogTabs: [CatalogTabRoute] {
@@ -86,8 +88,10 @@ private struct DiscoverCatalog: View {
             tabs.append(CatalogTabRoute(id: "rank", title: "排行榜", kind: "rank", param: ""))
         }
         let browse: CatalogTabRoute?
-        if caps.has(Cap.category) {
+        if source.supportsGenericCategoryBrowse {
             browse = CatalogTabRoute(id: "category|", title: "片库", kind: "category", param: "")
+        } else if source.hasCustomCategoryOverviewPage {
+            browse = nil
         } else if let first = channels.first {
             browse = CatalogTabRoute(id: first.id, title: "片库", kind: first.kind, param: first.param)
         } else if caps.has(Cap.feed) {
@@ -107,7 +111,7 @@ private struct DiscoverCatalog: View {
                 tabs.append(CatalogTabRoute(id: "new", title: "最近上新", kind: "new", param: ""))
             } else if caps.has(Cap.feed) {
                 tabs.append(CatalogTabRoute(id: "feed|", title: "推荐", kind: "feed", param: ""))
-            } else if caps.has(Cap.category) {
+            } else if source.supportsGenericCategoryBrowse {
                 tabs.append(CatalogTabRoute(id: "category|", title: "全部作品", kind: "category", param: ""))
             }
         }
@@ -190,7 +194,7 @@ private struct DiscoverCatalog: View {
         FpTopBar(title: source.presentsShortDramaFeed ? "短剧库" : "发现") {
             HStack(spacing: 4) {
                 V2NavButton(source: source)
-                if caps.has(Cap.category) { tool("分类", FpIcons.category, .category(tag: "")) }
+                if source.supportsGenericCategoryBrowse { tool("分类", FpIcons.category, .category(tag: "")) }
                 if caps.has(Cap.calendar) { tool("日历", FpIcons.calendar, .calendar) }
                 FpIconButton(icon: "person.2", label: "一起看") { showTogether = true }
                     .accessibilityIdentifier("together-entry")
@@ -208,10 +212,8 @@ private struct DiscoverCatalog: View {
                 Text(title).fpFont(.micro)
             }
             .foregroundStyle(FpColor.text)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 36)
-            .background(FpColor.surfaceRaised, in: Capsule())
-            .overlay { Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false) }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }.buttonStyle(FpCardButtonStyle()).accessibilityLabel(title)
     }

@@ -142,7 +142,9 @@ actor PlaybackResolver {
             }
         }
         try Task.checkCancellation()
-        let within = maxHeight > 0 ? options.filter { $0.height == 0 || $0.height <= maxHeight } : options
+        let within = maxHeight > 0
+            ? options.filter { $0.effectiveHeight == 0 || $0.effectiveHeight <= maxHeight }
+            : options
         let pool = within.isEmpty ? options : within
         let preferred = quality.trimmingCharacters(in: .whitespacesAndNewlines)
         let requested = pool.first { stream in
@@ -156,7 +158,7 @@ actor PlaybackResolver {
         // instead of failing on a level the guest cannot authenticate.
         let unlocked = pool.filter { !$0.extraBool("need_login") }
         let automaticPool = source.account.loggedIn || unlocked.isEmpty ? pool : unlocked
-        guard let stream = requested ?? automaticPool.max(by: { $0.height < $1.height }) else {
+        guard let stream = requested ?? automaticPool.max(by: { $0.effectiveHeight < $1.effectiveHeight }) else {
             throw SourceError("当前线路没有 iOS 可播放的地址，请重试", kind: .business)
         }
         plan.streams = options
@@ -416,20 +418,21 @@ enum PlaybackEngine {
     static func applyPreferredResolution(to item: AVPlayerItem, quality: String) {
         let height = AppSettings.qualityHeight(quality) ?? 0
         if height > 0 {
-            item.preferredMaximumResolution = CGSize(width: CGFloat(height * 16 / 9),
-                                                     height: CGFloat(height))
+            // A square bound accepts both landscape and portrait renditions
+            // whose short side is at most |height| (1080x1920, 1920x1080).
+            let bound = CGFloat(height) * 2
+            item.preferredMaximumResolution = CGSize(width: bound, height: bound)
         } else {
-            item.preferredMaximumResolution = CGSize(width: 3840, height: 2160)
+            item.preferredMaximumResolution = CGSize(width: 4320, height: 4320)
         }
     }
 
     private static func configure(_ item: AVPlayerItem, preview: Bool) {
         item.preferredForwardBufferDuration = preview ? 6 : 15
         if #available(iOS 14.0, *) {
-            // Previews may start on the first eligible variant for fast feed
-            // first frames; full playback waits for the preferred (highest)
-            // variant instead of visibly starting low and switching.
-            item.startsOnFirstEligibleVariant = preview
+            // Wait for the preferred (highest) variant instead of visibly
+            // starting low and switching up after playback begins.
+            item.startsOnFirstEligibleVariant = false
         }
     }
 }

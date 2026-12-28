@@ -448,10 +448,13 @@ struct V2PageView: View {
                         .foregroundStyle(filtersExpanded ? FpColor.onAccent : FpColor.text2)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 36)
-                        .fpLiquidGlass(in: Capsule(),
-                                       glassTint: filtersExpanded ? FpColor.accent : nil,
-                                       tintStrength: filtersExpanded ? 0.92 : 0,
-                                       elevated: false)
+                        .background(filtersExpanded ? FpColor.accent : FpColor.surfaceRaised, in: Capsule())
+                        .overlay {
+                            if !filtersExpanded {
+                                Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())

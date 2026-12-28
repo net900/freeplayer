@@ -860,10 +860,29 @@ struct Stream: Identifiable {
     var extra: JSONObject?
     var decryption: DecryptionSpec? = nil
 
+    /// Quality comparisons always use the short side: portrait short-drama
+    /// renditions report height as the long side (for example 1080x1920), so
+    /// comparing the long side against a 720p/1080p cap selects the lowest
+    /// stream or rejects the requested quality entirely.
+    var effectiveHeight: Int {
+        if width > 0 && height > 0 { return min(width, height) }
+        return max(0, height)
+    }
+
+    var preferenceQuality: String? {
+        if let match = quality.range(of: #"\d{3,4}"#, options: .regularExpression) {
+            let value = Int(quality[match]) ?? 0
+            if value > 0 { return "\(value)p" }
+        }
+        let h = effectiveHeight
+        return h > 0 ? "\(h)p" : nil
+    }
+
     var label: String {
         let name = quality.trimmingCharacters(in: .whitespacesAndNewlines)
         if !name.isEmpty { return name }
-        if height > 0 { return "\(height)P" }
+        let h = effectiveHeight
+        if h > 0 { return "\(h)P" }
         return "播放线路"
     }
 
@@ -935,14 +954,14 @@ struct MediaPlan {
 
     func pickStream(maxHeight: Int, preferCodec: String = "") -> Stream? {
         guard !streams.isEmpty else { return nil }
-        var pool = maxHeight > 0 ? streams.filter { $0.height == 0 || $0.height <= maxHeight } : streams
+        var pool = maxHeight > 0 ? streams.filter { $0.effectiveHeight == 0 || $0.effectiveHeight <= maxHeight } : streams
         if pool.isEmpty { pool = streams }
         if !preferCodec.isEmpty {
-            if let match = pool.filter({ $0.codec.lowercased().contains(preferCodec.lowercased()) }).max(by: { $0.height < $1.height }) {
+            if let match = pool.filter({ $0.codec.lowercased().contains(preferCodec.lowercased()) }).max(by: { $0.effectiveHeight < $1.effectiveHeight }) {
                 return match
             }
         }
-        return pool.max(by: { ($0.height == 0 ? Int.max : $0.height) < ($1.height == 0 ? Int.max : $1.height) }) ?? streams.first
+        return pool.max(by: { $0.effectiveHeight < $1.effectiveHeight }) ?? streams.first
     }
 
     static func from(_ json: JSONObject) -> MediaPlan {

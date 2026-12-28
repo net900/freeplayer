@@ -131,7 +131,7 @@ final class ShowcaseViewModel: ObservableObject {
         }
         let initial = rows.isEmpty
         let supportsFeed = source.supports(Cap.feed)
-        let supportsCategory = source.supports(Cap.category)
+        let supportsCategory = source.supportsGenericCategoryBrowse
         var results = [ShowcaseShelfResult?](repeating: nil, count: shelves.count)
         var firstError: String?
         let maxConcurrent = 3
@@ -303,10 +303,10 @@ struct ShowcaseView: View {
 
     @ViewBuilder
     private var channelStrip: some View {
-        if source.supports(Cap.category) || source.supports(Cap.calendar) {
+        if source.supportsGenericCategoryBrowse || source.supports(Cap.calendar) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: FpSpacing.x4) {
-                    if source.supports(Cap.category) {
+                    if source.supportsGenericCategoryBrowse {
                         ForEach(categoryShortcuts) { tab in
                             channelButton(tab.title.isEmpty ? tab.categoryTag : tab.title) {
                                 navigation.open(.category(tag: tab.categoryTag))
@@ -466,7 +466,7 @@ struct ShowcaseView: View {
     }
 
     private func shelf(_ row: ShowcaseRow, items: [Item], width: CGFloat) -> some View {
-        let allAction: (() -> Void)? = row.isNew || source.supports(Cap.category) ? {
+        let allAction: (() -> Void)? = row.isNew || source.supportsGenericCategoryBrowse ? {
             if row.isNew { navigation.open(.new) }
             else {
                 let tag: String

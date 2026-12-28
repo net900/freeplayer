@@ -91,10 +91,6 @@ struct PlayerScreen: View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
-                if vm.state == .error || vm.player?.currentItem == nil || displayedItem != (vm.player?.currentItem).map(ObjectIdentifier.init) {
-                    FpFillImage(url: vm.item.cover, fallbackTitle: vm.title)
-                        .overlay(FpColor.cinemaBg.opacity(0.62)).ignoresSafeArea()
-                }
                 PlayerLayerView(player: vm.player, gravity: playerGravity, onLayer: { layer in
                     Task { @MainActor in
                         guard let layer, let player = vm.player else {
@@ -107,17 +103,13 @@ struct PlayerScreen: View {
                     displayedItem = item.map { ObjectIdentifier($0) }
                 }
                     .ignoresSafeArea()
-                // Smooth episode handoff: the old frame/cover fades through a
-                // full-bleed cover while the next stream opens, then dissolves
-                // into the first frame instead of flashing black or chrome.
-                ZStack {
-                    FpFillImage(url: vm.item.cover, fallbackTitle: vm.title)
-                    FpColor.cinemaBg.opacity(0.32)
-                }
-                .ignoresSafeArea()
-                .opacity(vm.episodeTransitionActive ? 1 : 0)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: vm.episodeTransitionActive)
-                .allowsHitTesting(false)
+                // Keep the letterbox area black during episode handoff instead
+                // of showing a full-bleed cover behind landscape video.
+                Color.black
+                    .ignoresSafeArea()
+                    .opacity(vm.episodeTransitionActive ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: vm.episodeTransitionActive)
+                    .allowsHitTesting(false)
                 if vm.danmakuEnabled && source.supports(Cap.danmaku) && !vm.danmakuLines.isEmpty {
                     DanmakuLayer(
                         lines: vm.danmakuLines,
@@ -552,7 +544,6 @@ struct PlayerScreen: View {
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .fpLiquidGlass(in: Circle(), elevated: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -588,8 +579,7 @@ struct PlayerScreen: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
-                            .fpLiquidGlass(in: Circle(), elevated: false)
-                            .contentShape(Rectangle())
+                                .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
                     .accessibilityLabel(pip.isActive ? "退出画中画" : "画中画")
@@ -603,8 +593,7 @@ struct PlayerScreen: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(vm.danmakuEnabled ? FpColor.cinemaAccent : .white.opacity(0.55))
                             .frame(width: 44, height: 44)
-                            .fpLiquidGlass(in: Circle(), elevated: false)
-                            .contentShape(Rectangle())
+                                .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
                     .accessibilityLabel(vm.danmakuEnabled ? "关闭弹幕" : "打开弹幕")
@@ -618,7 +607,6 @@ struct PlayerScreen: View {
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .fpLiquidGlass(in: Circle(), elevated: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
@@ -729,8 +717,6 @@ struct PlayerScreen: View {
         }
         .fpFont(.body).foregroundStyle(.white).buttonStyle(FpCardButtonStyle())
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 6)
-        .fpLiquidGlass(in: Capsule(), elevated: false)
     }
 
     @ViewBuilder
@@ -1232,7 +1218,7 @@ struct PlayerScreen: View {
                 streams: vm.streams,
                 selected: vm.selectedStream,
                 renderedResolution: vm.renderedResolution,
-                automatic: settings.settings.defaultQuality == "auto",
+                automatic: ["auto", "highest"].contains(settings.settings.defaultQuality),
                 onAutomatic: { closeSheet(); vm.selectAutomaticQuality() },
                 onSelect: { stream in
                     sheet = nil

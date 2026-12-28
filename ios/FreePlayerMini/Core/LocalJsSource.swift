@@ -752,7 +752,7 @@ final class LocalJsSource: SourceAdapter {
         guard !streams.isEmpty else {
             throw SourceError("源没有返回可用清晰度", kind: .business)
         }
-        streams.sort { $0.height > $1.height }
+        streams.sort { $0.effectiveHeight > $1.effectiveHeight }
         var next = ""
         if let cached, let index = cached.episodes.firstIndex(where: { $0.id == episodeId }),
            index + 1 < cached.episodes.count {

@@ -534,11 +534,7 @@ final class SourceRegistry: ObservableObject {
         }
         let directory = AppPaths.jsSourceDirectory
         let file = directory.appendingPathComponent("\(recordId).js")
-        do {
-            try Data(script.utf8).write(to: file, options: .atomic)
-        } catch {
-            throw SourceError("写入源文件失败：\(error.localizedDescription)")
-        }
+        try writeScript(script, to: file)
         let previous = existing
         let record = SourceRecord(
             id: recordId,
@@ -764,16 +760,85 @@ final class SourceRegistry: ObservableObject {
         )
     }
 
+    /// Bundled official snapshots keep critical sources usable even when the
+    /// remote script distribution is temporarily stale. Matching is by the
+    /// manifest id (no source-specific branches) and only a strictly newer
+    /// semantic version may replace the installed/downloaded script.
+    private func bundledScript(manifestId: String) -> String? {
+        guard !manifestId.isEmpty,
+              manifestId.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        let candidates: [String?] = [nil, "BundledSources", "Resources/BundledSources"]
+        for directory in candidates {
+            guard let url = Bundle.main.url(forResource: manifestId, withExtension: "js",
+                                            subdirectory: directory),
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = values.fileSize, size > 0, size <= 2 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url),
+                  let text = String(data: data, encoding: .utf8) else { continue }
+            return text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        }
+        return nil
+    }
+
+    private static func versionIsNewer(_ candidate: String, than current: String) -> Bool {
+        let left = candidate.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        let right = current.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        guard !left.isEmpty else { return false }
+        for index in 0..<max(left.count, right.count) {
+            let l = index < left.count ? left[index] : 0
+            let r = index < right.count ? right[index] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    private func writeScript(_ script: String, to file: URL) throws {
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data(script.utf8).write(to: file, options: .atomic)
+        } catch {
+            throw SourceError("写入源文件失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func applyBundledScript(_ bundled: String, manifest: SourceManifest,
+                                    to existing: SourceRecord) async throws {
+        let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(existing.id).js")
+        try writeScript(bundled, to: file)
+        var updated = existing
+        updated.jsPath = file.path
+        updated.packageSha256 = fpSHA256(Data(bundled.utf8))
+        updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
+        updated.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson
+        updated.enabled = true
+        updated.builtin = false
+        try await store.upsert(updated)
+        if existing.jsPath != file.path { Self.removeOwnedScript(existing) }
+        await refreshList()
+        if activeRecord?.id == existing.id { activeRecord = updated }
+    }
+
     private func installLocalScript(sourceName: String, script rawScript: String, packageUrl: String,
                                     packageSha256: String, packageVersion: String,
                                     updateOnly: SourceRecord?) async throws -> SourceRecord {
-        let script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
+        var script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
         let bytes = Data(script.utf8)
         guard !bytes.isEmpty, bytes.count <= 2 * 1024 * 1024 else {
             throw SourceError("JS 源过大或为空")
         }
-        let sha = packageSha256.isEmpty ? fpSHA256(bytes) : packageSha256.lowercased()
-        let manifest = try await probeLocalJs(script: script)
+        var sha = packageSha256.isEmpty ? fpSHA256(bytes) : packageSha256.lowercased()
+        var manifest = try await probeLocalJs(script: script)
+        if !manifest.id.isEmpty, let bundled = bundledScript(manifestId: manifest.id),
+           let bundledManifest = try? await probeLocalJs(script: bundled),
+           bundledManifest.id == manifest.id,
+           Self.versionIsNewer(bundledManifest.version, than: manifest.version) {
+            script = bundled
+            manifest = bundledManifest
+            sha = fpSHA256(Data(script.utf8))
+        }
         let manifestId = manifest.id.isEmpty
             ? "js-\(Int(Date().timeIntervalSince1970) % 100000)" : manifest.id
         let metaName = sourceName.isEmpty
@@ -807,11 +872,7 @@ final class SourceRegistry: ObservableObject {
             throw SourceError("源 id 无效", kind: .js)
         }
         let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(recordId).js")
-        do {
-            try Data(script.utf8).write(to: file, options: .atomic)
-        } catch {
-            throw SourceError("写入源文件失败：\(error.localizedDescription)")
-        }
+        try writeScript(script, to: file)
         let record = SourceRecord(
             id: recordId,
             name: metaName,
@@ -850,7 +911,20 @@ final class SourceRegistry: ObservableObject {
     func updateLocalJsSource(_ record: SourceRecord) async throws -> Bool {
         guard record.kind == .localJs else { throw SourceError("只有本地 JS 源支持脚本更新") }
         guard !record.packageUrl.isEmpty else { throw SourceError("此源没有脚本地址，无法在线更新") }
-        let current = currentScriptBytes(record)
+        guard let existing = try await store.find(record.id) else {
+            throw SourceError("该源已被卸载")
+        }
+        let existingManifest = parseJSONObject(existing.manifestJson).map(SourceManifest.from)
+        let manifestId = existingManifest?.id ?? ""
+        let existingVersion = existing.packageVersion
+        if !manifestId.isEmpty, let bundled = bundledScript(manifestId: manifestId),
+           let bundledManifest = try? await probeLocalJs(script: bundled),
+           bundledManifest.id == manifestId,
+           Self.versionIsNewer(bundledManifest.version, than: existingVersion) {
+            try await applyBundledScript(bundled, manifest: bundledManifest, to: existing)
+            return true
+        }
+        let current = currentScriptBytes(existing)
         let announced = await fetchSidecarSha(record.packageUrl)
         if let announced, let current, SourceHashes.matches(current, expected: announced) {
             return false
@@ -864,17 +938,25 @@ final class SourceRegistry: ObservableObject {
             throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
         }
         let script = scriptRaw.hasPrefix("\u{FEFF}") ? String(scriptRaw.dropFirst()) : scriptRaw
-        let manifest = try await probeLocalJs(script: script)
-        guard let existing = try await store.find(record.id) else {
-            throw SourceError("该源已被卸载")
+        var manifest = try await probeLocalJs(script: script)
+        if !manifest.id.isEmpty, let bundled = bundledScript(manifestId: manifest.id),
+           let bundledManifest = try? await probeLocalJs(script: bundled),
+           bundledManifest.id == manifest.id,
+           Self.versionIsNewer(bundledManifest.version, than: manifest.version) {
+            try await applyBundledScript(bundled, manifest: bundledManifest, to: existing)
+            return true
         }
-        let sha = fpSHA256(bytes)
+        // Never downgrade a newer bundled/installed snapshot to an older remote script.
+        if !manifest.version.isEmpty, Self.versionIsNewer(existingVersion, than: manifest.version) {
+            return false
+        }
+        let finalBytes = Data(script.utf8)
         let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(record.id).js")
-        try Data(script.utf8).write(to: file, options: .atomic)
+        try writeScript(script, to: file)
         var updated = existing
         updated.jsPath = file.path
         updated.packageUrl = existing.packageUrl.isEmpty ? record.packageUrl : existing.packageUrl
-        updated.packageSha256 = sha
+        updated.packageSha256 = fpSHA256(finalBytes)
         updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
         updated.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson
         updated.enabled = true
@@ -889,6 +971,11 @@ final class SourceRegistry: ObservableObject {
     func checkJsUpdate(_ record: SourceRecord) async -> Bool {
         guard record.kind == .localJs, !record.packageUrl.isEmpty else { return false }
         let current = currentScriptBytes(record)
+        if let manifest = parseJSONObject(record.manifestJson).map(SourceManifest.from),
+           let current, let bundled = bundledScript(manifestId: manifest.id),
+           SourceHashes.equivalent(Data(bundled.utf8), current) {
+            return false
+        }
         if let announced = await fetchSidecarSha(record.packageUrl) {
             return current == nil || !SourceHashes.matches(current!, expected: announced)
         }

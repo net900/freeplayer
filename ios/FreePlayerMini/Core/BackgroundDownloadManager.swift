@@ -170,7 +170,14 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
 
     private func stage(_ location: URL, taskIdentifier: Int, task: URLSessionDownloadTask) {
         let fm = FileManager.default
-        try? fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        if (try? DownloadFileOps.prepareDirectory(stagingDirectory)) == nil {
+            lock.lock()
+            if let context = contexts[taskIdentifier] {
+                context.failure = SourceError("无法创建后台下载目录", kind: .business)
+            }
+            lock.unlock()
+            return
+        }
         let staged = stagingDirectory.appendingPathComponent("\(UUID().uuidString).tmp")
         do {
             try fm.moveItem(at: location, to: staged)
@@ -178,7 +185,7 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
             do { try fm.copyItem(at: location, to: staged) } catch {
                 lock.lock()
                 if let context = contexts[taskIdentifier] {
-                    context.failure = SourceError("无法保存后台下载文件", kind: .business)
+                    context.failure = SourceError("无法保存后台下载文件：\(error.localizedDescription)", kind: .business)
                 }
                 lock.unlock()
                 return

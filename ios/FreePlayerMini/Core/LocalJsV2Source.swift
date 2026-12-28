@@ -198,13 +198,18 @@ final class LocalJsV2Source: SourceAdapter {
         cachedDeviceText = jsonStringify(cachedDevice ?? [:]) ?? ""
     }
 
-    private static let manifestCacheVersion = 2
+    private static let manifestCacheVersion = 3
 
     private func restoreCachedManifest() -> JSONObject? {
         guard pilot == nil, !record.manifestJson.isEmpty,
               let raw = parseJSONObject(record.manifestJson),
               raw.str("protocol") == "2",
               raw.int("_host_manifest_cache") == Self.manifestCacheVersion else { return nil }
+        // Bind the cached manifest to the exact script bytes currently on
+        // disk. After a source script update the old cache (for example one
+        // missing auth metadata) must never shadow the new manifest.
+        let scriptSha = fpSHA256(Data(script.utf8)).lowercased()
+        guard raw.str("_host_manifest_sha256").lowercased() == scriptSha else { return nil }
         return raw
     }
 
@@ -308,6 +313,7 @@ final class LocalJsV2Source: SourceAdapter {
         var stored = raw
         stored["ui"] = uiManifest.rawJSON()
         stored["_host_manifest_cache"] = Self.manifestCacheVersion
+        stored["_host_manifest_sha256"] = fpSHA256(Data(script.utf8)).lowercased()
         if shortDrama { stored["short_drama"] = true }
         storedRaw = stored
         var manifest = SourceManifest.from(stored)
@@ -984,6 +990,7 @@ final class LocalJsV2Source: SourceAdapter {
     var supportsBrowserSms: Bool {
         guard supports(Cap.auth) else { return false }
         let methods = manifest?.auth?.methods ?? []
+        if methods.isEmpty { return true }
         return methods.contains { method in
             let value = method.lowercased()
             return value == "browser" || value == "browser_sms" || value == "sms_browser"

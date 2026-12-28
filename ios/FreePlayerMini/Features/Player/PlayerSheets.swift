@@ -111,7 +111,7 @@ struct QualitySheet: View {
     }
 
     private func qualityLabel(_ stream: Stream, index: Int, active: Bool) -> some View {
-        let resolution = stream.height > 0 ? "\(stream.height)P" : ""
+        let resolution = stream.effectiveHeight > 0 ? "\(stream.effectiveHeight)P" : ""
         let label = stream.quality.isEmpty && stream.height == 0 && streams.count > 1
             ? "线路 \(index + 1)" : stream.label
         let notes = [resolution.caseInsensitiveCompare(label) == .orderedSame ? "" : resolution,

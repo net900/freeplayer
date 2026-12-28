@@ -1,10 +1,12 @@
 import SwiftUI
 import WebKit
+import Security
 
 struct EchChallengeRequest: Identifiable {
     let id = UUID()
     let host: String
     let url: URL
+    let userAgent: String
 }
 
 /// Presents a real WKWebView for Cloudflare's interactive challenge (JS
@@ -33,16 +35,16 @@ final class EchChallengeCenter: ObservableObject {
     }
 
     @discardableResult
-    func present(host: String, urlString: String) -> Bool {
+    func present(host: String, urlString: String, userAgent: String = "") -> Bool {
         guard let (normalizedHost, url) = validated(host: host, urlString: urlString) else { return false }
         if let current = challenge, current.host == normalizedHost { return true }
-        challenge = EchChallengeRequest(host: normalizedHost, url: url)
+        challenge = EchChallengeRequest(host: normalizedHost, url: url, userAgent: userAgent)
         return true
     }
 
     /// Presents the verification sheet and suspends the originating V2 request
     /// until the user completes or closes verification.
-    func presentAndWait(host: String, urlString: String) async -> Bool {
+    func presentAndWait(host: String, urlString: String, userAgent: String = "") async -> Bool {
         guard let (normalizedHost, url) = validated(host: host, urlString: urlString) else { return false }
         let id = UUID()
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
@@ -62,7 +64,7 @@ final class EchChallengeCenter: ObservableObject {
             }
             waitTimeouts[id] = timeout
             if let current = challenge, current.host == normalizedHost { return }
-            challenge = EchChallengeRequest(host: normalizedHost, url: url)
+            challenge = EchChallengeRequest(host: normalizedHost, url: url, userAgent: userAgent)
         }
     }
 
@@ -107,9 +109,9 @@ struct EchVerifyView: View {
     @State private var webError = ""
     @State private var reloadToken = UUID()
     @State private var saving = false
-    @State private var proxy: EchChallengeProxyServer?
+    @State private var proxy: EchConnectProxyServer?
     @State private var localURL: URL?
-    @State private var dataStore = WKWebsiteDataStore.nonPersistent()
+    private let dataStore = WKWebsiteDataStore.default()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -123,7 +125,8 @@ struct EchVerifyView: View {
                                    loading: $loading, failure: $webError,
                                    dataStore: dataStore,
                                    targetHost: challenge.host,
-                                   proxyBase: proxy?.baseURLString)
+                                   userAgent: challenge.userAgent,
+                                   pinnedCertificate: proxy?.certificateDER)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     if loading || localURL == nil {
@@ -187,6 +190,7 @@ struct EchVerifyView: View {
         .onDisappear {
             proxy?.stop()
             proxy = nil
+            fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
             // Interactive sheet dismissal writes the item binding to nil without
             // calling close(); always release any suspended source operation.
             center.dismiss()
@@ -196,33 +200,51 @@ struct EchVerifyView: View {
     private func close() {
         proxy?.stop()
         proxy = nil
+        fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
         center.dismiss()
         dismiss()
     }
 
     private func startProxy(_ challenge: EchChallengeRequest) {
         guard proxy == nil else { return }
-        let server = EchChallengeProxyServer(host: challenge.host, url: challenge.url)
-        let challengeCenter = center
-        server.onVerified = {
-            Task { @MainActor in
-                if challengeCenter.complete(host: challenge.host, cookies: [:]) {
-                    dismiss()
+        do {
+            let server = try EchConnectProxyServer(host: challenge.host, url: challenge.url)
+            let challengeCenter = center
+            server.onVerified = {
+                Task { @MainActor in
+                    if challengeCenter.complete(host: challenge.host, cookies: [:]) {
+                        dismiss()
+                    }
                 }
             }
-        }
-        do {
-            localURL = try server.start()
+            let target = try server.start()
             proxy = server
             loading = true
+            challenge.host.withCString { hostPointer in
+                fp_wk_set_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque(),
+                                    server.port, hostPointer)
+            }
+            // Give WebKit a brief barrier to apply proxyConfigurations before
+            // navigating to the real HTTPS origin.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard proxy === server, center.challenge?.host == challenge.host else { return }
+                if let scheme = target.scheme?.lowercased(), scheme == "https" {
+                    localURL = target
+                } else {
+                    localURL = URL(string: "https://\(challenge.host)/")
+                }
+                reloadToken = UUID()
+                loading = true
+                webError = ""
+            }
         } catch {
-            // Keep the direct fallback free of a dead loopback proxy base.
-            server.stop()
+            proxy?.stop()
             proxy = nil
-            localURL = challenge.url
+            fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
+            localURL = nil
             loading = false
             webError = ""
-            reloadToken = UUID()
             message = (error as? SourceError)?.message ?? "验证代理启动失败，请重试"
         }
     }
@@ -275,11 +297,12 @@ private struct EchWebView: UIViewRepresentable {
     @Binding var failure: String
     let dataStore: WKWebsiteDataStore
     let targetHost: String
-    let proxyBase: String?
+    let userAgent: String
+    let pinnedCertificate: Data?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(loading: $loading, failure: $failure,
-                    targetHost: targetHost, proxyBase: proxyBase)
+                    targetHost: targetHost, pinnedCertificate: pinnedCertificate)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -289,7 +312,9 @@ private struct EchWebView: UIViewRepresentable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         configuration.allowsInlineMediaPlayback = true
         let view = WKWebView(frame: .zero, configuration: configuration)
-        view.customUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        if !userAgent.isEmpty {
+            view.customUserAgent = userAgent
+        }
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         view.isOpaque = false
@@ -302,7 +327,7 @@ private struct EchWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.targetHost = targetHost.lowercased()
-        context.coordinator.proxyBase = proxyBase
+        context.coordinator.pinnedCertificate = pinnedCertificate
         guard context.coordinator.loadedURL != url || context.coordinator.loadedToken != reloadToken else { return }
         context.coordinator.loadedURL = url
         context.coordinator.loadedToken = reloadToken
@@ -313,37 +338,38 @@ private struct EchWebView: UIViewRepresentable {
         var loading: Binding<Bool>
         var failure: Binding<String>
         var targetHost: String
-        var proxyBase: String?
+        var pinnedCertificate: Data?
         var loadedURL: URL?
         var loadedToken: UUID?
 
-        init(loading: Binding<Bool>, failure: Binding<String>, targetHost: String, proxyBase: String?) {
+        init(loading: Binding<Bool>, failure: Binding<String>, targetHost: String,
+             pinnedCertificate: Data?) {
             self.loading = loading
             self.failure = failure
             self.targetHost = targetHost.lowercased()
-            self.proxyBase = proxyBase
+            self.pinnedCertificate = pinnedCertificate
         }
 
-        private func localURL(for original: URL) -> URL? {
-            guard let base = proxyBase, !targetHost.isEmpty,
-                  let scheme = original.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  original.host?.lowercased() == targetHost else { return nil }
-            var path = URLComponents(url: original, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
-            if path.isEmpty { path = "/" }
-            if let query = URLComponents(url: original, resolvingAgainstBaseURL: false)?.percentEncodedQuery, !query.isEmpty { path += "?" + query }
-            return URL(string: base + path)
+        func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+               challenge.protectionSpace.host.lowercased() == targetHost,
+               let trust = challenge.protectionSpace.serverTrust,
+               let pinned = pinnedCertificate,
+               let chain = SecTrustCopyCertificateChain(trust),
+               CFArrayGetCount(chain) > 0,
+               let rawLeaf = CFArrayGetValueAtIndex(chain, 0) {
+                let leaf = Unmanaged<SecCertificate>.fromOpaque(rawLeaf).takeUnretainedValue()
+                if SecCertificateCopyData(leaf) as Data == pinned {
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                    return
+                }
+            }
+            completionHandler(.performDefaultHandling, nil)
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let url = navigationAction.request.url,
-               navigationAction.targetFrame?.isMainFrame != false,
-               let local = localURL(for: url), local != url {
-                webView.load(URLRequest(url: local))
-                decisionHandler(.cancel)
-                return
-            }
             decisionHandler(.allow)
         }
 
@@ -376,9 +402,8 @@ private struct EchWebView: UIViewRepresentable {
                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
                 return nil
             }
-            if let local = localURL(for: url), local != url {
-                webView.load(URLRequest(url: local))
-            } else if url.host?.lowercased() == targetHost {
+            if url.host?.lowercased() == targetHost
+                || url.host?.lowercased() == "challenges.cloudflare.com" {
                 webView.load(URLRequest(url: url))
             }
             return nil

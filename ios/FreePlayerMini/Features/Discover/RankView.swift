@@ -396,9 +396,8 @@ struct RankContent: View {
                     Text("筛选").fpFont(.body)
                 }
                 .foregroundStyle(FpColor.text2)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 4)
                 .frame(minHeight: 36)
-                .fpLiquidGlass(in: Capsule(), elevated: false)
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())

@@ -107,6 +107,21 @@ extension SourceAdapter {
         manifest?.raw?.optionalBool("feed_snapshot") == false
     }
 
+    /// Custom UI sources can expose their own category overview page. In that
+    /// case the generic untagged category browser is redundant (and some
+    /// sources reject untagged category requests by design).
+    var hasCustomCategoryOverviewPage: Bool {
+        uiManifest.navigation.flatMap(\.items).contains { item in
+            guard item.page.lowercased() == "page" else { return false }
+            let page = (item.params["page"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return page == "categories" || page == "category_overview" || page == "category_index"
+        }
+    }
+
+    var supportsGenericCategoryBrowse: Bool {
+        supports(Cap.category) && !hasCustomCategoryOverviewPage
+    }
+
     func feed(channel: String, cursor: String, limit: Int, refresh: Bool) async throws -> ItemPage {
         throw SourceError.unsupported("feed")
     }

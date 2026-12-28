@@ -217,8 +217,8 @@ struct RootView: View {
             }
         }
         .padding(6)
-        .frame(maxWidth: 480)
-        .fpLiquidGlass(in: Capsule(), strong: true)
+        .frame(maxWidth: 440)
+        .fpFrostedNavigation(in: Capsule())
         .padding(.horizontal, FpSpacing.x4)
         .padding(.bottom, 6)
         .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }

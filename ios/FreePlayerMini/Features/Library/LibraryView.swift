@@ -256,8 +256,13 @@ struct LibraryView: View {
             }
             .frame(minHeight: 52)
             .padding(14)
-            .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous),
-                           elevated: false)
+            .background(FpColor.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
             .padding(.horizontal, FpSpacing.x4)
         }

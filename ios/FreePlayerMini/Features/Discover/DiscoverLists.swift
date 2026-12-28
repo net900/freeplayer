@@ -412,7 +412,7 @@ struct CategoryView: View {
     private var source: (any SourceAdapter)? { registry.active }
 
     var body: some View {
-        if source?.supports(Cap.category) != true {
+        if source?.supportsGenericCategoryBrowse != true {
             FpStateView(icon: FpIcons.category, title: "当前源没有分类",
                         actionTitle: "返回", action: { dismiss() })
         } else {
@@ -588,7 +588,7 @@ struct CategoryView: View {
     }
 
     private func ensureMeta(force: Bool = false) async {
-        guard let source, source.supports(Cap.category) else { return }
+        guard let source, source.supportsGenericCategoryBrowse else { return }
         let key = metaRequestKey
         if !force && key == loadedMetaKey { return }
         if !force, let pending = metaTask, metaTaskKey == key {
@@ -632,7 +632,7 @@ struct CategoryView: View {
     }
 
     private func load(reset: Bool) async {
-        guard let source, source.supports(Cap.category) else {
+        guard let source, source.supportsGenericCategoryBrowse else {
             loading = false
             return
         }

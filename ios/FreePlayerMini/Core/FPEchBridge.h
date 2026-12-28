@@ -8,6 +8,23 @@
 extern "C" {
 #endif
 
+/// Minimal TLS server used by the loopback CONNECT verification proxy.
+/// The certificate and private key are DER encoded and supplied by Swift.
+void *fp_tls_server_new(const uint8_t *cert_der, size_t cert_len,
+                        const uint8_t *key_der, size_t key_len,
+                        char *error, size_t error_len);
+void fp_tls_server_free(void *server);
+void *fp_tls_server_accept(void *server, int fd, int timeout_ms,
+                           char *error, size_t error_len);
+void fp_tls_conn_free(void *conn);
+int fp_tls_conn_read(void *conn, uint8_t *buffer, int capacity,
+                     char *error, size_t error_len);
+int fp_tls_conn_write(void *conn, const uint8_t *buffer, int length,
+                      char *error, size_t error_len);
+
+void fp_wk_set_ech_proxy(void *store, uint16_t port, const char *target_host);
+void fp_wk_clear_ech_proxy(void *store);
+
 typedef struct FpEchResponse {
     uint8_t *data;
     size_t length;

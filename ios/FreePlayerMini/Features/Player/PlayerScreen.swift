@@ -1090,7 +1090,7 @@ final class PlayerViewModel: ObservableObject {
         let unlocked = remaining.filter { !$0.extraBool("need_login") }
         let fallbackPool = source.account.loggedIn || unlocked.isEmpty ? remaining : unlocked
         if let fallback = fallbackPool
-            .sorted(by: { $0.height > $1.height })
+            .sorted(by: { $0.effectiveHeight > $1.effectiveHeight })
             .first {
             state = .opening
             error = nil
@@ -1391,7 +1391,7 @@ final class PlayerViewModel: ObservableObject {
         }
         qualityTask?.cancel()
         failedStreamURLs.remove(current.url)
-        let preference = current.height > 0 ? "\(current.height)p" : nil
+        let preference = current.preferenceQuality
         if current.url == selectedStream?.url, let item = player?.currentItem, state != .error {
             if let preference {
                 if item.status == .readyToPlay { commitQuality(preference) }
