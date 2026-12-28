@@ -138,9 +138,9 @@ enum AppSelfTest {
             return ok(page(rows[operation], args.cursor || ''));
           }
           if (operation === 'episodes') {
-            return ok({ episodes: [
-              { id: 'ep1', index: 1, title: '第 1 集', duration_sec: 60 },
-              { id: 'ep2', index: 2, title: '第 2 集', duration_sec: 60 }
+            return ok({ items: [
+              { id: 'ep1', episode_id: 'ep1', index: 1, title: '第 1 集', duration_sec: 60 },
+              { id: 'ep2', episode_id: 'ep2', index: 2, title: '第 2 集', duration_sec: 60 }
             ], has_more: false, next_cursor: '', total: 2 });
           }
           if (operation === 'detail') {

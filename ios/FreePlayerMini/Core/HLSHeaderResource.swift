@@ -192,14 +192,30 @@ final class HLSHeaderResource: NSObject, AVAssetResourceLoaderDelegate, @uncheck
         let ext = path.lowercased()
         if ext == "m3u8" { return "application/vnd.apple.mpegurl" }
         if ext == "ts" { return "video/mp2t" }
-        if ext == "m4s" || ext == "mp4" { return "video/mp4" }
+        if ext == "m4s" || ext == "mp4" || ext == "m4a" { return "video/mp4" }
         if ext == "aac" { return "audio/aac" }
         if ext == "vtt" || ext == "webvtt" { return "text/vtt" }
         if ext == "key" { return "application/octet-stream" }
-        let prefix = [UInt8](data.prefix(8))
+        let prefix = [UInt8](data.prefix(16))
+        // Extensionless CDN segments are common on signed V2 media URLs.
         if prefix.count >= 4, prefix[0] == 0x00, prefix[1] == 0x00,
            prefix[2] == 0x01, (prefix[3] == 0xBA || prefix[3] == 0xB3) {
             return "video/mp2t"
+        }
+        if data.count > 188, prefix[0] == 0x47, data[data.startIndex + 188] == 0x47 {
+            return "video/mp2t"
+        }
+        if prefix.count >= 8 {
+            let box = String(bytes: prefix[4..<8], encoding: .isoLatin1) ?? ""
+            if ["ftyp", "styp", "moof", "moov", "sidx", "mdat"].contains(box) {
+                return "video/mp4"
+            }
+        }
+        if prefix.count >= 2, prefix[0] == 0xFF, (prefix[1] & 0xF6) == 0xF0 {
+            return "audio/aac"
+        }
+        if prefix.count >= 6, String(bytes: prefix[0..<6], encoding: .ascii) == "WEBVTT" {
+            return "text/vtt"
         }
         return "application/octet-stream"
     }

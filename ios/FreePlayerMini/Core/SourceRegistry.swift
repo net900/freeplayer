@@ -253,8 +253,13 @@ final class SourceRegistry: ObservableObject {
         status = .ready
         let manifestPolicy = adapter.manifest?.raw?.obj("policy")
         let mediaHeaders = manifestPolicy?.stringMap("media_headers") ?? [:]
-        let mediaDomains = manifestPolicy?.strList("media_domains") ?? []
+        var mediaDomains = manifestPolicy?.strList("media_domains") ?? []
         let origins = manifestPolicy?.strList("origins") ?? []
+        if let imageHosts = try? SourceImageDecryptPolicy.validatedHosts(
+            images: adapter.manifest?.raw?.obj("images")
+        ) {
+            mediaDomains.append(contentsOf: imageHosts)
+        }
         MediaRequestPolicy.shared.configure(headers: mediaHeaders, mediaDomains: mediaDomains, origins: origins)
         FpArtwork.clear()
         needsStartupChoice = false
@@ -282,9 +287,15 @@ final class SourceRegistry: ObservableObject {
             activeRecord = fresh
         }
         let manifestPolicy = source.manifest?.raw?.obj("policy")
+        var mediaDomains = manifestPolicy?.strList("media_domains") ?? []
+        if let imageHosts = try? SourceImageDecryptPolicy.validatedHosts(
+            images: source.manifest?.raw?.obj("images")
+        ) {
+            mediaDomains.append(contentsOf: imageHosts)
+        }
         MediaRequestPolicy.shared.configure(
             headers: manifestPolicy?.stringMap("media_headers") ?? [:],
-            mediaDomains: manifestPolicy?.strList("media_domains") ?? [],
+            mediaDomains: mediaDomains,
             origins: manifestPolicy?.strList("origins") ?? []
         )
     }
@@ -472,7 +483,7 @@ final class SourceRegistry: ObservableObject {
         if script.contains("__FP_SOURCE_V2") {
             let probe = LocalJsV2Source(
                 record: SourceRecord(id: "probe", name: "预览", kind: .localJs),
-                script: script, http: http, onRecordChanged: { _ in }
+                script: script, http: http, probe: true, onRecordChanged: { _ in }
             )
             do {
                 try await probe.load()
@@ -595,6 +606,14 @@ final class SourceRegistry: ObservableObject {
         CredentialStore.delete(sourceId: "v2auth-\(id)")
         V2AuthStateStore.shared.clearSource(sourceId: id)
         UserDefaults.standard.removeObject(forKey: "v2_device_\(id)")
+        if !record.manifestJson.isEmpty, let manifest = parseJSONObject(record.manifestJson) {
+            let manifestId = manifest.str("id").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !manifestId.isEmpty, manifestId != id {
+                CredentialStore.delete(sourceId: "v2auth-\(manifestId)")
+                V2AuthStateStore.shared.clearSource(sourceId: manifestId)
+                UserDefaults.standard.removeObject(forKey: "v2_device_\(manifestId)")
+            }
+        }
         await refreshList()
         if activeRecord == nil {
             if let next = sources.first(where: { $0.enabled && !$0.needsRemoteGateway }) ?? sources.first(where: \.enabled) {

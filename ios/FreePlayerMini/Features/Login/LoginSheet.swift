@@ -40,10 +40,18 @@ struct LoginSheet: View {
 
     private var auth: AuthInfo? { source.manifest?.auth }
     private var methods: [String] {
-        var values = auth?.methodsOrDefault ?? ["qrcode"]
-        if !source.supportsBrowserSms { values.removeAll(where: BrowserSmsSession.isSmsMethod) }
-        else if !values.contains(where: BrowserSmsSession.isSmsMethod) { values.append("browser_sms") }
-        return values
+        let values = auth?.methodsOrDefault ?? ["qrcode"]
+        var out: [String] = []
+        var kinds = Set<MethodKind>()
+        for value in values {
+            let kind = methodKind(for: value)
+            if kind == .sms && !source.supportsBrowserSms { continue }
+            guard kind != .unsupported else { continue }
+            guard kinds.insert(kind).inserted else { continue }
+            out.append(value)
+        }
+        if source.supportsBrowserSms, !kinds.contains(.sms) { out.append("browser_sms") }
+        return out.isEmpty ? values : out
     }
     private var flow: LoginFlow? { auth?.login }
     private var isCurrentSource: Bool { registry.active === source && registry.isReady }
@@ -575,12 +583,20 @@ struct LoginSheet: View {
 
     // MARK: - helpers
 
-    private enum MethodKind { case qr, sms, custom, unsupported }
+    private enum MethodKind: Hashable { case qr, sms, custom, unsupported }
 
-    private var methodKind: MethodKind {
-        let value = method.lowercased()
+    private var methodKind: MethodKind { methodKind(for: method) }
+
+    private static func isBrowserSmsValue(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "browser" || lower == "browser_sms" || lower == "sms_browser"
+            || BrowserSmsSession.isSmsMethod(lower)
+    }
+
+    private func methodKind(for raw: String) -> MethodKind {
+        let value = raw.lowercased()
         if value.contains("qr") || value.contains("scan") || value == "qrcode" { return .qr }
-        if BrowserSmsSession.isSmsMethod(value) { return .sms }
+        if Self.isBrowserSmsValue(value) { return source.supportsBrowserSms ? .sms : .unsupported }
         if value.contains("custom") || value.contains("password") || value.contains("login") { return .custom }
         return .unsupported
     }
@@ -588,7 +604,7 @@ struct LoginSheet: View {
     private func methodTitle(_ value: String) -> String {
         let lower = value.lowercased()
         if lower.contains("qr") || lower.contains("scan") { return "扫码" }
-        if BrowserSmsSession.isSmsMethod(lower) { return "浏览器短信" }
+        if Self.isBrowserSmsValue(lower) { return "浏览器短信" }
         return "账号"
     }
 

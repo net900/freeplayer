@@ -802,7 +802,7 @@ final class LocalJsSource: SourceAdapter {
             var item = Item.from(row)
             let path = item.extraString("backdrop").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !path.isEmpty, path.utf8.count <= 4096, let url = try? resolve(path),
-                  (try? ensureAllowed(url)) != nil else { return nil }
+                  Self.isSafeMediaURL(url.absoluteString) else { return nil }
             item.extra?["backdrop"] = url.absoluteString
             return item
         }

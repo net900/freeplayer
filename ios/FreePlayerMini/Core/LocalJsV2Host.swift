@@ -436,7 +436,10 @@ final class V2HTTPTransport: @unchecked Sendable {
             }
             let switchToGet = status == 303 || ((status == 301 || status == 302) && current.method == "POST")
             var nextHeaders = current.headers
-            if switchToGet { nextHeaders.removeValue(forKey: "content-type") }
+            if switchToGet {
+                nextHeaders.removeValue(forKey: "content-type")
+                nextHeaders.removeValue(forKey: "content-encoding")
+            }
             current = V2HTTPRequest(
                 method: switchToGet ? "GET" : current.method,
                 url: next,

@@ -79,15 +79,29 @@ final class SourceImageDecryptPolicy: @unchecked Sendable {
         lock.unlock()
     }
 
-    func configure(images: JSONObject?, policy: V2HttpPolicy) throws {
-        guard let images else {
-            clear()
-            return
-        }
-        guard let rows = images.arr("decrypt") else {
-            clear()
-            return
-        }
+    /// Validates image decryption rules without replacing the active source's
+    /// global rules (used while probing/installing another source).
+    static func validate(images: JSONObject?) throws {
+        _ = try parse(images)
+    }
+
+    /// Hosts declared by manifest images.decrypt, for the host-owned media
+    /// request policy (headers and allowlist) of the active source.
+    static func validatedHosts(images: JSONObject?) throws -> [String] {
+        var seen = Set<String>()
+        return try parse(images).flatMap { $0.hosts }.filter { seen.insert($0).inserted }
+    }
+
+    func configure(images: JSONObject?) throws {
+        let parsed = try Self.parse(images)
+        lock.lock()
+        rules = parsed
+        lock.unlock()
+    }
+
+    private static func parse(_ images: JSONObject?) throws -> [Rule] {
+        guard let images else { return [] }
+        guard let rows = images.arr("decrypt") else { return [] }
         guard rows.count <= 8 else {
             throw SourceError("V2 manifest images.decrypt has too many entries", kind: .parse)
         }
@@ -103,7 +117,10 @@ final class SourceImageDecryptPolicy: @unchecked Sendable {
                     throw SourceError("V2 image decrypt hosts must be strings", kind: .parse)
                 }
                 let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
-                guard !host.isEmpty, host.count <= 253, host.contains("."), policy.hostAllowed(host) else {
+                guard !host.isEmpty, host.count <= 253, host.contains("."),
+                      host.range(of: #"\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\z"#,
+                                 options: .regularExpression) != nil,
+                      !HostPolicy.isPrivate(host) else {
                     throw SourceError("V2 image decrypt host is invalid", kind: .parse)
                 }
                 hosts.append(host)
@@ -123,9 +140,7 @@ final class SourceImageDecryptPolicy: @unchecked Sendable {
             }
             parsed.append(Rule(hosts: hosts, key: key, iv: iv))
         }
-        lock.lock()
-        rules = parsed
-        lock.unlock()
+        return parsed
     }
 
     static func imageMime(_ data: Data) -> String? {

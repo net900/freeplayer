@@ -51,6 +51,11 @@ final class LocalJsV2Source: SourceAdapter {
         Cap.history, Cap.progress, Cap.share, Cap.commentsLike, Cap.commentsDelete,
         Cap.danmakuSend, Cap.emoticons, Cap.report, Cap.uploadPicture, Cap.download,
         Cap.emojis,
+        // Alias / operation spellings accepted by the Windows host and by
+        // older scripts; Cap.normalize collapses them to canonical features.
+        "favorites", "likes", "follows", "reservations", "subscribe",
+        "comment_add", "comment_reply", "comment_delete", "comment_like",
+        "report_comment", "reserve_delete", "account",
     ]
 
     private struct Limits {
@@ -84,6 +89,7 @@ final class LocalJsV2Source: SourceAdapter {
 
     private let pilot: LocalJsV2Pilot?
     private let fixtureOrigin: LocalJsV2Origin?
+    private let probeMode: Bool
     private let script: String
     private let http: HTTPClient
     private let authStore = V2AuthStateStore.shared
@@ -120,10 +126,11 @@ final class LocalJsV2Source: SourceAdapter {
     // MARK: - init
 
     init(record: SourceRecord, script: String, http: HTTPClient,
-         localLibrary: V2LocalLibrary? = nil,
+         localLibrary: V2LocalLibrary? = nil, probe: Bool = false,
          onRecordChanged: @escaping (SourceRecord) -> Void) {
         self.pilot = nil
         self.fixtureOrigin = nil
+        self.probeMode = probe
         self.record = record
         self.script = script
         self.http = http
@@ -136,6 +143,7 @@ final class LocalJsV2Source: SourceAdapter {
                  record: SourceRecord, fixtureOrigin: LocalJsV2Origin?) {
         self.pilot = pilot
         self.fixtureOrigin = fixtureOrigin
+        self.probeMode = false
         self.record = record
         self.script = script
         self.http = HTTPClient()
@@ -190,10 +198,13 @@ final class LocalJsV2Source: SourceAdapter {
         cachedDeviceText = jsonStringify(cachedDevice ?? [:]) ?? ""
     }
 
+    private static let manifestCacheVersion = 2
+
     private func restoreCachedManifest() -> JSONObject? {
         guard pilot == nil, !record.manifestJson.isEmpty,
               let raw = parseJSONObject(record.manifestJson),
-              raw.str("protocol") == "2" else { return nil }
+              raw.str("protocol") == "2",
+              raw.int("_host_manifest_cache") == Self.manifestCacheVersion else { return nil }
         return raw
     }
 
@@ -208,13 +219,16 @@ final class LocalJsV2Source: SourceAdapter {
         }
         let rawCaps = capRows.compactMap { $0 as? String }
         guard rawCaps.count == capRows.count,
-              rawCaps.allSatisfy({ Self.v2Capabilities.contains($0) }),
+              rawCaps.allSatisfy({ cap in
+                  cap.utf8.count <= 64
+                      && (Self.v2Capabilities.contains(cap) || !Cap.normalize([cap]).isEmpty)
+              }),
               Set(rawCaps).count == rawCaps.count else {
             throw Self.invalidManifest
         }
         if pilot != nil {
             guard record.id == id else { throw Self.invalidManifest }
-        } else if record.id != "probe" && record.id != id && !record.id.hasPrefix(id + "_") {
+        } else if !probeMode && record.id != id && !record.id.hasPrefix(id + "_") {
             throw Self.invalidManifest
         }
         let normalized = Cap.normalize(rawCaps)
@@ -224,12 +238,31 @@ final class LocalJsV2Source: SourceAdapter {
             policy = try V2HttpPolicy.fromManifest(policyJSON)
             mediaHeaders = policy.mediaHeaders
         }
+        // A manifest's image-decryption rules may name dedicated artwork CDNs.
+        // Those hosts are declared by the source itself and join its media
+        // allowlist without needing a duplicated media_domains entry.
+        if let imageRows = raw.obj("images")?.arr("decrypt") {
+            for row in objects(from: imageRows) {
+                for rawHost in row.strList("hosts") {
+                    let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+                    guard !host.isEmpty, host.count <= 253, host.contains("."),
+                          host.range(of: #"\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\z"#,
+                                     options: .regularExpression) != nil,
+                          !HostPolicy.isPrivate(host) else { continue }
+                    policy.mediaDomains.insert(host)
+                }
+            }
+        }
         if let ech = raw.obj("ech"), ech.bool("enabled") {
             echDomains = try V2HttpPolicy.echDomains(raw, policy: policy)
         } else {
             echDomains = []
         }
-        try SourceImageDecryptPolicy.shared.configure(images: raw.obj("images"), policy: policy)
+        if probeMode {
+            try SourceImageDecryptPolicy.validate(images: raw.obj("images"))
+        } else {
+            try SourceImageDecryptPolicy.shared.configure(images: raw.obj("images"))
+        }
 
         var parsedUI = raw.obj("ui").map(UIManifest.from) ?? .empty
         if parsedUI.defaultPage.isEmpty {
@@ -274,6 +307,7 @@ final class LocalJsV2Source: SourceAdapter {
         let shortDrama = raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true
         var stored = raw
         stored["ui"] = uiManifest.rawJSON()
+        stored["_host_manifest_cache"] = Self.manifestCacheVersion
         if shortDrama { stored["short_drama"] = true }
         storedRaw = stored
         var manifest = SourceManifest.from(stored)
@@ -290,7 +324,7 @@ final class LocalJsV2Source: SourceAdapter {
         var updated = record
         updated.name = name.isEmpty ? record.name : name
         updated.packageVersion = raw.str("version")
-        if persist || record.id == "probe" {
+        if persist || probeMode {
             updated.manifestJson = jsonStringify(stored) ?? record.manifestJson
         }
         let changed = updated != record
@@ -513,8 +547,11 @@ final class LocalJsV2Source: SourceAdapter {
         let cacheKey = "\(id)|\(cursor)"
         if let cached = cachedEpisodes(cacheKey) { return cached }
         let page = try await operate(Cap.episodes, args: ["item_id": id, "cursor": cursor]) { data in
-            guard let rows = data["episodes"] as? [Any] else {
-                throw SourceError("V2 episodes requires an episodes array", kind: .parse)
+            // V2 page operations return their rows under `items` (matching the
+            // Android host and all shipped scripts); accept `episodes` too for
+            // older manifests.
+            guard let rows = (data["items"] as? [Any]) ?? (data["episodes"] as? [Any]) else {
+                throw SourceError("V2 episodes requires an items array", kind: .parse)
             }
             var episodes: [Episode] = []
             for row in objects(from: rows) {
@@ -1077,7 +1114,7 @@ final class LocalJsV2Source: SourceAdapter {
         try checkOpen()
         let engine = try await engineInstance()
         let isPilot = pilot != nil
-        let total: TimeInterval = isPilot ? 8 : (echDomains.isEmpty ? limits.totalSeconds : max(limits.totalSeconds, 210))
+        let total: TimeInterval = isPilot ? 8 : (echDomains.isEmpty ? limits.totalSeconds : max(limits.totalSeconds, 300))
         let deadline = DispatchTime.now() + .seconds(Int(total))
         var startArgs = args
         if !isPilot {

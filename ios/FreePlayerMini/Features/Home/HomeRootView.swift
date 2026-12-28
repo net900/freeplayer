@@ -5,9 +5,11 @@ extension SourceAdapter {
     /// default to home.feed even when they do not represent short dramas.
     var presentsShortDramaFeed: Bool {
         guard supports(Cap.feed), supports(Cap.play) else { return false }
-        if let raw = manifest?.raw,
-           raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true { return true }
-        return uiManifest.defaultPage.hasPrefix(PageType.homeFeed)
+        // Mirrors Android isShortDramaHome(): only an explicit manifest flag
+        // opts into the immersive vertical feed. Catalogs that merely default
+        // to home.feed keep the showcase shelves/hero layout.
+        guard let raw = manifest?.raw else { return false }
+        return raw.bool("short_drama") || raw.obj("extra")?.bool("short_drama") == true
     }
 }
 

@@ -33,7 +33,7 @@ final class V2EchClient: @unchecked Sendable {
     ]
 
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "fp.v2.ech.connection", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "fp.v2.ech.connection", qos: .userInitiated, attributes: .concurrent)
     private var cachedConfig: Data?
     private var cachedConfigAt = Date.distantPast
     private var dnsCache: [String: (at: Date, ips: [String])] = [:]
@@ -60,29 +60,58 @@ final class V2EchClient: @unchecked Sendable {
 
     func execute(_ request: V2HTTPRequest, timeout: TimeInterval,
                  maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
+        let raw = try await performRequest(request, timeout: timeout,
+                                          maxResponseBytes: maxResponseBytes, allowChallenge: false)
+        guard let text = String(data: raw.body, encoding: .utf8) else {
+            throw SourceError("V2 HTTP response is not UTF-8", kind: .parse)
+        }
+        return (raw.status, text, raw.location, Self.responseHeaders(raw.headers))
+    }
+
+    /// Raw ECH fetch used by the local WebView verification proxy. Challenge
+    /// responses are returned to the page instead of opening another dialog.
+    func proxyExecute(_ request: V2HTTPRequest, timeout: TimeInterval, maxResponseBytes: Int)
+        async throws -> (status: Int, headers: [(String, String)], body: Data, location: String?) {
+        let raw = try await performRequest(request, timeout: timeout,
+                                          maxResponseBytes: maxResponseBytes, allowChallenge: true)
+        return (raw.status, raw.headers, raw.body, raw.location)
+    }
+
+    func hasClearance(host: String) -> Bool {
+        let key = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock()
+        let entries = cookies[key] ?? [:]
+        lock.unlock()
+        return entries.contains {
+            $0.key.lowercased() == "cf_clearance" && !$0.value.isEmpty
+        }
+    }
+
+    private func performRequest(_ request: V2HTTPRequest, timeout: TimeInterval,
+                                maxResponseBytes: Int, allowChallenge: Bool) async throws -> RawHTTPResponse {
         guard let host = request.url.host?.lowercased(), !host.isEmpty,
               request.url.scheme?.lowercased() == "https" else {
             throw SourceError("V2 ECH requires HTTPS", kind: .http)
         }
-        let deadline = Date().addingTimeInterval(max(0.1, timeout))
+        var deadline = Date().addingTimeInterval(max(0.1, timeout))
         let rawLimit = min(64 * 1024 * 1024, max(1, maxResponseBytes) + 512 * 1024)
         var lastError: Error = SourceError("V2 ECH request failed", kind: .network)
-        for round in 0..<2 {
+        var attempts = 0
+        var refreshConfig = false
+        while attempts < 4 {
+            attempts += 1
             try Task.checkCancellation()
             guard Date() < deadline else {
                 throw SourceError("V2 ECH deadline exceeded", kind: .timeout)
             }
-            let config: Data
-            do {
-                config = try await configList(refresh: round > 0)
-            } catch {
-                throw error
-            }
+            let config = try await configList(refresh: refreshConfig)
+            refreshConfig = false
             let ips = await resolveIPs(host: host)
             guard !ips.isEmpty else {
                 throw SourceError("V2 ECH DNS returned no public addresses", kind: .network)
             }
             var rejected = false
+            var challengeVerified = false
             for ip in ips {
                 try Task.checkCancellation()
                 let remaining = deadline.timeIntervalSinceNow
@@ -90,22 +119,23 @@ final class V2EchClient: @unchecked Sendable {
                     throw SourceError("V2 ECH deadline exceeded", kind: .timeout)
                 }
                 let timeoutMs = Int(max(1000, min(remaining, 30) * 1000))
-                let rawRequest: Data
-                do {
-                    rawRequest = try buildRawRequest(request, host: host)
-                } catch {
-                    throw error
-                }
+                let rawRequest = try buildRawRequest(request, host: host)
                 do {
                     let raw = try await performRaw(ip: ip, host: host, request: rawRequest,
                                                    config: config, timeoutMs: timeoutMs,
                                                    maxBytes: rawLimit)
                     let parsed = try Self.parseRawResponse(raw)
-                    if Self.isChallenge(parsed) {
+                    if !allowChallenge && Self.isChallenge(status: parsed.status,
+                                                           headers: parsed.headers,
+                                                           body: parsed.body) {
                         clearCloudflareCookies(host: host)
                         let challengeURL = request.url.absoluteString
-                        await MainActor.run {
-                            EchChallengeCenter.shared.present(host: host, urlString: challengeURL)
+                        let verified = await EchChallengeCenter.shared.presentAndWait(
+                            host: host, urlString: challengeURL
+                        )
+                        if verified {
+                            challengeVerified = true
+                            break
                         }
                         throw SourceError("V2 ECH 需要人工安全验证，请在验证页面完成后重试", code: 428, kind: .network)
                     }
@@ -113,10 +143,7 @@ final class V2EchClient: @unchecked Sendable {
                     if parsed.body.count > maxResponseBytes {
                         throw SourceError("V2 response byte budget exceeded", kind: .parse)
                     }
-                    guard let text = String(data: parsed.body, encoding: .utf8) else {
-                        throw SourceError("V2 HTTP response is not UTF-8", kind: .parse)
-                    }
-                    return (parsed.status, text, parsed.location, Self.responseHeaders(parsed.headers))
+                    return parsed
                 } catch let error as V2EchBridgeError {
                     if error.code == 2 {
                         invalidateConfig()
@@ -131,7 +158,15 @@ final class V2EchClient: @unchecked Sendable {
                     continue
                 }
             }
-            if rejected { continue }
+            if challengeVerified {
+                // Human verification can take minutes; retry with a fresh
+                // request budget instead of treating the wait as a timeout.
+                deadline = Date().addingTimeInterval(max(1.0, timeout))
+                attempts = 1
+                continue
+            }
+            if rejected { refreshConfig = true; continue }
+            refreshConfig = true
         }
         throw lastError
     }
@@ -648,15 +683,15 @@ final class V2EchClient: @unchecked Sendable {
         return out
     }
 
-    private static func isChallenge(_ response: RawHTTPResponse) -> Bool {
-        for (name, value) in response.headers where name.lowercased() == "cf-mitigated" {
+    static func isChallenge(status: Int, headers: [(String, String)], body: Data) -> Bool {
+        for (name, value) in headers where name.lowercased() == "cf-mitigated" {
             if value.lowercased().contains("challenge") { return true }
         }
-        guard [403, 429, 503].contains(response.status), response.body.count <= 2 * 1024 * 1024 else {
+        guard [403, 429, 503].contains(status), body.count <= 2 * 1024 * 1024 else {
             return false
         }
-        let text = String(data: response.body.prefix(512 * 1024), encoding: .utf8)
-            ?? String(data: response.body.prefix(512 * 1024), encoding: .isoLatin1)
+        let text = String(data: body.prefix(512 * 1024), encoding: .utf8)
+            ?? String(data: body.prefix(512 * 1024), encoding: .isoLatin1)
             ?? ""
         let lower = text.lowercased()
         return lower.contains("just a moment")

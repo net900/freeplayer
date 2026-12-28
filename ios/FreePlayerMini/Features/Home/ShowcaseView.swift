@@ -1,7 +1,9 @@
 import SwiftUI
 
 private extension Item {
-    var bannerPath: String { extraString("backdrop").trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// Same fallback as Android's Item.bannerUrl(): prefer extra.backdrop and
+    /// fall back to cover when a catalog hero omits a separate wide image.
+    var bannerPath: String { backdrop.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
 struct ShowcaseRow: Identifiable {
@@ -70,11 +72,12 @@ final class ShowcaseViewModel: ObservableObject {
             let banners = try await source.hero()
             guard !Task.isCancelled, token == generation else { return nil }
             var seen = Set<String>()
-            // The convenience backdrop property falls back to a portrait cover.
+            // Sources that only expose landscape covers (or reuse the cover
+            // as backdrop) still get a hero; portrait images are rejected after
+            // decoding by the banner view, matching Android.
             hero = banners.filter { item in
                 let path = item.bannerPath
-                guard !item.id.isEmpty, !path.isEmpty, path != item.cover, let url = URL(string: path), url.host != nil,
-                      ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return false }
+                guard !item.id.isEmpty, !path.isEmpty, FpArtwork.validURL(path) != nil else { return false }
                 return seen.insert(path).inserted
             }
             if !hero.isEmpty { loading = false }

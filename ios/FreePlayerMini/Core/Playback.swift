@@ -317,7 +317,10 @@ enum PlaybackEngine {
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             components?.scheme = "fp-cenc"
             let customURL = components?.url ?? url
-            let asset = AVURLAsset(url: customURL)
+            let asset = AVURLAsset(url: customURL, options: [
+                "AVURLAssetOutOfBandMIMETypeKey": "video/mp4",
+                "AVURLAssetHTTPHeaderFieldsKey": headers,
+            ])
             asset.resourceLoader.setDelegate(resource, queue: resource.queue)
             let item = AVPlayerItem(asset: asset)
             CencResourceRegistry.retain(resource, for: item)
@@ -327,18 +330,24 @@ enum PlaybackEngine {
         if isHLS, !headers.isEmpty,
            let customURL = HLSHeaderResource.customURL(for: url) {
             let resource = HLSHeaderResource(headers: headers, expires: plan?.expiresAt ?? "")
-            let asset = AVURLAsset(url: customURL)
+            let asset = AVURLAsset(url: customURL, options: [
+                "AVURLAssetOutOfBandMIMETypeKey": "application/vnd.apple.mpegurl",
+                "AVURLAssetHTTPHeaderFieldsKey": headers,
+            ])
             asset.resourceLoader.setDelegate(resource, queue: resource.queue)
             let item = AVPlayerItem(asset: asset)
             HLSHeaderResourceRegistry.retain(resource, for: item)
             configure(item, preview: preview)
             return item
         }
-        var options: [String: Any] = [:]
+        var options: [String: Any] = [
+            "AVURLAssetOutOfBandMIMETypeKey": isHLS ? "application/vnd.apple.mpegurl"
+                : (mime.isEmpty ? "video/mp4" : mime),
+        ]
         if !headers.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = headers
         }
-        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+        let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         configure(item, preview: preview)
         return item

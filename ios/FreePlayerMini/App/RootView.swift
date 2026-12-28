@@ -52,7 +52,13 @@ struct RootView: View {
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [navigation.selectedTab]
         }
-        .sheet(item: $echChallenge.challenge) { _ in
+        .sheet(item: Binding(
+            get: { echChallenge.challenge },
+            set: { next in
+                if let next { echChallenge.challenge = next }
+                else { echChallenge.dismiss() }
+            }
+        )) { _ in
             EchVerifyView(center: echChallenge)
                 .environmentObject(toast)
                 .presentationDetents([.large])
