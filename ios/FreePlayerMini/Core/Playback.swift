@@ -180,6 +180,7 @@ actor PlaybackResolver {
             guard path.utf8.count <= 4096,
                   !isVVC || rebuild == "h264", let url = URL(string: path),
                   let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+                  !HostPolicy.isPrivate(host),
                   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                   seen.insert(path).inserted else { return nil }
             let container = stream.container.lowercased()

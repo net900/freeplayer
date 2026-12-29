@@ -749,6 +749,11 @@ final class DownloadStore: ObservableObject {
 
     // MARK: - HLS
 
+    private static func cachedFileSize(_ url: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
+            .int64Value) ?? 0
+    }
+
     private static func downloadHLS(playlistURL: URL, headers: [String: String],
                                     directory: URL, maxHeight: Int = 0,
                                     progress: @escaping (Double, Int64, Int64) -> Void) async throws -> Int64 {
@@ -857,8 +862,9 @@ final class DownloadStore: ObservableObject {
                 let name = String(format: "map-%05d.%@", mapCount, ext)
                 mapCount += 1
                 let target = directory.appendingPathComponent(name)
-                if let existing = try? Data(contentsOf: target), !existing.isEmpty {
-                    totalBytes += Int64(existing.count)
+                let existingMapSize = cachedFileSize(target)
+                if existingMapSize > 0 {
+                    totalBytes += existingMapSize
                     output.append("#EXT-X-MAP:URI=\"\(name)\"")
                     continue
                 }
@@ -890,8 +896,9 @@ final class DownloadStore: ObservableObject {
             let ext = safe.pathExtension.isEmpty ? "ts" : safe.pathExtension
             let name = String(format: "seg-%05d.%@", ordinal, ext)
             let target = directory.appendingPathComponent(name)
-            if let existing = try? Data(contentsOf: target), !existing.isEmpty {
-                totalBytes += Int64(existing.count)
+            let existingSegmentSize = cachedFileSize(target)
+            if existingSegmentSize > 0 {
+                totalBytes += existingSegmentSize
                 output.append(name)
                 ordinal += 1
                 progress(Double(ordinal) / Double(max(1, segmentCount)), totalBytes, 0)
@@ -1071,7 +1078,7 @@ final class DownloadTaskRunner {
                                   resumeFile: URL, resumeOffset: Int64,
                                   maxBytes: Int64) throws -> URL {
         let fm = FileManager.default
-        if http.statusCode == 206, resumeOffset > 0 {
+        if http.statusCode == 206 {
             guard let raw = http.value(forHTTPHeaderField: "Content-Range"),
                   let parsed = parseContentRange(raw) else {
                 throw SourceError("下载续传范围无效", kind: .parse)
@@ -1081,6 +1088,16 @@ final class DownloadTaskRunner {
             }
             if let total = parsed.total, total > maxBytes {
                 throw SourceError("离线文件过大", kind: .parse)
+            }
+            if resumeOffset > 0, fileSize(resumeFile) != resumeOffset {
+                throw SourceError("下载续传范围无效", kind: .parse)
+            }
+            let stagedSize = fileSize(staged)
+            guard stagedSize == parsed.end - parsed.start + 1 else {
+                throw SourceError("下载续传内容不完整", kind: .parse)
+            }
+            if let total = parsed.total, parsed.end + 1 != total {
+                throw SourceError("下载续传内容不完整", kind: .parse)
             }
             try append(staged, to: resumeFile, maxBytes: maxBytes)
             if fm.fileExists(atPath: staged.path) {
@@ -1099,6 +1116,11 @@ final class DownloadTaskRunner {
             return resumeFile
         }
         throw SourceError("下载请求失败 HTTP \(http.statusCode)", kind: .http)
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
+            .int64Value) ?? 0
     }
 
     private static func append(_ source: URL, to destination: URL, maxBytes: Int64) throws {
@@ -1128,20 +1150,22 @@ final class DownloadTaskRunner {
         }
     }
 
-    private static func parseContentRange(_ raw: String) -> (start: Int64, total: Int64?)? {
+    private static func parseContentRange(_ raw: String) -> (start: Int64, end: Int64, total: Int64?)? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard value.lowercased().hasPrefix("bytes ") else { return nil }
         let body = value.dropFirst(6)
         let pieces = body.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let rawRange = pieces.first.map({ String($0).trimmingCharacters(in: .whitespaces) }),
-              let startPart = rawRange.split(separator: "-", maxSplits: 1).first,
-              let start = Int64(String(startPart)) else { return nil }
+        guard let rawRange = pieces.first.map({ String($0).trimmingCharacters(in: .whitespaces) }) else { return nil }
+        let bounds = rawRange.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]),
+              start >= 0, end >= start else { return nil }
         var total: Int64?
         if pieces.count > 1 {
             let rawTotal = String(pieces[1]).trimmingCharacters(in: .whitespaces)
             total = rawTotal == "*" ? nil : Int64(rawTotal)
         }
-        return (start, total)
+        if let total, total <= end { return nil }
+        return (start, end, total)
     }
 
     private static func totalFromContentRange(_ raw: String) -> Int64? {

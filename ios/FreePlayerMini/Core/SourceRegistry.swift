@@ -671,6 +671,11 @@ final class SourceRegistry: ObservableObject {
         CredentialStore.delete(sourceId: "v2auth-\(id)")
         V2AuthStateStore.shared.clearSource(sourceId: id)
         UserDefaults.standard.removeObject(forKey: "v2_device_\(id)")
+        if let manifest = parseJSONObject(record.manifestJson),
+           let ech = manifest.obj("ech"), ech.bool("enabled") {
+            let hosts = Set(ech.strList("domains").map { $0.lowercased() })
+            V2EchClient.shared.clearCookies(hosts: hosts)
+        }
         if !record.manifestJson.isEmpty, let manifest = parseJSONObject(record.manifestJson) {
             let manifestId = manifest.str("id").trimmingCharacters(in: .whitespacesAndNewlines)
             if !manifestId.isEmpty, manifestId != id {

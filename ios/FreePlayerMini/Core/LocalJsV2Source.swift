@@ -990,6 +990,7 @@ final class LocalJsV2Source: SourceAdapter {
     func logout() async throws {
         authStore.clearAuth(sourceId: sourceId)
         authStore.clearUser(sourceId: sourceId)
+        if !echDomains.isEmpty { V2EchClient.shared.clearCookies(hosts: echDomains) }
         account = .guest
         clearCaches()
     }
