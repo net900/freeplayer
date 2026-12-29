@@ -140,6 +140,21 @@ final class DownloadStore: ObservableObject {
         let fm = FileManager.default
         items = decoded.compactMap { record in
             var value = record
+            // The playable file is written only after the transfer finishes.
+            // A late progress write can leave a finished item marked downloading;
+            // restore it instead of treating the saved file as an interrupted job.
+            if value.status != "completed", !value.relativePath.isEmpty,
+               fm.fileExists(atPath: value.fileURL.path) {
+                let size = (try? fm.attributesOfItem(atPath: value.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if size > 0 {
+                    value.status = "completed"
+                    value.progress = 1
+                    value.error = nil
+                    value.partialFile = nil
+                    if value.bytes <= 0 { value.bytes = size }
+                    value.totalBytes = max(value.totalBytes, value.bytes)
+                }
+            }
             if value.isDownloading {
                 value.status = "paused"
                 value.error = "下载已中断，可继续"
@@ -396,6 +411,9 @@ final class DownloadStore: ObservableObject {
 
     private func updateProgress(id: String, progress: Double, bytes: Int64?, total: Int64?) {
         update(id) { record in
+            // Progress callbacks hop to the main actor and can arrive after the
+            // download has already been marked completed, paused, or failed.
+            guard record.isDownloading else { return }
             record.status = "downloading"
             record.progress = min(0.99, max(record.progress, progress))
             if let bytes { record.bytes = bytes }
