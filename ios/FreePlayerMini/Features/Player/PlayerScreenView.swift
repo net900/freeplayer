@@ -72,6 +72,7 @@ struct PlayerScreen: View {
     @GestureState private var boosting = false
     @GestureState private var holdDragTranslation: CGSize = .zero
     @State private var holdSpeed: Double = 2.0
+    @State private var holdSpeedAdjusted = false
     @State private var speedLocked = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
@@ -415,9 +416,10 @@ struct PlayerScreen: View {
             if held && vm.isPlaying && !vm.isTogetherGuest {
                 hideTask?.cancel()
                 holdSpeed = 2.0
+                holdSpeedAdjusted = false
                 vm.setTemporaryRate(2)
                 showHUD(speedLocked ? "2× 已锁定 · 下滑退出" : "2× 倍速 · 横滑调速 · 上滑锁定",
-                        icon: FpIcons.speed, progress: (2.0 - 1.25) / 1.75)
+                        icon: FpIcons.speed, progress: (2.0 - 1.0) / 2.0)
             } else if speedLocked, !vm.isTogetherGuest {
                 vm.setTemporaryRate(2)
                 hideHUDSoon()
@@ -439,12 +441,15 @@ struct PlayerScreen: View {
                 return
             }
             let horizontal = Double(translation.width)
-            let raw = horizontal / 140.0
+            if abs(horizontal) < 8 { return }
+            let raw = horizontal / 120.0
             let stepped = ((2.0 + raw) * 4).rounded() / 4
-            holdSpeed = min(3.0, max(1.25, stepped))
+            holdSpeed = min(3.0, max(1.0, stepped))
+            holdSpeedAdjusted = true
             vm.setTemporaryRate(holdSpeed)
-            showHUD(String(format: "%.3g× 倍速 · 上滑锁定", holdSpeed),
-                    icon: FpIcons.speed, progress: (holdSpeed - 1.25) / 1.75)
+            let label = holdSpeed <= 1.001 ? "1× 默认倍速 · 上滑锁定"
+                : String(format: "%.3g× 倍速 · 上滑锁定", holdSpeed)
+            showHUD(label, icon: FpIcons.speed, progress: (holdSpeed - 1.0) / 2.0)
         }
         .onChange(of: vm.currentEpisode?.id) { _ in
             // Android keeps the 2× lock across episode changes; only the
@@ -928,20 +933,31 @@ struct PlayerScreen: View {
                         if speedLocked, drag.translation.height > 48 {
                             speedLocked = false
                             holdSpeed = 2.0
+                            holdSpeedAdjusted = false
                             vm.setTemporaryRate(nil)
                             showHUD("已退出 2× 倍速", icon: FpIcons.speed)
                             hideHUDSoon()
                         } else if !speedLocked, drag.translation.height < -48 {
                             speedLocked = true
                             holdSpeed = 2.0
+                            holdSpeedAdjusted = false
                             vm.setTemporaryRate(2)
                             showHUD("2× 已锁定", icon: FpIcons.speed)
                             hideHUDSoon()
                         } else if speedLocked {
+                            holdSpeedAdjusted = false
                             showHUD("2× 已锁定 · 下滑退出", icon: FpIcons.speed)
                             hideHUDSoon()
-                        } else if abs(drag.translation.width) > 24 || abs(drag.translation.height) > 24 {
-                            showHUD(String(format: "倍速 %.3g×", holdSpeed), icon: FpIcons.speed)
+                        } else if holdSpeedAdjusted || abs(drag.translation.width) > 24 {
+                            let chosen = holdSpeed
+                            vm.setRate(chosen)
+                            // Apply the committed speed and restore temporary
+                            // hold state in either gesture-state ordering.
+                            vm.setTemporaryRate(nil)
+                            holdSpeedAdjusted = false
+                            let label = chosen <= 1.001 ? "已切换为 1× 默认倍速"
+                                : String(format: "已切换为 %.3g× 倍速", chosen)
+                            showHUD(label, icon: FpIcons.speed)
                             hideHUDSoon()
                         } else {
                             hideHUDSoon()
