@@ -922,15 +922,12 @@ struct FpOfflineBar: View {
             Image(systemName: FpIcons.wifi).font(.system(size: 12)).accessibilityHidden(true)
             Text("当前离线，展示本地内容").fpFont(.micro).lineLimit(1)
         }
-        .foregroundStyle(FpColor.text2)
+        .foregroundStyle(FpColor.text)
         .padding(.horizontal, FpSpacing.x4)
-        .padding(.vertical, FpSpacing.x1)
+        .frame(minHeight: 34)
+        .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.10))
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 32)
-        .background(FpColor.surfaceRaised)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(FpColor.divider).frame(height: 1).accessibilityHidden(true)
-        }
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("当前离线，展示本地内容")
     }
@@ -1407,12 +1404,7 @@ struct FpToastView: View {
         }
         .padding(.horizontal, FpSpacing.x4)
         .padding(.vertical, 11)
-        .background(FpColor.surfaceElevated, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(FpColor.borderStrong.opacity(0.75), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: Color.black.opacity(0.28), radius: 16, y: 8)
+        .fpLiquidGlass(in: Capsule())
         .accessibilityElement(children: .combine)
     }
 }

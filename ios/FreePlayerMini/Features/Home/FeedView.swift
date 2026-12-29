@@ -141,14 +141,14 @@ struct FeedView: View {
                         .fpFont(.title).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .padding(.vertical, FpSpacing.x2)
-                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.22))
                         .allowsHitTesting(false)
                 } else if speedLocked && pool.isPlaying {
                     Text("2× 已锁定")
                         .fpFont(.micro).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .frame(minHeight: 28)
-                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.22))
                         .allowsHitTesting(false)
                 }
                 overlayStates
