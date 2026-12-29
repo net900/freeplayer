@@ -1574,7 +1574,7 @@ struct LibraryView: View {
                 guard !Task.isCancelled, registry.active === source, revision == loadToken.value,
                       registry.account.loggedIn == loggedIn, registry.account.userId == accountId else { return }
                 var seen = Set<EpisodeReference>()
-                let nextLikes = page.items.compactMap { item in
+                let nextLikes: [LibraryEntry] = page.items.compactMap { item in
                     let episodeID = item.extraString("vid")
                     guard !item.id.isEmpty, seen.insert(EpisodeReference(itemId: item.id, episodeId: episodeID)).inserted else { return nil }
                     return LibraryEntry(sourceId: source.record.id, itemId: item.id, title: item.title, cover: item.cover,
