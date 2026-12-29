@@ -551,7 +551,6 @@ struct CategoryView: View {
                 if let error { FpInlineError(message: error) { Task { await load(reset: false) } } }
                 if loadingMore { FpLoadingView(text: "加载更多…") }
             }
-            .scrollBounceBehavior(.basedOnSize)
             .padding(.bottom, FpSpacing.x8)
         }
     }

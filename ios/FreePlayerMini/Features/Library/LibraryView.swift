@@ -206,7 +206,6 @@ struct LibraryView: View {
                 .padding(.top, FpSpacing.x2)
                 .padding(.bottom, FpSpacing.x8)
             }
-            .scrollBounceBehavior(.basedOnSize)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if selecting {
                 batchBar

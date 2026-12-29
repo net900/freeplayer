@@ -353,7 +353,6 @@ struct V2PageView: View {
                 .onChange(of: vm.scrollEpoch) { _ in
                     proxy.scrollTo("top", anchor: .top)
                 }
-                .scrollBounceBehavior(.basedOnSize)
             }
             if vm.displaysPager { pagerBar }
             if vm.canLoadMore {

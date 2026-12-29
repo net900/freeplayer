@@ -361,7 +361,6 @@ struct SearchView: View {
             .padding(.top, FpSpacing.x2)
             .padding(.bottom, FpSpacing.x8)
         }
-        .scrollBounceBehavior(.basedOnSize)
     }
 
     private func historySection(_ vm: SearchViewModel) -> some View {
@@ -552,7 +551,6 @@ struct SearchView: View {
                     }
                     .padding(.bottom, FpSpacing.x8)
                 }
-                .scrollBounceBehavior(.basedOnSize)
             }
         }
     }

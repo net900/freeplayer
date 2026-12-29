@@ -761,7 +761,6 @@ struct DetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, FpSpacing.x8)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .ignoresSafeArea(edges: .top)
     }

@@ -343,7 +343,6 @@ struct DiscoverScroll<Content: View>: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .scrollBounceBehavior(.basedOnSize)
             .onAppear { scrollIfRequested(proxy) }
             .onChange(of: topRequest) { _ in scrollIfRequested(proxy) }
         }

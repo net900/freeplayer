@@ -113,7 +113,6 @@ struct LoginSheet: View {
             }
             .id(method)
             .scrollDismissesKeyboard(.interactively)
-            .scrollBounceBehavior(.basedOnSize)
         }
         .background(FpCanvas())
         .task {

@@ -81,7 +81,6 @@ struct SettingsView: View {
                 .padding(.vertical, FpSpacing.x4)
                 .frame(maxWidth: 720)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)

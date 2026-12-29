@@ -244,7 +244,6 @@ struct ShowcaseView: View {
                     .padding(.bottom, FpSpacing.x12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .scrollBounceBehavior(.basedOnSize)
                 }
             }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

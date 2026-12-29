@@ -152,7 +152,6 @@ struct PersonView: View {
                 .padding(.top, FpSpacing.x2)
                 .padding(.bottom, FpSpacing.x8)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)

@@ -416,7 +416,6 @@ struct CommentsSheet: View {
                     }
                 }
                 .padding(.bottom, FpSpacing.x4)
-                .scrollBounceBehavior(.basedOnSize)
             }
             .scrollDismissesKeyboard(.interactively)
         }
@@ -941,7 +940,6 @@ private struct ReplyThreadContent: View {
                     }
                     .padding(.bottom, FpSpacing.x4)
                 }
-                .scrollBounceBehavior(.basedOnSize)
             }
             if vm.source.supports(Cap.commentsReply) {
                 VStack(alignment: .leading, spacing: 0) {
