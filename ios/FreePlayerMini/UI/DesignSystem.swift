@@ -203,6 +203,23 @@ enum FpTouch {
     static let bottomNav: CGFloat = 56
 }
 
+extension UiDisplay {
+    /// Poster aspect ratio for the active source. Landscape catalog sources
+    /// (for example THISAV2 / OnlyAV) must never be cropped into portrait tiles.
+    var coverAspectRatio: CGFloat { landscape() ? 16.0 / 9.0 : 3.0 / 4.0 }
+}
+
+/// Shared catalog grid: wide two-column cards for landscape sources and
+/// comfortable three-column posters for portrait catalogs on phones.
+func fpPosterGridColumns(landscape: Bool) -> [GridItem] {
+    if landscape {
+        return [GridItem(.adaptive(minimum: 156, maximum: 300),
+                         spacing: FpSpacing.x3, alignment: .top)]
+    }
+    return [GridItem(.adaptive(minimum: 104, maximum: 176),
+                     spacing: FpSpacing.x2, alignment: .top)]
+}
+
 enum FpRadius {
     static let sm: CGFloat = 8
     static let md: CGFloat = 12

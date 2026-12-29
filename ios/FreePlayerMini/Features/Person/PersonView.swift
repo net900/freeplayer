@@ -130,8 +130,10 @@ struct PersonView: View {
         return name.isEmpty ? (initialName.isEmpty ? "用户主页" : initialName) : name
     }
 
+    @Environment(\.fpDisplay) private var display
+
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: 100, maximum: 176), spacing: FpSpacing.x3, alignment: .top)]
+        fpPosterGridColumns(landscape: display.landscape())
     }
 
     var body: some View {

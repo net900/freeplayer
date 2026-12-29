@@ -312,10 +312,17 @@ struct V2PageView: View {
         _vm = StateObject(wrappedValue: V2PageViewModel(source: source, request: request))
     }
 
+    private var landscapeDisplay: Bool {
+        source.uiManifest.display.landscape()
+    }
+
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: vm.layout == "data" ? 132 : 100,
-                            maximum: vm.layout == "data" ? 220 : 176),
-                  spacing: FpSpacing.x3, alignment: .top)]
+        if landscapeDisplay {
+            return fpPosterGridColumns(landscape: true)
+        }
+        return [GridItem(.adaptive(minimum: vm.layout == "data" ? 132 : 100,
+                                   maximum: vm.layout == "data" ? 220 : 176),
+                         spacing: FpSpacing.x3, alignment: .top)]
     }
 
     var body: some View {
@@ -498,10 +505,10 @@ struct V2PageView: View {
             hotSearchContent
         } else if vm.loading && vm.items.isEmpty && vm.dataRows.isEmpty {
             DiscoverSkeleton(ratio: vm.layout == "data"
-                             ? (source.uiManifest.display.landscape() ? 16.0 / 9.0 : 1.0)
+                             ? (landscapeDisplay ? 16.0 / 9.0 : 1.0)
                              : nil,
-                             minWidth: vm.layout == "data" ? 132 : 100,
-                             maxWidth: vm.layout == "data" ? 220 : 176)
+                             minWidth: landscapeDisplay ? 156 : (vm.layout == "data" ? 132 : 100),
+                             maxWidth: landscapeDisplay ? 300 : (vm.layout == "data" ? 220 : 176))
         } else if let error = vm.error, vm.items.isEmpty && vm.dataRows.isEmpty {
             FpStateView(
                 icon: FpIcons.warning, title: "页面加载失败", message: error,

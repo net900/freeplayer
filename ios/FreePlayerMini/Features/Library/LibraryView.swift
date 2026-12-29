@@ -40,6 +40,7 @@ struct LibraryView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.fpDisplay) private var display
     @StateObject private var downloadStore = DownloadStore.shared
 
     @State private var tab: LibraryTab = .history
@@ -79,7 +80,9 @@ struct LibraryView: View {
     @State private var selecting = false
     @State private var selected: Set<String> = []
     @State private var showAccount = false
-    private let libraryColumns = [GridItem(.adaptive(minimum: 100, maximum: 170), spacing: FpSpacing.x2, alignment: .top)]
+    private var libraryColumns: [GridItem] {
+        fpPosterGridColumns(landscape: display.landscape())
+    }
 
     private var source: (any SourceAdapter)? { registry.active }
     private var sourceId: String { source?.record.id ?? "" }
@@ -361,14 +364,15 @@ struct LibraryView: View {
         let finished = HistoryCompletion.isFinished(entry: entry, progress: rows)
         let latest = HistoryCompletion.progressRow(for: entry, in: rows)
         let shownProgress: Double = finished ? 1 : (latest.map { $0.done ? 0 : $0.progress } ?? entry.progress)
+        let landscape = display.landscape()
         return HStack(alignment: .center, spacing: FpSpacing.x2) {
             Button {
                 continuePlayback(entry)
             } label: {
                 HStack(alignment: .center, spacing: FpSpacing.x3) {
-                    FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0,
+                    FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio,
                                   fallbackTitle: entry.title)
-                        .frame(width: 80, height: 104)
+                        .frame(width: landscape ? 128 : 80, height: landscape ? 72 : 104)
                         .overlay(alignment: .bottom) {
                             if shownProgress > 0 {
                                 FpProgressLine(progress: min(1, shownProgress), tint: FpColor.cinemaAccent, thickness: 3)
@@ -626,8 +630,8 @@ struct LibraryView: View {
                 openEntry(entry)
             } label: {
                 HStack(spacing: FpSpacing.x3) {
-                    FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0, fallbackTitle: entry.title)
-                        .frame(width: 56)
+                    FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio, fallbackTitle: entry.title)
+                        .frame(width: display.landscape() ? 104 : 56)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text).lineLimit(2)
                         Text(entry.reserveDate.isEmpty ? "有更新时提醒" : entry.reserveDate)
@@ -658,8 +662,8 @@ struct LibraryView: View {
                 openEntry(entry)
             } label: {
                 HStack(spacing: FpSpacing.x3) {
-                    FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0, fallbackTitle: entry.title)
-                        .frame(width: 56)
+                    FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio, fallbackTitle: entry.title)
+                        .frame(width: display.landscape() ? 104 : 56)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text).lineLimit(2)
                         Text(entry.reserveDate.isEmpty ? (entry.online ? "已上线" : "等待上线") : entry.reserveDate)
@@ -734,16 +738,17 @@ struct LibraryView: View {
                 guard entry.isCompleted, let source else { return }
                 openDownload(entry, source: source)
             } label: {
+                let coverWidth: CGFloat = display.landscape() ? 112 : 64
                 ZStack(alignment: .bottom) {
                     FpRemoteImage(url: entry.cover,
-                                  ratio: source?.uiManifest.display.landscape() == true ? 16.0 / 9.0 : 3.0 / 4.0,
+                                  ratio: display.coverAspectRatio,
                                   fallbackTitle: entry.title)
-                        .frame(width: source?.uiManifest.display.landscape() == true ? 96 : 64)
+                        .frame(width: coverWidth)
                     if entry.isDownloading {
                         FpProgressLine(progress: entry.progress)
                     }
                 }
-                .frame(width: 64)
+                .frame(width: coverWidth)
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
@@ -897,7 +902,7 @@ struct LibraryView: View {
         LazyVGrid(columns: libraryColumns, spacing: FpSpacing.x4) {
             ForEach(0..<6, id: \.self) { _ in
                 VStack(spacing: 6) {
-                    FpSkeleton(height: 148)
+                    FpSkeleton(height: display.landscape() ? 96 : 148)
                     FpSkeleton(height: 12)
                 }
             }
@@ -1673,11 +1678,12 @@ struct LibraryPosterCell: View {
     let selected: Bool
     var episodeCaption: String? = nil
     let action: () -> Void
+    @Environment(\.fpDisplay) private var display
 
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 4) {
-                FpRemoteImage(url: entry.cover, ratio: 3.0 / 4.0,
+                FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio,
                               fallbackTitle: entry.title)
                     .overlay(alignment: .topTrailing) {
                         if selecting {

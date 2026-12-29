@@ -1317,7 +1317,8 @@ struct PlayerScreen: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                             ForEach(vm.series) { work in
-                                FpPosterCard(item: work) {
+                                FpPosterCard(item: work,
+                                             width: source.uiManifest.display.landscape() ? 216 : 132) {
                                     resumeAfterDetail = vm.hasPlaybackIntent
                                     vm.pause()
                                     selectedWork = work

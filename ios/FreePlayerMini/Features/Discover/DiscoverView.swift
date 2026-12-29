@@ -344,22 +344,26 @@ struct DiscoverScroll<Content: View>: View {
     }
 }
 
-private let posterColumns = [GridItem(.adaptive(minimum: 90, maximum: 154), spacing: FpSpacing.x2, alignment: .top)]
-
 struct DiscoverSkeleton: View {
     var ratio: CGFloat? = nil
     var count: Int = 8
-    var minWidth: CGFloat = 90
-    var maxWidth: CGFloat = 154
+    var minWidth: CGFloat? = nil
+    var maxWidth: CGFloat? = nil
     @Environment(\.fpDisplay) private var display
 
     private var resolvedRatio: CGFloat {
-        ratio ?? (display.landscape() ? 16.0 / 9.0 : 3.0 / 4.0)
+        ratio ?? display.coverAspectRatio
+    }
+
+    private var columns: [GridItem] {
+        if let minWidth, let maxWidth {
+            return [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth),
+                             spacing: FpSpacing.x3, alignment: .top)]
+        }
+        return fpPosterGridColumns(landscape: display.landscape())
     }
 
     var body: some View {
-        let columns = [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth),
-                                spacing: FpSpacing.x2, alignment: .top)]
         LazyVGrid(columns: columns, alignment: .leading, spacing: FpSpacing.x4) {
             ForEach(0..<count, id: \.self) { _ in
                 FpPosterSkeleton(ratio: resolvedRatio)
@@ -380,9 +384,11 @@ struct DiscoverGrid: View {
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var player: PlayerCoordinator
+    @Environment(\.fpDisplay) private var display
 
     var body: some View {
-        LazyVGrid(columns: posterColumns, spacing: FpSpacing.x4) {
+        LazyVGrid(columns: fpPosterGridColumns(landscape: display.landscape()),
+                  spacing: FpSpacing.x4) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 Group {
                     let source = registry.active
@@ -393,7 +399,8 @@ struct DiscoverGrid: View {
                         FpPosterCard(item: item, subtitle: item.displaySubtitle, width: nil) { open(item) }
                     } else {
                         VStack(alignment: .leading) {
-                            FpRemoteImage(url: item.cover, fallbackTitle: item.title)
+                            FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
+                                          fallbackTitle: item.title)
                             Text(item.title).fpFont(.body).foregroundStyle(FpColor.text).lineLimit(2)
                         }
                     }

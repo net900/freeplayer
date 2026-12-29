@@ -577,13 +577,15 @@ struct SearchView: View {
 struct SearchRow: View {
     let item: Item
     let action: () -> Void
+    @Environment(\.fpDisplay) private var display
 
     var body: some View {
         Button(action: action) {
             HStack(alignment: .top, spacing: FpSpacing.x3) {
-                FpRemoteImage(url: item.cover, ratio: 3.0 / 4.0,
+                FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
                               fallbackTitle: item.title)
-                    .frame(width: 76).clipShape(RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                    .frame(width: display.landscape() ? 128 : 76)
+                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
                 VStack(alignment: .leading, spacing: 6) {
                     Text(item.title)
                         .fpFont(.title).fontWeight(.medium)

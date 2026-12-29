@@ -470,6 +470,7 @@ struct RankPoster: View {
     let item: Item
     let rank: Int
     let action: (() -> Void)?
+    @Environment(\.fpDisplay) private var display
 
     var body: some View {
         Group {
@@ -484,10 +485,11 @@ struct RankPoster: View {
 
     private var poster: some View {
         VStack(alignment: .leading, spacing: FpSpacing.x1) {
-            FpRemoteImage(url: item.cover, fallbackTitle: item.title)
+            FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
+                          fallbackTitle: item.title)
                 .overlay(alignment: .bottomLeading) {
                     LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 60).allowsHitTesting(false)
+                        .frame(height: display.landscape() ? 54 : 60).allowsHitTesting(false)
                     Text(String(rank)).font(.system(size: rank <= 3 ? 36 : 26, weight: .heavy, design: .rounded))
                         .monospacedDigit().foregroundStyle(rank <= 3 ? FpColor.cinemaAccent : Color.white)
                         .padding(.horizontal, FpSpacing.x2).padding(.bottom, 4)

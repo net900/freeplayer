@@ -534,7 +534,7 @@ struct ShowcaseView: View {
         } : nil
         let landscape = source.uiManifest.display.landscape()
         let cardWidth = landscape
-            ? max(160, min(224, width * 0.38))
+            ? max(208, min(300, width * 0.62))
             : max(110, min(154, width * 0.29))
         return VStack(alignment: .leading, spacing: FpSpacing.x2) {
             HStack(alignment: .firstTextBaseline, spacing: FpSpacing.x2) {
@@ -653,6 +653,7 @@ struct ShowcaseView: View {
     private func skeleton(width: CGFloat, margin: CGFloat) -> some View {
         let cardWidth = max(200, width - margin * 2)
         let heroHeight = max(196, min(330, cardWidth * 0.68))
+        let shelfCardHeight: CGFloat = source.uiManifest.display.landscape() ? 96 : 154
         return VStack(alignment: .leading, spacing: FpSpacing.x5) {
             RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
                 .fill(FpColor.surfaceStrong)
@@ -668,9 +669,9 @@ struct ShowcaseView: View {
                 VStack(alignment: .leading, spacing: FpSpacing.x2) {
                     FpSkeleton(height: 20).frame(width: 116)
                     HStack(spacing: FpSpacing.x3) {
-                        FpSkeleton(height: 154)
-                        FpSkeleton(height: 154)
-                        FpSkeleton(height: 154)
+                        FpSkeleton(height: shelfCardHeight)
+                        FpSkeleton(height: shelfCardHeight)
+                        FpSkeleton(height: shelfCardHeight)
                     }
                 }
                 .padding(.horizontal, margin)

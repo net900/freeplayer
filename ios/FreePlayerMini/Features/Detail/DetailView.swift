@@ -587,9 +587,14 @@ struct DetailView: View {
     @State private var showLogin = false
     @State private var loginAccepted = false
     @State private var afterLogin: (() -> Void)?
-    @State private var rejectedBackdrop = ""
+    @State private var rejectedHeroPaths: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.fpDisplay) private var display
+    @Environment(\.colorScheme) private var scheme
+    @State private var episodeGroup = 0
+    @State private var episodeDescending = false
+    @State private var episodeUserBrowsing = false
 
     init(source: any SourceAdapter, library: LibraryStore, itemId: String,
          initialTitle: String, initialCover: String, itemType: String,
@@ -608,26 +613,30 @@ struct DetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            FpTopBar(title: "", onBack: { dismiss() }) {
-                if onPlay == nil && source.supports(Cap.search) {
-                    FpIconButton(icon: FpIcons.search, label: "搜索") { navigation.open(.search) }
+        GeometryReader { geo in
+            ZStack(alignment: .top) {
+                Group {
+                    if vm.loading && vm.item == nil {
+                        skeleton
+                    } else if let error = vm.error, vm.item == nil {
+                        FpStateView(
+                            icon: FpIcons.warning,
+                            title: "详情加载失败",
+                            message: error,
+                            actionTitle: "重试",
+                            action: { Task { await load() } },
+                            secondaryTitle: "返回",
+                            secondaryAction: { dismiss() }
+                        )
+                        .padding(.top, 56)
+                    } else {
+                        content(width: geo.size.width)
+                    }
                 }
-            }
-            if vm.loading && vm.item == nil {
-                skeleton
-            } else if let error = vm.error, vm.item == nil {
-                FpStateView(
-                    icon: FpIcons.warning,
-                    title: "详情加载失败",
-                    message: error,
-                    actionTitle: "重试",
-                    action: { Task { await load() } },
-                    secondaryTitle: "返回",
-                    secondaryAction: { dismiss() }
-                )
-            } else {
-                content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                detailTopControls
+                    .padding(.top, geo.safeAreaInsets.top)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -713,17 +722,19 @@ struct DetailView: View {
         }
     }
 
-    private var content: some View {
+    private func content(width: CGFloat) -> some View {
         ScrollView {
             VStack(spacing: 0) {
-                detailHero
+                detailHero(width: width)
                 VStack(alignment: .leading, spacing: FpSpacing.x5) {
-                    // Keep every collection/reservation action directly under the
-                    // hero, wrapped in an adaptive grid instead of a hidden
-                    // horizontal scroller that buries later actions.
+                    if vm.canPlay {
+                        playbackAction
+                            .padding(.top, -22)
+                    }
                     actionRow
                     if source.supports(Cap.episodes) && source.supports(Cap.play)
-                        && (vm.episodes.count != 1 || !vm.episodeCursor.isEmpty) {
+                        && (vm.episodes.count != 1 || !vm.episodeCursor.isEmpty
+                            || vm.displayItem.episodeCount > 1) {
                         episodeSection
                     }
                     if !vm.displayItem.description.isEmpty { synopsis }
@@ -749,6 +760,45 @@ struct DetailView: View {
                 .padding(.bottom, FpSpacing.x8)
             }
         }
+        .ignoresSafeArea(edges: .top)
+    }
+
+    private var detailTopControls: some View {
+        let overHero = vm.item != nil
+        return HStack(spacing: FpSpacing.x2) {
+            detailTopButton(icon: FpIcons.back, label: "返回", overHero: overHero) { dismiss() }
+            Spacer(minLength: FpSpacing.x2)
+            if onPlay == nil && source.supports(Cap.search) {
+                detailTopButton(icon: FpIcons.search, label: "搜索", overHero: overHero) {
+                    navigation.open(.search)
+                }
+            }
+        }
+        .padding(.horizontal, FpSpacing.x3)
+        .padding(.top, FpSpacing.x1)
+    }
+
+    private func detailTopButton(icon: String, label: String, overHero: Bool,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(overHero ? Color.white : FpColor.text)
+                .frame(width: 44, height: 44)
+                .background {
+                    if overHero {
+                        Circle().fill(Color.black.opacity(0.36))
+                    }
+                }
+                .overlay {
+                    if overHero {
+                        Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel(label)
     }
 
     private var sectionRule: some View {
@@ -756,77 +806,202 @@ struct DetailView: View {
             .padding(.horizontal, FpSpacing.x4).accessibilityHidden(true)
     }
 
-    private var detailHero: some View {
+    private func heroArtworkPath(_ item: Item) -> String? {
+        let backdrop = item.extraString("backdrop")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !backdrop.isEmpty, !rejectedHeroPaths.contains(backdrop),
+           (display.landscape() || backdrop != item.cover),
+           FpArtwork.validURL(backdrop) != nil {
+            return backdrop
+        }
+        if display.landscape(), !item.cover.isEmpty, !rejectedHeroPaths.contains(item.cover),
+           FpArtwork.validURL(item.cover) != nil {
+            return item.cover
+        }
+        return nil
+    }
+
+    private func detailHero(width: CGFloat) -> some View {
         let item = vm.displayItem
-        let path = item.extraString("backdrop").trimmingCharacters(in: .whitespacesAndNewlines)
-        let wide = !path.isEmpty && path != item.cover && path != rejectedBackdrop
-        let portrait = !wide && !item.cover.isEmpty && !typeSize.isAccessibilitySize
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .bottom, spacing: FpSpacing.x4) {
-                if portrait {
-                    FpRemoteImage(url: item.cover, ratio: 2.0 / 3, fallbackTitle: item.title)
-                        .frame(width: 88).clipped().accessibilityHidden(true)
+        let widePath = heroArtworkPath(item)
+        let isWide = widePath != nil
+        let height: CGFloat
+        if isWide {
+            height = min(max(width * (display.landscape() ? 0.74 : 0.88), 280), 540)
+        } else {
+            height = min(max(width * 0.96, 330), 560)
+        }
+        let topTint = scheme == .dark ? Color.black : FpColor.bg
+        return ZStack(alignment: .bottomLeading) {
+            if let widePath {
+                FpFillImage(url: widePath,
+                            onInvalidBanner: { rejectedHeroPaths = rejectedHeroPaths.union([widePath]) },
+                            maximumCropScale: 1.6)
+                    .frame(width: width, height: height)
+                    .clipped()
+            } else {
+                ZStack {
+                    FpInkAtmosphere()
+                    if !item.cover.isEmpty {
+                        FpFillImage(url: item.cover, maximumCropScale: 2.2)
+                            .blur(radius: 28)
+                            .opacity(0.55)
+                    }
+                    Color.black.opacity(0.30)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(item.title).fpFont(portrait ? .display : .marquee)
-                        .foregroundStyle(FpColor.cinemaText).accessibilityAddTraits(.isHeader)
-                        .fixedSize(horizontal: false, vertical: true)
+                .frame(width: width, height: height)
+                .clipped()
+            }
+            LinearGradient(
+                stops: [
+                    .init(color: topTint.opacity(scheme == .dark ? 0.58 : 0.92), location: 0),
+                    .init(color: topTint.opacity(scheme == .dark ? 0.12 : 0.36), location: 0.20),
+                    .init(color: .black.opacity(0.10), location: 0.40),
+                    .init(color: .black.opacity(0.60), location: 0.68),
+                    .init(color: .black.opacity(0.94), location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+            .frame(width: width, height: height)
+            .allowsHitTesting(false)
+
+            VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                if !item.badges.isEmpty || !item.tags.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(item.badges.prefix(2)), id: \.self) { badge in
+                            Text(badge)
+                                .fpFont(.micro).fontWeight(.semibold)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: 26)
+                                .background(Color.white.opacity(0.16), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8))
+                        }
+                        ForEach(Array(item.tags.prefix(3)), id: \.self) { tag in
+                            Text(tag)
+                                .fpFont(.micro)
+                                .foregroundStyle(FpColor.cinemaAccent)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                if isWide {
+                    Text(item.title)
+                        .fpFont(width > 600 ? .marquee : .display)
+                        .foregroundStyle(.white)
+                        .lineLimit(3)
+                        .minimumScaleFactor(0.82)
+                        .multilineTextAlignment(.leading)
+                        .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
+                        .accessibilityAddTraits(.isHeader)
                     if !metaLine.isEmpty {
-                        Text(metaLine).fpFont(.body).foregroundStyle(FpColor.cinemaText2)
+                        Text(metaLine).fpFont(.body).foregroundStyle(.white.opacity(0.78))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if !item.tags.isEmpty {
-                        Text(item.tags.prefix(3).joined(separator: "    ")).fpFont(.micro)
-                            .foregroundStyle(FpColor.cinemaAccent).lineLimit(2)
+                } else {
+                    HStack(alignment: .bottom, spacing: FpSpacing.x4) {
+                        if !typeSize.isAccessibilitySize, !item.cover.isEmpty {
+                            FpRemoteImage(url: item.cover, ratio: 2.0 / 3.0,
+                                          fallbackTitle: item.title)
+                                .frame(width: 106)
+                                .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                                        .allowsHitTesting(false)
+                                }
+                                .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+                                .accessibilityHidden(true)
+                        }
+                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+                            Text(item.title)
+                                .fpFont(.display)
+                                .foregroundStyle(.white)
+                                .lineLimit(3)
+                                .minimumScaleFactor(0.82)
+                                .multilineTextAlignment(.leading)
+                                .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
+                                .accessibilityAddTraits(.isHeader)
+                            if !metaLine.isEmpty {
+                                Text(metaLine).fpFont(.body).foregroundStyle(.white.opacity(0.78))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            if vm.canPlay { playbackAction }
+            .frame(maxWidth: 760, alignment: .leading)
+            .padding(.horizontal, FpSpacing.x4)
+            .padding(.bottom, vm.canPlay ? 44 : FpSpacing.x5)
+            .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: 728, alignment: .leading)
-        .padding(.horizontal, FpSpacing.x4).padding(.bottom, 18)
-        .padding(.top, wide ? 114 : 18)
-        .frame(maxWidth: .infinity, alignment: .bottom)
-        .background {
-            ZStack(alignment: .top) {
-                FpColor.cinemaBg
-                if wide {
-                    FpFillImage(url: path, onInvalidBanner: { rejectedBackdrop = path }, maximumCropScale: 1.15)
-                    VStack(spacing: 0) {
-                        LinearGradient(colors: [.clear, FpColor.cinemaBg.opacity(0.84)],
-                                       startPoint: .top, endPoint: .bottom).frame(height: 114)
-                        LinearGradient(colors: [FpColor.cinemaBg.opacity(0.84), FpColor.cinemaBg],
-                                       startPoint: .top, endPoint: .bottom)
-                    }
-                } else { FpInkAtmosphere() }
-            }.clipped().accessibilityHidden(true)
-        }
+        .frame(width: width, height: height)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0,
+                                          bottomLeadingRadius: 30,
+                                          bottomTrailingRadius: 30,
+                                          topTrailingRadius: 0,
+                                          style: .continuous))
+        .accessibilityElement(children: .contain)
     }
 
     private var playbackAction: some View {
         let position = vm.currentPosition(for: vm.currentEpisode)
         let fraction = vm.currentEpisode.flatMap { vm.progress(for: $0)?.progress }
             ?? vm.historyEntry?.progress ?? 0
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 12))
         return Button { play(vm.currentEpisode) } label: {
-            layout {
-                Label(playTitle, systemImage: FpIcons.playFill).fpFont(.title)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if position > 0 {
-                    Text(fpDuration(position)).fpFont(.body).monospacedDigit()
+            HStack(spacing: FpSpacing.x3) {
+                ZStack {
+                    Circle().fill(FpColor.onAccent.opacity(0.14))
+                    Image(systemName: FpIcons.playFill)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(FpColor.onAccent)
+                        .offset(x: 1)
                 }
+                .frame(width: 38, height: 38)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(playTitle)
+                        .fpFont(.title).fontWeight(.bold)
+                        .foregroundStyle(FpColor.onAccent)
+                        .lineLimit(1)
+                    if position > 0 {
+                        Text("上次看到 \(fpDuration(position))")
+                            .fpFont(.micro).monospacedDigit()
+                            .foregroundStyle(FpColor.onAccent.opacity(0.72))
+                    } else if !source.record.name.isEmpty {
+                        Text(source.record.name)
+                            .fpFont(.micro).lineLimit(1)
+                            .foregroundStyle(FpColor.onAccent.opacity(0.72))
+                    }
+                }
+                Spacer(minLength: FpSpacing.x2)
+                Image(systemName: FpIcons.chevronRight)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(FpColor.onAccent.opacity(0.72))
+                    .accessibilityHidden(true)
             }
-            .foregroundStyle(FpColor.cinemaAccent)
-            .padding(.vertical, 10).frame(minHeight: 50)
+            .padding(.horizontal, FpSpacing.x4)
+            .padding(.vertical, 12)
+            .frame(minHeight: 64)
+            .background {
+                LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.86)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
             .overlay(alignment: .bottom) {
                 if position > 0, fraction > 0 {
-                    FpProgressLine(progress: fraction, tint: FpColor.cinemaAccent, thickness: 3)
+                    FpProgressLine(progress: min(1, max(0, fraction)),
+                                   tint: FpColor.onAccent, thickness: 3)
+                        .padding(.horizontal, FpRadius.lg)
                 }
             }
-            .contentShape(Rectangle())
-        }.buttonStyle(FpCardButtonStyle())
+            .contentShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .padding(.horizontal, FpSpacing.x4)
+        .accessibilityLabel(playTitle)
+        .accessibilityValue(position > 0 ? "上次看到 \(fpDuration(position))" : "")
     }
 
     private var synopsis: some View {
@@ -837,7 +1012,7 @@ struct DetailView: View {
                 }
             } label: {
                 HStack {
-                    Text("简介").fpFont(.title).foregroundStyle(FpColor.text)
+                    Text("简介").fpFont(.section).foregroundStyle(FpColor.text)
                     Spacer()
                     Image(systemName: FpIcons.chevronDown).font(.subheadline.weight(.medium))
                         .rotationEffect(.degrees(vm.descriptionExpanded ? 180 : 0))
@@ -858,7 +1033,8 @@ struct DetailView: View {
     }
 
     private var actionRow: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72, maximum: 180), spacing: 6)], spacing: 6) {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: FpSpacing.x2) {
             if source.supportsCloudCollections {
                 let item = vm.displayItem
                 let saved = registry.isCloudFavorite(item)
@@ -933,14 +1109,10 @@ struct DetailView: View {
                     openComments()
                 }
             }
+            }
+            .padding(.horizontal, FpSpacing.x4)
+            .padding(.vertical, 2)
         }
-        .padding(6)
-        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
-                .stroke(FpColor.divider, lineWidth: 1)
-        )
-        .padding(.horizontal, FpSpacing.x4)
     }
 
     private func statRow(_ values: EpisodeInteractions) -> some View {
@@ -953,6 +1125,10 @@ struct DetailView: View {
             }
         }
         .padding(.horizontal, FpSpacing.x4)
+    }
+
+    private var shelfPosterWidth: CGFloat {
+        display.landscape() ? 216 : (typeSize.isAccessibilitySize ? 156 : 132)
     }
 
     @ViewBuilder private func workShelf(_ title: String, items: [Item], loading: Bool, error: String?, album: Bool) -> some View {
@@ -969,17 +1145,20 @@ struct DetailView: View {
                         LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                             ForEach(items) { item in
                                 if onPlay == nil {
-                                    FpPosterCard(item: item) { navigation.openDetail(item) }
+                                    FpPosterCard(item: item, width: shelfPosterWidth) {
+                                        navigation.openDetail(item)
+                                    }
                                 } else {
                                     NavigationLink {
                                         DetailView(source: source, library: library, itemId: item.id, initialTitle: item.title,
                                                    initialCover: item.cover, itemType: item.type, onPlay: onPlay)
                                     } label: {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            FpRemoteImage(url: item.cover, fallbackTitle: item.title)
+                                            FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
+                                                          fallbackTitle: item.title)
                                             Text(item.title).fpFont(.body).lineLimit(2)
                                         }
-                                        .frame(width: 116)
+                                        .frame(width: shelfPosterWidth)
                                     }
                                     .buttonStyle(FpCardButtonStyle())
                                 }
@@ -1151,7 +1330,7 @@ struct DetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                             ForEach(visible) { item in
-                                FpPosterCard(item: item, width: 132) {
+                                FpPosterCard(item: item, width: shelfPosterWidth) {
                                     navigation.openDetail(item)
                                 }
                             }
@@ -1201,75 +1380,240 @@ struct DetailView: View {
         }
     }
 
+    private var episodePageSize: Int { 24 }
+
+    private var detailOrderedEpisodes: [Episode] {
+        let base = Episode.ordered(vm.episodes)
+        return episodeDescending ? Array(base.reversed()) : base
+    }
+
+    private var detailEpisodeGroupCount: Int {
+        max(1, (detailOrderedEpisodes.count + episodePageSize - 1) / episodePageSize)
+    }
+
+    private var currentDetailEpisodeGroup: Int? {
+        let ordered = detailOrderedEpisodes
+        guard !ordered.isEmpty, let current = vm.currentEpisode else { return nil }
+        if let index = ordered.firstIndex(where: {
+            $0.id == current.id
+                || (!current.id.isEmpty
+                    && ($0.extraString("nid") == current.id || $0.extraString("vid") == current.id))
+        }) {
+            return index / episodePageSize
+        }
+        guard current.index > 0 else { return nil }
+        if let index = ordered.firstIndex(where: { $0.index == current.index }) {
+            return index / episodePageSize
+        }
+        return nil
+    }
+
+    private func detailEpisodeRangeLabel(_ ordered: [Episode], group: Int) -> String {
+        let start = min(ordered.count, group * episodePageSize)
+        let end = min(start + episodePageSize, ordered.count)
+        guard start < end else { return "" }
+        let indices = ordered[start..<end].map(\.index).filter { $0 > 0 }
+        let low = indices.min() ?? (start + 1)
+        let high = indices.max() ?? end
+        return low == high ? "\(low)" : "\(low)-\(high)"
+    }
+
+    private func syncEpisodeGroupToCurrent() {
+        let count = max(0, detailEpisodeGroupCount - 1)
+        if let current = currentDetailEpisodeGroup {
+            episodeGroup = min(max(current, 0), count)
+        } else {
+            episodeGroup = min(max(episodeGroup, 0), count)
+        }
+    }
+
     private var episodeSection: some View {
-        VStack(alignment: .leading, spacing: FpSpacing.x2) {
-            let canBrowse = !vm.episodes.isEmpty || !vm.episodeCursor.isEmpty
-            FpSectionHeader(title: "选集", actionTitle: canBrowse ? "全部剧集" : "",
-                            action: canBrowse ? { showAllEpisodes = true } : nil)
+        let canBrowse = !vm.episodes.isEmpty || !vm.episodeCursor.isEmpty
+        let ordered = detailOrderedEpisodes
+        let groupCount = detailEpisodeGroupCount
+        let activeGroup = min(max(episodeGroup, 0), max(0, groupCount - 1))
+        let start = min(ordered.count, activeGroup * episodePageSize)
+        let visible = start < ordered.count
+            ? Array(ordered[start..<min(start + episodePageSize, ordered.count)])
+            : []
+        let total = max(vm.displayItem.episodeCount, vm.episodes.count)
+        let summary: String = {
+            if total <= 0 { return "" }
+            if vm.episodes.count < total { return "已加载 \(vm.episodes.count) / 共 \(total) 集" }
+            return "共 \(total) 集"
+        }()
+        return VStack(alignment: .leading, spacing: FpSpacing.x3) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("选集")
+                        .fpFont(.section)
+                        .foregroundStyle(FpColor.text)
+                        .accessibilityAddTraits(.isHeader)
+                    if !summary.isEmpty {
+                        Text(summary).fpFont(.micro).foregroundStyle(FpColor.text3)
+                    }
+                }
+                Spacer(minLength: FpSpacing.x2)
+                if canBrowse {
+                    Button {
+                        showAllEpisodes = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("全部剧集").fpFont(.micro)
+                            Image(systemName: FpIcons.chevronRight)
+                                .font(.system(size: 10, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .foregroundStyle(FpColor.text2)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle())
+                    .accessibilityLabel("全部剧集")
+                }
+            }
+            .padding(.horizontal, FpSpacing.x4)
+
             if vm.episodes.isEmpty {
                 if vm.loadingEpisodes {
                     FpLoadingView(text: "正在加载剧集…")
                 } else if let error = vm.episodesError {
-                    FpInlineError(message: error) { Task { await vm.loadEpisodePage(reset: vm.episodeCursor.isEmpty) } }
+                    FpInlineError(message: error) {
+                        Task { await vm.loadEpisodePage(reset: vm.episodeCursor.isEmpty) }
+                    }
                 } else if !canBrowse {
                     Text("暂无剧集").fpFont(.body).foregroundStyle(FpColor.text3)
                         .padding(.horizontal, FpSpacing.x4)
                 } else {
                     Button("加载剧集") { Task { await vm.loadEpisodePage(reset: false) } }
-                        .buttonStyle(FpSecondaryButtonStyle())
+                        .buttonStyle(FpSecondaryButtonStyle(compact: true))
                         .padding(.horizontal, FpSpacing.x4)
                 }
-            } else {
-                let ordered = Episode.ordered(vm.episodes)
-                let start = ordered.firstIndex { $0.id == vm.currentEpisode?.id } ?? 0
-                let first = min(start, max(0, ordered.count - 3))
-                VStack(spacing: 0) {
-                    ForEach(ordered.dropFirst(first).prefix(3)) { episode in
-                        programLine(episode)
+            } else if !visible.isEmpty {
+                if groupCount > 1 || vm.episodes.count > 1 {
+                    HStack(spacing: FpSpacing.x2) {
+                        if groupCount > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: FpSpacing.x2) {
+                                    ForEach(0..<groupCount, id: \.self) { index in
+                                        let label = detailEpisodeRangeLabel(ordered, group: index)
+                                        Button {
+                                            episodeGroup = index
+                                            episodeUserBrowsing = true
+                                        } label: {
+                                            Text(label)
+                                                .fpFont(.micro)
+                                                .fontWeight(index == activeGroup ? .semibold : .regular)
+                                                .monospacedDigit()
+                                                .foregroundStyle(index == activeGroup ? FpColor.onAccent : FpColor.text2)
+                                                .padding(.horizontal, 12)
+                                                .frame(minHeight: 36)
+                                                .background(index == activeGroup ? FpColor.accent : FpColor.surfaceRaised,
+                                                            in: Capsule())
+                                                .overlay {
+                                                    if index != activeGroup {
+                                                        Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
+                                                            .allowsHitTesting(false)
+                                                    }
+                                                }
+                                                .contentShape(Capsule())
+                                        }
+                                        .buttonStyle(FpCardButtonStyle())
+                                        .accessibilityLabel("第 \(label) 集")
+                                    }
+                                }
+                                .padding(.horizontal, FpSpacing.x4)
+                            }
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+                        if vm.episodes.count > 1 {
+                            Button {
+                                episodeUserBrowsing = false
+                                episodeDescending.toggle()
+                            } label: {
+                                Text(episodeDescending ? "正序" : "倒序")
+                                    .fpFont(.micro)
+                                    .foregroundStyle(FpColor.text2)
+                                    .padding(.horizontal, 10)
+                                    .frame(minHeight: 36)
+                                    .background(FpColor.surfaceRaised, in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
+                                            .allowsHitTesting(false)
+                                    }
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel(episodeDescending ? "切换为正序" : "切换为倒序")
+                        }
+                        if let current = currentDetailEpisodeGroup, current != activeGroup {
+                            Button {
+                                episodeUserBrowsing = false
+                                episodeGroup = current
+                            } label: {
+                                Image(systemName: FpIcons.scope)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(FpColor.accent)
+                                    .frame(width: 36, height: 36)
+                                    .background(FpColor.surfaceRaised, in: Circle())
+                                    .overlay(Circle().strokeBorder(FpColor.divider, lineWidth: 1))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(FpCardButtonStyle())
+                            .accessibilityLabel("定位当前集")
+                        }
                     }
-                }.padding(.horizontal, FpSpacing.x4)
+                    .padding(.trailing, FpSpacing.x4)
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 52, maximum: 72), spacing: FpSpacing.x2)],
+                          spacing: FpSpacing.x2) {
+                    ForEach(visible) { episode in
+                        EpisodeCell(episode: episode,
+                                    current: vm.currentEpisode?.id == episode.id,
+                                    watched: vm.isWatched(episode),
+                                    resumeProgress: vm.progressFraction(for: episode)) {
+                            play(episode)
+                        }
+                    }
+                }
+                .padding(.horizontal, FpSpacing.x4)
+
+                if vm.loadingEpisodes {
+                    FpLoadingView(text: "正在加载更多剧集…")
+                } else if let error = vm.episodesError {
+                    FpInlineError(message: error) {
+                        Task { await vm.loadEpisodePage(reset: false) }
+                    }
+                } else if !vm.episodeCursor.isEmpty {
+                    Button("加载更多剧集") {
+                        Task { await vm.loadEpisodePage(reset: false) }
+                    }
+                    .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                    .padding(.horizontal, FpSpacing.x4)
+                }
             }
         }
-    }
-
-    private func programLine(_ episode: Episode) -> some View {
-        let selected = episode.id == vm.currentEpisode?.id
-        let watched = vm.isWatched(episode)
-        let progress = vm.progressFraction(for: episode)
-        return Button { play(episode) } label: {
-            HStack(spacing: 12) {
-                if episode.index > 0 && !episode.title.isEmpty {
-                    Text(String(format: "%02d", episode.index)).fpFont(.body).monospacedDigit()
-                        .foregroundStyle(selected ? FpColor.accent : FpColor.text3)
-                }
-                Text(episode.displayTitle).fpFont(.body).fontWeight(selected ? .bold : .regular)
-                    .foregroundStyle(selected ? FpColor.accent : FpColor.text)
-                    .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                if episode.durationSec > 0 {
-                    Text(fpDuration(Int64(min(episode.durationSec, Int.max / 1000)) * 1000)).fpFont(.micro)
-                        .monospacedDigit().foregroundStyle(FpColor.text3)
-                }
-                Image(systemName: selected ? FpIcons.playFill : watched ? FpIcons.check : FpIcons.play)
-                    .foregroundStyle(selected ? FpColor.accent : watched ? FpColor.text3 : FpColor.text2)
-                    .accessibilityHidden(true)
+        .onAppear { syncEpisodeGroupToCurrent() }
+        .onChange(of: vm.currentEpisode?.id) { _ in
+            episodeUserBrowsing = false
+            syncEpisodeGroupToCurrent()
+        }
+        .onChange(of: episodeDescending) { _ in syncEpisodeGroupToCurrent() }
+        .onChange(of: vm.episodes.count) { _ in
+            if episodeUserBrowsing {
+                episodeGroup = min(max(episodeGroup, 0), max(0, detailEpisodeGroupCount - 1))
+            } else {
+                syncEpisodeGroupToCurrent()
             }
-            .frame(minHeight: 48).padding(.vertical, 2).contentShape(Rectangle())
-            .overlay(alignment: .bottom) {
-                if progress > 0 && progress < 0.98 {
-                    FpProgressLine(progress: progress, tint: selected ? FpColor.accent : FpColor.text2, thickness: 2)
-                } else { Divider().overlay(FpColor.divider) }
-            }
-        }.buttonStyle(FpCardButtonStyle())
-        .accessibilityLabel(episode.displayTitle)
-        .accessibilityValue(watched ? "已看" : (progress > 0 ? "已看 \(Int(progress * 100))%" : ""))
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        }
     }
 
     private var commentsSection: some View {
         VStack(alignment: .leading, spacing: FpSpacing.x2) {
             if vm.source.supports(Cap.comments) {
                 HStack {
-                    Text(commentsTitle).fpFont(.title).foregroundStyle(FpColor.text)
+                    Text(commentsTitle).fpFont(.section).foregroundStyle(FpColor.text)
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button {
@@ -1314,7 +1658,7 @@ struct DetailView: View {
                 .padding(.horizontal, FpSpacing.x4)
             Spacer()
         }
-        .padding(.top, FpSpacing.x6)
+        .padding(.top, 56)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("正在加载详情")
     }
@@ -1392,25 +1736,25 @@ struct DetailActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(active ? FpColor.onAccent : FpColor.text2)
-                    .frame(height: 22)
+                    .font(.system(size: 14, weight: .semibold))
                     .accessibilityHidden(true)
                 Text(active ? selectedTitle : title)
-                    .fpFont(.micro).fontWeight(active ? .semibold : .medium)
-                    .foregroundStyle(active ? FpColor.onAccent : FpColor.text2)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.85)
+                    .fpFont(.micro).fontWeight(.semibold)
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, minHeight: 62)
-            .padding(.vertical, 5)
-            .padding(.horizontal, 4)
-            .background(active ? FpColor.accent : Color.clear,
-                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
-            .contentShape(Rectangle())
+            .foregroundStyle(active ? FpColor.onAccent : FpColor.text)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(active ? color : FpColor.surfaceRaised, in: Capsule())
+            .overlay {
+                if !active {
+                    Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel(title)
