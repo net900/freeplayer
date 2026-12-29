@@ -86,7 +86,6 @@ final class SourceRegistry: ObservableObject {
     func start() async {
         do {
             try await migrateLegacyBuiltins()
-            await repairLocalJsPaths()
             await refreshList()
             migrateExistingChoiceIfNeeded()
             let prefs = settings.settings
