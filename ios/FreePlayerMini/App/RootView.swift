@@ -23,21 +23,26 @@ struct RootView: View {
         ZStack {
             // Own the status-bar area even while a stack destination is in transition.
             FpCanvas()
-            tabContent
-                .id(navigation.sourceNavigationEpoch)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !immersiveFeed {
-                        bottomBar
-                            .padding(.top, 8)
-                    }
+            // Non-feed pages place the navigation bar in the layout flow so
+            // the page's real bounds end above it: settings, detail sheets and
+            // batch bars can never be covered by the floating capsule. The
+            // short-drama feed keeps its immersive overlay.
+            VStack(spacing: 0) {
+                tabContent
+                    .id(navigation.sourceNavigationEpoch)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !immersiveFeed {
+                    bottomBar
+                        .padding(.top, 8)
                 }
-                .overlay(alignment: .bottom) {
-                    if immersiveFeed && !navigation.feedChromeHidden {
-                        bottomBar.fpMediaShadow().transition(.opacity)
-                    }
+            }
+            .overlay(alignment: .bottom) {
+                if immersiveFeed && !navigation.feedChromeHidden {
+                    bottomBar.fpMediaShadow().transition(.opacity)
                 }
-                .statusBar(hidden: immersiveFeed)
-                .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
+            }
+            .statusBar(hidden: immersiveFeed)
+            .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
         }
         .overlay {
             FpToastOverlay(center: toast)
