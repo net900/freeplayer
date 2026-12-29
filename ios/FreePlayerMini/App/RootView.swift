@@ -201,11 +201,7 @@ struct RootView: View {
             homeImmersive: homeUsesImmersiveFeed,
             pathBinding: pathBinding(for: tab)
         ))
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !(tab == .home && homeUsesImmersiveFeed) {
-                Color.clear.frame(height: bottomNavigationClearance)
-            }
-        }
+        .padding(.bottom, tab == .home && homeUsesImmersiveFeed ? 0 : bottomNavigationClearance)
         .opacity(selected ? 1 : 0)
         .allowsHitTesting(selected)
         .accessibilityHidden(!selected)
