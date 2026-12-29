@@ -30,6 +30,12 @@ enum LibraryTab: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// Non-publishing load token: starting a silent refresh must not invalidate
+/// the whole Library ScrollView and cause an elastic bounce.
+private final class LibraryLoadToken {
+    var value = UUID()
+}
+
 struct LibraryView: View {
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var library: LibraryStore
@@ -69,7 +75,7 @@ struct LibraryView: View {
     @State private var likes: [LibraryEntry] = []
     @State private var likesError: String?
     @State private var loadingLikes = false
-    @State private var loadID = UUID()
+    @State private var loadToken = LibraryLoadToken()
     @State private var follows: [LibraryEntry] = []
     @State private var followsError: String?
     @State private var reservations: [LibraryEntry] = []
@@ -1144,7 +1150,7 @@ struct LibraryView: View {
 
     private func load(silent: Bool = false) async {
         let revision = UUID()
-        loadID = revision
+        loadToken.value = revision
         guard let source else { loading = false; return }
         let showLoading = !silent || !hasLoadedOnce
         if showLoading { loading = true }
@@ -1159,19 +1165,27 @@ struct LibraryView: View {
         }
         let followsResult = try? await library.follows(sourceId: id)
         let reservationsResult = try? await library.reservations(sourceId: id)
-        guard !Task.isCancelled, let active = registry.active, active === source, revision == loadID,
+        guard !Task.isCancelled, let active = registry.active, active === source, revision == loadToken.value,
               registry.account.loggedIn == account.loggedIn, registry.account.userId == account.userId else { return }
-        if let historyResult { entries = historyResult }
-        if let progressResult { progressByItem = Dictionary(grouping: progressResult, by: \.itemId) }
-        historyError = historyResult == nil && entries.isEmpty ? "观看记录读取失败" : nil
-        favoritesError = (!cloudCollections && savedResult == nil && favorites.isEmpty) ? "收藏读取失败" : nil
-        if let savedResult, !cloudCollections || !account.loggedIn || cloudFavoritesAccount != account.userId {
+        if let historyResult, historyResult != entries { entries = historyResult }
+        if let progressResult {
+            let grouped = Dictionary(grouping: progressResult, by: \.itemId)
+            if grouped != progressByItem { progressByItem = grouped }
+        }
+        let nextHistoryError = historyResult == nil && entries.isEmpty ? "观看记录读取失败" : nil
+        if historyError != nextHistoryError { historyError = nextHistoryError }
+        let nextFavoritesError = (!cloudCollections && savedResult == nil && favorites.isEmpty) ? "收藏读取失败" : nil
+        if favoritesError != nextFavoritesError { favoritesError = nextFavoritesError }
+        if let savedResult, !cloudCollections || !account.loggedIn || cloudFavoritesAccount != account.userId,
+           savedResult != favorites {
             favorites = savedResult
         }
-        if let followsResult { follows = followsResult }
-        followsError = followsResult == nil && follows.isEmpty ? "追更读取失败" : nil
-        if let reservationsResult { reservations = reservationsResult }
-        reservationsError = reservationsResult == nil && reservations.isEmpty ? "预约读取失败" : nil
+        if let followsResult, followsResult != follows { follows = followsResult }
+        let nextFollowsError = followsResult == nil && follows.isEmpty ? "追更读取失败" : nil
+        if followsError != nextFollowsError { followsError = nextFollowsError }
+        if let reservationsResult, reservationsResult != reservations { reservations = reservationsResult }
+        let nextReservationsError = reservationsResult == nil && reservations.isEmpty ? "预约读取失败" : nil
+        if reservationsError != nextReservationsError { reservationsError = nextReservationsError }
         if cloudCollections && !account.loggedIn {
             cloudFavoritesAccount = nil
             cloudFavoritesLoadID = UUID()
@@ -1182,18 +1196,19 @@ struct LibraryView: View {
             cloudFavoritesCursors = []
             loadingCloudFavorites = false
         }
-        loadingLikes = source.supports(Cap.likes) && (account.loggedIn || !source.videoLikeNeedsLogin)
-        loading = false
-        hasLoadedOnce = true
+        let nextLoadingLikes = source.supports(Cap.likes) && (account.loggedIn || !source.videoLikeNeedsLogin)
+        if loadingLikes != nextLoadingLikes { loadingLikes = nextLoadingLikes }
+        if loading { loading = false }
+        if !hasLoadedOnce { hasLoadedOnce = true }
         if source.usesLocalVideoLikes {
             loadingLikes = true
             do {
                 let savedLikes = try await library.localVideoLikes(sourceId: id)
-                guard !Task.isCancelled, revision == loadID, registry.active === source else { return }
-                likes = savedLikes
-                likesError = nil
+                guard !Task.isCancelled, revision == loadToken.value, registry.active === source else { return }
+                if likes != savedLikes { likes = savedLikes }
+                if likesError != nil { likesError = nil }
             } catch {
-                guard !Task.isCancelled, revision == loadID else { return }
+                guard !Task.isCancelled, revision == loadToken.value else { return }
                 if likes.isEmpty { likesError = "本机点赞读取失败" }
             }
             loadingLikes = false
@@ -1265,7 +1280,7 @@ struct LibraryView: View {
                                 accountId: String, localHistory: [LibraryEntry]) async {
         let sourceId = source.record.id
         func current() -> Bool {
-            !Task.isCancelled && self.sourceId == sourceId && revision == loadID
+            !Task.isCancelled && self.sourceId == sourceId && revision == loadToken.value
                 && registry.account.loggedIn && registry.account.userId == accountId
         }
         switch table {
@@ -1557,30 +1572,31 @@ struct LibraryView: View {
         if source.supports(Cap.likes) {
             do {
                 let page = try await source.likes(cursor: "", limit: 50)
-                guard !Task.isCancelled, registry.active === source, revision == loadID,
+                guard !Task.isCancelled, registry.active === source, revision == loadToken.value,
                       registry.account.loggedIn == loggedIn, registry.account.userId == accountId else { return }
                 var seen = Set<EpisodeReference>()
-                likes = page.items.compactMap { item in
+                let nextLikes = page.items.compactMap { item in
                     let episodeID = item.extraString("vid")
                     guard !item.id.isEmpty, seen.insert(EpisodeReference(itemId: item.id, episodeId: episodeID)).inserted else { return nil }
                     return LibraryEntry(sourceId: source.record.id, itemId: item.id, title: item.title, cover: item.cover,
                                         episodeId: episodeID, episodeIndex: item.extraInt("episode_index"), episodeCount: item.episodeCount)
                 }
-                likesError = nil
+                if likes != nextLikes { likes = nextLikes }
+                if likesError != nil { likesError = nil }
             } catch {
-                guard !Task.isCancelled, registry.active === source, revision == loadID,
+                guard !Task.isCancelled, registry.active === source, revision == loadToken.value,
                       registry.account.loggedIn == loggedIn, registry.account.userId == accountId else { return }
                 if likes.isEmpty {
                     likesError = (error as? SourceError)?.message ?? "点赞记录加载失败"
                 }
             }
-            loadingLikes = false
+            if loadingLikes { loadingLikes = false }
         }
     }
 
     private func mergeRemote(_ source: any SourceAdapter, revision: UUID, accountId: String) async {
         func current() -> Bool {
-            !Task.isCancelled && sourceId == source.record.id && revision == loadID
+            !Task.isCancelled && sourceId == source.record.id && revision == loadToken.value
                 && registry.account.loggedIn && registry.account.userId == accountId
         }
         await loadRemoteLikes(source, revision: revision, accountId: accountId, loggedIn: true)
@@ -1593,7 +1609,7 @@ struct LibraryView: View {
                 var list = entries
                 let visible = page.items.filter { !hiddenCloudHistoryIds.contains($0.id) }
                 HistoryMerge.merge(visible, into: &list, sourceId: source.record.id)
-                entries = list
+                if list != entries { entries = list }
                 let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if next.isEmpty || next == cursor { break }
                 cursor = next
@@ -1606,7 +1622,7 @@ struct LibraryView: View {
                       let page = try? await source.favorites(cursor: cursor, limit: 50), current() else { break }
                 var list = favorites
                 Self.merge(page.items, into: &list, sourceId: source.record.id)
-                favorites = list
+                if list != favorites { favorites = list }
                 let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if next.isEmpty || next == cursor { break }
                 cursor = next
@@ -1619,7 +1635,7 @@ struct LibraryView: View {
                       let page = try? await source.follows(cursor: cursor, limit: 50), current() else { break }
                 var list = follows
                 Self.merge(page.items, into: &list, sourceId: source.record.id)
-                follows = list
+                if list != follows { follows = list }
                 let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if next.isEmpty || next == cursor { break }
                 cursor = next
@@ -1632,7 +1648,7 @@ struct LibraryView: View {
                       let page = try? await source.reservations(cursor: cursor, limit: 50), current() else { break }
                 var list = reservations
                 Self.merge(page.items, into: &list, sourceId: source.record.id)
-                reservations = list
+                if list != reservations { reservations = list }
                 let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if next.isEmpty || next == cursor { break }
                 cursor = next
