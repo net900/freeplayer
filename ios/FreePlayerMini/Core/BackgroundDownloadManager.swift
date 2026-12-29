@@ -40,7 +40,7 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
     }
 
     private let lock = NSLock()
-    private var contexts: [Int: Context] = [:]
+    private var contexts: [ObjectIdentifier: Context] = [:]
     private var pendingRecoveries: [Int: PendingRecovery] = [:]
     private var recoveryPending = 0
     private var externalWork: Set<UUID> = []
@@ -49,6 +49,11 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
     private let stagingDirectory: URL
     private let delegateQueue: OperationQueue
     private var session: URLSession!
+    /// In-process session used when a resigned install cannot let the background
+    /// transfer service create its download file. 全能签 and similar re-signers
+    /// commonly surface that failure as CFNetwork error -3000, “无法创建文件”.
+    private var foregroundSession: URLSession!
+    private static let foregroundFallbackKey = "download_foreground_fallback"
 
     private override init() {
         let directory = AppPaths.downloadsDirectory.appendingPathComponent(".staging", isDirectory: true)
@@ -63,6 +68,14 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         configuration.sessionSendsLaunchEvents = true
         configuration.isDiscretionary = false
         configuration.shouldUseExtendedBackgroundIdleMode = true
+        Self.applyDownloadConfiguration(configuration)
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+        let foreground = URLSessionConfiguration.default
+        Self.applyDownloadConfiguration(foreground)
+        foregroundSession = URLSession(configuration: foreground, delegate: self, delegateQueue: delegateQueue)
+    }
+
+    private static func applyDownloadConfiguration(_ configuration: URLSessionConfiguration) {
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpCookieStorage = nil
@@ -73,7 +86,32 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         configuration.timeoutIntervalForResource = 7 * 24 * 60 * 60
         configuration.waitsForConnectivity = false
         configuration.httpMaximumConnectionsPerHost = 4
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
+    }
+
+    private var usesForegroundFallback: Bool {
+        UserDefaults.standard.bool(forKey: Self.foregroundFallbackKey)
+    }
+
+    private func rememberForegroundFallback() {
+        UserDefaults.standard.set(true, forKey: Self.foregroundFallbackKey)
+    }
+
+    /// CFNetwork -3000 is localized as “无法创建文件”. Resigned installs also hit
+    /// the related open/write/move failures when the background daemon's file
+    /// sits outside the app sandbox.
+    static func isSandboxFileError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain, [-3000, -3001, -3003, -3005].contains(ns.code) {
+            return true
+        }
+        if ns.domain == NSCocoaErrorDomain,
+           [NSFileWriteNoPermissionError, NSFileReadNoPermissionError, NSFileWriteUnknownError].contains(ns.code) {
+            return true
+        }
+        let text = ns.localizedDescription
+        return text.contains("无法创建文件") || text.contains("无法移动文件")
+            || text.contains("无法写文件") || text.contains("无法打开文件")
+            || text.contains("Cannot create file") || text.contains("Cannot move file")
     }
 
     /// Create/reconnect the background session at app launch so pending tasks
@@ -90,6 +128,26 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
     func download(url: URL, headers: [String: String], resumeFile: URL?,
                   resumeOffset: Int64, maxBytes: Int64, metadata: JSONObject? = nil,
                   onProgress: ((Int64, Int64) -> Void)? = nil) async throws -> BackgroundDownloadResult {
+        let preferForeground = usesForegroundFallback
+        do {
+            return try await startDownload(
+                url: url, headers: headers, resumeOffset: resumeOffset, maxBytes: maxBytes,
+                metadata: metadata, onProgress: onProgress, foreground: preferForeground
+            )
+        } catch {
+            guard !preferForeground, Self.isSandboxFileError(error) else { throw error }
+            rememberForegroundFallback()
+            return try await startDownload(
+                url: url, headers: headers, resumeOffset: resumeOffset, maxBytes: maxBytes,
+                metadata: metadata, onProgress: onProgress, foreground: true
+            )
+        }
+    }
+
+    private func startDownload(url: URL, headers: [String: String], resumeOffset: Int64,
+                               maxBytes: Int64, metadata: JSONObject?,
+                               onProgress: ((Int64, Int64) -> Void)?,
+                               foreground: Bool) async throws -> BackgroundDownloadResult {
         var request = URLRequest(url: url, timeoutInterval: 60)
         for (name, value) in headers
         where HeaderPolicy.isValidName(name) && HeaderPolicy.isValidValue(value, maxBytes: 16384) {
@@ -98,11 +156,12 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         if resumeOffset > 0 {
             request.setValue("bytes=\(resumeOffset)-", forHTTPHeaderField: "Range")
         }
-        let task = session.downloadTask(with: request)
+        let active = foreground ? foregroundSession! : session!
+        let task = active.downloadTask(with: request)
         if let metadata, let text = jsonStringify(metadata), text.utf8.count <= 16 * 1024 {
             task.taskDescription = text
         }
-        let taskIdentifier = task.taskIdentifier
+        let taskKey = ObjectIdentifier(task)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<BackgroundDownloadResult, Error>) in
                 if Task.isCancelled {
@@ -113,17 +172,17 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
                 let context = Context(continuation: continuation, resumeOffset: resumeOffset,
                                       maxBytes: maxBytes, task: task, onProgress: onProgress)
                 lock.lock()
-                contexts[taskIdentifier] = context
+                contexts[taskKey] = context
                 let cancelled = Task.isCancelled
                 lock.unlock()
                 if cancelled {
-                    self.cancelTask(id: taskIdentifier)
+                    self.cancelTask(task)
                     return
                 }
                 task.resume()
             }
         } onCancel: {
-            self.cancelTask(id: taskIdentifier)
+            self.cancelTask(task)
         }
     }
 
@@ -143,9 +202,10 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         return (data, result.response)
     }
 
-    private func cancelTask(id: Int) {
+    private func cancelTask(_ task: URLSessionDownloadTask) {
+        let key = ObjectIdentifier(task)
         lock.lock()
-        let context = contexts.removeValue(forKey: id)
+        let context = contexts.removeValue(forKey: key)
         context?.task.taskDescription = nil
         lock.unlock()
         guard let context else { return }
@@ -168,11 +228,12 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         }
     }
 
-    private func stage(_ location: URL, taskIdentifier: Int, task: URLSessionDownloadTask) {
+    private func stage(_ location: URL, task: URLSessionDownloadTask, session: URLSession) {
         let fm = FileManager.default
+        let key = ObjectIdentifier(task)
         if (try? DownloadFileOps.prepareDirectory(stagingDirectory)) == nil {
             lock.lock()
-            if let context = contexts[taskIdentifier] {
+            if let context = contexts[key] {
                 context.failure = SourceError("无法创建后台下载目录", kind: .business)
             }
             lock.unlock()
@@ -184,7 +245,7 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
         } catch {
             do { try fm.copyItem(at: location, to: staged) } catch {
                 lock.lock()
-                if let context = contexts[taskIdentifier] {
+                if let context = contexts[key] {
                     context.failure = SourceError("无法保存后台下载文件：\(error.localizedDescription)", kind: .business)
                 }
                 lock.unlock()
@@ -192,16 +253,16 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
             }
         }
         lock.lock()
-        if let context = contexts[taskIdentifier] {
+        if let context = contexts[key] {
             context.stagedURL = staged
             context.response = task.response as? HTTPURLResponse
             lock.unlock()
             return
         }
         let metadata = task.taskDescription.flatMap { parseJSONObject($0) }
-        if let metadata, let response = task.response as? HTTPURLResponse {
-            pendingRecoveries[taskIdentifier] = PendingRecovery(stagedURL: staged, response: response,
-                                                                metadata: metadata)
+        if session === self.session, let metadata, let response = task.response as? HTTPURLResponse {
+            pendingRecoveries[task.taskIdentifier] = PendingRecovery(stagedURL: staged, response: response,
+                                                                     metadata: metadata)
         } else {
             lock.unlock()
             try? fm.removeItem(at: staged)
@@ -215,9 +276,9 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        let id = downloadTask.taskIdentifier
+        let key = ObjectIdentifier(downloadTask)
         lock.lock()
-        let context = contexts[id]
+        let context = contexts[key]
         lock.unlock()
         guard let context, context.failure == nil else { return }
         let httpOffset: Int64 = {
@@ -241,14 +302,15 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate, @un
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        stage(location, taskIdentifier: downloadTask.taskIdentifier, task: downloadTask)
+        stage(location, task: downloadTask, session: session)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let key = ObjectIdentifier(task)
         let id = task.taskIdentifier
         lock.lock()
-        let context = contexts.removeValue(forKey: id)
-        let pending = pendingRecoveries.removeValue(forKey: id)
+        let context = contexts.removeValue(forKey: key)
+        let pending = session === self.session ? pendingRecoveries.removeValue(forKey: id) : nil
         if let pending {
             recoveryPending += 1
         }
