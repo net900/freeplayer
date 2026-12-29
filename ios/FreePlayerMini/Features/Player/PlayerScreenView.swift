@@ -769,17 +769,17 @@ struct PlayerScreen: View {
             .accessibilityValue(String(format: "%.3g 倍", vm.playbackSpeed))
             if vm.canChangeQuality {
                 Button { sheet = .quality } label: {
-                    Text(vm.renderedResolution.isEmpty ? "清晰度" : vm.renderedResolution)
+                    Text(vm.qualityLabel.isEmpty ? "清晰度" : vm.qualityLabel)
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .frame(minWidth: 60, minHeight: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("清晰度")
-                .accessibilityValue(vm.renderedResolution.isEmpty ? "当前分辨率尚未可用" : vm.renderedResolution)
-            } else if !vm.renderedResolution.isEmpty {
-                Text(vm.renderedResolution)
+                .accessibilityValue(vm.qualityLabel.isEmpty ? "当前分辨率尚未可用" : vm.qualityLabel)
+            } else if !vm.qualityLabel.isEmpty {
+                Text(vm.qualityLabel)
                     .lineLimit(1).minimumScaleFactor(0.7)
                     .frame(minWidth: 60, minHeight: 44)
-                    .accessibilityLabel("当前清晰度 \(vm.renderedResolution)")
+                    .accessibilityLabel("当前清晰度 \(vm.qualityLabel)")
             }
         }
         .fpFont(.body).foregroundStyle(.white).buttonStyle(FpCardButtonStyle())
@@ -1316,7 +1316,7 @@ struct PlayerScreen: View {
             QualitySheet(
                 streams: vm.streams,
                 selected: vm.selectedStream,
-                renderedResolution: vm.renderedResolution,
+                renderedResolution: vm.qualityLabel,
                 automatic: ["auto", "highest"].contains(settings.settings.defaultQuality),
                 onAutomatic: { closeSheet(); vm.selectAutomaticQuality() },
                 onSelect: { stream in
@@ -1366,7 +1366,7 @@ struct PlayerScreen: View {
                 canEpisodes: canOpenEpisodePicker,
                 canDanmaku: source.supports(Cap.danmaku),
                 rate: vm.playbackSpeed,
-                qualityLabel: vm.renderedResolution.isEmpty ? "" : "当前 " + vm.renderedResolution,
+                qualityLabel: vm.qualityLabel.isEmpty ? "" : "当前 " + vm.qualityLabel,
                 aspectLabel: aspectLabel(settings.settings.playerAspect),
                 episodeLabel: vm.currentEpisode?.displayTitle ?? "",
                 onQuality: { sheet = .quality },
@@ -1810,7 +1810,8 @@ struct PlayerScreen: View {
                     .fpFont(.micro).fontWeight(.medium).tracking(0.12)
                     .foregroundStyle(FpColor.cinemaText).lineLimit(1)
                 if let stream = vm.selectedStream {
-                    Text("· \(stream.label)")
+                    let label = stream.displayQuality.isEmpty ? stream.label : stream.displayQuality
+                    Text("· \(label)")
                         .fpFont(.micro).fontWeight(.regular)
                         .foregroundStyle(FpColor.cinemaText2).lineLimit(1)
                 }
@@ -1821,7 +1822,8 @@ struct PlayerScreen: View {
     }
 
     private var playerTitleAccessibilityLabel: String {
-        [vm.title, episodeSubtitle, vm.selectedStream?.label ?? ""]
+        [vm.title, episodeSubtitle,
+         vm.selectedStream.map { $0.displayQuality.isEmpty ? $0.label : $0.displayQuality } ?? ""]
             .filter { !$0.isEmpty }.joined(separator: "，")
     }
 }

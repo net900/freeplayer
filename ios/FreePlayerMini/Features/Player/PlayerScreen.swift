@@ -385,9 +385,21 @@ final class PlayerViewModel: ObservableObject {
 
     var renderedResolution: String {
         guard let renderedSize else { return "" }
-        let shortSide = min(renderedSize.width, renderedSize.height)
-        guard shortSide >= 1 else { return "" }
-        return "\(Int(shortSide.rounded()))P"
+        let width = Int(renderedSize.width.rounded())
+        let height = Int(renderedSize.height.rounded())
+        let canonical = Stream.canonicalHeight(width: width, height: height)
+        guard canonical > 0 else { return "" }
+        return "\(canonical)P"
+    }
+
+    /// Player chrome shows the selected stream's standard label (1080P/720P)
+    /// instead of an adaptive HLS rendition's transient 360P/800P size.
+    var qualityLabel: String {
+        if let stream = selectedStream {
+            let label = stream.displayQuality
+            if !label.isEmpty { return label }
+        }
+        return renderedResolution
     }
 
     /// Resolve the next episode's signed plan ahead of time so auto-next does
@@ -674,7 +686,7 @@ final class PlayerViewModel: ObservableObject {
                 if offline.durationMs > 0 { duration = Double(offline.durationMs) / 1000 }
             } catch {
                 guard revision == loadRevision else { return }
-                self.error = (error as? SourceError)?.message ?? "离线文件无法播放"
+                self.error = (error as? SourceError)?.message ?? PlaybackErrorText.message(error) ?? "离线文件无法播放"
                 state = .error
             }
             return
@@ -776,7 +788,7 @@ final class PlayerViewModel: ObservableObject {
             outgoingPlayer?.pause()
             outgoingPlayer = nil
             player?.replaceCurrentItem(with: nil)
-            self.error = (error as? SourceError)?.message ?? "播放地址加载失败"
+            self.error = (error as? SourceError)?.message ?? PlaybackErrorText.message(error) ?? "播放地址加载失败"
             state = .error
             PlaybackEngine.deactivateAudioSession(owner: audioOwner)
         }
@@ -961,7 +973,8 @@ final class PlayerViewModel: ObservableObject {
                         self.isBuffering = false
                     }
                 case .failed:
-                    self.failPlayback(item.error?.localizedDescription ?? "当前线路播放失败，请重试或换清晰度")
+                    self.failPlayback(PlaybackErrorText.message(item.error)
+                                      ?? "当前线路播放失败，请重试或换清晰度")
                 default:
                     break
                 }
@@ -1006,8 +1019,8 @@ final class PlayerViewModel: ObservableObject {
         ) { [weak self, weak playerItem] notification in
             Task { @MainActor in
                 guard let self, let playerItem, self.player?.currentItem === playerItem else { return }
-                let reason = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
-                self.failPlayback(reason ?? "当前线路播放失败")
+                let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                self.failPlayback(PlaybackErrorText.message(error) ?? "当前线路播放失败")
             }
         })
     }
@@ -1105,16 +1118,26 @@ final class PlayerViewModel: ObservableObject {
         if let currentURL = selectedStream?.url, !currentURL.isEmpty {
             failedStreamURLs.insert(currentURL)
         }
-        if didSetup, (!episodeId.isEmpty || !source.supports(Cap.episodes)), playbackRecoveryAttempts < 1 {
+        if didSetup, (!episodeId.isEmpty || !source.supports(Cap.episodes)), playbackRecoveryAttempts < 2 {
             // Any playback error re-resolves a fresh plan at the same position
-            // instead of retrying the signed stream that just failed. Keep the
-            // failed URL so a refreshed plan that returns it again skips to the
-            // next quality instead of looping.
+            // instead of retrying the signed stream that just failed. Allow two
+            // short automatic attempts so transient CDN/502/expiry failures do
+            // not immediately surface the error card (manual retry used to fix
+            // these). Keep the failed URL so a refreshed plan that returns it
+            // again skips to the next quality instead of looping forever.
             playbackRecoveryAttempts += 1
-            Task {
-                await openEpisode(episode, fallbackPosition: resume, fallbackEpisodeId: episodeId,
-                                  refresh: true, feedHandoff: true, resumePlayback: keepPlayback,
-                                  preserveFailedStreams: true)
+            let delay: UInt64 = playbackRecoveryAttempts == 1 ? 120_000_000 : 320_000_000
+            let revision = loadRevision
+            state = .opening
+            error = nil
+            isBuffering = keepPlayback
+            Task { [weak self] in
+                if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+                guard let self, self.didSetup, !Task.isCancelled,
+                      self.loadRevision == revision, self.state == .opening else { return }
+                await self.openEpisode(episode, fallbackPosition: resume, fallbackEpisodeId: episodeId,
+                                       refresh: true, feedHandoff: true, resumePlayback: keepPlayback,
+                                       preserveFailedStreams: true)
             }
             return
         }

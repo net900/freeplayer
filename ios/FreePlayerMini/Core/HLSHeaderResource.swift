@@ -97,30 +97,45 @@ final class HLSHeaderResource: NSObject, AVAssetResourceLoaderDelegate, @uncheck
             }
             request.finishLoading()
         } catch {
-            if !request.isCancelled { request.finishLoading(with: error) }
+            if !request.isCancelled { request.finishLoading(with: PlaybackErrorText.bridge(error)) }
         }
     }
 
     private func awaitFetch(_ url: URL) throws -> (Data, HTTPURLResponse) {
-        let semaphore = DispatchSemaphore(value: 0)
-        let box = HLSFetchBox()
-        let requestHeaders = headers
-        Task {
-            do {
-                box.result = .success(try await BoundedHTTPFetcher.ephemeral.fetch(
-                    url, limit: 256 * 1024 * 1024, timeout: 30, headers: requestHeaders
-                ))
-            } catch {
-                box.result = .failure(error)
+        let retryableStatuses: Set<Int> = [408, 429, 500, 502, 503, 504]
+        var lastError: Error = SourceError("HLS 请求已取消", kind: .cancelled)
+        for attempt in 0..<2 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.18) }
+            let semaphore = DispatchSemaphore(value: 0)
+            let box = HLSFetchBox()
+            let requestHeaders = headers
+            Task {
+                do {
+                    box.result = .success(try await BoundedHTTPFetcher.ephemeral.fetch(
+                        url, limit: 256 * 1024 * 1024, timeout: 30, headers: requestHeaders
+                    ))
+                } catch {
+                    box.result = .failure(error)
+                }
+                semaphore.signal()
             }
-            semaphore.signal()
+            semaphore.wait()
+            switch box.result {
+            case .success(let value):
+                if retryableStatuses.contains(value.1.statusCode) {
+                    lastError = SourceError("HLS 请求失败 HTTP \(value.1.statusCode)", kind: .http)
+                    if attempt == 0 { continue }
+                }
+                return value
+            case .failure(let error):
+                lastError = error
+                if error is CancellationError { throw error }
+                if attempt == 0 { continue }
+            case .none:
+                lastError = SourceError("HLS 请求已取消", kind: .cancelled)
+            }
         }
-        semaphore.wait()
-        switch box.result {
-        case .success(let value): return value
-        case .failure(let error): throw error
-        case .none: throw SourceError("HLS 请求已取消", kind: .cancelled)
-        }
+        throw lastError
     }
 
     private func checkExpiry() throws {

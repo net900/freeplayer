@@ -867,13 +867,49 @@ struct Stream: Identifiable {
     var extra: JSONObject?
     var decryption: DecryptionSpec? = nil
 
-    /// Quality comparisons always use the short side: portrait short-drama
-    /// renditions report height as the long side (for example 1080x1920), so
-    /// comparing the long side against a 720p/1080p cap selects the lowest
-    /// stream or rejects the requested quality entirely.
+    /// Quality comparisons use the conventional 16:9-equivalent height:
+    /// portrait renditions (1080x1920) stay 1080, while widescreen movie
+    /// encodings such as 1920x800 are still classified as 1080P instead of
+    /// surfacing an odd 800P label.
     var effectiveHeight: Int {
-        if width > 0 && height > 0 { return min(width, height) }
-        return max(0, height)
+        if width > 0 && height > 0 { return Self.canonicalHeight(width: width, height: height) }
+        return Self.snappedHeight(max(0, height))
+    }
+
+    /// Snap odd container dimensions to the standard quality tiers used by
+    /// players and users (2160/1440/1080/720/480/360).
+    static func snappedHeight(_ height: Int) -> Int {
+        guard height > 0 else { return 0 }
+        if height >= 2000 { return 2160 }
+        if height >= 1300 { return 1440 }
+        if height >= 1000 { return 1080 }
+        if height >= 700 { return 720 }
+        if height >= 480 { return 480 }
+        if height >= 360 { return 360 }
+        return height
+    }
+
+    /// Convert real dimensions to a standard height label. Using the long
+    /// side projected onto 16:9 keeps 1920x800 (2.4:1 film) at 1080P while
+    /// 1280x800 stays in the 720P tier.
+    static func canonicalHeight(width: Int, height: Int) -> Int {
+        guard width > 0, height > 0 else { return 0 }
+        let short = min(width, height)
+        let long = max(width, height)
+        let projected = Int((Double(long) * 9.0 / 16.0).rounded())
+        return snappedHeight(max(short, projected))
+    }
+
+    var displayQuality: String {
+        if width > 0, height > 0 {
+            let height = Self.canonicalHeight(width: width, height: height)
+            if height > 0 { return "\(height)P" }
+        }
+        let name = quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let normalized = Self.resolutionLabel(name) { return normalized }
+        if !name.isEmpty, name.lowercased() != "auto" { return name }
+        let h = effectiveHeight
+        return h > 0 ? "\(h)P" : ""
     }
 
     var preferenceQuality: String? {
@@ -903,11 +939,14 @@ struct Stream: Identifiable {
         guard !text.isEmpty else { return nil }
         if text.range(of: #"^\d{3,4}\s*[xX×]\s*\d{3,4}$"#, options: .regularExpression) != nil {
             let numbers = text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            if numbers.count == 2 { return "\(min(numbers[0], numbers[1]))P" }
+            if numbers.count == 2 {
+                let height = Self.canonicalHeight(width: numbers[0], height: numbers[1])
+                if height > 0 { return "\(height)P" }
+            }
         }
         if text.range(of: #"^\d{3,4}[pP]?$"#, options: .regularExpression) != nil {
             let digits = text.filter(\.isNumber)
-            if !digits.isEmpty { return "\(digits)P" }
+            if let value = Int(digits), value > 0 { return "\(Self.snappedHeight(value))P" }
         }
         return nil
     }
@@ -2010,6 +2049,51 @@ struct SourceError: LocalizedError {
 
     var isPlaybackAccessDenied: Bool {
         code == 401 || code == 403 || code == 40100 || code == 40300
+    }
+}
+
+/// Converts Swift errors passed through AVFoundation's resource loader to
+/// NSErrors with a real localized message, and unwraps AVPlayerItem failures
+/// so the player never shows "FreePlayerMini.SourceError error 1".
+enum PlaybackErrorText {
+    static func bridge(_ error: Error) -> NSError {
+        if let source = error as? SourceError {
+            return NSError(
+                domain: "FreePlayerMini.Playback",
+                code: source.code > 0 ? source.code : 1,
+                userInfo: [NSLocalizedDescriptionKey: source.message]
+            )
+        }
+        if let localized = error as? LocalizedError,
+           let message = localized.errorDescription,
+           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let base = error as NSError
+            return NSError(domain: base.domain, code: base.code,
+                           userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        return error as NSError
+    }
+
+    static func message(_ error: Error?) -> String? {
+        guard let error else { return nil }
+        if let source = error as? SourceError, !source.message.isEmpty { return source.message }
+        let ns = error as NSError
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error,
+           let nested = message(underlying) {
+            return nested
+        }
+        let text = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isGeneric(text) else { return nil }
+        return text
+    }
+
+    private static func isGeneric(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("the operation couldn't be completed")
+            || lower.contains("the operation couldn’t be completed")
+            || text.contains("未能完成操作")
+            || lower.contains("freeplayermini.sourceerror")
+            || lower.contains("sourceerror error 1")
     }
 }
 

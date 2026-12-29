@@ -463,7 +463,7 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
             }
             request.finishLoading()
         } catch {
-            if !request.isCancelled { request.finishLoading(with: error) }
+            if !request.isCancelled { request.finishLoading(with: PlaybackErrorText.bridge(error)) }
         }
     }
 

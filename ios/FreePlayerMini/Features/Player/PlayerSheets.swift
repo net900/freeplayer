@@ -111,10 +111,14 @@ struct QualitySheet: View {
     }
 
     private func qualityLabel(_ stream: Stream, index: Int, active: Bool) -> some View {
-        let resolution = stream.effectiveHeight > 0 ? "\(stream.effectiveHeight)P" : ""
+        let resolution = stream.displayQuality
         let label = stream.quality.isEmpty && stream.height == 0 && streams.count > 1
-            ? "线路 \(index + 1)" : stream.label
-        let notes = [resolution.caseInsensitiveCompare(label) == .orderedSame ? "" : resolution,
+            ? "线路 \(index + 1)" : (resolution.isEmpty ? stream.label : resolution)
+        let rawName = stream.quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showRawName = !rawName.isEmpty
+            && Stream.resolutionLabel(rawName) == nil
+            && rawName.caseInsensitiveCompare(label) != .orderedSame
+        let notes = [showRawName ? rawName : "",
                      stream.codec.uppercased(), stream.container.uppercased()].filter { !$0.isEmpty }
         return HStack(spacing: FpSpacing.x3) {
             VStack(alignment: .leading, spacing: 3) {
