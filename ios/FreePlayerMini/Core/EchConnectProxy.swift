@@ -279,7 +279,11 @@ final class EchConnectProxyServer: @unchecked Sendable {
             case .success(let raw):
                 writeTLSResponse(conn, raw: raw, headOnly: request.method == "HEAD")
                 let challenge = V2EchClient.isChallenge(status: raw.status, headers: raw.headers, body: raw.body)
+                // Challenge scripts, images, and CSS can return 200 while the
+                // document is still "Just a moment...". Only a real HTML
+                // navigation plus cf_clearance means verification finished.
                 if !challenge, (200...399).contains(raw.status),
+                   Self.isDocumentNavigation(request, responseHeaders: raw.headers),
                    V2EchClient.shared.hasClearance(host: host) {
                     markVerified()
                 }
@@ -288,6 +292,29 @@ final class EchConnectProxyServer: @unchecked Sendable {
             }
         }
         finished.wait()
+    }
+
+    /// True for the page navigation itself. Subresources under `/cdn-cgi/` and
+    /// static assets must not close the verification sheet.
+    private static func isDocumentNavigation(_ request: OutgoingRequest,
+                                             responseHeaders: [(String, String)]) -> Bool {
+        var path = request.target
+        if let absolute = URL(string: request.target), absolute.host != nil {
+            path = absolute.path
+        }
+        if let query = path.firstIndex(of: "?") {
+            path = String(path[..<query])
+        }
+        if path.hasPrefix("/cdn-cgi/") { return false }
+        let dest = request.headers.first { $0.0.lowercased() == "sec-fetch-dest" }?.1.lowercased() ?? ""
+        if dest == "document" { return true }
+        if dest == "image" || dest == "style" || dest == "script" || dest == "font" || dest == "empty" {
+            return false
+        }
+        let accept = request.headers.first { $0.0.lowercased() == "accept" }?.1.lowercased() ?? ""
+        if accept.contains("text/html") { return true }
+        let type = responseHeaders.first { $0.0.lowercased() == "content-type" }?.1.lowercased() ?? ""
+        return request.method == "GET" && type.contains("text/html")
     }
 
     private struct OutgoingRequest {

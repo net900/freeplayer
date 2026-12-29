@@ -90,6 +90,12 @@ struct PlayerScreen: View {
     @State private var displayedItem: ObjectIdentifier?
 
     var body: some View {
+        playerSheets
+    }
+
+    // The body is split into stages so the type checker can handle the long
+    // modifier chain. Each stage only adds modifiers on top of the previous one.
+    private var playerCanvas: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
@@ -186,6 +192,10 @@ struct PlayerScreen: View {
         .tint(FpColor.cinemaAccent)
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
+    }
+
+    private var playerLifecycle: some View {
+        playerCanvas
         .onAppear {
             vm.setNetworkWiFi(network.isWiFi)
             vm.isTogetherGuest = together.isActive && !together.isHost
@@ -322,6 +332,10 @@ struct PlayerScreen: View {
             }
             reapplySpeedLockIfNeeded()
         }
+    }
+
+    private var playerObservers: some View {
+        playerLifecycle
         .onChange(of: pip.isActive) { active in
             vm.setPictureInPictureActive(active)
             if active {
@@ -346,6 +360,10 @@ struct PlayerScreen: View {
         .onChange(of: settings.settings.audioBoost) { _ in
             vm.applyAudioBoost()
         }
+    }
+
+    private var playerObservers2: some View {
+        playerObservers
         .onChange(of: vm.player == nil) { isNil in
             if isNil { pip.detach() }
         }
@@ -392,7 +410,7 @@ struct PlayerScreen: View {
             let raw = horizontal / 140.0
             let stepped = ((2.0 + raw) * 4).rounded() / 4
             holdSpeed = min(3.0, max(1.25, stepped))
-            vm.setTemporaryRate(Float(holdSpeed))
+            vm.setTemporaryRate(holdSpeed)
             showHUD(String(format: "%.3g× 倍速 · 上滑锁定", holdSpeed), icon: FpIcons.speed)
         }
         .onChange(of: vm.currentEpisode?.id) { _ in
@@ -423,6 +441,10 @@ struct PlayerScreen: View {
         .onChange(of: vm.canChangeQuality) { available in
             if !available && sheet == .quality { closeSheet() }
         }
+    }
+
+    private var playerSheets: some View {
+        playerObservers2
         .onChange(of: network.isWiFi) { wifi in
             vm.setNetworkWiFi(wifi)
         }

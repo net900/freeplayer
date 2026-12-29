@@ -86,6 +86,13 @@ final class EchChallengeCenter: ObservableObject {
     }
 
     func dismiss() {
+        dismiss(id: nil)
+    }
+
+    /// Ignore a late sheet teardown from a previous verification. Retry can
+    /// present a new challenge before the old sheet's onDisappear runs.
+    func dismiss(id: UUID?) {
+        if let id, challenge?.id != id { return }
         challenge = nil
         resumeWaiters(false)
     }
@@ -122,6 +129,7 @@ private final class EchBarrierOnce {
 
 struct EchVerifyView: View {
     @ObservedObject var center: EchChallengeCenter
+    var challengeID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var loading = true
     @State private var message = ""
@@ -130,6 +138,9 @@ struct EchVerifyView: View {
     @State private var saving = false
     @State private var proxy: EchConnectProxyServer?
     @State private var localURL: URL?
+    @State private var presentedID: UUID?
+    @State private var pollTask: Task<Void, Never>?
+    @State private var webHandle = EchWebViewHandle()
     private let dataStore = WKWebsiteDataStore.default()
 
     var body: some View {
@@ -145,7 +156,8 @@ struct EchVerifyView: View {
                                    dataStore: dataStore,
                                    targetHost: challenge.host,
                                    userAgent: challenge.userAgent,
-                                   pinnedCertificate: proxy?.certificateDER)
+                                   pinnedCertificate: proxy?.certificateDER,
+                                   handle: webHandle)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         if loading {
                             VStack {
@@ -203,15 +215,28 @@ struct EchVerifyView: View {
         }
         .background(FpCanvas())
         .onAppear {
-            if let challenge = center.challenge { startProxy(challenge) }
+            presentedID = challengeID ?? center.challenge?.id
+            if let challenge = center.challenge, challenge.id == presentedID {
+                Task { @MainActor in
+                    // Drop the rejected clearance before the WebView navigates,
+                    // otherwise the challenge request replays it and the poll
+                    // treats the stale cookie as a completed verification.
+                    await clearStaleClearance(challenge.host)
+                    guard center.challenge?.id == challenge.id else { return }
+                    startProxy(challenge)
+                    startClearancePoll(challenge)
+                }
+            }
         }
         .onDisappear {
+            pollTask?.cancel()
+            pollTask = nil
             proxy?.stop()
             proxy = nil
             fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
             // Interactive sheet dismissal writes the item binding to nil without
-            // calling close(); always release any suspended source operation.
-            center.dismiss()
+            // calling close(); release the waiter only if this sheet still owns it.
+            center.dismiss(id: presentedID ?? challengeID)
         }
     }
 
@@ -249,8 +274,74 @@ struct EchVerifyView: View {
         proxy?.stop()
         proxy = nil
         fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
-        center.dismiss()
+        center.dismiss(id: presentedID ?? challengeID)
         dismiss()
+    }
+
+    /// Cloudflare's managed challenge finishes in the page by itself. Poll the
+    /// WebView cookie store and close the sheet as soon as cf_clearance exists,
+    /// matching the Android verification poll. The manual button stays for the
+    /// interactive Turnstile fallback.
+    private func startClearancePoll(_ challenge: EchChallengeRequest) {
+        pollTask?.cancel()
+        pollTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                guard center.challenge?.id == challenge.id else { return }
+                let cookies = await hostCookies(challenge.host)
+                let cleared = cookies.contains { $0.key.lowercased() == "cf_clearance" && !$0.value.isEmpty }
+                guard cleared else { continue }
+                // A challenge script can mint cf_clearance before the page is
+                // actually through. Close only after the document itself has
+                // left the Cloudflare interstitial, matching automatic JS pass.
+                guard await webHandle.pageLeftChallenge() else { continue }
+                if center.complete(host: challenge.host, cookies: cookies) {
+                    dismiss()
+                    return
+                }
+            }
+        }
+    }
+
+    private func clearStaleClearance(_ host: String) async {
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            dataStore.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
+        }
+        let normalized = host.lowercased()
+        for cookie in cookies where cookie.name.lowercased() == "cf_clearance" {
+            let domain = cookie.domain
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .lowercased()
+            guard domain == normalized || normalized.hasSuffix("." + domain) || domain.hasSuffix("." + normalized) else {
+                continue
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                dataStore.httpCookieStore.delete(cookie) { continuation.resume() }
+            }
+        }
+    }
+
+    private func hostCookies(_ host: String) async -> [String: String] {
+        await withCheckedContinuation { continuation in
+            dataStore.httpCookieStore.getAllCookies { cookies in
+                var values: [String: String] = [:]
+                let normalized = host.lowercased()
+                for cookie in cookies {
+                    let domain = cookie.domain
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                        .lowercased()
+                    guard domain == normalized || normalized.hasSuffix("." + domain) || domain.hasSuffix("." + normalized) else {
+                        continue
+                    }
+                    let name = cookie.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let value = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, !value.isEmpty else { continue }
+                    values[name] = value
+                }
+                continuation.resume(returning: values)
+            }
+        }
     }
 
     private func startProxy(_ challenge: EchChallengeRequest, replacing: Bool = false) {
@@ -322,41 +413,54 @@ struct EchVerifyView: View {
         guard !saving else { return }
         saving = true
         message = ""
-        let host = challenge.host.lowercased()
-        if V2EchClient.shared.hasClearance(host: host) {
+        Task { @MainActor in
+            let leftChallenge = await webHandle.pageLeftChallenge()
+            let values = await hostCookies(challenge.host)
             saving = false
-            if center.complete(host: challenge.host, cookies: [:]) {
+            guard leftChallenge else {
+                message = "页面仍在验证中，请等待自动通过，或完成页面中的人机验证"
+                return
+            }
+            if center.complete(host: challenge.host, cookies: values) {
                 dismiss()
             } else {
                 message = "尚未获取到验证 Cookie，请等待页面验证完成后再试"
             }
-            return
-        }
-        dataStore.httpCookieStore.getAllCookies { cookies in
-            var values: [String: String] = [:]
-            for cookie in cookies {
-                let domain = cookie.domain
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                    .lowercased()
-                let local = domain == "127.0.0.1" || domain == "localhost"
-                guard local || domain == host || host.hasSuffix("." + domain) || domain.hasSuffix("." + host) else {
-                    continue
-                }
-                let name = cookie.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                let value = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, !value.isEmpty else { continue }
-                values[name] = value
-            }
-            Task { @MainActor in
-                saving = false
-                if center.complete(host: challenge.host, cookies: values) {
-                    dismiss()
-                } else {
-                    message = "尚未获取到验证 Cookie，请等待页面验证完成后再试"
-                }
-            }
         }
     }
+}
+
+/// Lets the verification sheet ask the live page whether Cloudflare's
+/// interstitial is still showing. Automatic JS success navigates away from it.
+final class EchWebViewHandle {
+    weak var webView: WKWebView?
+
+    func pageLeftChallenge() async -> Bool {
+        guard let webView else { return false }
+        let state = try? await webView.evaluateJavaScript(Self.challengeProbe)
+        return (state as? String) == "ok"
+    }
+
+    private static let challengeProbe = """
+        (function () {
+          var title = (document.title || '').toLowerCase();
+          var body = document.body ? (document.body.innerText || '').toLowerCase() : '';
+          var widget = document.querySelector(
+            '#challenge-running, #challenge-stage, #challenge-form, iframe[src*="challenges.cloudflare.com"]'
+          ) !== null;
+          var interstitial = title.indexOf('just a moment') >= 0 || title.indexOf('attention required') >= 0 ||
+              body.indexOf('just a moment') >= 0 || body.indexOf('verify you are human') >= 0 ||
+              body.indexOf('performing security verification') >= 0 ||
+              body.indexOf('checking if the site connection is secure') >= 0 ||
+              body.indexOf('needs to review the security of your connection') >= 0 ||
+              body.indexOf('attention required! | cloudflare') >= 0;
+          if (widget || interstitial) {
+            return 'challenge';
+          }
+          if (!document.body || body.length < 8) { return 'challenge'; }
+          return 'ok';
+        })();
+        """
 }
 
 private struct EchWebView: UIViewRepresentable {
@@ -368,10 +472,12 @@ private struct EchWebView: UIViewRepresentable {
     let targetHost: String
     let userAgent: String
     let pinnedCertificate: Data?
+    let handle: EchWebViewHandle
 
     func makeCoordinator() -> Coordinator {
         Coordinator(loading: $loading, failure: $failure,
-                    targetHost: targetHost, pinnedCertificate: pinnedCertificate)
+                    targetHost: targetHost, pinnedCertificate: pinnedCertificate,
+                    handle: handle)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -384,6 +490,7 @@ private struct EchWebView: UIViewRepresentable {
         if !userAgent.isEmpty {
             view.customUserAgent = userAgent
         }
+        handle.webView = view
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         view.isOpaque = false
@@ -396,6 +503,7 @@ private struct EchWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        handle.webView = uiView
         context.coordinator.targetHost = targetHost.lowercased()
         context.coordinator.pinnedCertificate = pinnedCertificate
         guard context.coordinator.loadedURL != url || context.coordinator.loadedToken != reloadToken else { return }
@@ -413,13 +521,15 @@ private struct EchWebView: UIViewRepresentable {
         var loadedURL: URL?
         var loadedToken: UUID?
         var sslRetried = false
+        let handle: EchWebViewHandle
 
         init(loading: Binding<Bool>, failure: Binding<String>, targetHost: String,
-             pinnedCertificate: Data?) {
+             pinnedCertificate: Data?, handle: EchWebViewHandle) {
             self.loading = loading
             self.failure = failure
             self.targetHost = targetHost.lowercased()
             self.pinnedCertificate = pinnedCertificate
+            self.handle = handle
         }
 
         func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
@@ -428,7 +538,6 @@ private struct EchWebView: UIViewRepresentable {
             if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
                !space.isProxy(),
                space.port == 443,
-               challenge.previousFailureCount == 0,
                space.host.lowercased() == targetHost,
                let trust = space.serverTrust,
                let pinned = pinnedCertificate,
@@ -483,8 +592,16 @@ private struct EchWebView: UIViewRepresentable {
                 sslRetried = true
                 loading.wrappedValue = true
                 failure.wrappedValue = ""
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak webView] in
-                    webView?.reload()
+                // A provisional failure leaves no committed document, so
+                // reload() is a no-op and the spinner never clears. Load the
+                // original verification URL again.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak webView] in
+                    guard let webView else { return }
+                    if let url = self?.loadedURL {
+                        webView.load(URLRequest(url: url))
+                    } else {
+                        webView.reload()
+                    }
                 }
                 return
             }

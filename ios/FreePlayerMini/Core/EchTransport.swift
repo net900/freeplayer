@@ -594,6 +594,13 @@ final class V2EchClient: @unchecked Sendable {
         return out
     }
 
+    private static func canonicalHeaderName(_ name: String) -> String {
+        name.split(separator: "-", omittingEmptySubsequences: false).map { part in
+            guard let first = part.first else { return String(part) }
+            return String(first).uppercased() + part.dropFirst().lowercased()
+        }.joined(separator: "-")
+    }
+
     private static func validCookieName(_ value: String) -> Bool {
         !value.isEmpty && value.count <= 128
             && value.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }
@@ -637,11 +644,19 @@ final class V2EchClient: @unchecked Sendable {
         }
         let cookie = cookieHeader(for: host, existing: existingCookie)
         if !cookie.isEmpty { headers["Cookie"] = cookie }
+        var canonical: [String: String] = [:]
+        for (name, value) in headers {
+            canonical[Self.canonicalHeaderName(name)] = value
+        }
+        headers = canonical
         let port = request.url.port ?? 443
         let hostHeader = port == 443 ? host : "\(host):\(port)"
         var head = "\(request.method) \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+        // The V2 host lowercases script headers. This origin challenges those
+        // HTTP/1.1 requests, while the verification WebView's canonical header
+        // names receive the real page.
         for (name, value) in headers.sorted(by: { $0.key.lowercased() < $1.key.lowercased() }) {
-            head += "\(name): \(value)\r\n"
+            head += "\(Self.canonicalHeaderName(name)): \(value)\r\n"
         }
         if let body = request.body {
             head += "Content-Length: \(body.count)\r\n"
