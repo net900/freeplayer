@@ -956,11 +956,19 @@ struct FeedCardView: View {
         GeometryReader { geo in
             let usable = geo.size.height - insets.top - insets.bottom
             let compact = usable < 510 || geo.size.width < 350
+            // Landscape clips in the vertical feed should sit slightly above
+            // the geometric center, with the info/action rail lifted together
+            // so the composition is not pushed down toward the bottom bar.
+            let landscapeInPortrait = landscapeVideo == true && geo.size.height > geo.size.width
+            let videoLift: CGFloat = landscapeInPortrait
+                ? min(64, max(40, geo.size.height * 0.065))
+                : 0
             let bottom = insets.bottom + FpTouch.bottomNav
             ZStack(alignment: .bottom) {
                 Color.black
                 PlayerLayerView(player: player, gravity: gravity(for: geo.size))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .offset(y: -videoLift)
                 if !hidden { FpMediaScrim().allowsHitTesting(false) }
                 videoGestures
                 if !hidden {
@@ -979,7 +987,7 @@ struct FeedCardView: View {
                     }
                     .fpMediaShadow().transition(.opacity)
                     .padding(.horizontal, FpSpacing.x4)
-                    .padding(.bottom, bottom + (compact ? 6 : 18))
+                    .padding(.bottom, bottom + (compact ? 6 : 18) + videoLift)
                 }
                 if !hidden || keepProgress {
                     if let progressModel {
