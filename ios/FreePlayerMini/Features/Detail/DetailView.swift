@@ -1105,7 +1105,7 @@ struct DetailView: View {
         HStack(spacing: FpSpacing.x6) {
             if let count = values.plays { stat("播放", fpCompact(count)) }
             if let count = values.follows { stat("追剧", fpCompact(count)) }
-            if let count = values.favorites { stat("作品收藏", fpCompact(count)) }
+            if let count = values.favorites { stat("收藏", fpCompact(count)) }
             if let categories = vm.stats?.categories, !categories.isEmpty {
                 stat("分类", categories.prefix(2).joined(separator: " / "))
             }

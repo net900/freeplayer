@@ -1872,7 +1872,8 @@ function toItem(video) {
     return out;
 }
 function toDetailItem(video, itemId) {
-    var cover = txt(video.series_cover), list = isArr(video.video_list) ? video.video_list : [], i;
+    var cover = txt(video.series_cover) || txt(video.cover) || txt(video.series_cover_url) ||
+        txt(video.cover_url) || txt(video.thumb_url), list = isArr(video.video_list) ? video.video_list : [], i;
     if (!cover || /\.(heic|heif)(\?|$)/i.test(cover)) {
         for (i = 0; i < list.length; i++) {
             if (isObj(list[i])) {
@@ -4191,7 +4192,10 @@ function rwMergeItem(base, detail) {
     var out = {}, k;
     for (k in base) if (Object.prototype.hasOwnProperty.call(base, k)) out[k] = base[k];
     if (detail.title) out.title = detail.title;
-    if (detail.cover) out.cover = detail.cover;
+    // Hydration fills a missing cover only. Batch detail responses may fall
+    // back to an episode cover, which must not replace the series poster
+    // already resolved for album/search rows.
+    if (detail.cover && !out.cover) out.cover = detail.cover;
     if (detail.description) out.description = detail.description;
     if (detail.episode_count) out.episode_count = detail.episode_count;
     if (isArr(detail.tags) && detail.tags.length) out.tags = detail.tags;

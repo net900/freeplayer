@@ -20,7 +20,7 @@ enum LibraryTab: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .history: return "历史"
-        case .favorites: return "作品收藏"
+        case .favorites: return "收藏"
         case .likes: return "点赞"
         case .following: return "追更"
         case .reservations: return "预约"
@@ -80,6 +80,9 @@ struct LibraryView: View {
     @State private var pendingDownloadAction: (() -> Void)?
     @State private var selecting = false
     @State private var selected: Set<String> = []
+    @State private var batchBusy = false
+    @State private var showBatchDeleteConfirm = false
+    @State private var hiddenCloudHistoryIds: Set<String> = []
     @State private var showAccount = false
     private var libraryColumns: [GridItem] {
         fpPosterGridColumns(landscape: display.landscape())
@@ -96,6 +99,68 @@ struct LibraryView: View {
     private var visibleFavorites: [LibraryEntry] {
         guard cloudCollections else { return favorites }
         return registry.account.loggedIn && cloudFavoritesAccount == registry.account.userId ? favorites : []
+    }
+
+    private var activeTab: LibraryTab {
+        availableTabs.contains(tab) ? tab : .history
+    }
+
+    private var selectableIds: [String] {
+        switch activeTab {
+        case .history: return filteredHistory.map(\.itemId)
+        case .favorites: return visibleFavorites.map(\.itemId)
+        case .likes: return likes.map(\.itemId)
+        case .following: return follows.map(\.itemId)
+        case .reservations: return reservations.map(\.itemId)
+        case .downloads: return sourceDownloads.map(\.id)
+        }
+    }
+
+    private var hiddenCloudHistoryKey: String { "fp_hidden_cloud_history_\(sourceId)" }
+
+    private func loadHiddenCloudHistory() {
+        hiddenCloudHistoryIds = Set(UserDefaults.standard.stringArray(forKey: hiddenCloudHistoryKey) ?? [])
+    }
+
+    private func hideCloudHistory(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        hiddenCloudHistoryIds.formUnion(ids)
+        UserDefaults.standard.set(Array(hiddenCloudHistoryIds), forKey: hiddenCloudHistoryKey)
+    }
+
+    private func toggleSelect(_ id: String) {
+        guard !batchBusy else { return }
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
+
+    private func toggleSelectAll() {
+        guard !batchBusy else { return }
+        let ids = selectableIds
+        if !ids.isEmpty && selected.count == ids.count {
+            selected.removeAll()
+        } else {
+            selected = Set(ids)
+        }
+    }
+
+    private func toggleManage() {
+        guard !batchBusy, !removingFavorites else { return }
+        if selecting {
+            selecting = false
+            selected.removeAll()
+        } else {
+            selecting = true
+            selected.removeAll()
+            deleteConfirm = nil
+        }
+    }
+
+    @ViewBuilder
+    private func manageButton(enabled: Bool = true) -> some View {
+        Button(selecting ? "完成" : "管理") { toggleManage() }
+            .buttonStyle(FpGhostButtonStyle())
+            .disabled(!enabled || batchBusy || removingFavorites)
+            .accessibilityLabel(selecting ? "完成管理" : "批量管理")
     }
 
     private var availableTabs: [LibraryTab] {
@@ -134,10 +199,14 @@ struct LibraryView: View {
                 .padding(.bottom, FpSpacing.x8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if selecting {
+                batchBar
+            }
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(sourceId)|\(registry.account.loggedIn)|\(registry.account.userId)") {
+            loadHiddenCloudHistory()
             await load(silent: hasLoadedOnce)
         }
         .onAppear {
@@ -156,7 +225,8 @@ struct LibraryView: View {
             clearSelection()
             Task { await load(silent: true) }
         }
-        .onChange(of: sourceId) { _ in resetState() }
+        .onChange(of: historyFilter) { _ in clearSelection() }
+        .onChange(of: sourceId) { _ in resetState(); loadHiddenCloudHistory() }
         .onChange(of: registry.account.loggedIn) { _ in clearSelection() }
         .onChange(of: registry.account.userId) { _ in clearSelection() }
         .onChange(of: registry.cloudFavoriteChanges) { _ in
@@ -190,6 +260,8 @@ struct LibraryView: View {
                 Task {
                     guard let source else { return }
                     let id = source.record.id
+                    let ids = entries.map(\.itemId)
+                    if cloudBackedHistory { hideCloudHistory(ids) }
                     for entry in entries {
                         try? await library.removeHistory(sourceId: id, itemId: entry.itemId)
                     }
@@ -201,6 +273,14 @@ struct LibraryView: View {
                 }
             }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(batchConfirmTitle, isPresented: $showBatchDeleteConfirm) {
+            Button(batchConfirmAction, role: .destructive) {
+                Task { await performBatchDelete() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("所选内容将从列表中移除，此操作无法撤销。")
         }
         .sheet(item: $favoriteChoice) { choice in
             cloudFavoriteSheet(choice)
@@ -325,11 +405,11 @@ struct LibraryView: View {
                     .accessibilityLabel("筛选观看记录")
                     .accessibilityValue(["全部", "未看完", "已看完"][historyFilter])
                     .accessibilityHint("按观看进度筛选")
-                    if !cloudBackedHistory {
-                        Button("清空") { showClearHistory = true }
-                            .buttonStyle(FpGhostButtonStyle())
-                            .accessibilityLabel("清空观看记录")
-                    }
+                    Button("清空") { showClearHistory = true }
+                        .buttonStyle(FpGhostButtonStyle())
+                        .accessibilityLabel("清空观看记录")
+                        .disabled(batchBusy || selecting)
+                    manageButton()
                 }
                 .padding(.horizontal, FpSpacing.x4)
             }
@@ -369,8 +449,15 @@ struct LibraryView: View {
         let shownProgress: Double = finished ? 1 : (latest.map { $0.done ? 0 : $0.progress } ?? entry.progress)
         let landscape = display.landscape()
         return HStack(alignment: .center, spacing: FpSpacing.x2) {
+            if selecting {
+                Image(systemName: selected.contains(entry.itemId) ? FpIcons.checkSquare : FpIcons.square)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(selected.contains(entry.itemId) ? FpColor.accent : FpColor.text3)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+            }
             Button {
-                continuePlayback(entry)
+                if selecting { toggleSelect(entry.itemId) } else { continuePlayback(entry) }
             } label: {
                 HStack(alignment: .center, spacing: FpSpacing.x3) {
                     FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio,
@@ -406,8 +493,8 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
-            .disabled(source?.supportsAny([Cap.play, Cap.detail]) != true)
-            if !cloudBackedHistory {
+            .disabled(!selecting && source?.supportsAny([Cap.play, Cap.detail]) != true)
+            if !selecting {
                 Button {
                     confirmDelete(entry)
                 } label: {
@@ -424,23 +511,20 @@ struct LibraryView: View {
         .padding(.horizontal, FpSpacing.x4)
         .padding(.vertical, FpSpacing.x1)
         .contextMenu {
-            if !cloudBackedHistory {
+            if !selecting {
                 Button("删除观看记录", role: .destructive) {
-                    Task { await remove(entry, table: "history") }
+                    confirmDelete(entry)
                 }
             }
         }
     }
 
-    /// Cloud history is re-merged on every load; local deletion alone would
-    /// appear to undo itself. Keep delete actions hidden while it is synced.
     private var cloudBackedHistory: Bool {
         guard let source else { return false }
         return source.supports(Cap.history) && registry.account.loggedIn
     }
 
     private func confirmDelete(_ entry: LibraryEntry) {
-        guard !cloudBackedHistory else { return }
         if deleteConfirm == entry.itemId {
             deleteTask?.cancel()
             deleteConfirm = nil
@@ -469,14 +553,7 @@ struct LibraryView: View {
                     Text("\(list.count) 部").fpFont(.micro).foregroundStyle(FpColor.text3)
                 }
                 Spacer()
-                if tab == .favorites, !list.isEmpty {
-                    Button(selecting ? "完成" : "管理") {
-                        selecting.toggle()
-                        selected.removeAll()
-                    }
-                    .buttonStyle(FpGhostButtonStyle())
-                    .disabled(removingFavorites)
-                }
+                if !list.isEmpty { manageButton() }
             }
             .padding(.horizontal, FpSpacing.x4)
 
@@ -564,16 +641,6 @@ struct LibraryView: View {
                         .padding(.horizontal, FpSpacing.x4)
                     }
                 }
-                if selecting && !selected.isEmpty {
-                    Button(role: .destructive) {
-                        Task { await removeSelectedFavorites() }
-                    } label: {
-                        Text("删除所选 \(selected.count) 部")
-                    }
-                    .buttonStyle(FpPrimaryButtonStyle())
-                    .disabled(removingFavorites)
-                    .padding(.horizontal, FpSpacing.x4)
-                }
             }
         }
     }
@@ -584,6 +651,15 @@ struct LibraryView: View {
         LazyVStack(alignment: .leading, spacing: FpSpacing.x2) {
             let list = tab == .following ? follows : reservations
             let error = tab == .following ? followsError : reservationsError
+            if !list.isEmpty {
+                HStack(spacing: FpSpacing.x2) {
+                    Text(tab == .following ? "追更 \(list.count)" : "预约 \(list.count)")
+                        .fpFont(.body).foregroundStyle(FpColor.text2)
+                    Spacer()
+                    manageButton()
+                }
+                .padding(.horizontal, FpSpacing.x4)
+            }
             if loading {
                 skeletonList
             } else if let error, list.isEmpty {
@@ -631,8 +707,15 @@ struct LibraryView: View {
 
     private func followingRow(_ entry: LibraryEntry) -> some View {
         HStack(spacing: FpSpacing.x3) {
+            if selecting {
+                Image(systemName: selected.contains(entry.itemId) ? FpIcons.checkSquare : FpIcons.square)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(selected.contains(entry.itemId) ? FpColor.accent : FpColor.text3)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+            }
             Button {
-                openEntry(entry)
+                if selecting { toggleSelect(entry.itemId) } else { openEntry(entry) }
             } label: {
                 HStack(spacing: FpSpacing.x3) {
                     FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio, fallbackTitle: entry.title)
@@ -647,15 +730,17 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
-            .disabled(source?.supportsAny([Cap.detail, Cap.play]) != true)
-            Button {
-                Task { await remove(entry, table: "follows") }
-            } label: {
-                Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
-                    .frame(width: 52, height: 44).contentShape(Rectangle())
+            .disabled(!selecting && source?.supportsAny([Cap.detail, Cap.play]) != true)
+            if !selecting {
+                Button {
+                    Task { await remove(entry, table: "follows") }
+                } label: {
+                    Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
+                        .frame(width: 52, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("移除\(entry.title)")
             }
-            .buttonStyle(FpCardButtonStyle())
-            .accessibilityLabel("移除\(entry.title)")
         }
         .padding(.horizontal, FpSpacing.x4)
         .padding(.vertical, FpSpacing.x1)
@@ -663,8 +748,15 @@ struct LibraryView: View {
 
     private func reservationRow(_ entry: LibraryEntry) -> some View {
         HStack(spacing: FpSpacing.x3) {
+            if selecting {
+                Image(systemName: selected.contains(entry.itemId) ? FpIcons.checkSquare : FpIcons.square)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(selected.contains(entry.itemId) ? FpColor.accent : FpColor.text3)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+            }
             Button {
-                openEntry(entry)
+                if selecting { toggleSelect(entry.itemId) } else { openEntry(entry) }
             } label: {
                 HStack(spacing: FpSpacing.x3) {
                     FpRemoteImage(url: entry.cover, ratio: display.coverAspectRatio, fallbackTitle: entry.title)
@@ -679,15 +771,17 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
-            .disabled(source?.supportsAny([Cap.detail, Cap.play]) != true)
-            Button {
-                Task { await remove(entry, table: "reservations") }
-            } label: {
-                Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
-                    .frame(width: 52, height: 44).contentShape(Rectangle())
+            .disabled(!selecting && source?.supportsAny([Cap.detail, Cap.play]) != true)
+            if !selecting {
+                Button {
+                    Task { await remove(entry, table: "reservations") }
+                } label: {
+                    Text("移除").fpFont(.micro).foregroundStyle(FpColor.text)
+                        .frame(width: 52, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel("移除\(entry.title)")
             }
-            .buttonStyle(FpCardButtonStyle())
-            .accessibilityLabel("移除\(entry.title)")
         }
         .padding(.horizontal, FpSpacing.x4)
         .padding(.vertical, FpSpacing.x1)
@@ -723,6 +817,7 @@ struct LibraryView: View {
                     }
                     .buttonStyle(FpGhostButtonStyle())
                 }
+                if !list.isEmpty { manageButton() }
             }
             .padding(.horizontal, FpSpacing.x4)
             .padding(.top, FpSpacing.x2)
@@ -739,7 +834,19 @@ struct LibraryView: View {
 
     private func downloadRow(_ entry: DownloadItem) -> some View {
         HStack(spacing: FpSpacing.x3) {
+            if selecting {
+                Button { toggleSelect(entry.id) } label: {
+                    Image(systemName: selected.contains(entry.id) ? FpIcons.checkSquare : FpIcons.square)
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(selected.contains(entry.id) ? FpColor.accent : FpColor.text3)
+                        .frame(width: 32, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(FpCardButtonStyle())
+                .accessibilityLabel(selected.contains(entry.id) ? "取消选择\(entry.title)" : "选择\(entry.title)")
+            }
             Button {
+                if selecting { toggleSelect(entry.id); return }
                 guard entry.isCompleted, let source else { return }
                 openDownload(entry, source: source)
             } label: {
@@ -757,7 +864,7 @@ struct LibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
-            .disabled(!entry.isCompleted)
+            .disabled(!selecting && !entry.isCompleted)
             VStack(alignment: .leading, spacing: 4) {
                 Text(entry.title).fpFont(.title).foregroundStyle(FpColor.text).lineLimit(2)
                 Text(downloadSubtitle(entry)).fpFont(.micro).foregroundStyle(FpColor.text3).lineLimit(1)
@@ -770,7 +877,9 @@ struct LibraryView: View {
                 }
             }
             Spacer(minLength: 4)
-            if entry.isDownloading {
+            if selecting {
+                EmptyView()
+            } else if entry.isDownloading {
                 Button {
                     downloadStore.pause(id: entry.id)
                 } label: {
@@ -979,6 +1088,7 @@ struct LibraryView: View {
 
     private func resetState() {
         clearSelection()
+        hiddenCloudHistoryIds = []
         entries = []
         progressByItem = [:]
         historyError = nil
@@ -1165,7 +1275,8 @@ struct LibraryView: View {
                 pages += 1
                 collected.append(contentsOf: currentPage.items)
                 if table == "history" {
-                    HistoryMerge.merge(currentPage.items, into: &history, sourceId: sourceId)
+                    let visible = currentPage.items.filter { !hiddenCloudHistoryIds.contains($0.id) }
+                    HistoryMerge.merge(visible, into: &history, sourceId: sourceId)
                     entries = history
                 } else {
                     let valid = collected.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -1462,7 +1573,8 @@ struct LibraryView: View {
                 guard current(), seen.insert(cursor).inserted,
                       let page = try? await source.history(cursor: cursor, limit: 50), current() else { break }
                 var list = entries
-                HistoryMerge.merge(page.items, into: &list, sourceId: source.record.id)
+                let visible = page.items.filter { !hiddenCloudHistoryIds.contains($0.id) }
+                HistoryMerge.merge(visible, into: &list, sourceId: source.record.id)
                 entries = list
                 let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
                 if next.isEmpty || next == cursor { break }
@@ -1555,6 +1667,9 @@ struct LibraryView: View {
                 let reserveId = cloudReservationIds[entry.itemId] ?? entry.itemId
                 try await source.deleteReservations(itemIds: [reserveId], online: entry.online)
             }
+            if table == "history", cloudBackedHistory {
+                hideCloudHistory([entry.itemId])
+            }
             try await library.remove(sourceId: entry.sourceId, itemId: entry.itemId, table: table)
             guard sourceId == entry.sourceId else { return }
             switch table {
@@ -1590,11 +1705,6 @@ struct LibraryView: View {
                 guard isCurrent(), !Task.isCancelled else { break }
                 do {
                     if source.usesCloudCollections {
-                        if let group = cloudFavoriteGroups[id],
-                           !group.hasShowFavorite || !group.episodes.isEmpty {
-                            failed = true
-                            continue
-                        }
                         if try await registry.setCloudFavorite(source: source, itemId: id, favorite: false) {
                             removed.insert(id)
                         } else if isCurrent() {
@@ -1614,6 +1724,7 @@ struct LibraryView: View {
             if sourceId == requestSourceId { removingFavorites = false }
             guard isCurrent() else { return }
             favorites.removeAll { removed.contains($0.itemId) }
+            for id in removed { cloudFavoriteGroups.removeValue(forKey: id) }
             selected.subtract(removed)
             if selected.isEmpty { selecting = false }
             if failed { toast.show("部分收藏移除失败，请重试") }
@@ -1642,6 +1753,92 @@ struct LibraryView: View {
             if failed { toast.show("部分收藏移除失败，请重试") }
             await load()
         }
+    }
+
+    private var batchConfirmTitle: String {
+        let verb = activeTab == .history ? "删除" : (activeTab == .downloads ? "删除" : "移除")
+        return "\(verb)所选 \(selected.count) 项？"
+    }
+
+    private var batchConfirmAction: String {
+        let verb = activeTab == .history ? "删除" : (activeTab == .downloads ? "删除" : "移除")
+        return "\(verb)所选"
+    }
+
+    private var batchBar: some View {
+        let ids = selectableIds
+        let allSelected = !ids.isEmpty && ids.allSatisfy { selected.contains($0) }
+        let verb = activeTab == .history ? "删除所选" : (activeTab == .downloads ? "删除所选" : "移除所选")
+        return HStack(spacing: FpSpacing.x3) {
+            Button(allSelected ? "取消全选" : "全选") { toggleSelectAll() }
+                .buttonStyle(FpGhostButtonStyle())
+                .disabled(ids.isEmpty || batchBusy)
+            Text("已选 \(selected.count) 项")
+                .fpFont(.micro).foregroundStyle(FpColor.text2)
+            Spacer(minLength: 0)
+            Button(role: .destructive) {
+                showBatchDeleteConfirm = true
+            } label: {
+                if batchBusy || removingFavorites {
+                    ProgressView().tint(FpColor.onAccent)
+                } else {
+                    Text("\(verb) \(selected.count)")
+                }
+            }
+            .buttonStyle(FpPrimaryButtonStyle())
+            .disabled(selected.isEmpty || batchBusy || removingFavorites)
+        }
+        .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, FpSpacing.x2)
+        .background(FpColor.surfaceRaised)
+        .overlay(alignment: .top) {
+            Rectangle().fill(FpColor.divider).frame(height: 1).allowsHitTesting(false)
+        }
+    }
+
+    private func performBatchDelete() async {
+        guard let source, !selected.isEmpty, !batchBusy, !removingFavorites else { return }
+        let ids = selected
+        let current = activeTab
+        let requestSourceId = source.record.id
+        if current == .downloads {
+            for id in ids { downloadStore.delete(id: id) }
+            selected.removeAll()
+            selecting = false
+            return
+        }
+        if current == .favorites {
+            await removeSelectedFavorites()
+            return
+        }
+        batchBusy = true
+        defer { batchBusy = false }
+        let table: String
+        let entriesForTab: [LibraryEntry]
+        switch current {
+        case .history:
+            table = "history"
+            entriesForTab = entries
+            if cloudBackedHistory { hideCloudHistory(Array(ids)) }
+        case .likes:
+            table = "likes"
+            entriesForTab = likes
+        case .following:
+            table = "follows"
+            entriesForTab = follows
+        case .reservations:
+            table = "reservations"
+            entriesForTab = reservations
+        default:
+            return
+        }
+        for entry in entriesForTab where ids.contains(entry.itemId) {
+            guard sourceId == requestSourceId else { return }
+            await remove(entry, table: table)
+        }
+        guard sourceId == requestSourceId else { return }
+        selected.subtract(ids)
+        if selected.isEmpty { selecting = false }
     }
 
     private func openEntry(_ entry: LibraryEntry) {
