@@ -571,6 +571,13 @@ final class V2EchClient: @unchecked Sendable {
         persistCookies()
     }
 
+    func clearCookies() {
+        lock.lock()
+        cookies.removeAll()
+        lock.unlock()
+        try? FileManager.default.removeItem(at: cookieURL)
+    }
+
     private func persistCookies() {
         lock.lock()
         let snapshot = cookies

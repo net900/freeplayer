@@ -1076,14 +1076,15 @@ final class DownloadTaskRunner {
                                   maxBytes: Int64) throws -> URL {
         let fm = FileManager.default
         if http.statusCode == 206, resumeOffset > 0 {
-            if let raw = http.value(forHTTPHeaderField: "Content-Range"),
-               let parsed = parseContentRange(raw) {
-                guard parsed.start == resumeOffset else {
-                    throw SourceError("下载续传范围无效", kind: .parse)
-                }
-                if let total = parsed.total, total > maxBytes {
-                    throw SourceError("离线文件过大", kind: .parse)
-                }
+            guard let raw = http.value(forHTTPHeaderField: "Content-Range"),
+                  let parsed = parseContentRange(raw) else {
+                throw SourceError("下载续传范围无效", kind: .parse)
+            }
+            guard parsed.start == resumeOffset else {
+                throw SourceError("下载续传范围无效", kind: .parse)
+            }
+            if let total = parsed.total, total > maxBytes {
+                throw SourceError("离线文件过大", kind: .parse)
             }
             try append(staged, to: resumeFile, maxBytes: maxBytes)
             if fm.fileExists(atPath: staged.path) {

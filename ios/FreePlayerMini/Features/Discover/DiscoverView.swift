@@ -41,6 +41,7 @@ private struct DiscoverCatalog: View {
     @State private var visited = Set<String>()
     @State private var loading = false
     @State private var loaded = false
+    @State private var loadRevision = 0
     @State private var error: String?
     @State private var section = 0
     @State private var sectionRevision: UInt64 = 0
@@ -274,10 +275,12 @@ private struct DiscoverCatalog: View {
     }
 
     @MainActor private func load(reset: Bool) async {
-        guard hasPosters, !loading, reset || !next.isEmpty else { return }
+        guard hasPosters, reset || (!loading && !next.isEmpty) else { return }
+        if reset { loadRevision &+= 1 }
+        let revision = loadRevision
         loading = true
         error = nil
-        defer { loading = false }
+        defer { if revision == loadRevision { loading = false } }
         let cursor = reset ? "" : next
         do {
             let page: ItemPage
@@ -302,6 +305,7 @@ private struct DiscoverCatalog: View {
                 }
             }
             try Task.checkCancellation()
+            guard revision == loadRevision else { return }
             if reset { visited.removeAll() }
             visited.insert(cursor)
             var ids = Set(reset ? [] : items.map(\.id))
@@ -311,7 +315,7 @@ private struct DiscoverCatalog: View {
             else if !incoming.isEmpty { items.append(contentsOf: incoming) }
             loaded = true
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, revision == loadRevision else { return }
             self.error = (error as? SourceError)?.message ?? "片单加载失败"
         }
     }

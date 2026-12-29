@@ -244,7 +244,7 @@ struct ShowcaseView: View {
                     .padding(.bottom, FpSpacing.x12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .refreshable { await vm.load(source: source) }
+                .scrollBounceBehavior(.basedOnSize)
                 }
             }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -303,6 +303,9 @@ struct ShowcaseView: View {
                     .accessibilityAddTraits(.isHeader)
             }
             Spacer(minLength: FpSpacing.x2)
+            FpIconButton(icon: FpIcons.retry, label: "刷新") {
+                navigation.homeReloadToken = UUID()
+            }
             if source.supports(Cap.search) {
                 FpIconButton(icon: FpIcons.search, label: "搜索") {
                     navigation.open(.search)
@@ -397,12 +400,19 @@ struct ShowcaseView: View {
             .frame(height: cardHeight)
             .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touchingBanner) { _, held, _ in held = true })
             .task(id: rotationKey) {
-                guard let key = rotationKey else { return }
-                do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
-                let paths = bannerPaths
-                guard !Task.isCancelled, rotationKey == key, let index = paths.firstIndex(of: key) else { return }
-                withAnimation(FpMotion.animation(FpMotion.page, reduceMotion: reduceMotion)) {
-                    selectedBanner = paths[(index + 1) % paths.count]
+                guard rotationKey != nil else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    // Re-evaluate at runtime: tab switches do not invalidate
+                    // this view, so keep the loop alive while hidden and resume
+                    // rotation when returning instead of dying permanently.
+                    guard let key = rotationKey else { continue }
+                    let paths = bannerPaths
+                    guard let index = paths.firstIndex(of: key) else { continue }
+                    withAnimation(FpMotion.animation(FpMotion.page, reduceMotion: reduceMotion)) {
+                        selectedBanner = paths[(index + 1) % paths.count]
+                    }
                 }
             }
             if paths.count > 1 {

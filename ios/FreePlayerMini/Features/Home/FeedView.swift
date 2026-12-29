@@ -3,6 +3,10 @@ import UIKit
 import AVFoundation
 import Combine
 
+private final class FeedTapFlag {
+    var didTogglePaused = false
+}
+
 struct FeedView: View {
     let source: any SourceAdapter
 
@@ -36,6 +40,7 @@ struct FeedView: View {
     @State private var configureToken: UUID?
     @State private var audioOwner = "feed-\(UUID().uuidString)"
     @State private var interruptedWhilePlaying = false
+    @State private var tapFlag = FeedTapFlag()
     private struct CommentTarget: Identifiable {
         let item: Item
         let episodeId: String
@@ -435,9 +440,11 @@ struct FeedView: View {
                     keepProgress: settings.settings.feedKeepProgress,
                     onSingleTap: { togglePlayback() },
                     onDoubleTap: {
-                        // The first tap already toggled pause/play immediately;
-                        // a double tap reverts that toggle and performs the like.
-                        togglePlayback()
+                        // The first tap toggles pause/play immediately, except
+                        // when it only revealed hidden chrome; revert only a
+                        // real toggle, then perform the like.
+                        if tapFlag.didTogglePaused { togglePlayback() }
+                        tapFlag.didTogglePaused = false
                         if let ref { doubleLike(item, ref: ref) }
                     },
                     onDetail: { navigation.openDetail(item) },
@@ -750,6 +757,7 @@ struct FeedView: View {
     // MARK: - actions
 
     private func togglePlayback() {
+        tapFlag.didTogglePaused = false
         if hidden { reveal(); return }
         if dataSaverBlocking {
             dataSaverOptIn = true
@@ -764,6 +772,7 @@ struct FeedView: View {
         }
         if case .error = pool.state(at: vm.current) { return }
         paused.toggle()
+        tapFlag.didTogglePaused = true
         updatePlayback()
         if paused { recordCurrent() }
     }

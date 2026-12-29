@@ -353,8 +353,8 @@ struct V2PageView: View {
                 .onChange(of: vm.scrollEpoch) { _ in
                     proxy.scrollTo("top", anchor: .top)
                 }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .refreshable { await vm.load(reset: true) }
             if vm.displaysPager { pagerBar }
             if vm.canLoadMore {
                 Button(vm.loadingMore ? "正在加载…" : "加载更多") {

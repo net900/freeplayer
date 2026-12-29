@@ -55,7 +55,9 @@ actor PlaybackResolver {
 
     func resolve(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
                  refresh: Bool = false, contentType: String = "") async throws -> Resolved {
-        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)|\(preview ? "preview" : "full")"
+        let account = source.account
+        let authKey = account.loggedIn ? "\(account.userId)" : "guest"
+        let key = "\(sourceId)|\(itemId)|\(episodeId)|\(maxHeight)|\(contentType)|\(preview ? "preview" : "full")|\(authKey)"
         if !refresh, let cached = cache[key],
            Date().timeIntervalSince1970 - cached.at < Self.cacheTTL {
             return cached
@@ -1071,7 +1073,10 @@ final class FeedPlayerPool: ObservableObject {
                           self.items.indices.contains(index), self.items[index].id == itemId else { return }
                     self.resolutionTokens.removeValue(forKey: index)
                     self.tasks[index] = nil
-                    if let sourceError = error as? SourceError, sourceError.kind == .cancelled { return }
+                    if let sourceError = error as? SourceError, sourceError.kind == .cancelled {
+                        self.states[index] = .error("加载已取消，轻点重试")
+                        return
+                    }
                     self.states[index] = .error((error as? SourceError)?.message ?? "无法获取播放地址")
                 }
             }

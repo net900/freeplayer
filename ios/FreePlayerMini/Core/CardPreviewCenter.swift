@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import UIKit
 
 /// One muted, looping preview player shared by poster cards. The first tap on
 /// a preview-enabled card starts its preview; tapping the same card again
@@ -22,6 +23,14 @@ final class FpCardPreviewCenter: ObservableObject {
         player.actionAtItemEnd = .none
         player.automaticallyWaitsToMinimizeStalling = true
         player.isMuted = true
+        // Cards in hidden tabs stay mounted with opacity 0; stop previews on
+        // tab changes and whenever the app leaves the foreground so they do
+        // not keep decoding/playing sound behind another screen.
+        for name in [Notification.Name.fpTabDidChange, UIApplication.willResignActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.stop() }
+            }
+        }
     }
 
     func start(itemId: String, urlString: String, muted: Bool, onFailure: @escaping () -> Void) {
@@ -31,7 +40,14 @@ final class FpCardPreviewCenter: ObservableObject {
             onFailure()
             return
         }
-        let item = AVPlayerItem(url: url)
+        // Build through PlaybackEngine so source-declared media headers
+        // (Referer/User-Agent) are attached to preview CDN requests too.
+        let stream = Stream(
+            id: "card-preview", quality: "", height: 0, width: 0, bandwidth: 0,
+            codec: "h264", container: "mp4", url: url.absoluteString,
+            mimeType: "video/mp4", extra: nil
+        )
+        let item = PlaybackEngine.makeItem(stream: stream, plan: nil, preview: true)
         currentItem = item
         failure = onFailure
         activeItemId = itemId

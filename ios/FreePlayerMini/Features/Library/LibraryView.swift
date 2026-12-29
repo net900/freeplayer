@@ -583,7 +583,7 @@ struct LibraryView: View {
                 skeletonGrid
             } else if tab == .favorites, !cloudShelf, list.isEmpty, let favoritesError {
                 FpInlineError(message: favoritesError) { Task { await load() } }
-            } else if tab == .likes, let likesError {
+            } else if tab == .likes, list.isEmpty, let likesError {
                 FpInlineError(message: likesError) { Task { await load() } }
             } else if cloudShelf, list.isEmpty, let cloudFavoritesError {
                 FpInlineError(message: cloudFavoritesError) { Task { await loadCloudFavorites(reset: true) } }
@@ -1320,10 +1320,14 @@ struct LibraryView: View {
                         followsError = nil
                         loading = false
                     case "reservations":
-                        cloudReservationIds = Dictionary(uniqueKeysWithValues: valid.compactMap { item in
+                        var reservationMap: [String: String] = [:]
+                        for item in unique {
                             let reserveId = item.extraString("reserve_id")
-                            return reserveId.isEmpty ? nil : (item.id, reserveId)
-                        })
+                            if !reserveId.isEmpty, reservationMap[item.id] == nil {
+                                reservationMap[item.id] = reserveId
+                            }
+                        }
+                        cloudReservationIds = reservationMap
                         reservations = mapped
                         reservationsError = nil
                         loading = false
@@ -1562,6 +1566,7 @@ struct LibraryView: View {
                     return LibraryEntry(sourceId: source.record.id, itemId: item.id, title: item.title, cover: item.cover,
                                         episodeId: episodeID, episodeIndex: item.extraInt("episode_index"), episodeCount: item.episodeCount)
                 }
+                likesError = nil
             } catch {
                 guard !Task.isCancelled, registry.active === source, revision == loadID,
                       registry.account.loggedIn == loggedIn, registry.account.userId == accountId else { return }

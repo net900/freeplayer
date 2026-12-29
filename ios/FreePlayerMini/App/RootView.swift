@@ -96,11 +96,19 @@ struct RootView: View {
                 .presentationDetents([.large])
         }
         .onAppear {
-            if registry.needsStartupChoice { showStartupChooser = true }
+            if registry.needsStartupChoice && !registry.officialPickerPresented {
+                showStartupChooser = true
+            }
         }
         .onChange(of: registry.needsStartupChoice) { needed in
-            if needed { showStartupChooser = true }
-            else if showStartupChooser { showStartupChooser = false }
+            if needed {
+                if !registry.officialPickerPresented { showStartupChooser = true }
+            } else if showStartupChooser {
+                showStartupChooser = false
+            }
+        }
+        .onChange(of: registry.officialPickerPresented) { presented in
+            if presented, showStartupChooser { showStartupChooser = false }
         }
         .sheet(isPresented: $switcher.isPresented) {
             SourceSwitcherSheet()
@@ -161,8 +169,14 @@ struct RootView: View {
             if mountedTabs.contains(.discover) { tabStack(.discover) }
             if mountedTabs.contains(.library) { tabStack(.library) }
         }
-        .onAppear { mountedTabs.insert(tabSelection.selected) }
-        .onChange(of: tabSelection.selected) { tab in mountedTabs.insert(tab) }
+        .onAppear {
+            if !mountedTabs.contains(tabSelection.selected) {
+                mountedTabs.insert(tabSelection.selected)
+            }
+        }
+        .onChange(of: tabSelection.selected) { tab in
+            if !mountedTabs.contains(tab) { mountedTabs.insert(tab) }
+        }
     }
 
     private func tabStack(_ tab: AppTab) -> some View {
@@ -218,7 +232,7 @@ struct RootView: View {
         HStack(spacing: 4) {
             ForEach(AppTab.allCases) { tab in
                 Button {
-                    mountedTabs.insert(tab)
+                    if !mountedTabs.contains(tab) { mountedTabs.insert(tab) }
                     if tabSelection.selected != tab {
                         // Plain tab switch keeps the other tab's loaded data and
                         // scroll position; only an explicit re-tap resets it.

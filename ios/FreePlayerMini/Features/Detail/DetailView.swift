@@ -690,13 +690,16 @@ struct DetailView: View {
             .presentationDragIndicator(.visible)
         }
         .onChange(of: registry.account.loggedIn) { loggedIn in
-            guard loggedIn else { return }
-            Task {
-                await vm.refreshAccountMetadata()
-                await vm.loadCloudSocial()
-                if source.usesCloudCollections {
-                    await registry.refreshCloudFavorite(source: source, itemId: vm.itemId)
+            if loggedIn {
+                Task {
+                    await vm.refreshAccountMetadata()
+                    await vm.loadCloudSocial()
+                    if source.usesCloudCollections {
+                        await registry.refreshCloudFavorite(source: source, itemId: vm.itemId)
+                    }
                 }
+            } else {
+                Task { await vm.refreshAccountMetadata() }
             }
         }
         .sheet(isPresented: $showLogin, onDismiss: {
@@ -758,6 +761,7 @@ struct DetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, FpSpacing.x8)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .ignoresSafeArea(edges: .top)
     }
@@ -1328,10 +1332,26 @@ struct DetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                             ForEach(visible) { item in
-                                FpPosterCard(item: item, width: shelfPosterWidth,
-                                             previewEnabled: source.uiManifest.display.hoverPreview,
-                                             previewMuted: source.uiManifest.display.previewMuted) {
-                                    navigation.openDetail(item)
+                                if onPlay == nil {
+                                    FpPosterCard(item: item, width: shelfPosterWidth,
+                                                 previewEnabled: source.uiManifest.display.hoverPreview,
+                                                 previewMuted: source.uiManifest.display.previewMuted) {
+                                        navigation.openDetail(item)
+                                    }
+                                } else {
+                                    NavigationLink {
+                                        DetailView(source: source, library: library, itemId: item.id,
+                                                   initialTitle: item.title, initialCover: item.cover,
+                                                   itemType: item.type, onPlay: onPlay)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
+                                                          fallbackTitle: item.title)
+                                            Text(item.title).fpFont(.body).lineLimit(2)
+                                        }
+                                        .frame(width: shelfPosterWidth)
+                                    }
+                                    .buttonStyle(FpCardButtonStyle())
                                 }
                             }
                         }
@@ -1888,7 +1908,7 @@ struct EpisodeBrowser: View {
                 if episodes.count > 1 {
                     Button {
                         sortedDesc.toggle()
-                        jumpToCurrent()
+                        DispatchQueue.main.async { jumpToCurrent() }
                     } label: {
                         Text(sortedDesc ? "正序" : "倒序")
                             .fpFont(.body)
@@ -1957,7 +1977,6 @@ struct EpisodeBrowser: View {
                     // group they are browsing; only clamp the page range.
                     group = min(group, max(0, groupCount - 1))
                 }
-                .onChange(of: sortedDesc) { _ in group = 0 }
             }
         }
         .onChange(of: groupCount) { count in group = min(group, max(0, count - 1)) }
@@ -1974,8 +1993,12 @@ struct EpisodeBrowser: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: FpSpacing.x2) {
                     ForEach(0..<groupCount, id: \.self) { index in
-                        let first = index * groupSize + 1
-                        let last = min(episodes.count, first + groupSize - 1)
+                        let ordered = orderedEpisodes
+                        let start = min(ordered.count, index * groupSize)
+                        let end = min(ordered.count, start + groupSize)
+                        let indices = ordered[start..<end].map(\.index).filter { $0 > 0 }
+                        let first = indices.min() ?? (start + 1)
+                        let last = indices.max() ?? end
                         Button {
                             group = index
                             scrollToTopToken &+= 1

@@ -479,6 +479,10 @@ final class LocalJsSource: SourceAdapter {
     private(set) var uiManifest: UIManifest = .empty
     private(set) var account: AccountUser = .guest
 
+    func adoptVerifiedAccount(_ user: AccountUser) {
+        if user.loggedIn { account = user }
+    }
+
     private let script: String
     private let http: HTTPClient
     private let onRecordChanged: (SourceRecord) -> Void

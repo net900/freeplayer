@@ -9,6 +9,10 @@ final class ProtocolSource: SourceAdapter {
     private(set) var uiManifest: UIManifest = .empty
     private(set) var account: AccountUser = .guest
 
+    func adoptVerifiedAccount(_ user: AccountUser) {
+        if user.loggedIn { account = user }
+    }
+
     private let http: HTTPClient
     private let clientId: String
     private let onRecordChanged: (SourceRecord) -> Void

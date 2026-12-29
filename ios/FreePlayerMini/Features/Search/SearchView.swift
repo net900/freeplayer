@@ -20,6 +20,7 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var hotSearchResult = HotSearchResult.empty
     @Published private(set) var loadingHotSearch = false
     @Published private(set) var selectedFilter = ""
+    @Published private(set) var loadMoreToken = 0
 
     private var next = ""
     private var visitedCursors = Set<String>()
@@ -204,6 +205,7 @@ final class SearchViewModel: ObservableObject {
                     }
                     next = nextCursor
                     total = page.total > 0 ? page.total : results.count
+                    loadMoreToken &+= 1
                     pages += 1
                     // An empty first page with a cursor should not strand a
                     // reset search in the empty state; retry a bounded number.
@@ -271,8 +273,6 @@ struct SearchView: View {
             }
             await vm.loadHistory()
             await vm.loadHotSearch()
-            guard !Task.isCancelled else { return }
-            if vm.submitted && vm.results.isEmpty && vm.error == nil && !vm.searching { vm.submit() }
         }
         .onDisappear { vm.cancel() }
     }
@@ -361,6 +361,7 @@ struct SearchView: View {
             .padding(.top, FpSpacing.x2)
             .padding(.bottom, FpSpacing.x8)
         }
+        .scrollBounceBehavior(.basedOnSize)
     }
 
     private func historySection(_ vm: SearchViewModel) -> some View {
@@ -544,11 +545,14 @@ struct SearchView: View {
                         } else if vm.loadingMore {
                             FpLoadingView(text: "加载更多…")
                         } else if vm.canLoadMore {
-                            Color.clear.frame(height: 1).onAppear { vm.loadMore() }
+                            Color.clear.frame(height: 1)
+                                .id(vm.loadMoreToken)
+                                .onAppear { vm.loadMore() }
                         }
                     }
                     .padding(.bottom, FpSpacing.x8)
                 }
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
     }

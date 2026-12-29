@@ -1043,6 +1043,7 @@ struct FpFillImage: View {
     var maximumCropScale: CGFloat? = nil
     @Environment(\.displayScale) private var scale
     @State private var thumbnail: UIImage?
+    @State private var loadedURL = ""
 
     var body: some View {
         GeometryReader { geo in
@@ -1069,20 +1070,28 @@ struct FpFillImage: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
             .task(id: "\(pixels):\(url)") {
-                thumbnail = nil
-                let result = await FpArtwork.load(url, pixels: pixels)
+                if loadedURL != url {
+                    thumbnail = nil
+                    loadedURL = url
+                }
+                var result = await FpArtwork.load(url, pixels: pixels)
                 guard !Task.isCancelled, pixels > 0 else { return }
+                if result == nil {
+                    // One short retry for transient CDN failures before giving
+                    // up; never permanently reject valid banners on a blip.
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled else { return }
+                    result = await FpArtwork.load(url, pixels: pixels)
+                }
+                guard !Task.isCancelled else { return }
                 if let onInvalidBanner {
-                    guard let result else {
-                        onInvalidBanner()
-                        return
-                    }
+                    guard let result else { return }
                     guard result.size.width > result.size.height else {
                         onInvalidBanner()
                         return
                     }
                 }
-                thumbnail = result
+                if let result { thumbnail = result }
             }
         }
         .accessibilityHidden(true)
@@ -1195,6 +1204,11 @@ struct FpPosterCard: View {
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel(accessibleLabel)
+        .accessibilityHint(previewEnabled && !item.previewURL.isEmpty ? "轻点预览，再点打开详情" : "")
+        .accessibilityAction(named: Text("打开详情")) {
+            previewCenter.stopIfActive(item.id)
+            action()
+        }
         .onDisappear { previewCenter.stopIfActive(item.id) }
     }
 

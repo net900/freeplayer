@@ -681,7 +681,8 @@ struct Item: Identifiable {
         var extra = json.obj("extra") ?? [:]
         for key in ["backdrop", "album_id", "year", "area", "genre", "score", "status", "liked",
                     "favorited", "followed", "reserved", "play_count", "like_count", "comment_count",
-                    "follow_count", "favorite_count", "episode_cover", "vid", "episode_index"] where extra[key] == nil {
+                    "follow_count", "favorite_count", "episode_cover", "vid", "episode_index",
+                    "episode_id"] where extra[key] == nil {
             extra[key] = json[key]
         }
         let count = json.int("episode_count") > 0
@@ -880,6 +881,7 @@ struct Stream: Identifiable {
     /// players and users (2160/1440/1080/720/480/360).
     static func snappedHeight(_ height: Int) -> Int {
         guard height > 0 else { return 0 }
+        if height >= 4000 { return 4320 }
         if height >= 2000 { return 2160 }
         if height >= 1300 { return 1440 }
         if height >= 1000 { return 1080 }
@@ -1048,14 +1050,14 @@ struct MediaPlan {
 
     func pickStream(maxHeight: Int, preferCodec: String = "") -> Stream? {
         guard !streams.isEmpty else { return nil }
-        var pool = maxHeight > 0 ? streams.filter { $0.effectiveHeight == 0 || $0.effectiveHeight <= maxHeight } : streams
+        var pool = maxHeight > 0 ? streams.filter { $0.qualityHeight == 0 || $0.qualityHeight <= maxHeight } : streams
         if pool.isEmpty { pool = streams }
         if !preferCodec.isEmpty {
-            if let match = pool.filter({ $0.codec.lowercased().contains(preferCodec.lowercased()) }).max(by: { $0.effectiveHeight < $1.effectiveHeight }) {
+            if let match = pool.filter({ $0.codec.lowercased().contains(preferCodec.lowercased()) }).max(by: { $0.qualityHeight < $1.qualityHeight }) {
                 return match
             }
         }
-        return pool.max(by: { $0.effectiveHeight < $1.effectiveHeight }) ?? streams.first
+        return pool.max(by: { $0.qualityHeight < $1.qualityHeight }) ?? streams.first
     }
 
     static func from(_ json: JSONObject) -> MediaPlan {

@@ -416,6 +416,7 @@ struct CommentsSheet: View {
                     }
                 }
                 .padding(.bottom, FpSpacing.x4)
+                .scrollBounceBehavior(.basedOnSize)
             }
             .scrollDismissesKeyboard(.interactively)
         }
@@ -819,7 +820,7 @@ final class RepliesViewModel: ObservableObject {
             return true
         } catch {
             let failure = error as? SourceError
-            self.error = failure?.message ?? "回复失败"
+            self.actionError = failure?.message ?? "回复失败"
             actionNeedsLogin = failure?.needsLogin == true
             return false
         }
@@ -940,6 +941,7 @@ private struct ReplyThreadContent: View {
                     }
                     .padding(.bottom, FpSpacing.x4)
                 }
+                .scrollBounceBehavior(.basedOnSize)
             }
             if vm.source.supports(Cap.commentsReply) {
                 VStack(alignment: .leading, spacing: 0) {

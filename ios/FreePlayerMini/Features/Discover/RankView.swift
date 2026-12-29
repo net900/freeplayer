@@ -231,6 +231,7 @@ final class RankViewModel: ObservableObject {
             loadingMore = false
             loadedPage = false
             error = nil
+            next = ""
             visited.removeAll()
             // Keep the current board visible as a fallback: a cancelled
             // pull-to-refresh or a transient error must never wipe it and
@@ -427,7 +428,7 @@ struct RankContent: View {
             if vm.loadingMore {
                 FpLoadingView(text: "加载更多…")
             } else if let error = vm.error {
-                FpInlineError(message: error) { Task { await vm.loadMore() } }
+                FpInlineError(message: error) { Task { await vm.load(force: true) } }
             } else if vm.canLoadMore {
                 Button("加载更多") { Task { await vm.loadMore() } }
                     .buttonStyle(FpSecondaryButtonStyle())

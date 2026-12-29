@@ -121,6 +121,10 @@ final class LocalJsV2Source: SourceAdapter {
     private(set) var uiManifest: UIManifest = .empty
     private(set) var account: AccountUser = .guest
 
+    func adoptVerifiedAccount(_ user: AccountUser) {
+        if user.loggedIn { account = user }
+    }
+
     var sourceId: String { manifest?.id.isEmpty == false ? manifest!.id : record.id }
 
     // MARK: - init

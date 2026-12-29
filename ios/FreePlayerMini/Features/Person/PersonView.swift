@@ -26,7 +26,8 @@ final class PersonViewModel: ObservableObject {
     }
 
     var usesSearchFallback: Bool {
-        !source.supports(Cap.personWorks) && source.supports(Cap.search) && !displayName.isEmpty
+        !displayName.isEmpty && source.supports(Cap.search)
+            && (!source.supports(Cap.personWorks) || userId.isEmpty)
     }
 
     var canLoadMore: Bool {
@@ -78,7 +79,7 @@ final class PersonViewModel: ObservableObject {
         let cursor = reset ? "" : nextCursor
         do {
             let page: ItemPage
-            if source.supports(Cap.personWorks) {
+            if source.supports(Cap.personWorks), !userId.isEmpty {
                 page = try await source.personWorks(userId: userId, cursor: cursor, limit: 20)
             } else if source.supports(Cap.searchFilter) {
                 page = try await source.searchFiltered(q: displayName, cursor: cursor, limit: 20, filter: "")
@@ -151,7 +152,7 @@ struct PersonView: View {
                 .padding(.top, FpSpacing.x2)
                 .padding(.bottom, FpSpacing.x8)
             }
-            .refreshable { await vm.load() }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)

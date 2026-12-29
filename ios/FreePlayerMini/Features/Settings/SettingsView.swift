@@ -81,6 +81,7 @@ struct SettingsView: View {
                 .padding(.vertical, FpSpacing.x4)
                 .frame(maxWidth: 720)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
@@ -589,7 +590,7 @@ private struct FeedbackSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            FpSheetHeader(title: "意见反馈", onClose: { if !sending { dismiss() } })
+            FpSheetHeader(title: "意见反馈", onClose: { dismiss() })
             ScrollView {
                 VStack(alignment: .leading, spacing: FpSpacing.x3) {
                     if sent {
@@ -618,7 +619,6 @@ private struct FeedbackSheet: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(FpCanvas())
-        .interactiveDismissDisabled(sending)
     }
 
     private func submit() {

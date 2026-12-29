@@ -443,16 +443,21 @@ final class CookieStore {
         defer { lock.unlock() }
         let host = url.host?.lowercased() ?? ""
         guard !host.isEmpty else { return }
-        if cookies[host] == nil, cookies.count >= Self.maxHosts { return }
-        var list = cookies[host] ?? []
         for cookie in parsed {
             guard let name = Self.safeToken(cookie.name, maxBytes: 128),
                   let value = Self.safeValue(cookie.value, maxBytes: 4096) else { continue }
-            list.removeAll { $0.name == name && $0.path == cookie.path }
+            // Index domain cookies under their effective domain so sibling
+            // subdomains (api.example.com -> cdn.example.com) receive them.
+            let cookieHost = cookie.domain.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let bucket = cookieHost.isEmpty ? host : cookieHost
+            if cookies[bucket] == nil, cookies.count >= Self.maxHosts { continue }
+            var list = cookies[bucket] ?? []
+            list.removeAll { $0.name == name && $0.path == cookie.path && $0.domain == cookie.domain }
             list.append(cookie)
+            if list.count > 200 { list.removeFirst(list.count - 200) }
+            cookies[bucket] = list
         }
-        if list.count > 200 { list.removeFirst(list.count - 200) }
-        cookies[host] = list
     }
 
     /// Drops rejected Cloudflare clearance tickets before a fresh one is minted.

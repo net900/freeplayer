@@ -378,7 +378,7 @@ final class SourceRegistry: ObservableObject {
     func acceptLoggedInUser(_ user: AccountUser) {
         guard let active, user.loggedIn else { return }
         account = user
-        _ = active
+        active.adoptVerifiedAccount(user)
     }
 
     /// A browser session is only a signal to query /auth/me on the same source.
@@ -643,6 +643,7 @@ final class SourceRegistry: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "v2_device_\(record.id)")
         }
         V2AuthStateStore.shared.clearAll()
+        V2EchClient.shared.clearCookies()
         try? await library.clearAll()
         settings.resetAllPreservingSources()
         FpArtwork.clear()
@@ -785,6 +786,10 @@ final class SourceRegistry: ObservableObject {
         case "local-js":
             guard !source.packageUrl.isEmpty else { throw SourceError("推荐源没有下载地址") }
             let bytes = try await downloadBytes(source.packageUrl, maxBytes: 2 * 1024 * 1024)
+            if !source.packageSha256.isEmpty,
+               !SourceHashes.matches(bytes, expected: source.packageSha256) {
+                throw SourceError("源包 SHA-256 与目录校验值不匹配")
+            }
             let sidecar = await fetchSidecarSha(source.packageUrl)
             if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
                 throw SourceError("源包 SHA-256 与校验文件不匹配")
@@ -1046,6 +1051,8 @@ final class SourceRegistry: ObservableObject {
             return true
         }
         // Never downgrade a newer bundled/installed snapshot to an older remote script.
+        // A remote manifest that drops its version must not replace a versioned snapshot.
+        if !existingVersion.isEmpty, manifest.version.isEmpty { return false }
         if !manifest.version.isEmpty, Self.versionIsNewer(existingVersion, than: manifest.version) {
             return false
         }
@@ -1057,7 +1064,10 @@ final class SourceRegistry: ObservableObject {
         updated.packageUrl = existing.packageUrl.isEmpty ? record.packageUrl : existing.packageUrl
         updated.packageSha256 = fpSHA256(finalBytes)
         updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
-        updated.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson
+        updated.manifestJson = stampAdultManifest(
+            manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson,
+            adult: markedAdult
+        )
         updated.enabled = true
         updated.builtin = false
         try await store.upsert(updated)

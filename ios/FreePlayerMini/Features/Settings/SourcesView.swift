@@ -416,10 +416,7 @@ struct RemoteGatewaySheet: View {
     @State private var saving = false
     @State private var error: String?
 
-    private var headerCloseAction: (() -> Void)? {
-        guard !validating, !saving else { return nil }
-        return { dismiss() }
-    }
+    private var headerCloseAction: (() -> Void)? { { dismiss() } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -476,7 +473,6 @@ struct RemoteGatewaySheet: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(FpCanvas())
-        .interactiveDismissDisabled(validating || saving)
 
     }
 
@@ -546,10 +542,7 @@ struct AddSourceView: View {
         return parsed.pathExtension.lowercased() == "js"
     }
 
-    private var headerCloseAction: (() -> Void)? {
-        guard !validating, !installing else { return nil }
-        return { dismiss() }
-    }
+    private var headerCloseAction: (() -> Void)? { { dismiss() } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -687,7 +680,6 @@ struct AddSourceView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(FpCanvas())
-        .interactiveDismissDisabled(validating || installing || !installingId.isEmpty)
         .task(id: mode) {
             if mode == 2 { await loadRecommended() }
         }

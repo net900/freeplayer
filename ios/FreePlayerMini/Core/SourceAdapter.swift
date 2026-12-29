@@ -9,6 +9,7 @@ protocol SourceAdapter: AnyObject {
     var capabilities: Set<String> { get }
     var account: AccountUser { get }
     var uiManifest: UIManifest { get }
+    func adoptVerifiedAccount(_ user: AccountUser)
 
     func load() async throws
     func feed(channel: String, cursor: String, limit: Int, refresh: Bool) async throws -> ItemPage
@@ -77,6 +78,7 @@ protocol SourceAdapter: AnyObject {
 }
 
 extension SourceAdapter {
+    func adoptVerifiedAccount(_ user: AccountUser) {}
     func supports(_ capability: String) -> Bool {
         SourceManifest.matches(capability: capability, in: capabilities)
     }

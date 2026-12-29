@@ -131,6 +131,7 @@ final class PlayerViewModel: ObservableObject {
     private var resolverQuality = ""
     private var resumeAfterBackground = false
     private var playbackRecoveryAttempts = 0
+    private var recoveryTask: Task<Void, Never>?
     private var automaticTransition = false
     private var preloadedNextEpisodeID = ""
     private var preloadTask: Task<Void, Never>?
@@ -543,6 +544,8 @@ final class PlayerViewModel: ObservableObject {
         didSetup = false
         automaticTransition = false
         wantsPlayback = false
+        recoveryTask?.cancel()
+        recoveryTask = nil
         loadRevision += 1
         saveProgress()
         persistRate()
@@ -590,6 +593,8 @@ final class PlayerViewModel: ObservableObject {
                              softTransition: Bool = false,
                              preserveFailedStreams: Bool = false) async {
         guard didSetup else { return }
+        recoveryTask?.cancel()
+        recoveryTask = nil
         loadRevision += 1
         let revision = loadRevision
         skippedOutroRevision = -1
@@ -678,7 +683,18 @@ final class PlayerViewModel: ObservableObject {
                 extra: ["offline": true], thumbs: nil, mediaHeaders: [:]
             )
             streams = [stream]
-            pendingSeek = fallbackPosition > 0 ? fallbackPosition : nil
+            var offlineResume = fallbackPosition
+            if offlineResume <= 0 {
+                let ids = [offline.episodeId, episodeId]
+                if episodeProgress.isEmpty { await loadProgressCache() }
+                if let saved = savedProgress(for: ids), saved.resumePositionMs > 0 {
+                    offlineResume = Double(saved.resumePositionMs) / 1000
+                } else if let entry = try? await library.historyEntry(sourceId: effectiveSourceId, itemId: item.id),
+                          ids.contains(entry.episodeId), entry.positionMs >= 5_000, entry.progress < 0.98 {
+                    offlineResume = Double(entry.positionMs) / 1000
+                }
+            }
+            pendingSeek = offlineResume > 0 ? offlineResume : nil
             do {
                 try loadStream(stream)
                 if offline.durationMs > 0 { duration = Double(offline.durationMs) / 1000 }
@@ -784,6 +800,9 @@ final class PlayerViewModel: ObservableObject {
             outgoingPlayer?.pause()
             outgoingPlayer = nil
             player?.replaceCurrentItem(with: nil)
+            position = requestedPosition
+            buffered = 0
+            duration = 0
             self.error = (error as? SourceError)?.message ?? PlaybackErrorText.message(error) ?? "播放地址加载失败"
             state = .error
             PlaybackEngine.deactivateAudioSession(owner: audioOwner)
@@ -858,6 +877,7 @@ final class PlayerViewModel: ObservableObject {
                     self.bufferTimeout?.cancel()
                     self.bufferTimeout = nil
                     self.state = .playing
+                    if self.playbackRecoveryAttempts > 0 { self.playbackRecoveryAttempts = 0 }
                 } else if player.timeControlStatus == .paused, self.state != .opening, self.state != .ended {
                     self.state = .paused
                 }
@@ -1069,6 +1089,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func failPlayback(_ message: String) {
+        // One failure can deliver both item.status == .failed and
+        // FailedToPlayToEndTime; ignore duplicates while a recovery runs.
+        guard recoveryTask == nil else { return }
         pendingQuality = nil
         renderedSize = nil
         temporaryRate = nil
@@ -1098,10 +1121,16 @@ final class PlayerViewModel: ObservableObject {
             state = .opening
             error = nil
             isBuffering = keepPlayback
-            Task { [weak self] in
+            recoveryTask?.cancel()
+            recoveryTask = Task { [weak self] in
                 if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-                guard let self, self.didSetup, !Task.isCancelled,
-                      self.loadRevision == revision, self.state == .opening else { return }
+                guard let self else { return }
+                guard self.didSetup, !Task.isCancelled,
+                      self.loadRevision == revision, self.state == .opening else {
+                    self.recoveryTask = nil
+                    return
+                }
+                self.recoveryTask = nil
                 await self.openEpisode(episode, fallbackPosition: resume, fallbackEpisodeId: episodeId,
                                        refresh: true, feedHandoff: true, resumePlayback: keepPlayback,
                                        preserveFailedStreams: true)
@@ -1161,6 +1190,7 @@ final class PlayerViewModel: ObservableObject {
             && !dataSaverActive && canGoNext
         automaticTransition = willAutoNext
         state = .ended
+        wantsPlayback = false
         isPlaying = false
         isBuffering = false
         position = duration
@@ -1398,6 +1428,9 @@ final class PlayerViewModel: ObservableObject {
 
     func selectStream(_ stream: Stream) {
         guard didSetup, let current = streams.first(where: { $0.url == stream.url }) else { return }
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        playbackRecoveryAttempts = 0
         subtitleTask?.cancel()
         subtitleCues = []
         subtitleLabel = ""
@@ -1423,7 +1456,7 @@ final class PlayerViewModel: ObservableObject {
             }
             return
         }
-        let resume = pendingSeek ?? position
+        let resume = pendingSeek ?? (position > 0 ? position : requestedPosition)
         pendingSeek = resume > 0 ? resume : nil
         if state == .error { wantsPlayback = playbackActive }
         do { try loadStream(current, preference: preference) }
@@ -1432,6 +1465,9 @@ final class PlayerViewModel: ObservableObject {
 
     func selectAutomaticQuality() {
         guard didSetup, let reference = episodeReference, let activeItem = player?.currentItem else { return }
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        playbackRecoveryAttempts = 0
         qualityTask?.cancel()
         pendingQuality = nil
         let resolver = PlaybackResolver(source: source, sourceId: source.record.id, quality: "auto")
@@ -1451,7 +1487,7 @@ final class PlayerViewModel: ObservableObject {
                 if output.stream.url == selectedStream?.url, activeItem.status == .readyToPlay, state != .error {
                     commitQuality("auto")
                 } else {
-                    let resume = pendingSeek ?? position
+                    let resume = pendingSeek ?? (position > 0 ? position : requestedPosition)
                     pendingSeek = resume > 0 ? resume : nil
                     if state == .error { wantsPlayback = playbackActive }
                     try loadStream(output.stream, preference: "auto")
@@ -1591,6 +1627,8 @@ final class PlayerViewModel: ObservableObject {
 
     func retry() {
         automaticTransition = false
+        recoveryTask?.cancel()
+        recoveryTask = nil
         playbackRecoveryAttempts = 0
         let episode = currentEpisode
         let episodeID = playbackEpisodeID

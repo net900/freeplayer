@@ -49,6 +49,7 @@ struct OfficialSourcesView: View {
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
