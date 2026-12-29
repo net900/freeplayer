@@ -31,6 +31,7 @@ class MiniApp : Application(), ImageLoaderFactory {
         ImageLoader.Builder(this)
             .okHttpClient(
                 OkHttpClient.Builder()
+                    .dns(cn.freeplayer.mini.core.net.FilteredDns { false })
                     .addInterceptor(EncryptedImageInterceptor())
                     .build(),
             )

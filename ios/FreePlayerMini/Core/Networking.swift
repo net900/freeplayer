@@ -40,7 +40,9 @@ final class HTTPClient {
         while true {
             var prepared = request
             let canUsePublicDoh = !dohTried && !blockRedirects && PublicDohHTTP.canFallback(prepared)
-            prepared.timeoutInterval = canUsePublicDoh ? min(timeout, 15) : timeout
+            let methodName = (prepared.httpMethod ?? "GET").uppercased()
+            let directBudget: TimeInterval = methodName == "POST" ? 15 : 8
+            prepared.timeoutInterval = canUsePublicDoh ? min(timeout, directBudget) : timeout
             if let verifiedUserAgent {
                 prepared.setValue(verifiedUserAgent, forHTTPHeaderField: "User-Agent")
             }
@@ -110,7 +112,27 @@ final class HTTPClient {
             } catch {
                 throw SourceError(error.localizedDescription, kind: .network)
             }
-            let (data, http) = result
+            var (data, http) = result
+            // A poisoned Wi-Fi DNS answer can also connect to a wrong edge
+            // that replies 403/502 instead of failing at TCP/TLS level. Retry
+            // idempotent GET/HEAD requests once through pinned DoH + TLS.
+            if canUsePublicDoh, !dohTried, methodName == "GET" || methodName == "HEAD",
+               [403, 408, 429, 500, 502, 503, 504].contains(http.statusCode) {
+                dohTried = true
+                do {
+                    let fallback = try await PublicDohHTTP.shared.send(
+                        prepared, timeout: timeout, cookieStore: cookieStore
+                    )
+                    if (200...299).contains(fallback.1.statusCode) {
+                        data = fallback.0
+                        http = fallback.1
+                    }
+                } catch is CancellationError {
+                    throw SourceError("请求已取消", kind: .cancelled)
+                } catch {
+                    // Keep the original response when the fallback also fails.
+                }
+            }
             if let url = http.url ?? prepared.url { cookieStore?.absorb(http, url: url) }
             if let cookieStore, !verified, let url = prepared.url,
                CloudflareChallenge.matches(http, data: data) {
@@ -539,7 +561,7 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
         }
         let task = session.dataTask(with: request)
         do {
-            return try await withTaskCancellationHandler {
+            var fetched = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     lock.lock()
                     if Task.isCancelled {
@@ -555,6 +577,20 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
             } onCancel: {
                 task.cancel()
             }
+            if [403, 502, 503, 504].contains(fetched.1.statusCode),
+               PublicDohHTTP.canFallback(request) {
+                do {
+                    let fallback = try await PublicDohHTTP.shared.send(
+                        request, timeout: timeout, cookieStore: nil, maxBytes: limit
+                    )
+                    if (200...299).contains(fallback.1.statusCode) { fetched = fallback }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Keep the original response when the fallback also fails.
+                }
+            }
+            return fetched
         } catch let error as URLError {
             if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
             let retryable: Set<URLError.Code> = [
