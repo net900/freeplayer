@@ -213,13 +213,18 @@ final class SourceRegistry: ObservableObject {
             status = .error("内容源不存在")
             return
         }
-        if record.kind == .localJs,
-           let repaired = Self.repairedScriptURL(for: record),
-           repaired.path != record.jsPath {
-            record.jsPath = repaired.path
-            try? await store.upsert(record)
-            await refreshList()
-            if myGeneration != generation { return }
+        if record.kind == .localJs {
+            if let repaired = Self.repairedScriptURL(for: record) {
+                if repaired.path != record.jsPath {
+                    record.jsPath = repaired.path
+                    try? await store.upsert(record)
+                    await refreshList()
+                    if myGeneration != generation { return }
+                }
+            } else if let recovered = await recoverLocalScript(record) {
+                record = recovered
+                if myGeneration != generation { return }
+            }
         }
         if chosen {
             settings.setChosenSource(record.id)
@@ -1136,12 +1141,24 @@ final class SourceRegistry: ObservableObject {
 
     func syncInstalledLocalSources() async -> [String] {
         let records = (try? await store.all())?.filter {
-            $0.enabled && $0.kind == .localJs && !$0.packageUrl.isEmpty
+            $0.enabled && $0.kind == .localJs
         } ?? []
-        var updated: [String] = []
-        for record in records {
+        var updated = Set<String>()
+        for var record in records {
+            // Missing file: recover from the installed package URL or the
+            // bundled script copy before trying a versioned update.
+            if let repaired = Self.repairedScriptURL(for: record), repaired.path != record.jsPath {
+                record.jsPath = repaired.path
+                if (try? await store.upsert(record)) != nil { updated.insert(record.id) }
+                continue
+            }
+            if Self.repairedScriptURL(for: record) == nil {
+                if let recovered = await recoverLocalScript(record) { updated.insert(recovered.id) }
+                continue
+            }
+            guard !record.packageUrl.isEmpty else { continue }
             do {
-                if try await updateLocalJsSource(record) { updated.append(record.id) }
+                if try await updateLocalJsSource(record) { updated.insert(record.id) }
             } catch {
                 continue
             }
@@ -1149,6 +1166,59 @@ final class SourceRegistry: ObservableObject {
         if let activeId = activeRecord?.id, updated.contains(activeId) {
             await reloadActive()
         }
+        return Array(updated)
+    }
+
+    /// Last-resort restore when a local JS file is genuinely absent (not just
+    /// moved by an app update): fetch from packageUrl or copy the bundled
+    /// script, then persist the refreshed record.
+    private func recoverLocalScript(_ record: SourceRecord) async -> SourceRecord? {
+        guard record.id.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        var bytes: Data?
+        if !record.packageUrl.isEmpty,
+           let downloaded = try? await downloadBytes(record.packageUrl, maxBytes: 2 * 1024 * 1024) {
+            let sidecar = await fetchSidecarSha(record.packageUrl)
+            if sidecar == nil || SourceHashes.matches(downloaded, expected: sidecar!) {
+                bytes = downloaded
+            }
+        }
+        if bytes == nil {
+            var ids = [record.id]
+            if let manifest = parseJSONObject(record.manifestJson) {
+                let mid = manifest.str("id").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !mid.isEmpty, !ids.contains(mid) { ids.append(mid) }
+            }
+            for id in ids {
+                if let bundled = bundledScript(manifestId: id) {
+                    bytes = Data(bundled.utf8)
+                    break
+                }
+            }
+        }
+        guard let bytes, bytes.count > 0, bytes.count <= 2 * 1024 * 1024,
+              let script = String(data: bytes, encoding: .utf8) else { return nil }
+        let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(record.id).js")
+        do { try writeScript(script, to: file) } catch { return nil }
+        var updated = record
+        updated.jsPath = file.path
+        updated.packageSha256 = fpSHA256(bytes)
+        updated.enabled = true
+        if let manifest = try? await probeLocalJs(script: script) {
+            let adult = record.isAdultSource || manifest.adult
+            updated.manifestJson = stampAdultManifest(
+                manifest.raw.flatMap { jsonStringify($0) } ?? record.manifestJson,
+                adult: adult
+            )
+            if !manifest.version.isEmpty { updated.packageVersion = manifest.version }
+        }
+        do {
+            try await store.upsert(updated)
+        } catch {
+            return nil
+        }
+        await refreshList()
         return updated
     }
 

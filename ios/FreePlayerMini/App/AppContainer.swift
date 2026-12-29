@@ -316,9 +316,6 @@ final class AppContainer: ObservableObject {
             await registry.start()
             if registry.sources.isEmpty {
                 _ = try? await registry.fetchRecommended()
-            } else {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                _ = await registry.syncInstalledLocalSources()
             }
         }
     }

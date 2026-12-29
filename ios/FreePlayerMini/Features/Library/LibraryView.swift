@@ -249,11 +249,20 @@ struct LibraryView: View {
             guard let raw = note.userInfo?["selected"] as? String,
                   raw == AppTab.library.rawValue else { return }
             Task {
-                // Let the tab switch paint first; refreshing rows can then
-                // update quietly without dropping the transition frames.
+                // Only re-read local history/progress after leaving the feed.
+                // Avoid cloud refreshes here: publishing unchanged lists or
+                // loading flags while the tab appears causes scroll bounce.
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard !Task.isCancelled, navigation.selectedTab == .library else { return }
-                await load(silent: true)
+                let id = sourceId
+                guard !id.isEmpty else { return }
+                if let history = try? await library.history(sourceId: id), history != entries {
+                    entries = history
+                }
+                if let progress = try? await library.allEpisodeProgress(sourceId: id) {
+                    let grouped = Dictionary(grouping: progress, by: \.itemId)
+                    if grouped != progressByItem { progressByItem = grouped }
+                }
             }
         }
         .onChange(of: navigation.library.count) { count in
@@ -1200,7 +1209,8 @@ struct LibraryView: View {
         if loading { loading = false }
         if !hasLoadedOnce { hasLoadedOnce = true }
         if source.usesLocalVideoLikes {
-            loadingLikes = true
+            let showLikesLoading = (availableTabs.contains(tab) ? tab : .history) == .likes && likes.isEmpty
+            if showLikesLoading, !loadingLikes { loadingLikes = true }
             do {
                 let savedLikes = try await library.localVideoLikes(sourceId: id)
                 guard !Task.isCancelled, revision == loadToken.value, registry.active === source else { return }
@@ -1210,7 +1220,7 @@ struct LibraryView: View {
                 guard !Task.isCancelled, revision == loadToken.value else { return }
                 if likes.isEmpty { likesError = "本机点赞读取失败" }
             }
-            loadingLikes = false
+            if showLikesLoading, loadingLikes { loadingLikes = false }
         } else if !account.loggedIn && loadingLikes {
             await loadRemoteLikes(source, revision: revision, accountId: account.userId, loggedIn: false)
         }
@@ -1304,7 +1314,7 @@ struct LibraryView: View {
                 if table == "history" {
                     let visible = currentPage.items.filter { !hiddenCloudHistoryIds.contains($0.id) }
                     HistoryMerge.merge(visible, into: &history, sourceId: sourceId)
-                    entries = history
+                    if history != entries { entries = history }
                 } else {
                     let valid = collected.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                     var unique: [Item]
@@ -1315,7 +1325,7 @@ struct LibraryView: View {
                             if buckets[item.id] == nil { order.append(item.id) }
                             buckets[item.id, default: []].append(item)
                         }
-                        cloudLikeGroups = buckets
+                        if cloudLikeGroups != buckets { cloudLikeGroups = buckets }
                         unique = order.compactMap { id in
                             guard let rows = buckets[id] else { return nil }
                             return rows.first { !$0.collectionVideoId.isEmpty } ?? rows.first
@@ -1327,12 +1337,12 @@ struct LibraryView: View {
                     let mapped = unique.map { cloudShelfEntry($0, sourceId: sourceId, table: table) }
                     switch table {
                     case "likes":
-                        likes = mapped
-                        loadingLikes = false
+                        if likes != mapped { likes = mapped }
+                        if loadingLikes { loadingLikes = false }
                     case "follows":
-                        follows = mapped
-                        followsError = nil
-                        loading = false
+                        if follows != mapped { follows = mapped }
+                        if followsError != nil { followsError = nil }
+                        if loading { loading = false }
                     case "reservations":
                         var reservationMap: [String: String] = [:]
                         for item in unique {
@@ -1341,10 +1351,10 @@ struct LibraryView: View {
                                 reservationMap[item.id] = reserveId
                             }
                         }
-                        cloudReservationIds = reservationMap
-                        reservations = mapped
-                        reservationsError = nil
-                        loading = false
+                        if cloudReservationIds != reservationMap { cloudReservationIds = reservationMap }
+                        if reservations != mapped { reservations = mapped }
+                        if reservationsError != nil { reservationsError = nil }
+                        if loading { loading = false }
                     default: break
                     }
                 }
@@ -1363,28 +1373,32 @@ struct LibraryView: View {
         guard current() else { return }
         switch table {
         case "likes":
-            loadingLikes = false
+            if loadingLikes { loadingLikes = false }
             if collected.isEmpty, let anyError, likes.isEmpty {
-                likesError = (anyError as? SourceError)?.message ?? "点赞记录加载失败"
-            } else if !collected.isEmpty { likesError = nil }
-            loading = false
+                let next = (anyError as? SourceError)?.message ?? "点赞记录加载失败"
+                if likesError != next { likesError = next }
+            } else if !collected.isEmpty, likesError != nil { likesError = nil }
+            if loading { loading = false }
         case "history":
-            loading = false
+            if loading { loading = false }
             if history.isEmpty, let anyError, entries.isEmpty {
-                historyError = (anyError as? SourceError)?.message ?? "云端观看记录加载失败"
-            } else if !collected.isEmpty || !history.isEmpty { historyError = nil }
+                let next = (anyError as? SourceError)?.message ?? "云端观看记录加载失败"
+                if historyError != next { historyError = next }
+            } else if !collected.isEmpty || !history.isEmpty, historyError != nil { historyError = nil }
         case "follows":
-            loading = false
+            if loading { loading = false }
             if follows.isEmpty, let anyError {
-                followsError = (anyError as? SourceError)?.message ?? "追更读取失败"
-            } else if !collected.isEmpty { followsError = nil }
+                let next = (anyError as? SourceError)?.message ?? "追更读取失败"
+                if followsError != next { followsError = next }
+            } else if !collected.isEmpty, followsError != nil { followsError = nil }
         case "reservations":
-            loading = false
+            if loading { loading = false }
             if reservations.isEmpty, let anyError {
-                reservationsError = (anyError as? SourceError)?.message ?? "预约读取失败"
-            } else if !collected.isEmpty { reservationsError = nil }
+                let next = (anyError as? SourceError)?.message ?? "预约读取失败"
+                if reservationsError != next { reservationsError = next }
+            } else if !collected.isEmpty, reservationsError != nil { reservationsError = nil }
         default:
-            loading = false
+            if loading { loading = false }
         }
     }
 
