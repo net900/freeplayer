@@ -66,11 +66,13 @@ struct RootView: View {
         .sheet(item: Binding(
             get: { echChallenge.challenge },
             set: { next in
+                // Closing the sheet writes nil. A previous sheet can deliver
+                // that write after retry has already published a new challenge;
+                // EchVerifyView.onDisappear dismisses only its own challenge id.
                 if let next { echChallenge.challenge = next }
-                else { echChallenge.dismiss() }
             }
-        )) { _ in
-            EchVerifyView(center: echChallenge)
+        )) { challenge in
+            EchVerifyView(center: echChallenge, challengeID: challenge.id)
                 .environmentObject(toast)
                 .presentationDetents([.large])
         }
