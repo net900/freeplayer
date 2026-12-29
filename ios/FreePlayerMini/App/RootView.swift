@@ -44,7 +44,6 @@ struct RootView: View {
             .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
                        value: navigation.feedChromeHidden)
         }
-        .preferredColorScheme(immersiveFeed && !navigation.feedChromeHidden ? .dark : nil)
         .overlay {
             FpToastOverlay(center: toast)
                 .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }
