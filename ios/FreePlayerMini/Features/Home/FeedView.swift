@@ -425,7 +425,12 @@ struct FeedView: View {
                     hidden: hidden,
                     keepProgress: settings.settings.feedKeepProgress,
                     onSingleTap: { togglePlayback() },
-                    onDoubleTap: { if let ref { doubleLike(item, ref: ref) } },
+                    onDoubleTap: {
+                        // The first tap already toggled pause/play immediately;
+                        // a double tap reverts that toggle and performs the like.
+                        togglePlayback()
+                        if let ref { doubleLike(item, ref: ref) }
+                    },
                     onDetail: { navigation.openDetail(item) },
                     onSynopsis: { synopsisItem = preview ?? item },
                     onLike: { if let ref { like(item, ref: ref) } },
@@ -948,6 +953,7 @@ struct FeedCardView: View {
     let keepProgress: Bool
     let onSingleTap: () -> Void
     let onDoubleTap: () -> Void
+    @State private var lastTapAt: TimeInterval = 0
     let onDetail: () -> Void
     let onSynopsis: () -> Void
     let onLike: () -> Void
@@ -1034,10 +1040,14 @@ struct FeedCardView: View {
         Group {
             if episodeAvailable && (capabilities.has(Cap.like) || capabilities.has(Cap.play)) {
                 Color.clear.contentShape(Rectangle())
-                    .gesture(ExclusiveGesture(TapGesture(count: 2), TapGesture()).onEnded { tap in
-                        switch tap {
-                        case .first: onDoubleTap()
-                        case .second: onSingleTap()
+                    .gesture(TapGesture().onEnded {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - lastTapAt < 0.28 {
+                            lastTapAt = 0
+                            onDoubleTap()
+                        } else {
+                            lastTapAt = now
+                            onSingleTap()
                         }
                     })
             } else {
