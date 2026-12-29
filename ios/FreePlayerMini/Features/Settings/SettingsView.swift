@@ -66,8 +66,14 @@ struct SettingsView: View {
                         storage
                         diagnostics
                     } label: {
-                        Text("缓存与诊断").fpFont(.title).foregroundStyle(FpColor.text)
-                            .frame(minHeight: 44)
+                        HStack(spacing: 8) {
+                            Image(systemName: "externaldrive")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(FpColor.accent)
+                            Text("缓存与诊断").fpFont(.title).fontWeight(.semibold)
+                                .foregroundStyle(FpColor.text)
+                        }
+                        .frame(minHeight: 44)
                     }
                     .tint(FpColor.text)
                 }
@@ -483,24 +489,26 @@ struct SettingsView: View {
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .fpFont(.micro)
-                .foregroundStyle(FpColor.text2)
-                .padding(.leading, 4)
-                .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(FpColor.accent)
+                    .frame(width: 3, height: 13)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .fpFont(.micro)
+                    .fontWeight(.semibold)
+                    .tracking(0.8)
+                    .foregroundStyle(FpColor.text2)
+            }
+            .padding(.leading, 4)
+            .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
             .padding(.horizontal, FpSpacing.x4)
-            .padding(.vertical, 2)
-            .background(FpColor.surfaceRaised,
-                        in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                    .strokeBorder(FpColor.divider, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .padding(.vertical, 6)
+            .fpSurfaceCard(padding: 0, radius: FpRadius.xl)
         }
     }
 
@@ -511,7 +519,13 @@ struct SettingsView: View {
                 Text(title).fpFont(.title).fontWeight(.medium).foregroundStyle(FpColor.text)
                 if !subtitle.isEmpty { Text(subtitle).fpFont(.micro).foregroundStyle(FpColor.text3) }
             }.padding(.vertical, 6)
-        }.tint(FpColor.accent).frame(minHeight: 54)
+        }
+        .tint(FpColor.accent)
+        .frame(minHeight: 56)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(FpColor.divider.opacity(0.65)).frame(height: 1)
+                .allowsHitTesting(false)
+        }
     }
 
     private func settingMenu(title: String, value: String, options: [(String, String)],
@@ -538,6 +552,10 @@ struct SettingsView: View {
                     .accessibilityHidden(true)
             }
             .frame(minHeight: 56)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(FpColor.divider.opacity(0.65)).frame(height: 1)
+                    .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
         }
         .accessibilityLabel("\(title)，\(value)")
@@ -552,6 +570,10 @@ struct SettingsView: View {
                 .lineLimit(1)
         }
         .frame(minHeight: 44)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(FpColor.divider.opacity(0.55)).frame(height: 1)
+                .allowsHitTesting(false)
+        }
     }
 
 }

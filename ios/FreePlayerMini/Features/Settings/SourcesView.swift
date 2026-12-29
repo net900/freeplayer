@@ -109,9 +109,12 @@ struct SourcesView: View {
             } label: {
                 HStack(alignment: .top, spacing: FpSpacing.x3) {
                     Image(systemName: record.isGateway ? FpIcons.network : FpIcons.localSource)
-                        .font(.system(size: 21, weight: .medium))
-                        .foregroundStyle(active ? FpColor.accent : FpColor.text3)
-                        .frame(width: 28, height: 26).accessibilityHidden(true)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(active ? FpColor.accent : FpColor.text2)
+                        .frame(width: 38, height: 38)
+                        .background(active ? FpColor.accentSoft : FpColor.surfaceStrong,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(record.name).fpFont(.title).foregroundStyle(FpColor.text)
                         if !record.enabled {
@@ -177,14 +180,30 @@ struct SourcesView: View {
             .accessibilityLabel("管理内容源").disabled(!busyId.isEmpty)
         }
         .padding(14)
-        .background(FpColor.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        .padding(.leading, active ? 8 : 0)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
+                    .fill(LinearGradient(colors: [FpColor.surfaceRaised, FpColor.surfaceMuted],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                if active {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(FpColor.accent)
+                        .frame(width: 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 4)
+                        .padding(.vertical, 14)
+                }
+            }
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                .strokeBorder(active ? FpColor.borderStrong : FpColor.divider, lineWidth: 1)
+            RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
+                .strokeBorder(active ? FpColor.accent.opacity(0.55) : FpColor.divider, lineWidth: 1)
                 .allowsHitTesting(false)
         }
+        .shadow(color: Color.black.opacity(active ? 0.22 : 0.12), radius: 14, y: 8)
         .padding(.horizontal, FpSpacing.x4)
+        .padding(.vertical, 4)
     }
 
     private func switchSource(_ record: SourceRecord) {

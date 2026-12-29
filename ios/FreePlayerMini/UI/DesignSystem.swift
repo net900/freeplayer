@@ -68,23 +68,30 @@ enum FpColor {
     // A warm charcoal canvas with a sand-gold accent, matching the app icon.
     // Flat surfaces and transparent icons keep content in focus; only the
     // floating bottom navigation uses glass.
-    static let bg = dynamic(dark: 0x08090C, light: 0xF5F4F0)
-    static let surfaceRaised = dynamic(dark: 0x13151A, light: 0xFFFFFF)
-    static let surfaceStrong = dynamic(dark: 0x1B1E25, light: 0xEFEDE7)
-    static let text = dynamic(dark: 0xF5F3EE, light: 0x15130F)
-    static let text2 = dynamic(dark: 0xA7A7AE, light: 0x5C5A54)
-    static let text3 = dynamic(dark: 0x6F7078, light: 0x8A877F)
-    static let accent = dynamic(dark: 0xE9C18E, light: 0x76562E)
-    static let onAccent = dynamic(dark: 0x1A130A, light: 0xFFFFFF)
-    static let danger = dynamic(dark: 0xF09A9A, light: 0xB23A3A)
-    static let success = dynamic(dark: 0x8FD9AE, light: 0x2D7A50)
-    static let warning = dynamic(dark: 0xF1C777, light: 0x9A6A17)
-    static let info = dynamic(dark: 0x8FC4F2, light: 0x2D6194)
-    static let purple = dynamic(dark: 0xC8A5EE, light: 0x6A3E9E)
-    static let pink = dynamic(dark: 0xF1A5C0, light: 0x9E3B65)
-    static let divider = dynamic(dark: 0x24262D, light: 0xE3E0D8)
-    static let borderStrong = dynamic(dark: 0x343741, light: 0xC9C5BB)
-    static let glass = dynamic(dark: 0x16181E, light: 0xFFFFFF)
+    static let bg = dynamic(dark: 0x090B10, light: 0xF4F2EC)
+    static let canvasTop = dynamic(dark: 0x11141C, light: 0xFBF9F5)
+    static let canvasBottom = dynamic(dark: 0x07080C, light: 0xECE8DF)
+    static let glowWarm = dynamic(dark: 0xE9C18E, light: 0xC99B63)
+    static let glowCool = dynamic(dark: 0x6F8BC4, light: 0x9AAED0)
+    static let surfaceRaised = dynamic(dark: 0x141821, light: 0xFFFFFF)
+    static let surfaceMuted = dynamic(dark: 0x0F1219, light: 0xF7F5F0)
+    static let surfaceStrong = dynamic(dark: 0x1C212D, light: 0xECE8DF)
+    static let surfaceElevated = dynamic(dark: 0x202533, light: 0xFFFFFF)
+    static let text = dynamic(dark: 0xF7F5F0, light: 0x15130F)
+    static let text2 = dynamic(dark: 0xB3B6C2, light: 0x59574F)
+    static let text3 = dynamic(dark: 0x777B8A, light: 0x8C887E)
+    static let accent = dynamic(dark: 0xEBC592, light: 0x77552B)
+    static let accentSoft = dynamic(dark: 0x3A2E1D, light: 0xEFE3D1)
+    static let onAccent = dynamic(dark: 0x1B1409, light: 0xFFFFFF)
+    static let danger = dynamic(dark: 0xF29C9C, light: 0xB23A3A)
+    static let success = dynamic(dark: 0x8FE0B1, light: 0x2D7A50)
+    static let warning = dynamic(dark: 0xF3CA7E, light: 0x9A6A17)
+    static let info = dynamic(dark: 0x91C9F5, light: 0x2D6194)
+    static let purple = dynamic(dark: 0xCBAAF0, light: 0x6A3E9E)
+    static let pink = dynamic(dark: 0xF3ACC5, light: 0x9E3B65)
+    static let divider = dynamic(dark: 0x282D3A, light: 0xE4E0D7)
+    static let borderStrong = dynamic(dark: 0x3B4254, light: 0xC9C5BB)
+    static let glass = dynamic(dark: 0x161A24, light: 0xFFFFFF)
     static let cinemaBg = Color.black
     static let cinemaPanel = dynamic(dark: 0x14161B, light: 0x14161B)
     static let cinemaText = Color.white
@@ -163,9 +170,28 @@ struct FpLiquidGlassModifier<S: InsettableShape>: ViewModifier {
 }
 
 struct FpCanvas: View {
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        FpColor.bg
-            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        ZStack {
+            LinearGradient(
+                colors: [FpColor.canvasTop, FpColor.bg, FpColor.canvasBottom],
+                startPoint: .top, endPoint: .bottom
+            )
+            RadialGradient(
+                colors: [FpColor.glowWarm.opacity(scheme == .dark ? 0.11 : 0.10), .clear],
+                center: .topTrailing, startRadius: 0,
+                endRadius: UIScreen.main.bounds.width * 0.95
+            )
+            RadialGradient(
+                colors: [FpColor.glowCool.opacity(scheme == .dark ? 0.08 : 0.07), .clear],
+                center: .bottomLeading, startRadius: 0,
+                endRadius: UIScreen.main.bounds.width * 0.85
+            )
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -339,11 +365,12 @@ extension View {
         modifier(FpFontModifier(style: style))
     }
 
-    /// Shared OpenUI field: ink-wash surface, hairline border, compact radius.
+    /// Shared field: elevated ink surface, hairline border, comfortable radius.
     func fpInputField(minHeight: CGFloat = 48) -> some View {
         self.padding(.horizontal, FpSpacing.x3)
             .frame(minHeight: minHeight)
-            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .background(FpColor.surfaceStrong.opacity(0.82),
+                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
                     .strokeBorder(FpColor.divider, lineWidth: 1)
@@ -351,16 +378,25 @@ extension View {
             }
     }
 
-    /// Shared flat OpenUI card/section surface.
+    /// Shared elevated card surface with subtle top sheen and soft depth.
     func fpSurfaceCard(padding: CGFloat = FpSpacing.x4, radius: CGFloat = FpRadius.lg) -> some View {
         self.padding(padding)
-            .background(FpColor.surfaceRaised,
-                        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(LinearGradient(colors: [FpColor.surfaceRaised, FpColor.surfaceMuted],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(LinearGradient(colors: [Color.white.opacity(0.05), .clear],
+                                             startPoint: .top, endPoint: .center))
+                }
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(FpColor.divider, lineWidth: 1)
                     .allowsHitTesting(false)
             }
+            .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 8)
     }
 }
 
@@ -445,10 +481,15 @@ struct FpPrimaryButtonStyle: ButtonStyle {
             .fpFont(.title)
             .fontWeight(.semibold)
             .foregroundStyle(FpColor.onAccent)
-            .padding(.horizontal, compact ? 14 : 18)
-            .frame(minHeight: compact ? 40 : 46)
-            .background(FpColor.accent.opacity(!isEnabled ? 0.35 : configuration.isPressed ? 0.78 : 1),
-                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .padding(.horizontal, compact ? 16 : 20)
+            .frame(minHeight: compact ? 42 : 48)
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.84)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .opacity(!isEnabled ? 0.35 : configuration.isPressed ? 0.78 : 1)
+                    .shadow(color: FpColor.accent.opacity(isEnabled ? 0.22 : 0), radius: 10, y: 4)
+            }
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.985 : 1)
             .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
@@ -464,13 +505,13 @@ struct FpSecondaryButtonStyle: ButtonStyle {
         configuration.label
             .fpFont(.title)
             .foregroundStyle(FpColor.text)
-            .padding(.horizontal, compact ? 14 : 18)
-            .frame(minHeight: compact ? 40 : 46)
-            .background(FpColor.surfaceRaised.opacity(configuration.isPressed ? 0.65 : 1),
-                        in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .padding(.horizontal, compact ? 16 : 20)
+            .frame(minHeight: compact ? 42 : 48)
+            .background(FpColor.surfaceStrong.opacity(configuration.isPressed ? 0.7 : 1),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
-                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(FpColor.borderStrong.opacity(0.7), lineWidth: 1)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
@@ -567,11 +608,12 @@ struct FpBadge: View {
     var body: some View {
         Text(text)
             .fpFont(.micro)
+            .fontWeight(.semibold)
             .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .frame(minHeight: 24)
-            .background(color.opacity(0.12), in: Capsule())
-            .overlay { Capsule().strokeBorder(color.opacity(0.18), lineWidth: 1).allowsHitTesting(false) }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 25)
+            .background(color.opacity(0.14), in: Capsule())
+            .overlay { Capsule().strokeBorder(color.opacity(0.24), lineWidth: 1).allowsHitTesting(false) }
     }
 }
 
@@ -589,10 +631,17 @@ struct FpChip: View {
                 }
                 Text(text).fpFont(.body).fontWeight(selected ? .semibold : .regular)
             }
-            .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
-            .padding(.horizontal, 12)
-            .frame(minWidth: 44, minHeight: 36)
-            .background(selected ? FpColor.accent : FpColor.surfaceRaised, in: Capsule())
+            .foregroundStyle(selected ? FpColor.onAccent : FpColor.text)
+            .padding(.horizontal, 14)
+            .frame(minWidth: 44, minHeight: 38)
+            .background {
+                if selected {
+                    Capsule().fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.86)],
+                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+                } else {
+                    Capsule().fill(FpColor.surfaceRaised.opacity(0.9))
+                }
+            }
             .overlay {
                 if !selected {
                     Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
@@ -620,10 +669,21 @@ struct FpTabRow: View {
                             Text(title).fpFont(.body)
                                 .fontWeight(index == selected ? .semibold : .regular)
                                 .foregroundStyle(index == selected ? FpColor.onAccent : FpColor.text2)
-                                .padding(.horizontal, 14)
-                                .frame(minWidth: 44, minHeight: 36)
+                                .padding(.horizontal, 16)
+                                .frame(minWidth: 44, minHeight: 38)
                                 .background {
-                                    if index == selected { FpSelectedPillBackground() }
+                                    if index == selected {
+                                        Capsule().fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.86)],
+                                                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    } else {
+                                        Capsule().fill(FpColor.surfaceMuted.opacity(0.65))
+                                    }
+                                }
+                                .overlay {
+                                    if index != selected {
+                                        Capsule().strokeBorder(FpColor.divider.opacity(0.8), lineWidth: 1)
+                                            .allowsHitTesting(false)
+                                    }
                                 }
                                 .contentShape(Rectangle())
                         }.buttonStyle(FpCardButtonStyle())
@@ -661,13 +721,13 @@ struct FpSegmented<T: Hashable>: View {
                     Text(item.label)
                         .fpFont(.body).fontWeight(active ? .semibold : .regular)
                         .foregroundStyle(active ? FpColor.text : FpColor.text2)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(active ? FpColor.bg : Color.clear,
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(active ? FpColor.surfaceElevated : Color.clear,
                                     in: RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
                         .overlay {
                             if active {
                                 RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous)
-                                    .strokeBorder(FpColor.divider, lineWidth: 1)
+                                    .strokeBorder(FpColor.accent.opacity(0.45), lineWidth: 1)
                                     .allowsHitTesting(false)
                             }
                         }
@@ -677,8 +737,8 @@ struct FpSegmented<T: Hashable>: View {
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
-        .padding(3)
-        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        .padding(4)
+        .background(FpColor.surfaceMuted, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
                 .strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
@@ -733,9 +793,13 @@ struct FpStateView: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: icon)
-                .font(.system(size: 34, weight: .regular))
-                .foregroundStyle(FpColor.text3)
-                .frame(width: 56, height: 56)
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(FpColor.accent)
+                .frame(width: 64, height: 64)
+                .background(FpColor.accentSoft.opacity(0.8), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(FpColor.accent.opacity(0.24), lineWidth: 1).allowsHitTesting(false)
+                }
                 .accessibilityHidden(true)
             Text(title)
                 .fpFont(.section)
@@ -1053,12 +1117,19 @@ struct FpPosterCard: View {
                                 .padding(7)
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
                     .overlay {
-                        RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                            .strokeBorder(FpColor.divider, lineWidth: 1)
+                        LinearGradient(stops: [
+                            .init(color: .clear, location: 0.55),
+                            .init(color: Color.black.opacity(0.34), location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                             .allowsHitTesting(false)
                     }
+                    .shadow(color: Color.black.opacity(0.22), radius: 10, x: 0, y: 5)
                 Text(item.title)
                     .fpFont(.body).fontWeight(.semibold)
                     .foregroundStyle(FpColor.text)
@@ -1243,17 +1314,24 @@ struct FpTopBar<Actions: View>: View {
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(FpColor.text)
                         .frame(width: 40, height: 40)
+                        .background(FpColor.surfaceMuted.opacity(0.7), in: Circle())
+                        .overlay {
+                            Circle().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+                        }
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
                 .accessibilityLabel("返回")
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).fpFont(onBack == nil ? .display : .section).foregroundStyle(FpColor.text).lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).fpFont(onBack == nil ? .display : .section)
+                    .foregroundStyle(FpColor.text).lineLimit(1)
                     .accessibilityAddTraits(title.isEmpty ? [] : .isHeader)
                 if !subtitle.isEmpty {
                     Text(subtitle)
                         .fpFont(.micro)
+                        .tracking(0.4)
                         .foregroundStyle(FpColor.text3)
                         .lineLimit(1)
                 }
@@ -1261,8 +1339,8 @@ struct FpTopBar<Actions: View>: View {
             Spacer()
             actions
         }
-        .padding(.horizontal, FpSpacing.x4)
-        .frame(minHeight: 56)
+        .padding(.horizontal, 18)
+        .frame(minHeight: 60)
     }
 }
 
@@ -1280,12 +1358,12 @@ struct FpToastView: View {
         }
         .padding(.horizontal, FpSpacing.x4)
         .padding(.vertical, 11)
-        .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+        .background(FpColor.surfaceElevated, in: Capsule())
         .overlay {
-            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                .strokeBorder(FpColor.borderStrong, lineWidth: 1)
+            Capsule().strokeBorder(FpColor.borderStrong.opacity(0.75), lineWidth: 1)
                 .allowsHitTesting(false)
         }
+        .shadow(color: Color.black.opacity(0.28), radius: 16, y: 8)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1333,22 +1411,29 @@ struct FpSectionHeader: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .center) {
+        HStack(alignment: .center, spacing: FpSpacing.x2) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.35)],
+                                     startPoint: .top, endPoint: .bottom))
+                .frame(width: 3.5, height: 18)
+                .accessibilityHidden(true)
             Text(title).fpFont(.section).foregroundStyle(FpColor.text).accessibilityAddTraits(.isHeader)
             Spacer()
             if let action, !actionTitle.isEmpty {
                 Button(action: action) {
                     HStack(spacing: 3) {
-                        Text(actionTitle).fpFont(.micro)
+                        Text(actionTitle).fpFont(.micro).fontWeight(.medium)
                         Image(systemName: FpIcons.chevronRight).font(.system(size: 10, weight: .semibold))
                             .accessibilityHidden(true)
                     }
                     .foregroundStyle(FpColor.text2)
-                    .padding(.leading, 8)
-                    .frame(minHeight: 44)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 32)
+                    .background(FpColor.surfaceMuted.opacity(0.85), in: Capsule())
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
+                .frame(minHeight: 44)
             }
         }
         .padding(.horizontal, FpSpacing.x4)
@@ -1361,30 +1446,41 @@ struct FpSheetHeader: View {
     var onClose: (() -> Void)? = nil
 
     var body: some View {
-        VStack(spacing: FpSpacing.x2) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).fpFont(.section).foregroundStyle(FpColor.text).lineLimit(2).accessibilityAddTraits(.isHeader)
+        VStack(spacing: 10) {
+            Capsule()
+                .fill(FpColor.text3.opacity(0.35))
+                .frame(width: 36, height: 4)
+                .accessibilityHidden(true)
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).fpFont(.section).foregroundStyle(FpColor.text).lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
                     if !subtitle.isEmpty {
                         Text(subtitle).fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                            .lineLimit(2)
                     }
                 }
                 Spacer()
                 if let onClose {
                     Button(action: onClose) {
                         Image(systemName: FpIcons.close)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(FpColor.text2)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 38, height: 38)
+                            .background(FpColor.surfaceMuted.opacity(0.8), in: Circle())
+                            .overlay {
+                                Circle().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+                            }
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
                     .accessibilityLabel("关闭")
                 }
             }
-            .padding(.horizontal, FpSpacing.x4)
+            .padding(.horizontal, 18)
         }
-        .padding(.top, FpSpacing.x2)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 }
 
