@@ -106,6 +106,62 @@ struct FpInkAtmosphere: View {
     }
 }
 
+struct FpLiquidGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    var tint: Color? = nil
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background {
+                    ZStack {
+                        shape.fill(FpColor.surfaceRaised)
+                        if let tint { shape.fill(tint) }
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(FpColor.divider, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+        } else if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.clear, in: AnyShape(shape))
+                .overlay {
+                    if let tint {
+                        shape.fill(tint).allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            content
+                .background {
+                    ZStack {
+                        shape.fill(.ultraThinMaterial)
+                            .opacity(0.50)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.12), Color.white.opacity(0.02)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing
+                            )
+                        )
+                        if let tint { shape.fill(tint) }
+                    }
+                    .compositingGroup()
+                    .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
+                }
+                .overlay {
+                    shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
+        }
+    }
+}
+
 struct FpCanvas: View {
     var body: some View {
         FpColor.bg
@@ -125,40 +181,16 @@ extension View {
         shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
     }
 
-    /// Transparent liquid glass reserved for the floating bottom navigation bar.
-    @ViewBuilder
+    /// Transparent liquid glass surface. Uses native glass on iOS 26+,
+    /// lighter ultra-thin material below, and an opaque fallback when the
+    /// system Reduce Transparency setting is enabled.
+    func fpLiquidGlass<S: InsettableShape>(in shape: S, tint: Color? = nil) -> some View {
+        modifier(FpLiquidGlassModifier(shape: shape, tint: tint))
+    }
+
+    /// Backwards-compatible alias for the floating bottom navigation bar.
     func fpFrostedNavigation<S: InsettableShape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) {
-            self
-                .glassEffect(.clear, in: AnyShape(shape))
-                .overlay {
-                    shape
-                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-        } else {
-            self
-                .background {
-                    ZStack {
-                        // Keep the material very light so the page stays visible
-                        // through the floating bar, like liquid glass.
-                        shape.fill(.ultraThinMaterial)
-                            .opacity(0.50)
-                        shape.fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.12), Color.white.opacity(0.02)],
-                                startPoint: .topLeading, endPoint: .bottomTrailing
-                            )
-                        )
-                    }
-                    .compositingGroup()
-                    .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
-                }
-                .overlay {
-                    shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-        }
+        fpLiquidGlass(in: shape)
     }
 
     func fpSelection(_ selected: Bool) -> some View {
