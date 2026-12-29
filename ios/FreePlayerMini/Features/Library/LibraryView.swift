@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 private struct FavoriteChoice: Identifiable {
     let id: String
@@ -33,7 +34,6 @@ struct LibraryView: View {
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var navigation: NavigationCoordinator
-    @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var switcher: SourceSwitcher
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var toast: ToastCenter
@@ -240,8 +240,16 @@ struct LibraryView: View {
         .onChange(of: coordinator.request?.id) { id in
             if id == nil { Task { await load(silent: true) } }
         }
-        .onChange(of: tabSelection.selected) { selected in
-            if selected == .library { Task { await load(silent: true) } }
+        .onReceive(NotificationCenter.default.publisher(for: .fpTabDidChange)) { note in
+            guard let raw = note.userInfo?["selected"] as? String,
+                  raw == AppTab.library.rawValue else { return }
+            Task {
+                // Let the tab switch paint first; refreshing rows can then
+                // update quietly without dropping the transition frames.
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, navigation.selectedTab == .library else { return }
+                await load(silent: true)
+            }
         }
         .onChange(of: navigation.library.count) { count in
             if count == 0 { Task { await load(silent: true) } }

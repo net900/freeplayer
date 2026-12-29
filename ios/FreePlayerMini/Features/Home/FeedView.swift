@@ -13,7 +13,6 @@ struct FeedView: View {
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var player: PlayerCoordinator
     @EnvironmentObject private var navigation: NavigationCoordinator
-    @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var network: NetworkMonitor
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -74,7 +73,7 @@ struct FeedView: View {
 
     private var active: Bool {
         visible && UIApplication.shared.applicationState == .active
-            && tabSelection.selected == .home && !covered
+            && navigation.selectedTab == .home && !covered
     }
 
     private var currentItem: Item? {
@@ -107,7 +106,13 @@ struct FeedView: View {
             PlaybackEngine.holdIdleTimer("feed-\(audioOwner)")
             pool.resume()
         } else {
-            pool.pause()
+            if navigation.selectedTab == .home {
+                pool.pause()
+            } else {
+                // Hidden behind another tab: do not publish isPlaying, so
+                // the whole feed body is not re-evaluated during the switch.
+                pool.suspendForInactive()
+            }
             PlaybackEngine.deactivateAudioSession(owner: audioOwner)
             PlaybackEngine.releaseIdleTimer("feed-\(audioOwner)")
         }
@@ -192,7 +197,7 @@ struct FeedView: View {
         .onAppear {
             visible = true
             let sceneReady = UIApplication.shared.applicationState == .active
-                && tabSelection.selected == .home && !covered
+                && navigation.selectedTab == .home && !covered
             if configured && sceneReady {
                 let generationChanged = observedNetworkGeneration != network.generation
                 observedNetworkGeneration = network.generation
@@ -263,6 +268,9 @@ struct FeedView: View {
                 .receive(on: RunLoop.main)
         ) { _ in
             handleMemoryWarning()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fpTabDidChange)) { note in
+            handleTabDidChange(note)
         }
         .onChange(of: canHide) { eligible in if !eligible { reveal() } }
         .onChange(of: holding) { held in
@@ -862,6 +870,26 @@ struct FeedView: View {
             auth.require(source, action: action)
         } else {
             action()
+        }
+    }
+
+    private func handleTabDidChange(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let raw = info["selected"] as? String,
+              let selected = AppTab(rawValue: raw) else { return }
+        if selected == .home {
+            guard visible, !covered, UIApplication.shared.applicationState == .active else { return }
+            if navigation.feedChromeHidden { navigation.feedChromeHidden = false }
+            if configured {
+                let generationChanged = observedNetworkGeneration != network.generation
+                observedNetworkGeneration = network.generation
+                if generationChanged { pool.networkChanged() }
+                syncPool()
+            }
+            updatePlayback()
+        } else {
+            recordCurrent()
+            updatePlayback()
         }
     }
 

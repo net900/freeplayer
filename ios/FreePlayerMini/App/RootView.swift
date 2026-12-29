@@ -165,33 +165,37 @@ struct RootView: View {
 
     private func tabStack(_ tab: AppTab) -> some View {
         let selected = tabSelection.selected == tab
-        return Group {
-            switch tab {
-            case .home:
-                NavigationStack(path: $navigation.home) {
-                    HomeRootView()
-                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
-                        .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
-                }
-            case .discover:
-                NavigationStack(path: $navigation.discover) {
-                    DiscoverView(selectionRevision: discoverSelectionRevision)
-                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
-                        .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
-                }
-            case .library:
-                NavigationStack(path: $navigation.library) {
-                    LibraryView()
-                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
-                        .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
-                }
-            }
-        }
+        return EquatableView(content: RootTabHost(
+            tab: tab,
+            discoverRevision: discoverSelectionRevision,
+            path: path(for: tab),
+            homeImmersive: homeUsesImmersiveFeed,
+            pathBinding: pathBinding(for: tab)
+        ))
         .padding(.bottom, tab == .home && homeUsesImmersiveFeed ? 0 : bottomNavigationClearance)
         .opacity(selected ? 1 : 0)
         .allowsHitTesting(selected)
         .accessibilityHidden(!selected)
         .zIndex(selected ? 1 : 0)
+    }
+
+    private func path(for tab: AppTab) -> NavigationPath {
+        switch tab {
+        case .home: return navigation.home
+        case .discover: return navigation.discover
+        case .library: return navigation.library
+        }
+    }
+
+    private func pathBinding(for tab: AppTab) -> Binding<NavigationPath> {
+        switch tab {
+        case .home:
+            return Binding(get: { navigation.home }, set: { navigation.home = $0 })
+        case .discover:
+            return Binding(get: { navigation.discover }, set: { navigation.discover = $0 })
+        case .library:
+            return Binding(get: { navigation.library }, set: { navigation.library = $0 })
+        }
     }
 
     private let bottomNavigationClearance: CGFloat = FpTouch.bottomNav + 18
@@ -262,6 +266,48 @@ struct RootView: View {
         .padding(.horizontal, FpSpacing.x4)
         .padding(.bottom, 6)
         .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }
+    }
+}
+
+/// Stable host for one tab's NavigationStack. On tab changes only this value's
+/// equality is checked; its body (and the whole tab subtree) is not rebuilt.
+private struct RootTabHost: View, Equatable {
+    let tab: AppTab
+    let discoverRevision: UInt64
+    let path: NavigationPath
+    let homeImmersive: Bool
+    let pathBinding: Binding<NavigationPath>
+
+    static func == (lhs: RootTabHost, rhs: RootTabHost) -> Bool {
+        guard lhs.tab == rhs.tab, lhs.path == rhs.path else { return false }
+        if lhs.tab == .discover, lhs.discoverRevision != rhs.discoverRevision { return false }
+        if lhs.tab == .home, lhs.homeImmersive != rhs.homeImmersive { return false }
+        return true
+    }
+
+    var body: some View {
+        Group {
+            switch tab {
+            case .home:
+                NavigationStack(path: pathBinding) {
+                    HomeRootView()
+                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
+                        .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
+                }
+            case .discover:
+                NavigationStack(path: pathBinding) {
+                    DiscoverView(selectionRevision: discoverRevision)
+                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
+                        .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
+                }
+            case .library:
+                NavigationStack(path: pathBinding) {
+                    LibraryView()
+                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
+                        .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
+                }
+            }
+        }
     }
 }
 

@@ -689,6 +689,7 @@ final class FeedPlayerPool: ObservableObject {
     private var audioBoostDb = 0
     private var windowSize = 3
     private var released = false
+    private var suspendedForInactive = false
 
     private var players: [Int: AVPlayer] = [:]
     private var plans: [Int: PlaybackResolver.Resolved] = [:]
@@ -880,13 +881,25 @@ final class FeedPlayerPool: ObservableObject {
     var isMuted: Bool { muted }
 
     func pause() {
+        suspendedForInactive = false
         wantsPlayback = false
         boosting = false
         if isPlaying { isPlaying = false }
         players[current]?.pause()
     }
 
+    /// Pause while another tab covers the feed without publishing `isPlaying`.
+    /// The hidden feed view then does not re-evaluate its whole card tree on
+    /// the same frame as the tab switch.
+    func suspendForInactive() {
+        suspendedForInactive = true
+        wantsPlayback = false
+        boosting = false
+        players[current]?.pause()
+    }
+
     func resume() {
+        suspendedForInactive = false
         wantsPlayback = true
         playActive(current)
     }
@@ -914,6 +927,7 @@ final class FeedPlayerPool: ObservableObject {
     }
 
     private func updatePlaybackState(_ player: AVPlayer) {
+        if suspendedForInactive { return }
         let playing = wantsPlayback && player.timeControlStatus == .playing &&
             player.currentItem?.status == .readyToPlay && player.currentItem?.isPlaybackBufferEmpty == false
         if isPlaying != playing { isPlaying = playing }

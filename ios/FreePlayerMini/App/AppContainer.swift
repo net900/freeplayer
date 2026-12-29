@@ -29,9 +29,39 @@ enum AppRoute: Hashable {
     case about
 }
 
+extension Notification.Name {
+    /// Posted after the selected tab changes, so data refreshes and feed
+    /// pause/resume can run without making every tab body observe selection.
+    static let fpTabDidChange = Notification.Name("cn.freeplayer.mini.tabDidChange")
+}
+
 @MainActor
 final class TabSelection: ObservableObject {
-    @Published var selected: AppTab = .home
+    @Published var selected: AppTab = .home {
+        didSet {
+            guard oldValue != selected, !suppressNotification else { return }
+            NotificationCenter.default.post(
+                name: .fpTabDidChange,
+                object: self,
+                userInfo: [
+                    "selected": selected.rawValue,
+                    "previous": oldValue.rawValue,
+                ]
+            )
+        }
+    }
+    private var suppressNotification = false
+
+    func set(_ tab: AppTab, notify: Bool = true) {
+        guard selected != tab else { return }
+        if notify {
+            selected = tab
+        } else {
+            suppressNotification = true
+            selected = tab
+            suppressNotification = false
+        }
+    }
 }
 
 @MainActor
@@ -42,9 +72,7 @@ final class NavigationCoordinator: ObservableObject {
     @Published var library = NavigationPath()
     var selectedTab: AppTab {
         get { tabSelection.selected }
-        set {
-            if tabSelection.selected != newValue { tabSelection.selected = newValue }
-        }
+        set { tabSelection.set(newValue) }
     }
     @Published var homeReloadToken = UUID()
     @Published private(set) var sourceNavigationEpoch = UUID()
@@ -57,8 +85,10 @@ final class NavigationCoordinator: ObservableObject {
         home = NavigationPath()
         discover = NavigationPath()
         library = NavigationPath()
-        selectedTab = .home
+        // The old home tree is replaced by the epoch; suppress the tab event
+        // so it cannot resume playback on the outgoing source.
         sourceNavigationEpoch = UUID()
+        tabSelection.set(.home, notify: false)
     }
 
     /// A successful source switch always returns to a clean home tab,
