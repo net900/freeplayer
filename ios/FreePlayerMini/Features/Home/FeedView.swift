@@ -632,9 +632,6 @@ struct FeedView: View {
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }
-                            if source.supportsGenericCategoryBrowse { channelLink("分类", .category(tag: "")) }
-                            if source.supports(Cap.rank) { channelLink("排行", .rank) }
-                            if source.supports(Cap.new) { channelLink("新上", .new) }
                         }
                         .frame(minWidth: geo.size.width, alignment: .center)
                     }
@@ -646,17 +643,6 @@ struct FeedView: View {
             }
             .padding(.horizontal, FpSpacing.x2).padding(.top, FpSpacing.x1)
             Spacer()
-        }
-    }
-
-    @ViewBuilder
-    private func channelLink(_ title: String, _ route: AppRoute) -> some View {
-        if !vm.tabs.contains(where: { $0.title == title }) {
-            Button { navigation.open(route) } label: {
-                Text(title).fpFont(.body).foregroundStyle(FpColor.cinemaText2)
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(FpCardButtonStyle())
         }
     }
 
