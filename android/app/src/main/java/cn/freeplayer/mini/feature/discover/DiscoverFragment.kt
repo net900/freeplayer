@@ -32,6 +32,8 @@ import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.FpType
 import cn.freeplayer.mini.core.ui.Router
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
+import cn.freeplayer.mini.core.ui.showNeedSource
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
@@ -121,14 +123,18 @@ class DiscoverFragment : Fragment() {
         stateView = FpStateView(context)
         body.addView(stateView, Ui.frameLp(MATCH_PARENT, MATCH_PARENT))
         stateView.showLoading()
-        val bottom = Ui.dp(context, if (tv || Tokens.isTablet(context)) 32 else 88)
+        val bottom = Ui.dp(context, if (tv || Tokens.isTablet(context)) 32 else 24)
+        gallery.setPadding(gallery.paddingLeft, 0, gallery.paddingRight, bottom)
+        gallery.clipToPadding = true
         root.setOnApplyWindowInsetsListener { _, insets ->
             val bars = WindowInsetsCompat.toWindowInsetsCompat(insets)
                 .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             root.setPadding(bars.left, if (tv) 0 else bars.top + Ui.dp(context, 4), bars.right, 0)
-            gallery.setPadding(gallery.paddingLeft, 0, gallery.paddingRight, bottom + bars.bottom)
+            val extraBottom = if (tv || Tokens.isTablet(context)) bars.bottom else 0
+            gallery.setPadding(gallery.paddingLeft, 0, gallery.paddingRight, bottom + extraBottom)
             insets
         }
+        root.requestApplyInsets()
         return root
     }
 
@@ -171,6 +177,8 @@ class DiscoverFragment : Fragment() {
                         } else stateView.showError(messageText = status.message) {
                             viewLifecycleOwner.lifecycleScope.launch { sources.reloadActive() }
                         }
+                    } else if (active == null && sources.awaitingSourceChoice()) {
+                        stateView.showNeedSource(requireContext())
                     } else if (active == null) {
                         stateView.setSecondaryAction(null, null)
                         stateView.showLoading()

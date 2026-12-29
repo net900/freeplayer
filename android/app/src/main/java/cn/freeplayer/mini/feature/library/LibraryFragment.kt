@@ -32,6 +32,8 @@ import cn.freeplayer.mini.core.source.isFavoriteAuthError
 import cn.freeplayer.mini.core.source.usesHongguoCloudFavorites
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Router
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
+import cn.freeplayer.mini.core.ui.showNeedSource
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.FpChip
@@ -102,7 +104,7 @@ class LibraryFragment : Fragment() {
         val edge = Ui.dp(context, if (tv) 48 else 20)
         val gap = Ui.dp(context, 6)
         val gridEdge = edge - gap
-        val bottom = Ui.dp(context, if (tv || Tokens.isTablet(context)) 32 else 88)
+        val bottom = Ui.dp(context, if (tv || Tokens.isTablet(context)) 32 else 24)
         topBar = PageTopBar(context, getString(R.string.library_title), showBack = false).also {
             if (tv) it.setPadding(edge, 0, edge, gap)
             it.setSource(getString(R.string.action_switch_source)) { Router.openSources(context) }
@@ -212,7 +214,8 @@ class LibraryFragment : Fragment() {
         column.addView(recycler, Ui.lp(MATCH_PARENT, 0, 1f))
         column.setOnApplyWindowInsetsListener { _, insets ->
             val nav = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets).getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom
-            recycler.setPadding(gridEdge, gap, gridEdge, bottom + nav)
+            val extraBottom = if (tv || Tokens.isTablet(context)) nav else 0
+            recycler.setPadding(gridEdge, gap, gridEdge, bottom + extraBottom)
             insets
         }
         column.requestApplyInsets()
@@ -638,7 +641,10 @@ class LibraryFragment : Fragment() {
         if (source == null) {
             clearButton.visibility = View.GONE
             resumeRow.bind(null)
-            if (container.sources.status.value !is cn.freeplayer.mini.core.source.SourceStatus.Error) stateView.showLoading()
+            when {
+                container.sources.awaitingSourceChoice() -> stateView.showNeedSource(requireContext())
+                container.sources.status.value !is cn.freeplayer.mini.core.source.SourceStatus.Error -> stateView.showLoading()
+            }
             return
         }
         val table = tabKeys.getOrNull(selected)?.table ?: return

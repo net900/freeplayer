@@ -43,6 +43,7 @@ class PlaybackEnvironment(private val context: Context) {
     private var dataSourceFactoryRef: DataSource.Factory? = null
     private val codecLock = Any()
     private val directMediaCalls by lazy(::directMediaHttpClient)
+    private val mediaCdnDns by lazy { MediaCdnDns() }
 
     @Volatile
     private var cachedCodecs: Set<String>? = null
@@ -170,6 +171,12 @@ class PlaybackEnvironment(private val context: Context) {
         }
     }
 
+    /** Drop resolver and edge caches after Wi-Fi/cellular handover. */
+    fun onNetworkChanged() {
+        mediaCdnDns.clear()
+        OkHttpMediaDataSource.clearSession()
+    }
+
     /** Keep every online bind (including standby and decoder replacement) on the plan's transport. */
     internal fun setOnlineMedia(player: ExoPlayer, plan: MediaPlan, stream: Stream, tag: String, startMs: Long? = null) {
         if (plan.directPlayback != null) {
@@ -177,7 +184,9 @@ class PlaybackEnvironment(private val context: Context) {
             if (startMs == null) player.setMediaSource(source) else player.setMediaSource(source, startMs)
         } else {
             val item = mediaItem(plan, stream, tag)
-            if (startMs == null) player.setMediaItem(item) else player.setMediaItem(item, startMs)
+            val factory = OkHttpMediaDataSource.Factory(mediaCdnDns, plan.mediaHeaders)
+            val source = DefaultMediaSourceFactory(factory).createMediaSource(item)
+            if (startMs == null) player.setMediaSource(source) else player.setMediaSource(source, startMs)
         }
     }
 

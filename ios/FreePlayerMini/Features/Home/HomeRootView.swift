@@ -76,9 +76,9 @@ struct HomeRootView: View {
             FpStateView(
                 icon: FpIcons.empty,
                 title: "还没有可用的内容源",
-                message: "添加一个 SourceProtocol 地址或本地 JS 源，然后开始看剧。",
-                actionTitle: "去设置",
-                action: { navigation.open(.settings) },
+                message: "从官方推荐中选择要安装的内容源，或自行添加。",
+                actionTitle: "选择内容源",
+                action: { registry.presentOfficialPicker() },
                 secondaryTitle: "刷新",
                 secondaryAction: { Task { await registry.start() } }
             )

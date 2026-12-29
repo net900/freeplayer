@@ -133,6 +133,9 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
             // Startup loads only the cached local JS source. Non-essential
             // maintenance waits until the first home frame and playback plan
             // have had a chance to use the network and JS lock uncontended.
+            // Startup loads only the cached local JS source. Non-essential
+            // maintenance waits until the first home frame and playback plan
+            // have had a chance to use the network and JS lock uncontended.
             if (!BuildConfig.DEBUG) {
                 if (sources.needsStartupChoice) {
                     // First run lands on the source picker: warm its catalog in

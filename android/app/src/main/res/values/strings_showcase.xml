@@ -25,7 +25,7 @@
     <string name="showcase_no_home_content">当前源没有可展示的首页内容</string>
 
     <!-- 网关启动期间的占位与回退 -->
-    <string name="showcase_use_jiguang">先用极光影院看看</string>
+    <string name="showcase_use_jiguang">先用极光影视看看</string>
     <string name="showcase_gateway_checking">正在检查红果核心…</string>
     <string name="showcase_gateway_downloading">正在下载红果核心 %1$.1f / %2$.1f MB（%3$d%%）</string>
     <string name="showcase_gateway_starting">正在启动红果核心…</string>

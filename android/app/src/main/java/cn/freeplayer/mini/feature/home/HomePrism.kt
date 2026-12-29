@@ -18,7 +18,7 @@ internal fun homeMetadata(context: Context, item: Item): String = buildList {
     if (item.episodeCount > 0) add(context.getString(R.string.feed_episode_count, item.episodeCount))
     addAll(item.badges.take(2))
     addAll(item.tags.take(3))
-}.filter { it.isNotBlank() && it != item.title }.distinct().take(3).joinToString("  ·  ")
+}.filter { it.isNotBlank() && it != item.title }.distinct().take(4).joinToString("  ·  ")
     .ifBlank { item.updatedAt.takeUnless { it == item.title }.orEmpty() }
 
 internal fun TextView.homeShadow() {

@@ -143,6 +143,7 @@ class JsRuntime(
                     direct_media: !!s.direct_media,
                     capabilities: s.capabilities || [],
                     has_hero: !!(s.urls && typeof s.urls.hero === 'function' && typeof s.parseHero === 'function'),
+                    adult: s.adult === true,
                     brand: s.brand || null,
                     ui: s.ui || null,
                     auth: s.auth || null
@@ -373,6 +374,7 @@ class JsMeta(
     val brandJson: JSONObject?,
     val uiJson: JSONObject?,
     val authJson: JSONObject?,
+    val adult: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject): JsMeta {
@@ -398,6 +400,7 @@ class JsMeta(
                 brandJson = json.optJSONObject("brand"),
                 uiJson = json.optJSONObject("ui"),
                 authJson = json.optJSONObject("auth"),
+                adult = json.has("adult") && !json.isNull("adult") && json.opt("adult") == true,
             )
         }
     }

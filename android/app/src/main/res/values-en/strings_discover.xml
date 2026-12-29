@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_initial_hint">Enter a title, actor, or keyword to search</string>
+    <string name="search_suggest_empty">Press search to look up…</string>
+    <string name="search_suggest_failed">Suggestions failed. Keep typing to retry.</string>
+</resources>

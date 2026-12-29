@@ -24,6 +24,8 @@ import cn.freeplayer.mini.core.net.NetworkState
 import cn.freeplayer.mini.core.player.FeedPlaybackController
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.ui.Router
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
+import cn.freeplayer.mini.core.ui.showNeedSource
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.model.Cap
@@ -427,9 +429,15 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
             (activity as? cn.freeplayer.mini.MainActivity)?.setHomeFeedStateVisible(true)
             if (state.error == null) stateView.setSecondaryAction(null, null)
             when {
+                container.sources.awaitingSourceChoice() -> {
+                    stateView.showNeedSource(context)
+                }
                 state.error != null -> {
+                    val coreMissing = state.error.contains("核心") ||
+                        state.error.contains("core", ignoreCase = true) ||
+                        state.error.contains("Hongguo is not ready", ignoreCase = true)
                     stateView.showError(
-                        titleText = if (state.error.contains("核心")) context.getString(R.string.fp_home_core_error) else context.getString(R.string.state_error),
+                        titleText = if (coreMissing) context.getString(R.string.fp_home_core_error) else context.getString(R.string.state_error),
                         messageText = state.error,
                         actionText = context.getString(R.string.action_retry),
                         onAction = { retrySource() },

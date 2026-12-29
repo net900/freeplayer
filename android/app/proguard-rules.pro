@@ -30,11 +30,5 @@
 -keep class androidx.media3.container.** { *; }
 -dontwarn androidx.media3.**
 
-# Conscrypt discovers this method reflectively on the trust manager to read the
-# ECH encryption policy. R8 full mode would otherwise rename/strip it, silently
-# disabling ECH in release builds and breaking ECH-only sources.
--keep class cn.freeplayer.mini.core.source.EchTrustManager {
-    <init>(javax.net.ssl.X509TrustManager);
-    public org.conscrypt.NetworkSecurityPolicy getNetworkSecurityPolicy();
-}
--keep class cn.freeplayer.mini.core.source.EchPolicy { *; }
+# native-ech JNI entry points are looked up by exact package/class/method name.
+-keep class do_.linux.lindo.ech.NativeEchBridge { *; }

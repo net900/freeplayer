@@ -185,7 +185,10 @@ class ProtocolSource(
     private fun persist(manifest: SourceManifest) {
         record = record.copy(
             name = manifest.name.ifEmpty { record.name },
-            manifestJson = manifest.raw?.toString().orEmpty(),
+            manifestJson = cn.freeplayer.mini.core.source.stampAdultManifest(
+                manifest.raw?.toString().orEmpty(),
+                manifest.adult || record.isAdultSource(),
+            ),
             packageVersion = manifest.version.ifEmpty { record.packageVersion },
         )
         onRecordChanged(record)

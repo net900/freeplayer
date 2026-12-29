@@ -25,7 +25,7 @@ class PageTopBar @JvmOverloads constructor(
         title,
         if (Tokens.isTv(context)) 24f else if (showBack) 21f else 26f,
         palette.text,
-        maxLines = 1,
+        maxLines = 2,
     )
     private val targetSize = Ui.dp(context, 48)
     private val sourceRow = LinearLayout(context)
@@ -62,7 +62,8 @@ class PageTopBar @JvmOverloads constructor(
         sourceRow.setPadding(Ui.dp(context, 4), 0, 0, 0)
         sourceRow.isClickable = true
         sourceRow.isFocusable = true
-        sourceLabel.maxWidth = Ui.dp(context, if (Tokens.isTv(context)) 180 else 82)
+        sourceLabel.maxWidth = Ui.dp(context, if (Tokens.isTv(context)) 200 else 132)
+        sourceLabel.ellipsize = android.text.TextUtils.TruncateAt.END
         sourceRow.minimumHeight = targetSize
         FocusHelper.attach(sourceRow, 1.03f)
         sourceRow.addView(sourceLabel)
@@ -106,7 +107,7 @@ class PageTopBar @JvmOverloads constructor(
     }
 
     fun setSource(name: String, onClick: () -> Unit) {
-        sourceLabel.text = name.ifBlank { context.getString(R.string.nav_sources) }
+        sourceLabel.text = cn.freeplayer.mini.core.source.displaySourceName(name).ifBlank { context.getString(R.string.nav_sources) }
         sourceRow.contentDescription = sourceLabel.text
         sourceLabel.setTextColor(palette.accent)
         sourceLabel.typeface = FpType.body(context, medium = true)

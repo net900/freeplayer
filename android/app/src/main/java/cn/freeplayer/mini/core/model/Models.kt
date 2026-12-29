@@ -148,6 +148,7 @@ class SourceManifest(
     val endpoints: Map<String, String>,
     val theme: SourceTheme?,
     val raw: JSONObject?,
+    val adult: Boolean = false,
 ) {
     fun supports(cap: String): Boolean = capabilities.contains(cap)
     fun supportsAny(vararg caps: String): Boolean = caps.any(capabilities::contains)
@@ -169,6 +170,7 @@ class SourceManifest(
                 endpoints = json.stringMap("endpoints"),
                 theme = theme,
                 raw = json,
+                adult = json.has("adult") && !json.isNull("adult") && json.opt("adult") == true,
             )
         }
 
@@ -715,7 +717,7 @@ class MediaPlan(
     val skipSegments: List<SkipSegment> = emptyList(),
     val directPlayback: DirectPlayback? = null,
     val thumbs: ThumbStrip? = ThumbStrip.from(extra?.obj("thumbs")),
-    /** Host-fixed media headers for HLS requests (never script supplied). */
+    /** Host-filtered media headers for HLS/progressive requests. */
     val mediaHeaders: Map<String, String> = emptyMap(),
 ) {
     val bestStream: Stream? get() = streams.firstOrNull()

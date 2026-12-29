@@ -127,7 +127,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.conscrypt:conscrypt-android:2.8.0")
     implementation("io.coil-kt:coil:2.7.0")
     implementation("org.mozilla:rhino:1.7.15")
     implementation("com.google.zxing:core:3.5.3")
@@ -146,7 +145,6 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.6.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
-    testImplementation("org.conscrypt:conscrypt-openjdk-uber:2.8.0")
 
     // On-device smoke tests. `assembleDebugAndroidTest` compiles them in CI;
     // running them needs adb with a device/emulator.

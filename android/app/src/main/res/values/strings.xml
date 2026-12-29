@@ -72,6 +72,8 @@
     <string name="action_search">搜索</string>
 
     <string name="state_loading">加载中…</string>
+    <string name="state_selected">已选中</string>
+    <string name="state_not_selected">未选中</string>
     <string name="state_empty">这里还没有内容</string>
     <string name="state_empty_search">没有找到相关内容</string>
     <string name="state_empty_history">还没有观看记录</string>
@@ -86,6 +88,13 @@
     <string name="state_load_more">上拉加载更多</string>
     <string name="state_no_more">没有更多了</string>
     <string name="state_retry_hint">点击重试</string>
+    <string name="state_need_source">还没有内容源</string>
+    <string name="state_need_source_hint">选择并安装一个官方推荐源后，即可浏览、搜索和播放。</string>
+    <string name="state_need_source_action">选择内容源</string>
+    <string name="src_http_warning_title">此地址使用 HTTP</string>
+    <string name="src_http_warning_message">HTTP 不会加密传输。建议改用 HTTPS。仍要添加这个地址吗？</string>
+    <string name="src_http_warning_continue">仍要添加</string>
+    <string name="src_js_sidecar_required">远程 JS 源需要提供 .sha256 校验文件</string>
 
     <!-- 首页/短剧流 -->
     <string name="feed_all">推荐</string>
@@ -294,6 +303,7 @@
 
     <!-- 搜索 -->
     <string name="search_hint">搜剧名、演员、关键词</string>
+    <string name="search_hint_short">搜索片名</string>
     <string name="search_history">搜索历史</string>
     <string name="search_clear_history">清空历史</string>
     <string name="search_hot">热门搜索</string>

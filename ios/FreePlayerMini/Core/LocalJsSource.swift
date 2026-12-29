@@ -77,6 +77,7 @@ struct JsMeta {
     var ui: JSONObject?
     var auth: JSONObject?
     var flags: Flags
+    var adult: Bool = false
 
     /// Script metadata is untrusted input: ids become SQLite keys and queue
     /// labels, hosts become the HTTP allowlist and upstream becomes a base URL.
@@ -113,6 +114,7 @@ struct JsMeta {
             brand: json.obj("brand"),
             ui: json.obj("ui"),
             auth: json.obj("auth"),
+            adult: jsonMarksAdult(json),
             flags: Flags(
                 headers: flags.bool("headers"),
                 rankMeta: flags.bool("rankMeta"),
@@ -134,6 +136,7 @@ struct JsMeta {
             "description": description,
             "upstream": upstream,
             "direct_media": directMedia,
+            "adult": adult,
             "capabilities": capabilities,
             "hosts": hosts,
             "protocol": "1",
@@ -200,6 +203,7 @@ final class JsRuntime {
                 description: s.description || '',
                 upstream: s.upstream || '',
                 direct_media: !!s.direct_media,
+                adult: s.adult === true,
                 capabilities: s.capabilities || [],
                 hosts: s.hosts || [],
                 brand: s.brand || null,
@@ -566,7 +570,8 @@ final class LocalJsSource: SourceAdapter {
             auth: meta.auth.map(AuthInfo.from),
             endpoints: [:],
             theme: meta.brand?.obj("theme").map(SourceTheme.from),
-            raw: raw
+            raw: raw,
+            adult: meta.adult
         )
         self.manifest = manifest
 
@@ -683,13 +688,14 @@ final class LocalJsSource: SourceAdapter {
         try upstream?.checkPlaybackAccess()
         let upstreamData = upstream?.obj("data")
         try upstreamData?.checkPlaybackAccess()
-        // Only explicit protocol error codes gate playback. The upstream row
-        // still carries container/MIME/codec and login hints that hand-written
-        // parsePlay implementations often omit; merge it by canonical URL.
+        let upstreamRows: [JSONObject]? = record.id == "jiguang" || record.packageUrl.contains("/jiguang.js")
+            ? upstreamData.map { Array($0.objects("list").prefix(128)) } : nil
         var upstreamByURL: [String: JSONObject] = [:]
-        for row in objects(from: upstreamData?.arr("list")) {
-            guard let key = Self.mediaKey(row.str("url")), upstreamByURL[key] == nil else { continue }
-            upstreamByURL[key] = row
+        if let upstreamRows {
+            for row in upstreamRows {
+                guard let key = Self.mediaKey(row.str("url")), upstreamByURL[key] == nil else { continue }
+                upstreamByURL[key] = row
+            }
         }
         guard let raw = try await parseObject("parsePlay", text: text, ctx: ctx) else {
             throw SourceError("源没有返回播放地址", kind: .business)

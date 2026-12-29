@@ -53,6 +53,8 @@ data class AppSettings(
     val activeSourceId: String = "",
     val sourceChosen: Boolean = false,
     val language: String = "zh",
+    /** Hidden advanced mode: 18+ sources stay installed but unused until this is on. */
+    val hiddenAdvancedMode: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -107,6 +109,7 @@ class SettingsStore(context: Context) {
             activeSourceId = activeSource,
             sourceChosen = prefs.getBoolean("source_chosen", false),
             language = prefs.getString("language", "zh") ?: "zh",
+            hiddenAdvancedMode = prefs.getBoolean("hidden_advanced_mode", false),
         )
     }
 
@@ -149,6 +152,7 @@ class SettingsStore(context: Context) {
         editor.putString("active_source_id", next.activeSourceId)
         editor.putBoolean("source_chosen", next.sourceChosen)
         editor.putString("language", next.language)
+        editor.putBoolean("hidden_advanced_mode", next.hiddenAdvancedMode)
         editor.apply()
         _settings.value = next
     }
@@ -198,6 +202,15 @@ class SettingsStore(context: Context) {
             .putBoolean("source_chosen", true)
             .commit()
         _settings.value = _settings.value.copy(activeSourceId = id, sourceChosen = true)
+    }
+
+    /**
+     * Persist hidden advanced mode immediately so a process kill after the
+     * fifth version tap still keeps the mode on the next launch.
+     */
+    fun setHiddenAdvancedMode(enabled: Boolean) = synchronized(writeLock) {
+        prefs.edit().putBoolean("hidden_advanced_mode", enabled).commit()
+        _settings.value = _settings.value.copy(hiddenAdvancedMode = enabled)
     }
 
     /** Clear a removed legacy source so the next startup asks the user to choose again. */

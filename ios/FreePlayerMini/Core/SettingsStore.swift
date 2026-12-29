@@ -43,6 +43,7 @@ struct AppSettings {
     var downloadWifiOnly: Bool = false
     var mobileDownloadNoticeSeen: Bool = false
     var downloadQuotaGb: Int = 20
+    var hiddenAdvancedMode: Bool = false
 
     var fontScaleValue: Double {
         min(1.6, max(0.85, Double(fontScale) / 100.0 * 1.0))
@@ -133,7 +134,8 @@ final class SettingsStore: ObservableObject {
             audioBoost: min(2, max(-1, defaults.object(forKey: "audio_boost") as? Int ?? -1)),
             downloadWifiOnly: defaults.object(forKey: "download_wifi_only") as? Bool ?? false,
             mobileDownloadNoticeSeen: defaults.object(forKey: "mobile_download_notice_seen") as? Bool ?? false,
-            downloadQuotaGb: min(200, max(5, defaults.object(forKey: "download_quota_gb") as? Int ?? 20))
+            downloadQuotaGb: min(200, max(5, defaults.object(forKey: "download_quota_gb") as? Int ?? 20)),
+            hiddenAdvancedMode: defaults.object(forKey: "hidden_advanced_mode") as? Bool ?? false
         )
         if settings.clientId.isEmpty {
             settings.clientId = clientId
@@ -184,6 +186,13 @@ final class SettingsStore: ObservableObject {
         update {
             $0.activeSourceId = id
             $0.sourceChosen = !id.isEmpty
+        }
+    }
+
+    func clearChosenSource() {
+        update {
+            $0.activeSourceId = ""
+            $0.sourceChosen = false
         }
     }
 
@@ -258,6 +267,12 @@ final class SettingsStore: ObservableObject {
         defaults.set(value.activeSourceId, forKey: "active_source_id")
         defaults.set(value.sourceChosen, forKey: "source_chosen")
         defaults.set(value.diagnostics, forKey: "diagnostics")
+        defaults.set(value.hiddenAdvancedMode, forKey: "hidden_advanced_mode")
+    }
+
+    func setHiddenAdvancedMode(_ enabled: Bool) {
+        update { $0.hiddenAdvancedMode = enabled }
+        defaults.set(enabled, forKey: "hidden_advanced_mode")
     }
 }
 

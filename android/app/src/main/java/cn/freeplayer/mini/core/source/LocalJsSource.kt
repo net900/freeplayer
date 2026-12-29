@@ -161,7 +161,8 @@ class LocalJsSource(
             auth = auth,
             endpoints = emptyMap(),
             theme = theme,
-            raw = null,
+            raw = JSONObject().put("id", meta.id).put("name", meta.name).put("adult", meta.adult),
+            adult = meta.adult,
         )
     }
 
@@ -281,7 +282,25 @@ class LocalJsSource(
             durationMs = raw.dbl("duration_ms").toLong(),
             extra = null,
             skipSegments = cn.freeplayer.mini.core.model.SkipSegment.listFrom(raw),
+            mediaHeaders = mediaPlaybackHeaders(streams.first().url),
         )
+    }
+
+    private suspend fun mediaPlaybackHeaders(mediaUrl: String): Map<String, String> {
+        val scriptHeaders = runCatching {
+            runtime().headers(JSONObject().put("url", mediaUrl).toString())
+        }.getOrDefault(emptyMap())
+        val safe = safeScriptHeaders(scriptHeaders)
+        val out = LinkedHashMap<String, String>()
+        val ua = safe.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: DEFAULT_UA
+        out["User-Agent"] = ua
+        val referer = safe.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?: upgradeUrl.takeIf { it.isNotEmpty() }?.let { "${it.trimEnd('/')}/" }
+        if (!referer.isNullOrBlank()) out["Referer"] = referer
+        val origin = safe.entries.firstOrNull { it.key.equals("Origin", true) }?.value
+            ?: upgradeUrl.takeIf { it.isNotEmpty() }?.trimEnd('/')
+        if (!origin.isNullOrBlank()) out["Origin"] = origin
+        return out
     }
 
     // Keep the exact playback URL (including its query) while merging aliases of the same request.
@@ -671,6 +690,7 @@ class LocalJsSource(
             put("direct_media", directMedia)
             put("capabilities", JSONArray(capabilities.toList()))
             put("has_hero", Cap.HERO in capabilities)
+            if (adult) put("adult", true)
             brandJson?.let { put("brand", JSONObject(it.toString())) }
             uiJson?.let { put("ui", JSONObject(it.toString())) }
             authJson?.let { put("auth", JSONObject(it.toString())) }

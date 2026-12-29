@@ -19,6 +19,7 @@ import cn.freeplayer.mini.core.source.isHongguoSource
 import cn.freeplayer.mini.core.source.usesHongguoCloudFavorites
 import cn.freeplayer.mini.core.source.favoriteIdsAcrossPages
 import cn.freeplayer.mini.core.source.SourceStatus
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.sync.Mutex
@@ -172,7 +173,10 @@ open class FeedViewModel @JvmOverloads constructor(app: Application, private val
                     adapter = selected.adapter
                     val source = selected.adapter
                     if (source != null) bindSource(source)
-                    else _state.value = FeedUiState(loading = selected.error == null, error = selected.error)
+                    else _state.value = FeedUiState(
+                        loading = selected.error == null && !container.sources.awaitingSourceChoice(),
+                        error = selected.error,
+                    )
                 }
         }
         viewModelScope.launch {

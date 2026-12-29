@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="showcase_brand">FreePlayer</string>
+    <string name="showcase_kicker">Private screening room</string>
+    <string name="showcase_tonight">Tonight</string>
+    <string name="showcase_kicker_showing">Now showing</string>
+    <string name="showcase_kicker_rank">This week</string>
+    <string name="showcase_kicker_new">New arrivals</string>
+    <string name="showcase_kicker_category">Browse by mood</string>
+    <string name="showcase_kicker_calendar">Release calendar</string>
+    <string name="tv_home_kicker">Private screening room</string>
+    <string name="tv_all_shows">All titles</string>
+    <string name="tv_library_kicker">Library</string>
+</resources>

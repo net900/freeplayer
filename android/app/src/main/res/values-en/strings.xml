@@ -63,6 +63,8 @@
     <string name="action_search">Search</string>
 
     <string name="state_loading">Loading…</string>
+    <string name="state_selected">Selected</string>
+    <string name="state_not_selected">Not selected</string>
     <string name="state_empty">Nothing here yet</string>
     <string name="state_empty_search">No matching content</string>
     <string name="state_empty_history">No watch history yet</string>
@@ -77,6 +79,14 @@
     <string name="state_load_more">Scroll for more</string>
     <string name="state_no_more">No more items</string>
     <string name="state_retry_hint">Tap to retry</string>
+    <string name="state_need_source">No source installed</string>
+    <string name="state_need_source_hint">Install an official recommended source to browse, search, and play.</string>
+    <string name="state_need_source_action">Choose a source</string>
+    <string name="src_http_warning_title">This address uses HTTP</string>
+    <string name="src_http_warning_message">HTTP is not encrypted. HTTPS is preferred. Add this address anyway?</string>
+    <string name="src_http_warning_continue">Add anyway</string>
+    <string name="src_js_sidecar_required">Remote JS sources need a .sha256 sidecar file</string>
+    <string name="player_error_decode_lines">%1$s\n%2$s</string>
 
     <!-- Home / short feed -->
     <string name="feed_all">For you</string>
@@ -279,7 +289,8 @@
     <string name="danmaku_reset">Reset to defaults</string>
 
     <!-- Search -->
-    <string name="search_hint">Search titles, actors, keywords</string>
+    <string name="search_hint">Search titles or actors</string>
+    <string name="search_hint_short">Search titles</string>
     <string name="search_history">Search history</string>
     <string name="search_clear_history">Clear history</string>
     <string name="search_hot">Trending searches</string>

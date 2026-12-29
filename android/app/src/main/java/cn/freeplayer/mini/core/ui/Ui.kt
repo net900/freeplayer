@@ -215,9 +215,13 @@ object Ui {
         if (!motionEnabled(view.context) || !view.isAttachedToWindow) return
         view.translationY = dp(view.context, distance).toFloat()
         view.alpha = .25f
-        view.animate().alpha(1f).translationY(0f).setDuration(190L)
-            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        view.animate().alpha(1f).translationY(0f).setDuration(Tokens.motionQuickMs)
+            .setInterpolator(easeInterpolator()).start()
     }
+
+    /** Shared ease-out curve for reveals, focus and settle animations. */
+    fun easeInterpolator(): android.animation.TimeInterpolator =
+        android.view.animation.PathInterpolator(0.2f, 0.8f, 0.2f, 1f)
 
     fun motionEnabled(context: Context): Boolean = if (android.os.Build.VERSION.SDK_INT >= 26) {
         android.animation.ValueAnimator.areAnimatorsEnabled()

@@ -33,6 +33,8 @@ import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Router
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
+import cn.freeplayer.mini.core.ui.showNeedSource
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.TvFocus
 import cn.freeplayer.mini.core.ui.Ui
@@ -40,6 +42,7 @@ import cn.freeplayer.mini.core.ui.widget.AutoGrid
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FpButton
 import cn.freeplayer.mini.core.ui.widget.FpChip
+import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.FpCover
 import cn.freeplayer.mini.core.ui.widget.FpDialog
 import cn.freeplayer.mini.core.ui.widget.FpIconButton
@@ -227,6 +230,8 @@ class SearchActivity : BaseActivity() {
                         lifecycleScope.launch { container.sources.reloadActive() }
                     }
                 }
+            } else if (container.sources.awaitingSourceChoice()) {
+                showState { showNeedSource(this@SearchActivity) }
             } else showState { showLoading() }
             return
         }
@@ -291,6 +296,7 @@ class SearchActivity : BaseActivity() {
                 setPaddingRelative(dp(10), dp(6), dp(10), dp(6))
                 setOnClickListener { bar.dismissKeyboard(); openDetail(item) }
                 applySearchFocus(8f)
+                FocusHelper.attach(this, 1.02f)
             }
             if (item.cover.isNotBlank()) {
                 val coverWidth = dp(if (isTv) 54 else 40)
@@ -457,6 +463,7 @@ class SearchActivity : BaseActivity() {
                     isFocusable = true
                     minimumHeight = dp(if (isTv) 56 else 48)
                     applySearchFocus(10f)
+                    FocusHelper.attach(this, 1.02f)
                     setOnClickListener { submit(entry.word) }
                     val ink = if (index < 3) palette.accent else palette.textFaint
                     addView(Ui.display(context, (index + 1).toString().padStart(2, '0'), if (isTv) 21f else 17f, ink), Ui.lp(dp(42)))
@@ -485,6 +492,7 @@ class SearchActivity : BaseActivity() {
         setPaddingRelative(dp(10), dp(4), dp(10), dp(4))
         setOnClickListener { choose() }
         if (primary) applySearchFocus(8f, palette.surface) else applySearchFocus(8f)
+        FocusHelper.attach(this, 1.02f)
         addView(icon(code), Ui.lp(dp(24), dp(24)).apply { marginEnd = dp(10) })
         addView(Ui.text(context, value, if (isTv) 19f else 16f, bold = primary, maxLines = 2), Ui.lp(0, weight = 1f))
         if (primary) addView(icon(FpIcons.chevron_right), Ui.lp(dp(24), dp(24)))

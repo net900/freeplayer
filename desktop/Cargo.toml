@@ -13,6 +13,7 @@ members = [
     "crates/fp-demo",
     "crates/fp-bench",
     "crates/fp-real",
+    "crates/native-ech",
 ]
 
 [workspace.package]
@@ -56,6 +57,11 @@ alhazen-core = { path = "vendor/alhazen-core" }
 # effectively stalls a 640×360 fixture; keep the engine fast in `cargo test`.
 [profile.dev.package.alhazen-core]
 opt-level = 3
+
+# BoringSSL built with opt-level=0 uses the MSVC debug CRT (/MDd); debug
+# binaries link the release CRT, so `cargo test` would miss _CrtDbgReport.
+[profile.dev.package.boring-sys2]
+opt-level = 2
 
 # Distribution size: strip symbols/LTO keep the single-file client near the
 # footprint of the reference Go build without changing runtime behaviour.

@@ -243,8 +243,8 @@ object FocusHelper {
             val pressedScale = if (view is FpIconButton) .90f else .97f
             view.setOnTouchListener { v, event ->
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> resize(v, pressedScale, 80)
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> resize(v, 1f, 140)
+                    MotionEvent.ACTION_DOWN -> resize(v, pressedScale, Tokens.motionPressDownMs)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> resize(v, 1f, Tokens.motionPressUpMs)
                 }
                 false
             }
@@ -255,7 +255,7 @@ object FocusHelper {
         if (view.isEnabled) view.alpha = resting
         view.setOnFocusChangeListener { v, focused ->
             v.translationZ = if (focused) Ui.dp(v.context, 2).toFloat() else 0f
-            resize(v, if (focused) scale else 1f, 150)
+            resize(v, if (focused) scale else 1f, Tokens.motionFocusMs)
             if (v.isEnabled) v.alpha = if (focused) 1f else resting
             if (v is TextView) v.paint.isFakeBoldText = focused
             v.invalidate()

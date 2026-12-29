@@ -72,8 +72,9 @@ class LocalJsV2Plugin(
     constructor(script: String, allowedOrigins: Set<String>, transport: LocalJsV2Transport) :
         this({ script }, allowedOrigins, setOf("accept", "content-type"), emptySet(), emptySet(), transport)
 
+    internal val hostPolicy = LocalJsV2HttpPolicy(allowedOrigins, allowedHeaders, mediaDomains, requestDomains, allowAll)
     @Volatile
-    internal var policy = LocalJsV2HttpPolicy(allowedOrigins, allowedHeaders, mediaDomains, requestDomains, allowAll)
+    internal var policy = hostPolicy
     @Volatile
     internal var mediaHeaders: Map<String, String> = mediaHeaders
 }
@@ -1255,7 +1256,7 @@ internal class LocalJsV2Source(
         val policyJson = json.optJSONObject("policy")
         if (policyJson != null) {
             val parsedPolicy = LocalJsV2HttpPolicy.fromManifest(policyJson)
-            plugin.policy = parsedPolicy.policy
+            plugin.policy = plugin.hostPolicy.intersect(parsedPolicy.policy)
             if (parsedPolicy.mediaHeaders.isNotEmpty()) plugin.mediaHeaders = parsedPolicy.mediaHeaders
         }
         val echJson = json.optJSONObject("ech")
@@ -1308,6 +1309,7 @@ internal class LocalJsV2Source(
         val raw = JSONObject().put("id", id).put("name", name)
             .put("version", json.optString("version"))
             .put("protocol", "2").put("capabilities", caps)
+        if (jsonMarksAdult(json)) raw.put("adult", true)
         if (echJson != null) raw.put("ech", echJson)
         if (policyJson != null) raw.put("policy", policyJson)
         val shortDrama = json.optBoolean("short_drama", false) ||

@@ -42,9 +42,9 @@ struct SourcesView: View {
                     ForEach(registry.enabledSources) { record in
                         sourceRow(record)
                     }
-                    if registry.sources.contains(where: { !$0.enabled }) {
+                    if registry.sources.contains(where: { !$0.enabled && (registry.settingsAllowAdult || !$0.isAdultSource) }) {
                         DisclosureGroup {
-                            ForEach(registry.sources.filter { !$0.enabled }) { record in
+                            ForEach(registry.sources.filter { !$0.enabled && (registry.settingsAllowAdult || !$0.isAdultSource) }) { record in
                                 sourceRow(record)
                             }
                         } label: {
@@ -52,6 +52,13 @@ struct SourcesView: View {
                         }
                         .padding(.horizontal, FpSpacing.x4).tint(FpColor.text)
                     }
+                    Button {
+                        registry.presentOfficialPicker()
+                    } label: {
+                        Label("官方推荐", systemImage: FpIcons.plus).fpFont(.body)
+                            .foregroundStyle(FpColor.text2).frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpCardButtonStyle()).padding(.horizontal, FpSpacing.x4)
                     Button { Task { await registry.refreshList() } } label: {
                         Label("刷新列表", systemImage: FpIcons.retry).fpFont(.body)
                             .foregroundStyle(FpColor.text2).frame(minHeight: 40).contentShape(Rectangle())
@@ -154,11 +161,9 @@ struct SourcesView: View {
                         catch { toast.show((error as? SourceError)?.message ?? "操作失败") }
                     }
                 }
-                if !record.builtin {
-                    Button("删除", role: .destructive) {
-                        deleteTarget = record
-                        showDeleteConfirm = true
-                    }
+                Button("删除", role: .destructive) {
+                    deleteTarget = record
+                    showDeleteConfirm = true
                 }
                 Button("查看能力") {
                     toast.show(manifest(for: record)?.capabilities.sorted().joined(separator: " · ") ?? "尚未加载")

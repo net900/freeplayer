@@ -268,6 +268,19 @@ class LocalJsSourceHttpTest {
     }
 
     @Test
+    fun playPlanKeepsSafeMediaHeadersFromTheScript() = runBlocking {
+        server.enqueue(MockResponse().setBody(resource("fixtures/jiguang_detail.json")))
+        server.enqueue(MockResponse().setBody(resource("fixtures/jiguang_play.json")))
+        val plan = adapter.play(PlayRequest("148717", "1337353"))
+        assertTrue(plan.streams.isNotEmpty())
+        assertTrue(plan.mediaHeaders["User-Agent"].orEmpty().isNotEmpty())
+        assertTrue(plan.mediaHeaders["Referer"].orEmpty().endsWith("/"))
+        assertTrue(plan.mediaHeaders["Origin"].orEmpty().isNotEmpty())
+        assertEquals(null, plan.mediaHeaders["sign"])
+        assertEquals(null, plan.mediaHeaders["deviceId"])
+    }
+
+    @Test
     fun publicScriptCannotTargetLoopbackOrPrivateNetworks() = runBlocking {
         val port = server.port
         val script = """var __FP_SOURCE = {api:1,id:'demo',name:'Demo',upstream:'https://example.invalid',

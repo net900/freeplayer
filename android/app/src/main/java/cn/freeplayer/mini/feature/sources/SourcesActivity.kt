@@ -125,7 +125,7 @@ class SourcesActivity : BaseActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    container.sources.sources.collect { list -> renderInstalled(list) }
+                    container.sources.visibleSources.collect { list -> renderInstalled(list) }
                 }
                 launch { container.sources.active.collect { updateDynamic() } }
                 launch { container.sources.activeRecord.collect { updateDynamic() } }

@@ -167,7 +167,7 @@ class FpSheet(
                     } else {
                         if (event.actionMasked == MotionEvent.ACTION_UP && kotlin.math.abs(coordinate - start) <= slop) v.performClick()
                         root.animate().translationX(0f).translationY(0f)
-                            .setDuration(if (Ui.motionEnabled(context)) 160L else 0L).start()
+                            .setDuration(if (Ui.motionEnabled(context)) Tokens.motionQuickMs else 0L).start()
                     }
                 }
             }

@@ -75,6 +75,16 @@ class PlayerSettingsTest {
     }
 
     @Test
+    fun hiddenAdvancedModePersistsUntilTurnedOff() {
+        val store = SettingsStore(context)
+        assertEquals(false, store.settings.value.hiddenAdvancedMode)
+        store.setHiddenAdvancedMode(true)
+        assertTrue(SettingsStore(context).settings.value.hiddenAdvancedMode)
+        store.setHiddenAdvancedMode(false)
+        assertEquals(false, SettingsStore(context).settings.value.hiddenAdvancedMode)
+    }
+
+    @Test
     fun explicitSourceChoiceSurvivesRecreation() {
         SettingsStore(context).setChosenSource("hongguo")
         val reloaded = SettingsStore(context).settings.value

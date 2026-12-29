@@ -8,13 +8,16 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import cn.freeplayer.mini.BuildConfig
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.CrashLogger
 import cn.freeplayer.mini.core.player.PlaybackDecoderMode
 import cn.freeplayer.mini.core.player.PlaybackDiagnostics
 import cn.freeplayer.mini.core.player.PlaybackHealth
+import cn.freeplayer.mini.core.source.HiddenModeTaps
 import cn.freeplayer.mini.core.player.PlaybackSurface
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.Router
@@ -79,18 +82,41 @@ class AboutActivity : BaseActivity() {
         })
         val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         names.addView(Ui.display(this, getString(R.string.app_name), if (isTv) 23f else 20f, palette.text, maxLines = 2))
-        names.addView(
-            Ui.text(
-                this,
-                getString(R.string.st_about_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
-                if (isTv) 15f else 13f,
-                palette.textDim,
-                maxLines = 2,
+        val versionView = HiddenUnlockView(
+            this,
+            versionText = getString(
+                R.string.st_about_version,
+                BuildConfig.VERSION_NAME,
+                BuildConfig.VERSION_CODE,
             ),
+            isTv = isTv,
+            onEvent = { event ->
+                when (event) {
+                    HiddenModeTaps.Event.Hint ->
+                        FpToast.show(this@AboutActivity, getString(R.string.st_hidden_mode_hint))
+                    HiddenModeTaps.Event.Enabled -> {
+                        container.settings.setHiddenAdvancedMode(true)
+                        lifecycleScope.launch { container.sources.syncAdultVisibility() }
+                        FpToast.show(this@AboutActivity, getString(R.string.st_hidden_mode_on))
+                    }
+                    HiddenModeTaps.Event.None -> Unit
+                }
+            },
+        )
+        versionView.bind(container.settings.settings.value.hiddenAdvancedMode)
+        names.addView(
+            versionView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = Ui.dp(this@AboutActivity, 4)
             },
         )
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                container.settings.settings.collect { value ->
+                    versionView.bind(value.hiddenAdvancedMode)
+                }
+            }
+        }
         header.addView(names, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         content.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             leftMargin = Ui.dp(this@AboutActivity, hpad)

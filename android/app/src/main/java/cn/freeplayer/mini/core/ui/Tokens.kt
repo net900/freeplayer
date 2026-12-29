@@ -45,6 +45,15 @@ object Tokens {
     const val toastBg = 0xFF181818.toInt()
     const val toastText = 0xFFFFFFFF.toInt()
 
+    /** Motion tokens mirror docs/02-design-system.md; every duration collapses to 0 under reduced motion. */
+    const val motionPressDownMs = 80L
+    const val motionPressUpMs = 140L
+    const val motionFocusMs = 150L
+    const val motionMicroMs = 120L
+    const val motionCrossfadeMs = 150L
+    const val motionQuickMs = 180L
+    const val motionSheetMs = 240L
+
     val dark = Palette(
         bg = 0xFF0B0F17.toInt(),
         surface = 0xFF171D28.toInt(),

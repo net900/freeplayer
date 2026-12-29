@@ -1085,7 +1085,9 @@ private class PageAdapter(
             override fun areItemsTheSame(oldItem: Item, newItem: Item): Boolean = oldItem.id == newItem.id
             override fun areContentsTheSame(oldItem: Item, newItem: Item): Boolean =
                 oldItem.id == newItem.id && oldItem.title == newItem.title &&
-                    oldItem.cover == newItem.cover && oldItem.badges == newItem.badges
+                    oldItem.cover == newItem.cover &&
+                    oldItem.badges.size == newItem.badges.size &&
+                    oldItem.badges.indices.all { oldItem.badges[it] == newItem.badges[it] }
         }
 
         private fun parseColor(value: String?, fallback: Int): Int =

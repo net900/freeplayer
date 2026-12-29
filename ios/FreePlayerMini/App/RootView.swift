@@ -52,6 +52,15 @@ struct RootView: View {
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [navigation.selectedTab]
         }
+        .fullScreenCover(isPresented: Binding(
+            get: { registry.officialPickerPresented },
+            set: { registry.officialPickerPresented = $0 }
+        )) {
+            OfficialSourcesView(allowsDismiss: true)
+                .environmentObject(registry)
+                .environmentObject(navigation)
+                .environmentObject(toast)
+        }
         .sheet(item: Binding(
             get: { echChallenge.challenge },
             set: { next in

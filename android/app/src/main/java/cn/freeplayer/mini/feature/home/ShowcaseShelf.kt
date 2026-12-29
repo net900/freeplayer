@@ -46,7 +46,7 @@ internal class ShowcaseShelf(
         val chart = style == Style.CHART
         val resume = style == Style.RESUME
         val imageWidth = when {
-            resume -> when { tv -> 260; tablet -> 210; else -> 176 }
+            resume -> when { tv -> 260; tablet -> 210; else -> 156 }
             tv -> 156
             tablet -> 140
             else -> (context.resources.configuration.screenWidthDp * .32f).toInt().coerceIn(106, 144)
@@ -90,9 +90,9 @@ internal class ShowcaseShelf(
         card.addView(row)
         val title = Ui.text(context, "", when { tv -> 18f; resume -> 15f; else -> 14f }, colors.text,
             bold = true, maxLines = 1)
-        val subtitle = Ui.text(context, "", if (tv) 15f else 12f, colors.textDim, maxLines = 1)
-        card.addView(title, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { topMargin = Ui.dp(context, 9) })
-        card.addView(subtitle, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { topMargin = Ui.dp(context, 4) })
+        val subtitle = Ui.text(context, "", if (tv) 15f else 13f, colors.textDim, maxLines = 2)
+        card.addView(title, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { topMargin = Ui.dp(context, 8) })
+        card.addView(subtitle, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { topMargin = Ui.dp(context, 3) })
         return Holder(card, image, title, subtitle, rank, progress)
     }
 

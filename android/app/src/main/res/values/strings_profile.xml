@@ -15,7 +15,7 @@
     <string name="preferences_automation">跳过片头片尾与预加载</string>
     <string name="preferences_appearance">外观与字号</string>
     <string name="preferences_storage">存储与数据</string>
-    <string name="preferences_updates">应用与核心更新</string>
+    <string name="preferences_updates">应用更新</string>
     <string name="preferences_data_hint">关闭自动播放和预加载，不影响下载</string>
     <string name="source_choose">选择</string>
     <string name="profile_login_title">登录 · %1$s</string>

@@ -79,6 +79,8 @@ class SearchBarTest {
         val action = bar.descendants.filterIsInstance<Button>().single()
         assertEquals(View.GONE, clear.visibility)
         assertFalse(action.isEnabled)
+        assertEquals(context.getString(R.string.search_hint), editor.hint)
+        assertEquals(null, editor.ellipsize)
         editor.setText("  长片名".repeat(12))
         bar.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
@@ -99,6 +101,11 @@ class SearchBarTest {
         assertFalse(action.isEnabled)
         assertTrue(editor.isFocused)
         assertSame(editor, bar.descendants.filterIsInstance<EditText>().single())
+        val hint = editor.hint.toString()
+        assertTrue(hint == context.getString(R.string.search_hint) || hint == context.getString(R.string.search_hint_short))
+        assertFalse(hint.contains("…") || hint.contains("..."))
+        val available = editor.width - editor.compoundPaddingLeft - editor.compoundPaddingRight
+        assertTrue(available <= 0 || editor.paint.measureText(hint) <= available + 1f)
     }
 
     @Test

@@ -546,7 +546,8 @@ impl LocalSource {
             "brand": meta.get("brand").cloned().unwrap_or(Value::Null),
             "capabilities": meta.get("capabilities").cloned().unwrap_or(Value::Null),
             "auth": meta.get("auth").cloned().unwrap_or(Value::Null),
-            "endpoints": {}
+            "endpoints": {},
+            "adult": fp_protocol::json_marks_adult(meta.get("adult"))
         });
         let manifest = SourceManifest::from_json(&manifest_json);
         let ui = UIManifest::from_json(meta.get("ui").unwrap_or(&Value::Null));

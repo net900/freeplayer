@@ -16,7 +16,7 @@
     <string name="preferences_automation">Intro, credits and preloading</string>
     <string name="preferences_appearance">Appearance and text size</string>
     <string name="preferences_storage">Storage and data</string>
-    <string name="preferences_updates">App and gateway updates</string>
+    <string name="preferences_updates">App updates</string>
     <string name="preferences_data_hint">Stops autoplay and preloading. Downloads still work.</string>
     <string name="source_choose">Choose</string>
     <string name="profile_login_title">Sign in · %1$s</string>

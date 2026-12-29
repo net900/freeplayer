@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 fp-protocol = { path = "../fp-protocol" }
 fp-hls = { path = "../fp-hls" }
+lindo_ech = { path = "../native-ech" }
 rquickjs = "0.15"
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
@@ -18,7 +19,6 @@ url = { workspace = true }
 regex = "1"
 base64 = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
-webpki-roots = "1"
 
 [dev-dependencies]
 axum = "0.8"

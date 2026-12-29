@@ -50,6 +50,7 @@ data class RecommendedSource(
     val packageVersion: String,
     val summary: String,
     val description: String,
+    val adult: Boolean = false,
 )
 
 /**
@@ -75,6 +76,10 @@ class SourceRegistry(
     }
     private val _sources = MutableStateFlow<List<SourceRecord>>(emptyList())
     val sources: StateFlow<List<SourceRecord>> = _sources.asStateFlow()
+
+    private val _visibleSources = MutableStateFlow<List<SourceRecord>>(emptyList())
+    /** Installed sources the current hidden-mode setting allows the UI to show and use. */
+    val visibleSources: StateFlow<List<SourceRecord>> = _visibleSources.asStateFlow()
 
     private val _active = MutableStateFlow<SourceAdapter?>(null)
     val active: StateFlow<SourceAdapter?> = _active.asStateFlow()
@@ -122,7 +127,9 @@ class SourceRegistry(
             migrateLegacyBuiltins()
             refreshList()
             val prefs = settings.settings.value
-            val target = startupSource(prefs.activeSourceId, prefs.sourceChosen, _sources.value)
+            val target = startupSource(
+                prefs.activeSourceId, prefs.sourceChosen, _sources.value, prefs.hiddenAdvancedMode,
+            )
             needsStartupChoice = target == null
             _initialized.value = true
             if (target != null) {
@@ -183,7 +190,8 @@ class SourceRegistry(
         val selection = selectMutex.withLock {
             if (expectedGeneration != null && expectedGeneration != generation) return@withContext
             val record = store.find(id) ?: return@withContext
-            if (!record.enabled || record.isGateway) return@withContext
+            if (!record.enabled || record.isLegacyLocalGatewayRecord()) return@withContext
+            if (!record.isVisibleWhen(settings.settings.value.hiddenAdvancedMode)) return@withContext
             val priorSettings = settings.settings.value
             val priorNeedsChoice = needsStartupChoice
             // Record only explicit user picks before any fallible network work.
@@ -325,7 +333,7 @@ class SourceRegistry(
                 EchChallengeGate.verify(context, client, host, path)
             },
         ),
-        allowAll = true,
+        allowAll = false,
     )
 
     private fun pluginForV2Script(script: String): LocalJsV2Plugin? {
@@ -416,7 +424,47 @@ class SourceRegistry(
     suspend fun refreshList() {
         val records = store.all().filterNot { it.isLegacyLocalGatewayRecord() }
         _builtins.value = records.filter { it.builtin }
-        _sources.value = records.filter { it.enabled }
+        val enabled = records.filter { it.enabled }
+        _sources.value = enabled
+        val allowAdult = settings.settings.value.hiddenAdvancedMode
+        _visibleSources.value = enabled.filter { it.isVisibleWhen(allowAdult) }
+    }
+
+    /**
+     * Apply a hidden-mode change: keep 18+ sources installed, hide or reveal
+     * them, and leave an 18+ active source when the mode turns off.
+     */
+    suspend fun syncAdultVisibility() {
+        refreshList()
+        val allowAdult = settings.settings.value.hiddenAdvancedMode
+        val active = _activeRecord.value
+        if (active != null && !active.isVisibleWhen(allowAdult)) {
+            selectMutex.withLock {
+                ++generation
+                invalidateLogin()
+                pendingId = null
+                closeActive()
+                _account.value = AccountUser.GUEST
+                _activeRecord.value = null
+                _status.value = SourceStatus.Idle
+            }
+            val fallback = startupSource(
+                settings.settings.value.activeSourceId,
+                chosen = true,
+                records = _sources.value,
+                hiddenAdvancedMode = allowAdult,
+            )
+            if (fallback != null) {
+                settings.setChosenSource(fallback)
+                needsStartupChoice = false
+                selectInternal(fallback, persist = true, chosen = false)
+            } else {
+                settings.clearChosenSource()
+                needsStartupChoice = true
+            }
+        } else if (_visibleSources.value.isEmpty()) {
+            needsStartupChoice = _active.value == null
+        }
     }
 
     suspend fun addProtocol(url: String): Result<SourceRecord> = withContext(Dispatchers.IO) {
@@ -426,6 +474,9 @@ class SourceRegistry(
             val client = ProtocolClient(trimmed, settings.settings.value.clientId, http)
             val manifests = client.sources()
             val manifest = manifests.firstOrNull() ?: throw SourceException("该地址没有返回 SourceProtocol 源")
+            if (manifest.adult && !settings.settings.value.hiddenAdvancedMode) {
+                throw SourceException("该源标记为 18+，需先开启高级模式")
+            }
             val all = store.all().filter { it.enabled && !it.isLegacyLocalGatewayRecord() }
             val sameUrl = all.firstOrNull { it.baseUrl.trim().trimEnd('/') == trimmed }
             val existingRecord = sameUrl ?: all.firstOrNull { it.id == manifest.id }
@@ -472,7 +523,8 @@ class SourceRegistry(
             if (bytes.isEmpty()) throw SourceException("源脚本为空")
             if (bytes.size > 2 * 1024 * 1024) throw SourceException("源脚本超过 2 MB")
             val announced = fetchSidecarSha(trimmed)
-            if (announced != null && !scriptSha256Matches(bytes, announced)) {
+                ?: throw SourceException("远程 JS 源需要提供 .sha256 校验文件")
+            if (!scriptSha256Matches(bytes, announced)) {
                 throw SourceException("源脚本 SHA-256 校验失败")
             }
             val script = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
@@ -507,9 +559,12 @@ class SourceRegistry(
                     _status.value = if (retained == null) SourceStatus.Idle else SourceStatus.Ready
                 }
                 refreshList()
+                val allowAdult = settings.settings.value.hiddenAdvancedMode
                 val fallback = _sources.value.let { remaining ->
-                    remaining.firstOrNull { it.id == retained?.record?.id || it.id == prefs.activeSourceId }
-                        ?: remaining.firstOrNull()
+                    remaining.firstOrNull {
+                        it.isVisibleWhen(allowAdult) &&
+                            (it.id == retained?.record?.id || it.id == prefs.activeSourceId)
+                    } ?: remaining.firstOrNull { it.isVisibleWhen(allowAdult) }
                 }
                 if (prefs.activeSourceId == id) settings.setChosenSource(retained?.record?.id ?: fallback?.id.orEmpty())
                 val cleanup = runCatching {
@@ -553,6 +608,9 @@ class SourceRegistry(
             runCatching {
                 when (source.kind) {
                     "local-js" -> {
+                        if (source.adult && !settings.settings.value.hiddenAdvancedMode) {
+                            throw SourceException("该源标记为 18+，需先开启高级模式")
+                        }
                         if (source.packageUrl.isEmpty()) throw SourceException("推荐源没有下载地址")
                         val bytes = download(source.packageUrl)
                         if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) throw SourceException("JS 源过大")
@@ -571,10 +629,14 @@ class SourceRegistry(
                             packageSha256 = actual,
                             packageVersion = source.packageVersion,
                             updateOnly = updateOnly,
+                            catalogAdult = source.adult,
                         )
                     }
                     "gateway" -> throw SourceException("旧版本地核心已停用，请安装本地 JS 源")
                     "online" -> {
+                        if (source.adult && !settings.settings.value.hiddenAdvancedMode) {
+                            throw SourceException("该源标记为 18+，需先开启高级模式")
+                        }
                         if (source.url.isEmpty()) throw SourceException("推荐源没有地址")
                         addProtocol(source.url).getOrThrow()
                     }
@@ -590,6 +652,7 @@ class SourceRegistry(
         packageSha256: String,
         packageVersion: String,
         updateOnly: SourceRecord? = null,
+        catalogAdult: Boolean = false,
     ): SourceRecord {
         if (script.isEmpty() || script.toByteArray(Charsets.UTF_8).size > 2 * 1024 * 1024) {
             throw SourceException("JS 源过大")
@@ -651,6 +714,11 @@ class SourceRegistry(
                 probe.close()
             }
         }
+        val markedAdult = catalogAdult || manifestJsonMarksAdult(cachedManifest)
+        if (markedAdult && !settings.settings.value.hiddenAdvancedMode) {
+            throw SourceException("该源标记为 18+，需先开启高级模式")
+        }
+        cachedManifest = stampAdultManifest(cachedManifest, markedAdult)
         return selectMutex.withLock {
             val packageKey = packageUrl.trim().substringBefore('?').substringBefore('#').trimEnd('/')
             val existing = if (updateOnly != null) {
@@ -690,7 +758,10 @@ class SourceRegistry(
                 packageUrl = packageUrl,
                 packageSha256 = scriptSha,
                 packageVersion = metaVersion.ifBlank { packageVersion },
-                manifestJson = cachedManifest.ifEmpty { existing?.manifestJson.orEmpty() },
+                manifestJson = stampAdultManifest(
+                    cachedManifest.ifEmpty { existing?.manifestJson.orEmpty() },
+                    markedAdult || existing?.isAdultSource() == true,
+                ),
             )
             store.upsert(record)
             if (existing != null) runCatching { removeOwnedScript(existing) }
@@ -777,7 +848,10 @@ class SourceRegistry(
             packageUrl = existing.packageUrl.ifBlank { packageUrl },
             packageSha256 = sha,
             packageVersion = version.ifBlank { existing.packageVersion },
-            manifestJson = manifestCache.ifEmpty { existing.manifestJson },
+            manifestJson = stampAdultManifest(
+                manifestCache.ifEmpty { existing.manifestJson },
+                existing.isAdultSource() || manifestJsonMarksAdult(manifestCache),
+            ),
         )
         store.upsert(updated)
         runCatching { removeOwnedScript(existing) }
@@ -809,7 +883,14 @@ class SourceRegistry(
         if (currentBytes != null && scriptBytesEquivalent(bytes, currentBytes)) return@withContext false
         val script = String(bytes, Charsets.UTF_8)
         val validated = validateLocalScript(record, script)
-        replaceLocalScript(record.id, script, sha, record.packageUrl, validated.version, validated.cacheJson)
+        val keptAdult = record.isAdultSource() || manifestJsonMarksAdult(validated.cacheJson)
+        if (keptAdult && !settings.settings.value.hiddenAdvancedMode && !record.isAdultSource()) {
+            throw SourceException("该源标记为 18+，需先开启高级模式")
+        }
+        replaceLocalScript(
+            record.id, script, sha, record.packageUrl, validated.version,
+            stampAdultManifest(validated.cacheJson, keptAdult),
+        )
         true
     }
 
@@ -892,6 +973,7 @@ class SourceRegistry(
                     put("package_version", source.packageVersion)
                     put("summary", source.summary)
                     put("description", source.description)
+                    if (source.adult) put("adult", true)
                 })
             }
             val payload = JSONObject().put("saved_at", savedAt).put("sources", array)
@@ -906,7 +988,7 @@ class SourceRegistry(
         }
     }
 
-    private fun parseRecommended(array: org.json.JSONArray): List<RecommendedSource> {
+    internal fun parseRecommended(array: org.json.JSONArray): List<RecommendedSource> {
         val out = ArrayList<RecommendedSource>()
         for (i in 0 until array.length()) {
             val row = array.optJSONObject(i) ?: continue
@@ -917,18 +999,22 @@ class SourceRegistry(
                 RecommendedSource(
                     id = row.optString("id"),
                     kind = row.optString("kind"),
-                    name = row.optString("name"),
+                    name = displaySourceName(row.optString("name")),
                     url = row.optString("url"),
                     packageUrl = row.optString("package_url"),
                     packageSha256 = row.optString("package_sha256"),
                     packageVersion = row.optString("package_version"),
                     summary = row.optString("summary"),
                     description = row.optString("description"),
+                    adult = catalogMarksAdult(row),
                 )
             )
         }
         return out
     }
+
+    fun visibleRecommended(list: List<RecommendedSource>): List<RecommendedSource> =
+        list.visibleRecommendations(settings.settings.value.hiddenAdvancedMode)
 
     suspend fun fetchRecommended(force: Boolean = false): Result<List<RecommendedSource>> = withContext(Dispatchers.IO) {
         recommendedMutex.withLock {
@@ -1197,9 +1283,16 @@ internal fun v2PluginForScript(
 }
 
 /** Restore the explicitly chosen installed source; never invent a default source. */
-internal fun startupSource(id: String, chosen: Boolean, records: List<SourceRecord>): String? {
+internal fun startupSource(
+    id: String,
+    chosen: Boolean,
+    records: List<SourceRecord>,
+    hiddenAdvancedMode: Boolean = false,
+): String? {
     if (!chosen) return null
-    val installed = records.filter { it.enabled && !it.builtin && !it.isLegacyLocalGatewayRecord() }
+    val installed = records.filter {
+        it.isVisibleWhen(hiddenAdvancedMode) && !it.builtin && !it.isLegacyLocalGatewayRecord()
+    }
     val saved = installed.firstOrNull { it.id == id }
     if (saved != null) return saved.id
     return installed.firstOrNull()?.id
@@ -1211,3 +1304,4 @@ internal fun ownedSourceScript(dir: File, path: String): File? = runCatching {
     val file = File(path)
     file.takeIf { it.parentFile == dir.absoluteFile && it.extension == "js" && it.canonicalFile == it.absoluteFile }
 }.getOrNull()
+

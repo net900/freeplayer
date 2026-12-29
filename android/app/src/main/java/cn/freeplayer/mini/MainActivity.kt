@@ -60,12 +60,14 @@ class MainActivity : BaseActivity() {
     private lateinit var pages: MutableList<Fragment?>
     private val labels = intArrayOf(R.string.nav_home, R.string.nav_discover, R.string.nav_library)
     private var sourcePickerShown = false
+    private var openingSourcePicker = false
     private var appUpdatePromptedVersion = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupTrace.markOnce("main_create_start")
         super.onCreate(savedInstanceState)
         sourcePickerShown = savedInstanceState?.getBoolean("source_picker_shown") == true
+        openingSourcePicker = savedInstanceState?.getBoolean("opening_source_picker") == true
         extendBrowseBackground()
         root = FrameLayout(this).apply { setBackgroundColor(Tokens.palette(context).bg) }
         content = FrameLayout(this).apply { id = R.id.fp_main_content }
@@ -87,15 +89,13 @@ class MainActivity : BaseActivity() {
             container.sources.active.collect {
                 if (it?.isShortDramaHome() != true) setFeedClean(false)
                 renderNav()
+                applyBrowseDockInset()
                 applyBars()
             }
         }
         lifecycleScope.launch {
             container.sources.initialized.collect { ready ->
-                if (ready && container.sources.needsStartupChoice && !sourcePickerShown) {
-                    sourcePickerShown = true
-                    Router.openOfficialSources(this@MainActivity)
-                }
+                if (ready) maybeOpenSourcePicker()
             }
         }
         lifecycleScope.launch {
@@ -172,6 +172,7 @@ class MainActivity : BaseActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putInt(STATE_TAB, currentTab)
         outState.putBoolean("source_picker_shown", sourcePickerShown)
+        outState.putBoolean("opening_source_picker", openingSourcePicker)
         super.onSaveInstanceState(outState)
     }
 
@@ -179,6 +180,31 @@ class MainActivity : BaseActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(Router.EXTRA_OPEN_HOME, false)) selectTab(0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        maybeOpenSourcePicker()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // After the picker is dismissed, keep the empty state in this foreground
+        // session. Leaving the app re-opens the picker if still no source.
+        if (openingSourcePicker) {
+            openingSourcePicker = false
+        } else if (container.sources.needsStartupChoice && container.sources.active.value == null) {
+            sourcePickerShown = false
+        }
+    }
+
+    private fun maybeOpenSourcePicker() {
+        if (!container.sources.initialized.value) return
+        if (!container.sources.needsStartupChoice || container.sources.active.value != null) return
+        if (sourcePickerShown || isFinishing || isDestroyed) return
+        sourcePickerShown = true
+        openingSourcePicker = true
+        Router.openOfficialSources(this)
     }
 
     private fun navigationFor(config: Configuration) = ShellLayout.navigation(
@@ -192,13 +218,12 @@ class MainActivity : BaseActivity() {
         content.setPadding(0, 0, 0, 0)
         when (navigation) {
             Navigation.BOTTOM -> {
-                // Tablet lists normally reserve just the sidebar. In split mode keep
-                // their last row above the text navigation without recreating pages.
-                if (isTablet) content.setPadding(0, 0, 0, dp(68))
                 val dock = CinemaTabs(this)
                 labels.forEachIndexed { index, label -> dock.addTab(getString(label)) { selectTab(index) } }
                 navView = dock
                 root.addView(dock, Ui.frameLp(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
+                dock.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyBrowseDockInset() }
+                applyBrowseDockInset()
             }
             Navigation.TOP -> {
                 val height = dp(72)
@@ -404,6 +429,7 @@ class MainActivity : BaseActivity() {
         tx.show(nextPage).setMaxLifecycle(nextPage, Lifecycle.State.RESUMED)
             .commitAllowingStateLoss()
         applyTopNavInset()
+        applyBrowseDockInset()
         if (navigation == Navigation.BOTTOM || navigation == Navigation.TOP) {
             renderNav(focusMenu = false)
             if (isTv && navigation == Navigation.TOP && pages.getOrNull(currentTab) !is DiscoverFragment) {
@@ -451,13 +477,30 @@ class MainActivity : BaseActivity() {
         if (content.paddingTop != inset) content.setPadding(0, inset, 0, 0)
     }
 
-    private fun homeCatalog() = (pages.firstOrNull() as? HomeHostFragment)?.inCatalog == true
+    /** Keep catalog, discover and library rows above the overlay dock, including titles. */
+    private fun applyBrowseDockInset() {
+        if (navigation != Navigation.BOTTOM || !::content.isInitialized) return
+        val bottom = ShellLayout.browseDockInset(
+            bottomNav = true,
+            overlayVideo = videoHome(),
+            dockHeight = navView?.height ?: 0,
+            fallback = dp(72),
+        )
+        if (content.paddingBottom != bottom || content.paddingLeft != 0 || content.paddingRight != 0) {
+            content.setPadding(0, 0, 0, bottom)
+        }
+    }
 
-    private fun leaveCatalog() = (pages.firstOrNull() as? HomeHostFragment)?.showCatalog(false) == true
+    private fun homeCatalog() =
+        ::pages.isInitialized && (pages.firstOrNull() as? HomeHostFragment)?.inCatalog == true
+
+    private fun leaveCatalog() =
+        ::pages.isInitialized && (pages.firstOrNull() as? HomeHostFragment)?.showCatalog(false) == true
 
     internal fun onHomeModeChanged() {
         if (!videoHome()) setFeedClean(false)
         renderNav()
+        applyBrowseDockInset()
         applyBars()
     }
 
@@ -481,6 +524,7 @@ class MainActivity : BaseActivity() {
         val bars = WindowInsetsControllerCompat(window, window.decorView)
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (clean) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+        applyBrowseDockInset()
     }
 
     override fun applyBars() {

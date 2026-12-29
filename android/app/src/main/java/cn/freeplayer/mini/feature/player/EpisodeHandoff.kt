@@ -1,5 +1,7 @@
 package cn.freeplayer.mini.feature.player
 
+import cn.freeplayer.mini.core.ui.Tokens
+
 /** One request owns the standby slot until it is either consumed or cancelled.
  * Media3 can report READY repeatedly (including synchronously during a seek). */
 internal class EpisodeHandoff {
@@ -40,4 +42,11 @@ internal class EpisodeHandoff {
         const val TIMEOUT_MS = 15_000L
         fun usableUntil(expiry: Long, now: Long) = expiry <= 0L || now + 20_000L < expiry
     }
+}
+
+/** Episode surface dissolve duration; zero under reduced motion so the cut is immediate. */
+internal fun episodeCrossfadeMs(seamless: Boolean, motionEnabled: Boolean): Long = when {
+    !motionEnabled -> 0L
+    seamless -> Tokens.motionQuickMs
+    else -> Tokens.motionCrossfadeMs
 }

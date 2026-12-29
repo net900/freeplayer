@@ -907,6 +907,8 @@ struct Manifest {
     policy: Option<Value>,
     #[serde(default)]
     ech: Option<EchDeclaration>,
+    #[serde(default)]
+    adult: Value,
 }
 
 #[derive(Deserialize, Default)]
@@ -1114,6 +1116,7 @@ impl LocalV2Source {
                 name: m.name,
                 protocol: m.protocol,
                 capabilities: m.capabilities,
+                adult: fp_protocol::json_marks_adult(Some(&m.adult)),
                 ..Default::default()
             },
             device: std::sync::Mutex::new(None),

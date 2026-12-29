@@ -4,7 +4,7 @@
     <string name="prism_swipe_next">Release for next episode</string>
     <string name="prism_swipe_previous">Release for previous episode</string>
     <string name="prism_seek">Playback position</string>
-    <string name="prism_reverse">Last first</string>
+    <string name="prism_reverse">Latest first</string>
     <string name="prism_forward">First to last</string>
     <string name="prism_more_episodes">Load more episodes</string>
     <string name="player_fullscreen">Full screen</string>

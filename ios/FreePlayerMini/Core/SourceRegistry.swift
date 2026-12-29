@@ -31,6 +31,7 @@ final class SourceRegistry: ObservableObject {
     @Published private(set) var activeRecord: SourceRecord?
     @Published private(set) var status: SourceStatus = .idle
     @Published private(set) var needsStartupChoice = false
+    @Published var officialPickerPresented = false
     @Published private(set) var account: AccountUser = .guest {
         didSet {
             if oldValue.loggedIn != account.loggedIn || oldValue.userId != account.userId {
@@ -86,20 +87,68 @@ final class SourceRegistry: ObservableObject {
         do {
             try await migrateLegacyBuiltins()
             await refreshList()
-            let preferred = settings.settings.activeSourceId
-            let enabled = sources.filter { $0.enabled && !$0.builtin }
-            let target = settings.settings.sourceChosen
-                ? (enabled.first(where: { $0.id == preferred }) ?? enabled.first)
-                : nil
+            migrateExistingChoiceIfNeeded()
+            let prefs = settings.settings
+            let target = startupSource(
+                id: prefs.activeSourceId,
+                chosen: prefs.sourceChosen,
+                records: sources,
+                hiddenAdvancedMode: prefs.hiddenAdvancedMode
+            )
             needsStartupChoice = target == nil
             if let target {
-                await select(target.id, persist: true)
+                officialPickerPresented = false
+                await select(target, persist: true, chosen: false)
             } else {
                 status = .idle
             }
         } catch {
             status = .error(Self.friendly(error))
         }
+    }
+
+    /// Older iOS builds seeded sources without a `sourceChosen` flag. Keep those
+    /// already-installed records usable after upgrade; a fresh install stays empty.
+    private func migrateExistingChoiceIfNeeded() {
+        guard !settings.settings.sourceChosen else { return }
+        let installed = sources.filter(\.enabled)
+        guard !installed.isEmpty else { return }
+        let preferred = settings.settings.activeSourceId
+        let visible = installed.filter { settings.settings.hiddenAdvancedMode || !$0.isAdultSource }
+        if let target = visible.first(where: { $0.id == preferred }) ?? visible.first ?? installed.first {
+            settings.setChosenSource(target.id)
+        }
+    }
+
+    func syncAdultVisibility() async {
+        await refreshList()
+        let allowAdult = settings.settings.hiddenAdvancedMode
+        if let current = activeRecord, !current.isVisibleWhen(allowAdult) {
+            closeActive()
+            activeRecord = nil
+            status = .idle
+            if let fallback = startupSource(
+                id: settings.settings.activeSourceId,
+                chosen: true,
+                records: sources,
+                hiddenAdvancedMode: allowAdult
+            ) {
+                settings.setChosenSource(fallback)
+                needsStartupChoice = false
+                await select(fallback, persist: true, chosen: false)
+            } else {
+                settings.clearChosenSource()
+                needsStartupChoice = true
+                officialPickerPresented = true
+            }
+        } else if enabledSources.isEmpty {
+            needsStartupChoice = active == nil
+        }
+    }
+
+    func presentOfficialPicker() {
+        officialPickerPresented = true
+        Task { try? await fetchRecommended() }
     }
 
     /// Remove retired V1 local-gateway / DLL rows and built-in placeholders.
@@ -155,7 +204,7 @@ final class SourceRegistry: ObservableObject {
         }
     }
 
-    func select(_ id: String, persist: Bool = true) async {
+    func select(_ id: String, persist: Bool = true, chosen: Bool = false) async {
         generation += 1
         let myGeneration = generation
         let found = try? await store.find(id)
@@ -163,6 +212,11 @@ final class SourceRegistry: ObservableObject {
         guard let record = found else {
             status = .error("内容源不存在")
             return
+        }
+        if chosen {
+            settings.setChosenSource(record.id)
+            needsStartupChoice = false
+            officialPickerPresented = false
         }
         await activate(record, persist: persist, generation: myGeneration)
     }
@@ -201,10 +255,10 @@ final class SourceRegistry: ObservableObject {
     private func activate(_ record: SourceRecord, persist: Bool, generation myGeneration: Int,
                           pilot: LocalJsV2Pilot? = nil) async {
         closeActive()
-        guard record.enabled else {
+        guard record.enabled, settings.settings.hiddenAdvancedMode || !record.isAdultSource else {
             active = nil
             activeRecord = record
-            status = .error("该内容源已禁用")
+            status = .error(record.enabled ? "该源标记为 18+，需先开启高级模式" : "该内容源已禁用")
             return
         }
         activeV2Pilot = pilot
@@ -450,6 +504,9 @@ final class SourceRegistry: ObservableObject {
         guard let manifest = manifests.first else {
             throw SourceError("该地址没有返回 SourceProtocol 源")
         }
+        if manifest.adult && !settings.settings.hiddenAdvancedMode {
+            throw SourceError("该源标记为 18+，需先开启高级模式")
+        }
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let declaredId = manifest.id.trimmingCharacters(in: .whitespacesAndNewlines)
         let validId = declaredId.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#,
@@ -468,7 +525,10 @@ final class SourceRegistry: ObservableObject {
             packageVersion: manifest.version,
             builtin: false,
             order: (sources.map(\.order).max() ?? 1) + 1,
-            manifestJson: manifest.raw.flatMap { jsonStringify($0) } ?? ""
+            manifestJson: stampAdultManifest(
+                manifest.raw.flatMap { jsonStringify($0) } ?? "",
+                adult: manifest.adult
+            )
         )
         try await store.upsert(record)
         await refreshList()
@@ -515,12 +575,17 @@ final class SourceRegistry: ObservableObject {
     }
 
     @discardableResult
-    func addLocalJs(script rawScript: String, packageUrl: String = "", replace: Bool = false) async throws -> SourceRecord {
+    func addLocalJs(script rawScript: String, packageUrl: String = "", replace: Bool = false,
+                    catalogAdult: Bool = false) async throws -> SourceRecord {
         guard rawScript.utf8.count <= 2 * 1024 * 1024 else {
             throw SourceError("JS 源过大（上限 2 MB）")
         }
         let script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
         let manifest = try await probeLocalJs(script: script)
+        let markedAdult = catalogAdult || manifest.adult
+        if markedAdult && !settings.settings.hiddenAdvancedMode {
+            throw SourceError("该源标记为 18+，需先开启高级模式")
+        }
         let baseId = manifest.id.isEmpty
             ? "js-\(Int(Date().timeIntervalSince1970) % 100000)" : manifest.id
         let existing = try await store.find(baseId)
@@ -547,7 +612,10 @@ final class SourceRegistry: ObservableObject {
             builtin: false,
             enabled: true,
             order: previous?.order ?? ((sources.map(\.order).max() ?? 1) + 1),
-            manifestJson: manifest.raw.flatMap { jsonStringify($0) } ?? ""
+            manifestJson: stampAdultManifest(
+                manifest.raw.flatMap { jsonStringify($0) } ?? "",
+                adult: markedAdult
+            )
         )
         do {
             try await store.upsert(record)
@@ -580,7 +648,7 @@ final class SourceRegistry: ObservableObject {
         FpArtwork.clear()
         URLCache.shared.removeAllCachedResponses()
         await refreshList()
-        if let target = current ?? sources.first(where: { $0.enabled })?.id {
+        if let target = current ?? enabledSources.first?.id {
             await select(target, persist: false)
         } else {
             status = .idle
@@ -612,7 +680,7 @@ final class SourceRegistry: ObservableObject {
         }
         await refreshList()
         if activeRecord == nil {
-            if let next = sources.first(where: { $0.enabled && !$0.needsRemoteGateway }) ?? sources.first(where: \.enabled) {
+            if let next = enabledSources.first(where: { !$0.needsRemoteGateway }) ?? enabledSources.first {
                 await select(next.id, persist: true)
             } else {
                 status = .idle
@@ -635,7 +703,7 @@ final class SourceRegistry: ObservableObject {
         if !enabled && activeRecord?.id == id {
             closeActive()
             activeRecord = nil
-            if let next = sources.first(where: { $0.enabled && !$0.needsRemoteGateway }) ?? sources.first(where: \.enabled) {
+            if let next = enabledSources.first(where: { !$0.needsRemoteGateway }) ?? enabledSources.first {
                 await select(next.id, persist: true)
             } else {
                 status = .idle
@@ -645,8 +713,16 @@ final class SourceRegistry: ObservableObject {
 
     // MARK: - recommended sources
 
+    private func visibleRecommendedList(_ list: [RecommendedSource]) -> [RecommendedSource] {
+        list.visibleRecommendations(hiddenAdvancedMode: settings.settings.hiddenAdvancedMode)
+    }
+
+    func visibleRecommended() -> [RecommendedSource] {
+        visibleRecommendedList(cachedRecommended())
+    }
+
     func cachedRecommended() -> [RecommendedSource] {
-        if !recommendedCache.isEmpty { return recommendedCache }
+        if !recommendedCache.isEmpty { return visibleRecommendedList(recommendedCache) }
         let file = AppPaths.applicationSupport.appendingPathComponent("recommended_sources.json")
         guard let data = try? Data(contentsOf: file), data.count <= 512 * 1024,
               let payload = parseJSONObject(data),
@@ -656,7 +732,7 @@ final class SourceRegistry: ObservableObject {
             recommendedCache = list
             recommendedAt = TimeInterval(payload.long("saved_at")) / 1000
         }
-        return list
+        return visibleRecommendedList(list)
     }
 
     func fetchRecommended(force: Bool = false) async throws -> [RecommendedSource] {
@@ -664,7 +740,7 @@ final class SourceRegistry: ObservableObject {
         if !force {
             if recommendedCache.isEmpty { _ = cachedRecommended() }
             if !recommendedCache.isEmpty, now - recommendedAt >= 0, now - recommendedAt < 12 * 3600 {
-                return recommendedCache
+                return visibleRecommendedList(recommendedCache)
             }
         }
         do {
@@ -683,9 +759,9 @@ final class SourceRegistry: ObservableObject {
             recommendedCache = list
             recommendedAt = now
             saveRecommendedDisk(list, savedAt: now)
-            return list
+            return visibleRecommendedList(list)
         } catch {
-            if !recommendedCache.isEmpty { return recommendedCache }
+            if !recommendedCache.isEmpty { return visibleRecommendedList(recommendedCache) }
             throw error
         }
     }
@@ -702,6 +778,9 @@ final class SourceRegistry: ObservableObject {
 
     @discardableResult
     func installRecommended(_ source: RecommendedSource, updateOnly: SourceRecord? = nil) async throws -> SourceRecord {
+        if source.adult && !settings.settings.hiddenAdvancedMode {
+            throw SourceError("该源标记为 18+，需先开启高级模式")
+        }
         switch source.kind {
         case "local-js":
             guard !source.packageUrl.isEmpty else { throw SourceError("推荐源没有下载地址") }
@@ -716,7 +795,8 @@ final class SourceRegistry: ObservableObject {
             return try await installLocalScript(
                 sourceName: source.name, script: script,
                 packageUrl: source.packageUrl, packageSha256: fpSHA256(bytes),
-                packageVersion: source.packageVersion, updateOnly: updateOnly
+                packageVersion: source.packageVersion, updateOnly: updateOnly,
+                catalogAdult: source.adult
             )
         case "gateway":
             throw SourceError("旧版本地核心已停用，请安装本地 JS 源")
@@ -812,7 +892,10 @@ final class SourceRegistry: ObservableObject {
         updated.jsPath = file.path
         updated.packageSha256 = fpSHA256(Data(bundled.utf8))
         updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
-        updated.manifestJson = manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson
+        updated.manifestJson = stampAdultManifest(
+            manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson,
+            adult: markedAdult
+        )
         updated.enabled = true
         updated.builtin = false
         try await store.upsert(updated)
@@ -823,7 +906,8 @@ final class SourceRegistry: ObservableObject {
 
     private func installLocalScript(sourceName: String, script rawScript: String, packageUrl: String,
                                     packageSha256: String, packageVersion: String,
-                                    updateOnly: SourceRecord?) async throws -> SourceRecord {
+                                    updateOnly: SourceRecord?,
+                                    catalogAdult: Bool = false) async throws -> SourceRecord {
         var script = rawScript.hasPrefix("\u{FEFF}") ? String(rawScript.dropFirst()) : rawScript
         let bytes = Data(script.utf8)
         guard !bytes.isEmpty, bytes.count <= 2 * 1024 * 1024 else {
@@ -838,6 +922,10 @@ final class SourceRegistry: ObservableObject {
             script = bundled
             manifest = bundledManifest
             sha = fpSHA256(Data(script.utf8))
+        }
+        let markedAdult = catalogAdult || manifest.adult
+        if markedAdult && !settings.settings.hiddenAdvancedMode {
+            throw SourceError("该源标记为 18+，需先开启高级模式")
         }
         let manifestId = manifest.id.isEmpty
             ? "js-\(Int(Date().timeIntervalSince1970) % 100000)" : manifest.id
@@ -884,7 +972,10 @@ final class SourceRegistry: ObservableObject {
             builtin: false,
             enabled: true,
             order: existing?.order ?? ((sources.map(\.order).max() ?? 1) + 1),
-            manifestJson: manifest.raw.flatMap { jsonStringify($0) } ?? ""
+            manifestJson: stampAdultManifest(
+                manifest.raw.flatMap { jsonStringify($0) } ?? "",
+                adult: markedAdult
+            )
         )
         do {
             try await store.upsert(record)
@@ -939,6 +1030,10 @@ final class SourceRegistry: ObservableObject {
         }
         let script = scriptRaw.hasPrefix("\u{FEFF}") ? String(scriptRaw.dropFirst()) : scriptRaw
         var manifest = try await probeLocalJs(script: script)
+        let markedAdult = existing.isAdultSource || manifest.adult
+        if markedAdult && !settings.settings.hiddenAdvancedMode && !existing.isAdultSource {
+            throw SourceError("该源标记为 18+，需先开启高级模式")
+        }
         if !manifest.id.isEmpty, let bundled = bundledScript(manifestId: manifest.id),
            let bundledManifest = try? await probeLocalJs(script: bundled),
            bundledManifest.id == manifest.id,
@@ -1163,6 +1258,9 @@ extension SourceRegistry {
     /// Sources that can be presented in the switcher; disabled builtins stay in
     /// management but not in the everyday list.
     var enabledSources: [SourceRecord] {
-        sources.filter(\.enabled)
+        let allowAdult = settings.settings.hiddenAdvancedMode
+        return sources.filter { $0.enabled && (allowAdult || !$0.isAdultSource) }
     }
+
+    var settingsAllowAdult: Bool { settings.settings.hiddenAdvancedMode }
 }

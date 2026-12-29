@@ -10,7 +10,9 @@ struct DiscoverView: View {
                     .id(source.record.id)
             } else {
                 FpStateView(icon: FpIcons.empty, title: "内容源未就绪",
-                            message: "可返回首页检查连接，或到「我的」更换内容源。")
+                            message: "请先选择内容源。",
+                            actionTitle: "选择内容源",
+                            action: { registry.presentOfficialPicker() })
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

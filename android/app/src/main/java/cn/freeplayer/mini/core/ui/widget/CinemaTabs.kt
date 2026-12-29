@@ -58,7 +58,7 @@ internal class CinemaTabs(context: Context) : LinearLayout(context) {
             label.foreground = if (label.isSelected) Ui.selectionMark(context, colors.accent) else null
             if (label.isSelected && label.isLaidOut && Ui.motionEnabled(context)) {
                 label.translationY = Ui.dp(context, 4).toFloat()
-                label.animate().translationY(0f).setDuration(160L).start()
+                label.animate().translationY(0f).setDuration(Tokens.motionQuickMs).start()
             }
             if (video) label.setShadowLayer(3f, 0f, 1.5f, 0xB3000000.toInt()) else label.paint.clearShadowLayer()
         }
@@ -72,7 +72,7 @@ internal class CinemaTabs(context: Context) : LinearLayout(context) {
         val target = if (value) 0f else 1f
         visibility = VISIBLE
         if (isLaidOut && Ui.motionEnabled(context)) {
-            animate().alpha(target).setDuration(if (value) 240L else 160L).withEndAction {
+            animate().alpha(target).setDuration(if (value) Tokens.motionSheetMs else Tokens.motionQuickMs).withEndAction {
                 if (clean) visibility = INVISIBLE
             }.start()
         } else {

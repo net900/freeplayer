@@ -10,6 +10,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.lifecycleScope
@@ -159,6 +160,7 @@ class CommentsSheet : DialogFragment() {
                 isFocusable = true
                 isClickable = true
                 setOnClickListener { action() }
+                FocusHelper.attach(this, 1.04f)
             }
             val ep = tab(R.string.comment_tab_episode) { switchKind("comment") }
             val rv = tab(R.string.comment_tab_review) { switchKind("review") }
@@ -417,6 +419,10 @@ class CommentsSheet : DialogFragment() {
             } else {
                 Ui.controlSurface(ctx, android.graphics.Color.TRANSPARENT, 99f, palette)
             }
+            ViewCompat.setStateDescription(
+                tv,
+                ctx.getString(if (selected) R.string.state_selected else R.string.state_not_selected),
+            )
         }
         style(episodeTab, kind != "review")
         style(reviewTab, kind == "review")
@@ -773,6 +779,11 @@ private class CommentsAdapter(
         report.setPadding(Ui.dp(context, 8), Ui.dp(context, 4), Ui.dp(context, 8), Ui.dp(context, 4))
         report.isFocusable = true
         metaRow.addView(report)
+        val delete = Ui.text(context, context.getString(R.string.comment_delete), detailSize, palette.dangerText)
+        delete.setPadding(Ui.dp(context, 8), Ui.dp(context, 4), Ui.dp(context, 8), Ui.dp(context, 4))
+        delete.isFocusable = true
+        delete.isClickable = true
+        metaRow.addView(delete)
         val like = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -786,7 +797,7 @@ private class CommentsAdapter(
         val likeCount = Ui.text(context, "", detailSize, palette.textFaint)
         like.addView(likeCount)
         metaRow.addView(like)
-        for (action in listOf(replies, reply, report, like)) {
+        for (action in listOf(replies, reply, report, delete, like)) {
             action.minimumWidth = Ui.dp(context, 48)
             action.minimumHeight = Ui.dp(context, 48)
             FocusHelper.attach(action, 1.04f)
@@ -804,7 +815,7 @@ private class CommentsAdapter(
         row.addView(column, Ui.lp(weight = 1f))
         row.isFocusable = true
         FocusHelper.attach(row, 1.01f)
-        return Holder(row, name, score, text, time, likeIcon, likeCount, replies, reply, report, like, imageScroll, imageRow)
+        return Holder(row, name, score, text, time, likeIcon, likeCount, replies, reply, report, delete, like, imageScroll, imageRow)
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
@@ -827,6 +838,7 @@ private class CommentsAdapter(
             holder.imageScroll.visibility = View.GONE
             holder.reply.visibility = View.GONE
             holder.report.visibility = View.GONE
+            holder.delete.visibility = View.GONE
             holder.like.visibility = View.GONE
             holder.replies.visibility = View.VISIBLE
             holder.replies.text = context.getString(R.string.comment_more_replies)
@@ -901,13 +913,18 @@ private class CommentsAdapter(
         holder.like.visibility = if (canLike) View.VISIBLE else View.GONE
         holder.reply.visibility = if (canReply) View.VISIBLE else View.GONE
         holder.report.visibility = if (canReport) View.VISIBLE else View.GONE
+        val canDeleteMine = canDelete && comment.isMine
+        holder.delete.visibility = if (canDeleteMine) View.VISIBLE else View.GONE
         holder.replies.setOnClickListener { onReplies(comment) }
         holder.like.setOnClickListener { if (canLike) onLike(comment) }
         holder.reply.setOnClickListener { if (canReply) onReply(comment) }
         holder.report.setOnClickListener { if (canReport) onReport(comment) }
-        holder.itemView.isFocusable = (canDelete && comment.isMine) || (!canLike && !canReply)
+        holder.delete.setOnClickListener { if (canDeleteMine) onDelete(comment) }
+        holder.itemView.isFocusable = false
+        holder.itemView.isClickable = false
+        holder.itemView.setOnClickListener(null)
         holder.itemView.setOnLongClickListener {
-            if (canDelete && comment.isMine) {
+            if (canDeleteMine) {
                 onDelete(comment)
                 true
             } else false
@@ -925,6 +942,7 @@ private class CommentsAdapter(
         val replies: TextView,
         val reply: TextView,
         val report: TextView,
+        val delete: TextView,
         val like: LinearLayout,
         val imageScroll: android.widget.HorizontalScrollView,
         val imageRow: LinearLayout,

@@ -23,6 +23,7 @@ import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.FpType
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
+import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.FpIconButton
 import cn.freeplayer.mini.core.ui.widget.FpIconView
 
@@ -36,7 +37,7 @@ internal class SearchBar(
 ) : LinearLayout(context) {
     private val palette = Tokens.palette(context)
     private val tv = Tokens.isTv(context)
-    private val compact = resources.configuration.screenWidthDp < 360
+    private val compact = resources.configuration.screenWidthDp < 400
     private val editingContext = Ui.editorContext(context)
     private val editor = EditText(editingContext)
     private val backButton = FpIconButton(context, FpIcons.arrow_back)
@@ -75,7 +76,7 @@ internal class SearchBar(
 
         field.apply {
             background = searchOutline(context, palette.surface, 12f, palette.line)
-            setPaddingRelative(dp(12), 0, dp(2), 0)
+            setPaddingRelative(dp(if (compact) 8 else 12), 0, dp(2), 0)
             addView(FpIconView(context).apply {
                 setIcon(FpIcons.search, if (tv) 24 else 20, palette.textDim)
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -89,7 +90,8 @@ internal class SearchBar(
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-            hint = context.getString(if (compact) R.string.browse_search_short else R.string.search_hint)
+            hint = context.getString(R.string.search_hint)
+            ellipsize = null
             setTextColor(palette.text)
             setHintTextColor(palette.textDim)
             setLinkTextColor(palette.accent)
@@ -98,7 +100,7 @@ internal class SearchBar(
             typeface = FpType.body(context, medium = true)
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
             minHeight = dp(if (tv) 62 else 54)
-            setPaddingRelative(dp(8), dp(8), dp(4), dp(8))
+            setPaddingRelative(dp(6), dp(8), dp(4), dp(8))
             setOnFocusChangeListener { _, focused ->
                 field.background = searchOutline(context, palette.surface, 12f,
                     if (focused) palette.accent else palette.line, strokeDp = if (focused) 2 else 1)
@@ -156,9 +158,12 @@ internal class SearchBar(
                 addState(intArrayOf(), Ui.controlSurface(context, radius = 12f, colors = palette, primary = true))
             }
             setOnClickListener { submitQuery() }
+            if (Build.VERSION.SDK_INT >= 26) defaultFocusHighlightEnabled = false
+            FocusHelper.attach(this, 1.03f)
         }
         queryRow.addView(action, Ui.lp().apply { marginStart = dp(if (tv) 12 else 8) })
         addView(queryRow, Ui.lp(MATCH_PARENT).apply { topMargin = dp(if (tv) 14 else 8) })
+        editor.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitHint() }
         if (tv) {
             backButton.nextFocusDownId = editorId
             for (control in listOf(backButton, clear, action)) {
@@ -172,7 +177,9 @@ internal class SearchBar(
     }
 
     fun setSource(name: String?) {
-        sourceLabel.text = name?.takeIf(String::isNotBlank)?.let { context.getString(R.string.search_source_label, it) }
+        sourceLabel.text = name?.takeIf(String::isNotBlank)?.let {
+            context.getString(R.string.search_source_label, cn.freeplayer.mini.core.source.displaySourceName(it))
+        }
         sourceLabel.visibility = if (sourceLabel.text.isNullOrEmpty()) GONE else VISIBLE
     }
 
@@ -215,6 +222,15 @@ internal class SearchBar(
         clear.visibility = if (editor.text.isNullOrEmpty()) GONE else VISIBLE
         action.isEnabled = query.isNotEmpty()
         action.isFocusable = action.isEnabled
+        fitHint()
+    }
+
+    /** Keep a complete localized hint; fall back to the short phrase before any mid-word cut. */
+    private fun fitHint() {
+        val full = context.getString(R.string.search_hint)
+        val short = context.getString(R.string.search_hint_short)
+        val available = editor.width - editor.compoundPaddingLeft - editor.compoundPaddingRight - dp(4)
+        editor.hint = if (available > 0 && editor.paint.measureText(full) > available) short else full
     }
 
     private fun submitQuery() { query.takeIf(String::isNotEmpty)?.let(submit) }

@@ -1,6 +1,8 @@
 package cn.freeplayer.mini.core.source
 
 import cn.freeplayer.mini.core.model.SourceException
+import cn.freeplayer.mini.core.net.FilteredDns
+import cn.freeplayer.mini.core.net.PrivateNetworks
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Authenticator
 import okhttp3.Call
@@ -53,18 +55,46 @@ internal class LocalJsV2HttpPolicy(
     requestDomains: Set<String> = emptySet(),
     private val allowAll: Boolean = false,
 ) {
+    private val originUrls = allowedOrigins
     private val origins = allowedOrigins.mapTo(hashSetOf()) { origin ->
         val url = parseHttps(origin) ?: throw IllegalArgumentException("Invalid V2 HTTPS origin")
         require(url.encodedPath == "/" && url.encodedQuery == null) { "Expected a V2 HTTPS origin without a path or query" }
         url.origin()
     }
     private val headers = allowedHeaders.mapTo(hashSetOf()) { it.lowercase(Locale.ROOT) }
+    private val mediaDomainNames = mediaDomains
+    private val requestDomainNames = requestDomains
     private val mediaSuffixes = mediaDomains.mapNotNull {
         it.trim().lowercase(Locale.ROOT).trimStart('.').takeIf { value -> value.isNotEmpty() }
     }
     private val requestSuffixes = requestDomains.mapNotNull {
         it.trim().lowercase(Locale.ROOT).trimStart('.').takeIf { value -> value.isNotEmpty() }
     }
+
+    private val unrestrictedHost: Boolean
+        get() = !allowAll && origins.isEmpty() && requestSuffixes.isEmpty() && mediaSuffixes.isEmpty()
+
+    /** Keep only the script grants that the host policy already allows. Never keep allowAll. */
+    fun intersect(script: LocalJsV2HttpPolicy): LocalJsV2HttpPolicy {
+        if (allowAll || unrestrictedHost) return script.withoutAllowAll()
+        val nextOrigins = script.originUrls.filter { origin ->
+            val url = parseHttps(origin) ?: return@filter false
+            url.origin() in origins || hostIn(url, requestSuffixes)
+        }.toSet()
+        val nextHeaders = script.headers.filter { it in headers || it in DEFAULT_HEADERS }.toSet()
+        val nextMedia = script.mediaSuffixes.filter { suffix ->
+            mediaSuffixes.any { suffix == it || suffix.endsWith(".$it") } ||
+                origins.any { it.first == suffix || it.first.endsWith(".$suffix") }
+        }.toSet()
+        val nextRequest = script.requestSuffixes.filter { suffix ->
+            requestSuffixes.any { suffix == it || suffix.endsWith(".$it") } ||
+                origins.any { it.first == suffix || it.first.endsWith(".$suffix") }
+        }.toSet()
+        return LocalJsV2HttpPolicy(nextOrigins, nextHeaders, nextMedia, nextRequest, allowAll = false)
+    }
+
+    fun withoutAllowAll(): LocalJsV2HttpPolicy =
+        if (!allowAll) this else LocalJsV2HttpPolicy(originUrls, headers, mediaDomainNames, requestDomainNames, allowAll = false)
 
     fun validate(json: JSONObject, remainingBytes: Int): Pair<LocalJsV2Request, Int> {
         val method = json.opt("method") as? String ?: invalidV2("Missing V2 HTTP method")
@@ -229,6 +259,7 @@ internal class OkHttpLocalJsV2Transport(
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
+        .dns(FilteredDns { false })
         .addNetworkInterceptor { chain ->
             // OkHttp has status-based follow-ups independent of connection retry settings.
             val request = chain.request()
@@ -301,7 +332,7 @@ internal class OkHttpLocalJsV2Transport(
                 return response
             } catch (e: SourceException) {
                 last = e
-                if (attempt == 0 && ech.handleFailure(e)) continue
+                if (attempt == 0 && ech.handleFailure(request.url.host, e)) continue
                 throw e
             }
         }
@@ -314,6 +345,10 @@ internal class OkHttpLocalJsV2Transport(
     ): LocalJsV2Response = suspendCancellableCoroutine { continuation ->
         if (request.url.host.trimEnd('.').endsWith(".invalid")) {
             continuation.resumeWithException(SourceException("The V2 pilot requires fixture transport", kind = SourceException.Kind.HTTP))
+            return@suspendCancellableCoroutine
+        }
+        if (PrivateNetworks.isPrivateHost(request.url.host)) {
+            continuation.resumeWithException(SourceException("V2 HTTP private hosts are forbidden", kind = SourceException.Kind.HTTP))
             return@suspendCancellableCoroutine
         }
         val wire = Request.Builder().url(request.url).tag(WireAttempt::class.java, WireAttempt()).apply {

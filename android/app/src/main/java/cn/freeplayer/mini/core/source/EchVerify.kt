@@ -1,7 +1,6 @@
 package cn.freeplayer.mini.core.source
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -21,6 +20,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -93,10 +94,12 @@ internal object EchChallengeGate {
 }
 
 @SuppressLint("SetJavaScriptEnabled", "WebViewClientOnReceivedSslError")
-class EchVerifyActivity : Activity() {
+class EchVerifyActivity : ComponentActivity() {
     private var webView: WebView? = null
     private var proxy: EchVerifyProxy? = null
     private var deferred: CompletableDeferred<Boolean>? = null
+    private var gateHost: String? = null
+    private var gateClient: EchClient? = null
     private var decided = false
     private val handler = Handler(Looper.getMainLooper())
     private val poll = object : Runnable {
@@ -122,6 +125,13 @@ class EchVerifyActivity : Activity() {
             return
         }
         deferred = gate.result
+        gateHost = gate.host
+        gateClient = gate.client
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                finishWith(false)
+            }
+        })
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val web = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -185,11 +195,13 @@ class EchVerifyActivity : Activity() {
                     { it.run() },
                     {
                         web.post {
+                            clearStaleClearance(gate.host)
                             web.loadUrl("https://${gate.host}${gate.path}")
                         }
                     },
                 )
             } else {
+                clearStaleClearance(gate.host)
                 web.loadUrl("https://${gate.host}${gate.path}")
             }
         }
@@ -210,12 +222,27 @@ class EchVerifyActivity : Activity() {
         if (decided) return
         decided = true
         handler.removeCallbacks(poll)
+        if (ok) {
+            val host = gateHost
+            val header = host?.let { CookieManager.getInstance().getCookie("https://$it/") }
+            if (host != null && !header.isNullOrBlank()) gateClient?.importCookieHeader(host, header)
+        }
         deferred?.let { EchChallengeGate.finish(it, ok) }
         finish()
     }
 
-    override fun onBackPressed() {
-        finishWith(false)
+    /** The rejected ticket must not be replayed by the WebView; fresh ones stay untouched. */
+    private fun clearStaleClearance(host: String) {
+        val manager = CookieManager.getInstance()
+        val url = "https://$host/"
+        manager.setCookie(url, "cf_clearance=; Max-Age=0; Path=/; Secure")
+        var domain = host
+        while (domain.contains('.')) {
+            manager.setCookie(url, "cf_clearance=; Max-Age=0; Path=/; Secure; Domain=$domain")
+            manager.setCookie(url, "cf_clearance=; Max-Age=0; Path=/; Secure; Domain=.$domain")
+            domain = domain.substringAfter('.', "")
+        }
+        manager.flush()
     }
 
     override fun onDestroy() {

@@ -28,6 +28,10 @@ internal val SourceAdapter.isHongguoSource: Boolean
 internal val SourceAdapter.isJiguangSource: Boolean
     get() = record.isJiguangPackage() || (record.isLocalJs && manifest?.id == "jiguang")
 
+/** Keep the public jiguang label consistent across catalog, search and settings. */
+internal fun displaySourceName(name: String): String =
+    if (name.contains("极光影院")) name.replace("极光影院", "极光影视") else name
+
 private fun normalizedSourceUrl(raw: String): String =
     raw.trim().substringBefore('?').substringBefore('#').trimEnd('/')
 

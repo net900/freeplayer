@@ -10,9 +10,11 @@ struct RecommendedSource: Identifiable, Hashable {
     var packageVersion: String
     var summary: String
     var description: String
+    var adult: Bool = false
 
     init(id: String, kind: String, name: String, url: String, packageUrl: String,
-         packageSha256: String, packageVersion: String, summary: String, description: String) {
+         packageSha256: String, packageVersion: String, summary: String, description: String,
+         adult: Bool = false) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -22,6 +24,7 @@ struct RecommendedSource: Identifiable, Hashable {
         self.packageVersion = packageVersion
         self.summary = summary
         self.description = description
+        self.adult = adult
     }
 
     init?(_ json: JSONObject) {
@@ -41,6 +44,7 @@ struct RecommendedSource: Identifiable, Hashable {
         self.packageVersion = json.str("package_version").trimmingCharacters(in: .whitespacesAndNewlines)
         self.summary = json.str("summary").trimmingCharacters(in: .whitespacesAndNewlines)
         self.description = json.str("description").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.adult = catalogMarksAdult(json)
     }
 
     var rawJSON: JSONObject {
@@ -48,6 +52,7 @@ struct RecommendedSource: Identifiable, Hashable {
             "id": id, "kind": kind, "name": name, "url": url, "package_url": packageUrl,
             "package_sha256": packageSha256, "package_version": packageVersion,
             "summary": summary, "description": description,
+            "adult": adult,
         ]
     }
 

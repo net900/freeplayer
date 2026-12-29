@@ -976,6 +976,7 @@ class PlayerActivity : BaseActivity() {
         bar.addView(chromeButton(FpIcons.arrow_back, R.string.action_back) { finish() }, Ui.lp(hit, hit))
         val titles = Ui.column(this)
         titleView = Ui.text(this, title.ifBlank { getString(R.string.action_play) }, if (isTv) 20f else 16f, Color.WHITE, bold = true, maxLines = 1)
+        titleView.ellipsize = android.text.TextUtils.TruncateAt.END
         titleView.videoShadow()
         episodeView = Ui.text(this, "", if (isTv) 16f else 13f, Tokens.dark.gold, maxLines = 1).apply {
             videoShadow()
@@ -1207,7 +1208,8 @@ class PlayerActivity : BaseActivity() {
         errorOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(Ui.dp(this@PlayerActivity, 22), Ui.dp(this@PlayerActivity, 18), Ui.dp(this@PlayerActivity, 22), Ui.dp(this@PlayerActivity, 18))
+            val side = Ui.dp(this@PlayerActivity, if (isTv) 72 else 56)
+            setPadding(side, Ui.dp(this@PlayerActivity, 18), side, Ui.dp(this@PlayerActivity, 18))
             visibility = View.GONE
         }
         errorText = Ui.text(this, "", if (isTv) 18f else 14f, Color.WHITE).apply { videoShadow() }
@@ -1968,7 +1970,7 @@ class PlayerActivity : BaseActivity() {
         from.animate().cancel()
         to.animate().cancel()
         to.alpha = 0f
-        val fadeMs = if (seamless) 180L else 150L
+        val fadeMs = episodeCrossfadeMs(seamless, Ui.motionEnabled(this))
         var fadeFinished = false
         fun finishFade() {
             if (fadeFinished) return
@@ -1980,9 +1982,14 @@ class PlayerActivity : BaseActivity() {
                 schedulePreload()
             }
         }
-        to.animate().alpha(1f).setDuration(fadeMs).start()
-        from.animate().alpha(0f).setDuration(fadeMs).withEndAction { finishFade() }.start()
-        handler.postDelayed({ finishFade() }, fadeMs + 80L)
+        if (fadeMs == 0L) {
+            to.alpha = 1f
+            finishFade()
+        } else {
+            to.animate().alpha(1f).setDuration(fadeMs).start()
+            from.animate().alpha(0f).setDuration(fadeMs).withEndAction { finishFade() }.start()
+            handler.postDelayed({ finishFade() }, fadeMs + 80L)
+        }
         hideLoading()
         updateUi()
         if (notice.isNotEmpty() && !seamless) showSkipNotice(notice)
@@ -4779,8 +4786,8 @@ class PlayerActivity : BaseActivity() {
         controlsTop.animate().cancel()
         controlsBottom.animate().cancel()
         if (moving) {
-            controlsTop.animate().translationY(-shift).setDuration(170L).start()
-            controlsBottom.animate().translationY(shift).setDuration(170L).start()
+            controlsTop.animate().translationY(-shift).setDuration(Tokens.motionQuickMs).start()
+            controlsBottom.animate().translationY(shift).setDuration(Tokens.motionQuickMs).start()
         } else {
             controlsTop.translationY = 0f
             controlsBottom.translationY = 0f
@@ -4789,7 +4796,7 @@ class PlayerActivity : BaseActivity() {
             return
         }
         if (show) controls.visibility = View.VISIBLE
-        controls.animate().alpha(if (show) 1f else 0f).setDuration(180L)
+        controls.animate().alpha(if (show) 1f else 0f).setDuration(Tokens.motionQuickMs)
             .withEndAction { if (!controlsVisible) controls.visibility = View.INVISIBLE }
             .start()
     }
@@ -4880,6 +4887,7 @@ class PlayerActivity : BaseActivity() {
         hideLoading()
         errorText.text = message
         errorOverlay.visibility = View.VISIBLE
+        if (locked) lockOverlay.visibility = View.GONE
         updateTransport()
         showControls()
         if (isTv) errorOverlay.requestFocus()
@@ -5553,6 +5561,7 @@ class PlayerActivity : BaseActivity() {
         streamFallbackAttempts = 0
         refreshBudget = PlaybackRefreshBudget()
         cancelPreload()
+        container.playback.onNetworkChanged()
         planNetworkKey = NetworkState.key(this)
         playbackDiagnostics.onRetry()
         startEpisode(

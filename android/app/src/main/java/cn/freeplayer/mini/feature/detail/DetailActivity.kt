@@ -302,7 +302,7 @@ class DetailActivity : BaseActivity() {
                 .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             root.setPadding(bars.left, 0, bars.right, 0)
             body.setPadding(0, if (isTv) bars.top + dp(26) else 0, 0, bars.bottom)
-            content.setPadding(0, 0, 0, dp(32))
+            content.setPadding(0, 0, 0, dp(48) + bars.bottom)
             val pad = dp((hpad() - 12).coerceAtLeast(4))
             toolbar.setPaddingRelative(pad, bars.top, pad, dp(4))
             insets
@@ -390,7 +390,7 @@ class DetailActivity : BaseActivity() {
 
     private fun bindDescription(column: LinearLayout) {
         synopsis = column
-        synopsis.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), 0)
+        synopsis.setPaddingRelative(dp(hpad()), dp(if (isTv) 24 else 22), dp(hpad()), dp(if (isTv) 28 else 20))
         val heading = Ui.row(this)
         heading.addView(sectionTitle(R.string.detail_synopsis_heading), Ui.lp(0, weight = 1f))
         synopsis.addView(heading, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply { bottomMargin = dp(10) })
@@ -399,10 +399,10 @@ class DetailActivity : BaseActivity() {
         descView.setLineSpacing(Ui.dp(this, 4).toFloat(), 1.3f)
         synopsis.addView(descView, Ui.lp())
         expandButton = Ui.text(this, getString(R.string.detail_expand), if (isTv) 16f else 13.5f, ink.sand, bold = true).apply {
-            minimumHeight = dp(if (isTv) 54 else 44)
+            minimumHeight = dp(if (isTv) 54 else 48)
             minimumWidth = dp(48)
             gravity = Gravity.CENTER
-            setPadding(Ui.dp(context, 8), 0, Ui.dp(context, 8), 0)
+            setPadding(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
             isFocusable = true
             visibility = View.GONE
             ink.focus(this, radiusDp = 10)
@@ -410,7 +410,14 @@ class DetailActivity : BaseActivity() {
                 descriptionExpanded = !descriptionExpanded
                 Ui.reveal(descView, 4)
                 descView.maxLines = if (descriptionExpanded) Int.MAX_VALUE else 3
+                descView.ellipsize = if (descriptionExpanded) null else android.text.TextUtils.TruncateAt.END
                 setText(if (descriptionExpanded) R.string.detail_collapse else R.string.detail_expand)
+                if (descriptionExpanded) {
+                    synopsis.post {
+                        val target = (synopsis.top - dp(12)).coerceAtLeast(0)
+                        scroll.smoothScrollTo(0, target)
+                    }
+                }
             }
         }
         descView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -539,7 +546,7 @@ class DetailActivity : BaseActivity() {
                     slot.addView(sectionTitle(R.string.detail_related))
                     slot.addView(FpButton(this, getString(R.string.action_retry), ButtonStyle.SECONDARY).apply {
                         setOnClickListener {
-                            isEnabled = false
+                            setLoading(true)
                             lifecycleScope.launch { loadRelatedWorks(adapter, detail) }
                         }
                     })
@@ -609,7 +616,7 @@ class DetailActivity : BaseActivity() {
             slot.addView(sectionTitle(title))
             slot.addView(FpButton(this, getString(R.string.action_retry), ButtonStyle.SECONDARY).apply {
                 setOnClickListener {
-                    isEnabled = false
+                    setLoading(true)
                     lifecycleScope.launch { loadShelf(slot, title, width, adapter, fetch) }
                 }
             })
@@ -787,7 +794,7 @@ class DetailActivity : BaseActivity() {
             val row = Ui.row(this)
             for (name in values) {
                 val chip = Ui.text(this, name, if (isTv) 18f else 14f, ink.text, bold = true).apply {
-                    minimumHeight = dp(if (isTv) 54 else 44)
+                    minimumHeight = dp(if (isTv) 54 else 48)
                     minimumWidth = dp(48)
                     gravity = Gravity.CENTER
                     setPaddingRelative(dp(if (isTv) 12 else 10), 0, dp(if (isTv) 12 else 10), 0)
@@ -1975,7 +1982,7 @@ private class DetailAction(context: android.content.Context, private val iconCod
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
             setPaddingRelative(Ui.dp(context, 14), Ui.dp(context, 8), Ui.dp(context, 14), Ui.dp(context, 8))
-            minimumHeight = Ui.dp(context, 46)
+            minimumHeight = Ui.dp(context, 48)
             ink.focus(this, surfaceAtRest = true, radiusDp = 12)
             addView(iconView, Ui.lp(Ui.dp(context, 20), Ui.dp(context, 20), gravity = Gravity.CENTER).apply {
                 marginEnd = Ui.dp(context, 6)

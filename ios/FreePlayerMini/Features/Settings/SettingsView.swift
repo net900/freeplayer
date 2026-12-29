@@ -9,6 +9,7 @@ struct SettingsView: View {
     @EnvironmentObject private var toast: ToastCenter
     @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showDanmakuSettings = false
     @State private var showClearLibrary = false
@@ -379,6 +380,25 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
+            if settings.settings.hiddenAdvancedMode {
+                Toggle(isOn: Binding(
+                    get: { settings.settings.hiddenAdvancedMode },
+                    set: { enabled in
+                        settings.setHiddenAdvancedMode(enabled)
+                        Task { await registry.syncAdultVisibility() }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("高级模式").fpFont(.title).foregroundStyle(FpColor.text)
+                        Text("显示并使用标记为 18+ 的内容源")
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                    }
+                }
+                .tint(FpColor.accent)
+                .frame(minHeight: 56)
+                .transition(reduceMotion ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+            }
             Button { showFeedback = true } label: {
                 HStack {
                     Text("意见反馈").fpFont(.title).foregroundStyle(FpColor.text)
@@ -405,6 +425,8 @@ struct SettingsView: View {
             }
             .buttonStyle(FpCardButtonStyle())
         }
+        .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
+                   value: settings.settings.hiddenAdvancedMode)
     }
 
     private var diagnostics: some View {
@@ -531,6 +553,7 @@ struct SettingsView: View {
 
 private struct FeedbackSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft = ""
     @State private var sending = false
     @State private var sent = false
@@ -613,6 +636,7 @@ struct DanmakuPreview: View {
 struct DanmakuSettingsSheet: View {
     @EnvironmentObject private var settings: SettingsStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {

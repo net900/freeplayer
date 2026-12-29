@@ -53,6 +53,7 @@ mod local_player_ui;
 mod local_recent;
 mod player_controls;
 mod source_job;
+mod source_rules;
 mod update_check;
 mod v2_auth;
 
@@ -129,12 +130,7 @@ struct Args {
 
 impl Args {
     fn uses_cloud_v2(&self) -> bool {
-        self.local_v2_config.is_none()
-            && self.local_v2.is_none()
-            && self.base.is_none()
-            && self.local.is_none()
-            && self.file.is_none()
-            && !self.demo
+        false
     }
 
     fn selects_v2(&self) -> bool {
@@ -496,9 +492,23 @@ enum V2Mode {
 
 #[derive(Clone)]
 enum Catalog {
+    Empty,
     Gateway(Box<GatewaySource>),
     Local(Arc<LocalSource>),
     LocalV2(Arc<LocalV2Source>, V2Mode, Option<Arc<V2Auth>>),
+}
+
+fn empty_catalog_manifest() -> &'static SourceManifest {
+    static EMPTY: std::sync::OnceLock<SourceManifest> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| SourceManifest {
+        name: "未选择内容源".to_string(),
+        ..Default::default()
+    })
+}
+
+fn empty_catalog_ui() -> &'static UIManifest {
+    static EMPTY: std::sync::OnceLock<UIManifest> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(UIManifest::default)
 }
 
 impl Catalog {
@@ -510,8 +520,13 @@ impl Catalog {
         matches!(self, Self::LocalV2(_, V2Mode::Live, _))
     }
 
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
     fn manifest(&self) -> &SourceManifest {
         match self {
+            Self::Empty => empty_catalog_manifest(),
             Self::Gateway(source) => &source.manifest,
             Self::Local(source) => source.manifest(),
             Self::LocalV2(source, _, _) => source.manifest(),
@@ -520,6 +535,7 @@ impl Catalog {
 
     fn ui(&self) -> &UIManifest {
         match self {
+            Self::Empty => empty_catalog_ui(),
             Self::Gateway(source) => &source.ui,
             Self::Local(source) => source.ui(),
             Self::LocalV2(source, _, _) => source.ui(),
@@ -528,6 +544,7 @@ impl Catalog {
 
     fn base_url(&self) -> String {
         match self {
+            Self::Empty => String::new(),
             Self::Gateway(source) => source.client.base().to_string(),
             Self::Local(_) => "本地 JS 源".to_string(),
             Self::LocalV2(_, V2Mode::Fixture, _) => "本地 JS V2（离线测试）".to_string(),
@@ -556,6 +573,7 @@ impl Catalog {
 
     fn gateway_sources(&self) -> Vec<SourceManifest> {
         match self {
+            Self::Empty => Vec::new(),
             Self::Gateway(source) => source.sources.clone(),
             Self::Local(source) => vec![source.manifest().clone()],
             Self::LocalV2(source, _, _) => vec![source.manifest().clone()],
@@ -588,6 +606,7 @@ impl Catalog {
 
     fn source_id(&self) -> String {
         match self {
+            Self::Empty => String::new(),
             Self::Gateway(source) => source.id.clone(),
             Self::Local(_) => "local".to_string(),
             Self::LocalV2(source, _, _) => format!("local-v2:{}", source.manifest().id),
@@ -596,9 +615,8 @@ impl Catalog {
 
     fn upstream(&self) -> Option<String> {
         match self {
-            Self::Gateway(_) => None,
+            Self::Empty | Self::Gateway(_) | Self::LocalV2(..) => None,
             Self::Local(source) => Some(source.upstream().to_string()),
-            Self::LocalV2(..) => None,
         }
     }
 
@@ -627,6 +645,7 @@ impl Catalog {
                 .feed(channel, cursor, limit)
                 .await
                 .map_err(|error| error.message),
+            Self::Empty => Ok(ItemPage::default()),
             Self::LocalV2(source, _, _) => {
                 if source.manifest().supports("feed") {
                     source
@@ -648,6 +667,7 @@ impl Catalog {
                 .await
                 .map(|page| page.items)
                 .map_err(|error| error.to_string()),
+            Self::Empty => Ok(Vec::new()),
             Self::Local(source) => source.hero().await.map_err(|error| error.message),
             Self::LocalV2(source, _, _) => {
                 if source.manifest().supports("hero") {
@@ -682,6 +702,7 @@ impl Catalog {
                 )
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source
                 .rank(kind, sub, "", "", cursor.unwrap_or(""), 20)
                 .await
@@ -704,6 +725,7 @@ impl Catalog {
                 )
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source.rank_meta().await.map_err(|error| error.message),
             Self::LocalV2(source, _, _) => source
                 .rank_meta(kind, sub)
@@ -725,6 +747,7 @@ impl Catalog {
                 )
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source
                 .new_items(gender, cursor.unwrap_or(""), 20)
                 .await
@@ -751,7 +774,7 @@ impl Catalog {
                 .calendar(date, cursor, 20)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) => Err("当前源不支持上新日历".to_string()),
+            Self::Empty | Self::Local(_) => Err("当前源不支持上新日历".to_string()),
         }
     }
 
@@ -769,6 +792,7 @@ impl Catalog {
                 .category(&source.id, non_empty(tag), &filters, cursor_opt, 20)
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source
                 .category(tag, &filters, cursor, 20)
                 .await
@@ -792,6 +816,7 @@ impl Catalog {
                 .category_meta(&source.id, (!tag.is_empty()).then_some(tag), &filters)
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source
                 .category_meta(tag, &filters)
                 .await
@@ -820,7 +845,7 @@ impl Catalog {
                 .comments(item_id, episode_id.unwrap_or(""), kind, cursor, 30)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) => Err("当前源不支持评论".to_string()),
+            Self::Empty | Self::Local(_) => Err("当前源不支持评论".to_string()),
         }
     }
 
@@ -835,7 +860,7 @@ impl Catalog {
                 .album(item_id, "")
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) => Ok(ItemPage::default()),
+            Self::Empty | Self::Local(_) => Ok(ItemPage::default()),
         }
     }
 
@@ -850,7 +875,7 @@ impl Catalog {
                 .related(item_id)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) => Ok(ItemPage::default()),
+            Self::Empty | Self::Local(_) => Ok(ItemPage::default()),
         }
     }
 
@@ -897,7 +922,7 @@ impl Catalog {
                 )
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持评论回复".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持评论回复".to_string()),
         }
     }
 
@@ -982,7 +1007,7 @@ impl Catalog {
                 .add_comment(item_id, episode_id, kind, text, offset_sec)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持评论".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持评论".to_string()),
         }
     }
 
@@ -1005,7 +1030,7 @@ impl Catalog {
                 .reply_comment(item_id, episode_id, comment_id, kind, text)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持回复评论".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持回复评论".to_string()),
         }
     }
 
@@ -1020,7 +1045,7 @@ impl Catalog {
                 .delete_comment(comment_id, kind)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持删除评论".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持删除评论".to_string()),
         }
     }
 
@@ -1049,7 +1074,7 @@ impl Catalog {
                 .like_comment(comment_id, kind, liked, item_id, episode_id)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持评论点赞".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持评论点赞".to_string()),
         }
     }
 
@@ -1091,7 +1116,7 @@ impl Catalog {
                 .danmaku(item_id, episode_id, duration_sec, 0, cursor)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) => Err("当前源不支持弹幕".to_string()),
+            Self::Empty | Self::Local(_) => Err("当前源不支持弹幕".to_string()),
         }
     }
 
@@ -1137,7 +1162,7 @@ impl Catalog {
                     }),
                 }
             }
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持账号".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持账号".to_string()),
         }
     }
 
@@ -1151,7 +1176,7 @@ impl Catalog {
             Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => {
                 auth.create_qr().await
             }
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持扫码登录".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持扫码登录".to_string()),
         }
     }
 
@@ -1189,7 +1214,7 @@ impl Catalog {
                     user: None,
                 })
             }
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持扫码登录".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持扫码登录".to_string()),
         }
     }
 
@@ -1211,7 +1236,7 @@ impl Catalog {
                 source.set_auth(None);
                 Ok(())
             }
-            Self::Local(_) | Self::LocalV2(..) => Ok(()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Ok(()),
         }
     }
 
@@ -1225,7 +1250,7 @@ impl Catalog {
             Self::LocalV2(_, _, Some(auth)) if self.manifest().supports("auth") => {
                 auth.create_browser_session().await
             }
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持浏览器登录".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持浏览器登录".to_string()),
         }
     }
 
@@ -1273,7 +1298,7 @@ impl Catalog {
                     user,
                 })
             }
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持浏览器登录".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持浏览器登录".to_string()),
         }
     }
 
@@ -1346,7 +1371,7 @@ impl Catalog {
                 data.insert("logged_in".to_string(), Value::Bool(true));
                 Ok(AccountUser::from_json(&Value::Object(data)))
             }
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持该登录方式".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持该登录方式".to_string()),
         }
     }
 
@@ -1361,7 +1386,7 @@ impl Catalog {
                 .follows(non_empty(cursor).unwrap_or(""))
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持追更".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持追更".to_string()),
         }
     }
 
@@ -1376,7 +1401,7 @@ impl Catalog {
                 .reservations(online, non_empty(cursor).unwrap_or(""))
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持预约".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持预约".to_string()),
         }
     }
 
@@ -1391,7 +1416,7 @@ impl Catalog {
                 .likes(non_empty(cursor).unwrap_or(""))
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持点赞列表".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持点赞列表".to_string()),
         }
     }
 
@@ -1406,7 +1431,7 @@ impl Catalog {
                 .favorites(non_empty(cursor).unwrap_or(""))
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持云端收藏".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持云端收藏".to_string()),
         }
     }
 
@@ -1421,7 +1446,7 @@ impl Catalog {
                 .history(non_empty(cursor).unwrap_or(""))
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持云端历史".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持云端历史".to_string()),
         }
     }
 
@@ -1436,7 +1461,7 @@ impl Catalog {
                 .set_follow(item_id, followed)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持追更".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持追更".to_string()),
         }
     }
 
@@ -1456,7 +1481,7 @@ impl Catalog {
                 .set_like(item_id, liked, episode_id)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持点赞".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持点赞".to_string()),
         }
     }
 
@@ -1471,7 +1496,7 @@ impl Catalog {
                 .set_favorite(item_id, favorite)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Ok(()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Ok(()),
         }
     }
 
@@ -1486,7 +1511,7 @@ impl Catalog {
                 .set_reservation(item_id, reserve)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持预约".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持预约".to_string()),
         }
     }
 
@@ -1504,7 +1529,7 @@ impl Catalog {
                 .delete_reservations(ids, online)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持预约".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持预约".to_string()),
         }
     }
 
@@ -1519,7 +1544,7 @@ impl Catalog {
                 .share_link(item_id, episode_id)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持分享".to_string()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Err("当前源不支持分享".to_string()),
         }
     }
 
@@ -1548,7 +1573,7 @@ impl Catalog {
                 .save_progress(item_id, episode_id, index, position_sec, duration_sec)
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Local(_) | Self::LocalV2(..) => Ok(()),
+            Self::Empty | Self::Local(_) | Self::LocalV2(..) => Ok(()),
         }
     }
 
@@ -1559,6 +1584,7 @@ impl Catalog {
                 .suggest(&source.id, query, 8)
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Ok(SuggestResult::default()),
             Self::Local(source) => source
                 .suggest(query, 8)
                 .await
@@ -1586,6 +1612,7 @@ impl Catalog {
                 .search(&source.id, query, non_empty(cursor), 30, 0)
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Ok(ItemPage::default()),
             Self::Local(source) => source
                 .search(query, cursor, 30)
                 .await
@@ -1640,6 +1667,7 @@ impl Catalog {
                 .detail(&source.id, item_id)
                 .await
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source.detail(item_id).await.map_err(|error| error.message),
             Self::LocalV2(source, _, _) => source
                 .detail(item_id)
@@ -1687,6 +1715,7 @@ impl Catalog {
                 .await
                 .map_err(|_| "episode pagination deadline expired".to_string())?
             }
+            Self::Empty => Ok(Vec::new()),
             Self::Local(source) => source
                 .episodes(item_id)
                 .await
@@ -1706,6 +1735,7 @@ impl Catalog {
                 .await
                 .map(PlaybackPlan::Legacy)
                 .map_err(|error| error.to_string()),
+            Self::Empty => Err("尚未选择内容源".to_string()),
             Self::Local(source) => source
                 .play(request)
                 .await
@@ -1964,7 +1994,9 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
         })?;
         return Ok(Catalog::Local(Arc::new(source)));
     }
-    load_cloud_v2().await
+    // Bare launch never seeds or auto-loads hongguo-v2 / jiguang / any other source.
+    // The user must install from official recommendations or add a source.
+    Ok(Catalog::Empty)
 }
 
 const CLOUD_V2_PLUGIN: &str = "hongguo-v2";
@@ -2117,6 +2149,7 @@ fn empty_source_home(catalog: Catalog) -> SourceHome {
 /// and finally enter the app with an empty home instead of blocking startup
 /// behind a "加载失败，重试" screen. The home page retries once in the
 /// background and the user can still switch sources from the sidebar.
+/// A cached adult-only source stays blocked while hidden advanced mode is off.
 async fn prepare_startup_home(args: &Args) -> Result<SourceHome, String> {
     let strict_fixture = args.local_v2.is_some() || args.local_v2_config.is_some();
     let had_cached_script = read_cloud_v2_cache().is_some();
@@ -2141,6 +2174,14 @@ async fn prepare_startup_home(args: &Args) -> Result<SourceHome, String> {
             }
         }
     };
+    let local_adult = args.local.as_ref().is_some_and(|path| {
+        let path = path.display().to_string();
+        install_or_path_is_adult(&path, "", false) || persisted_install_marks_adult(&path, "")
+    });
+    if (catalog_blocked_as_adult(&catalog) || local_adult) && !hidden_advanced_mode_enabled() {
+        switch_log("startup adult_source_blocked hidden_mode=off");
+        return prepare_home(Catalog::Empty).await;
+    }
     let fallback_catalog = catalog.clone();
     let first_error = match prepare_home(catalog).await {
         Ok(home) => return Ok(home),
@@ -2158,19 +2199,25 @@ async fn prepare_startup_home(args: &Args) -> Result<SourceHome, String> {
             }
         }
         if let Some(catalog) = load_local_js_fallback().await {
-            if let Ok(home) = prepare_home(catalog).await {
-                return Ok(home);
+            if !catalog_blocked_as_adult(&catalog) {
+                if let Ok(home) = prepare_home(catalog).await {
+                    return Ok(home);
+                }
             }
         }
     } else if !strict_fixture {
         if let Ok(catalog) = load_cloud_v2().await {
-            if let Ok(home) = prepare_home(catalog).await {
-                return Ok(home);
+            if !catalog_blocked_as_adult(&catalog) {
+                if let Ok(home) = prepare_home(catalog).await {
+                    return Ok(home);
+                }
             }
         }
         if let Some(catalog) = load_local_js_fallback().await {
-            if let Ok(home) = prepare_home(catalog).await {
-                return Ok(home);
+            if !catalog_blocked_as_adult(&catalog) {
+                if let Ok(home) = prepare_home(catalog).await {
+                    return Ok(home);
+                }
             }
         }
     }
@@ -2181,7 +2228,76 @@ async fn prepare_startup_home(args: &Args) -> Result<SourceHome, String> {
         "startup home_failed_enter_empty error={}",
         clamp_chars(&first_error.replace(['\r', '\n'], " "), 240)
     ));
-    Ok(empty_source_home(fallback_catalog))
+    let safe_catalog = if catalog_blocked_as_adult(&fallback_catalog) {
+        Catalog::Empty
+    } else {
+        fallback_catalog
+    };
+    Ok(empty_source_home(safe_catalog))
+}
+
+fn hidden_advanced_mode_enabled() -> bool {
+    let path = data_dir().join("library.db");
+    let Ok(store) = fp_store::LibraryDb::open_recovering(path) else {
+        return false;
+    };
+    store
+        .meta("app_settings")
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("hidden_advanced_mode").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn catalog_blocked_as_adult(catalog: &Catalog) -> bool {
+    catalog.manifest().adult && !hidden_advanced_mode_enabled()
+}
+
+fn persisted_install_marks_adult(path: &str, origin: &str) -> bool {
+    let db = data_dir().join("library.db");
+    let Ok(store) = fp_store::LibraryDb::open_recovering(db) else {
+        return false;
+    };
+    store
+        .meta("source_installs")
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            let stored_adult = value.get("adult").and_then(Value::as_bool) == Some(true);
+            if !stored_adult {
+                return false;
+            }
+            let stored_path = value.get("path").and_then(Value::as_str).unwrap_or("");
+            let stored_origin = value.get("origin").and_then(Value::as_str).unwrap_or("");
+            (!path.is_empty()
+                && (same_source_url(stored_path, path) || same_source_url(stored_origin, path)))
+                || (!origin.is_empty()
+                    && (same_source_url(stored_path, origin)
+                        || same_source_url(stored_origin, origin)))
+        })
+}
+
+fn read_script_text(path: &Path) -> Option<String> {
+    let bytes = read_limited_file(path, 2 * 1024 * 1024)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn install_or_path_is_adult(path: &str, origin: &str, stored_adult: bool) -> bool {
+    if stored_adult {
+        return true;
+    }
+    if let Some(text) = read_script_text(Path::new(path)) {
+        if source_rules::script_marks_adult(&text) {
+            return true;
+        }
+    }
+    let _ = origin;
+    false
 }
 
 fn v2_script_usable(text: &str) -> bool {
@@ -2723,6 +2839,7 @@ struct SourceInstall {
     version: String,
     name: String,
     source_id: String,
+    adult: bool,
 }
 
 #[derive(Clone)]
@@ -2781,6 +2898,23 @@ struct RecommendedSource {
     package_sha256: String,
     package_size: i64,
     version: String,
+    adult: bool,
+}
+
+impl From<source_rules::RecommendedCatalogEntry> for RecommendedSource {
+    fn from(entry: source_rules::RecommendedCatalogEntry) -> Self {
+        Self {
+            name: entry.name,
+            url: entry.url,
+            kind: entry.kind,
+            summary: entry.summary,
+            source_id: entry.source_id,
+            package_sha256: entry.package_sha256,
+            package_size: entry.package_size,
+            version: entry.version,
+            adult: entry.adult,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2829,6 +2963,7 @@ struct AppSettings {
     danmaku_anti_occlusion: bool,
     danmaku_block_words: String,
     diagnostic_logging: bool,
+    hidden_advanced_mode: bool,
 }
 
 impl Default for AppSettings {
@@ -2862,6 +2997,7 @@ impl Default for AppSettings {
             danmaku_anti_occlusion: false,
             danmaku_block_words: String::new(),
             diagnostic_logging: false,
+            hidden_advanced_mode: false,
         }
     }
 }
@@ -2931,6 +3067,7 @@ impl AppSettings {
             danmaku_anti_occlusion: flag("danmaku_anti_occlusion", defaults.danmaku_anti_occlusion),
             danmaku_block_words: text("danmaku_block_words", &defaults.danmaku_block_words),
             diagnostic_logging: flag("diagnostic_logging", defaults.diagnostic_logging),
+            hidden_advanced_mode: flag("hidden_advanced_mode", defaults.hidden_advanced_mode),
         }
     }
 
@@ -2964,6 +3101,7 @@ impl AppSettings {
             "danmaku_anti_occlusion": self.danmaku_anti_occlusion,
             "danmaku_block_words": self.danmaku_block_words,
             "diagnostic_logging": self.diagnostic_logging,
+            "hidden_advanced_mode": self.hidden_advanced_mode,
         })
     }
 
@@ -4034,6 +4172,8 @@ struct App {
     feed_bench: feed_preview::Bench,
     welcome_skip: bool,
     onboarding: bool,
+    hidden_mode_taps: source_rules::HiddenModeTaps,
+    hidden_mode_hint: Option<String>,
     gl: Option<Arc<glow::Context>>,
     preview: feed_preview::Slot,
     preview_next: feed_preview::Slot,
@@ -4197,6 +4337,17 @@ impl App {
             let catalog = rt.block_on(build_catalog(&args))?;
             (rt, catalog)
         };
+        let local_adult = args.local.as_ref().is_some_and(|path| {
+            let path = path.display().to_string();
+            install_or_path_is_adult(&path, "", false) || persisted_install_marks_adult(&path, "")
+        });
+        let catalog = if catalog_blocked_as_adult(&catalog)
+            || (local_adult && !hidden_advanced_mode_enabled())
+        {
+            Catalog::Empty
+        } else {
+            catalog
+        };
         let any_v2 = catalog.is_v2();
         let v2_fixture = matches!(&catalog, Catalog::LocalV2(_, V2Mode::Fixture, _));
         let initial_screen = Screen::Home;
@@ -4332,6 +4483,12 @@ impl App {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            adult: value.get("adult").and_then(Value::as_bool) == Some(true)
+                                || install_or_path_is_adult(
+                                    value.get("path").and_then(Value::as_str).unwrap_or(""),
+                                    value.get("origin").and_then(Value::as_str).unwrap_or(""),
+                                    false,
+                                ),
                         })
                     })
                     .collect()
@@ -4357,7 +4514,9 @@ impl App {
             source_url_input.clone()
         };
         let search_history = load_search_history(&mut store, &initial_source_key);
-        if !any_v2
+        if !catalog.is_empty()
+            && !any_v2
+            && !initial_source_key.is_empty()
             && !saved_sources
                 .iter()
                 .any(|entry| entry.url == initial_source_key || entry.kind == source_kind)
@@ -4400,7 +4559,8 @@ impl App {
         let hevc_missing = !fp_playback::hevc_decoder_available();
         let hevc_prompt = hevc_missing && !args.demo && !v2_fixture && shots.is_none();
         let onboarded = store.meta("onboarded").ok().flatten().as_deref() == Some("1");
-        let onboarding = !onboarded
+        let onboarding = catalog.is_empty()
+            && !onboarded
             && history.is_empty()
             && !args.demo
             && args.local.is_none()
@@ -4676,6 +4836,8 @@ impl App {
             feed_bench: feed_preview::Bench::default(),
             welcome_skip: false,
             onboarding,
+            hidden_mode_taps: source_rules::HiddenModeTaps::new(),
+            hidden_mode_hint: None,
             gl,
             preview: feed_preview::Slot::default(),
             preview_next: feed_preview::Slot::default(),
@@ -4827,6 +4989,9 @@ impl App {
             } else {
                 app.push_toast(ToastKind::Error, "播放失败：测试提示".to_string(), None);
             }
+        }
+        if app.onboarding || app.catalog.is_empty() {
+            app.load_recommended();
         }
         app.start_local_source_updates();
         if app.feed.is_empty() && app.screen == Screen::Home {
@@ -5077,28 +5242,12 @@ impl App {
         let Some(http) = self.http.clone() else {
             return;
         };
-        let mut installs: Vec<SourceInstall> = self
+        let installs: Vec<SourceInstall> = self
             .source_installs
             .iter()
             .filter(|install| !install.origin.is_empty() && !install.path.is_empty())
             .cloned()
             .collect();
-        let cloud_cache = data_dir().join("v2").join("hongguo-v2.js");
-        let cloud_path = cloud_cache.display().to_string();
-        if cloud_cache.is_file()
-            && !installs
-                .iter()
-                .any(|install| install.path == cloud_path || install.origin == CLOUD_V2_URL)
-        {
-            installs.push(SourceInstall {
-                path: cloud_path,
-                origin: CLOUD_V2_URL.to_string(),
-                sha256: String::new(),
-                version: String::new(),
-                name: "红果 V2".to_string(),
-                source_id: CLOUD_V2_PLUGIN.to_string(),
-            });
-        }
         if installs.is_empty() {
             return;
         }
@@ -5170,21 +5319,6 @@ impl App {
                 name,
                 install.source_id.clone(),
             ));
-        }
-        if wanted.contains(CLOUD_V2_PLUGIN) {
-            let cache = data_dir().join("v2").join("hongguo-v2.js");
-            if cache.is_file() {
-                return Some((
-                    cache.display().to_string(),
-                    CLOUD_V2_URL.to_string(),
-                    if display_name.trim().is_empty() {
-                        "红果 V2".to_string()
-                    } else {
-                        display_name.trim().to_string()
-                    },
-                    CLOUD_V2_PLUGIN.to_string(),
-                ));
-            }
         }
         None
     }
@@ -8215,6 +8349,12 @@ impl App {
             .saved_sources
             .iter()
             .filter(|entry| !is_removed_demo_source(&entry.url, &entry.kind, &entry.name))
+            .filter(|entry| {
+                source_rules::visible_when(
+                    self.saved_source_is_adult(entry),
+                    self.settings.hidden_advanced_mode,
+                )
+            })
             .cloned()
             .collect();
         if let Some(source) = &self.launch_v2 {
@@ -8257,8 +8397,69 @@ impl App {
                 kind: "local".to_string(),
             });
         }
+        entries.retain(|entry| {
+            source_rules::visible_when(
+                self.saved_source_is_adult(entry),
+                self.settings.hidden_advanced_mode,
+            )
+        });
         entries
     }
+
+    fn saved_source_is_adult(&self, entry: &SavedSource) -> bool {
+        if self.catalog.manifest().adult
+            && (same_source_url(&entry.url, &self.source_key)
+                || same_source_url(&entry.url, &self.source_url_input)
+                || entry.name == self.catalog.manifest().name)
+        {
+            return true;
+        }
+        if let Some(install) = self.source_installs.iter().find(|install| {
+            same_source_url(&install.path, &entry.url) || same_source_url(&install.origin, &entry.url)
+        }) {
+            return install_or_path_is_adult(&install.path, &install.origin, install.adult);
+        }
+        install_or_path_is_adult(&entry.url, "", false)
+    }
+
+    fn set_hidden_advanced_mode(&mut self, enabled: bool) {
+        self.settings.hidden_advanced_mode = enabled;
+        self.save_settings();
+        self.sync_adult_visibility();
+    }
+
+    fn sync_adult_visibility(&mut self) {
+        if self.settings.hidden_advanced_mode {
+            return;
+        }
+        let active_adult = self.catalog.manifest().adult
+            || install_or_path_is_adult(
+                self.active_local_path.as_deref().unwrap_or(&self.source_key),
+                "",
+                false,
+            );
+        if !active_adult {
+            return;
+        }
+        self.cancel_source();
+        self.catalog = Catalog::Empty;
+        self.launch_v2 = None;
+        self.feed.clear();
+        self.hero_items.clear();
+        self.source_key.clear();
+        self.source_url_input.clear();
+        self.active_local_path = None;
+        if let Some(pref) = load_active_source_pref() {
+            clear_active_source_pref(&pref.url, &pref.name);
+        }
+        self.screen = Screen::Home;
+        self.push_toast(
+            ToastKind::Info,
+            "已关闭高级模式，18+ 内容源已隐藏".to_string(),
+            None,
+        );
+    }
+
 
     /// Drop legacy V1 local-gateway/DLL rows from persisted source lists so
     /// upgraded clients never keep showing dead sources in the switcher.
@@ -8289,6 +8490,7 @@ impl App {
                         "version": install.version,
                         "name": install.name,
                         "source_id": install.source_id,
+                        "adult": install.adult,
                     })
                 })
                 .collect(),
@@ -11420,6 +11622,40 @@ impl App {
                         }
                     });
                 };
+                if self.settings.hidden_advanced_mode {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .stroke(egui::Stroke::new(1.0, palette.border))
+                        .corner_radius(egui::CornerRadius::same(design::CARD_RADIUS))
+                        .inner_margin(egui::Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("高级模式")
+                                            .size(13.0)
+                                            .color(palette.text),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("显示并使用标记为 18+ 的内容源")
+                                            .size(10.5)
+                                            .color(palette.text3),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut enabled = self.settings.hidden_advanced_mode;
+                                        if ui.checkbox(&mut enabled, "").changed() && !enabled {
+                                            self.set_hidden_advanced_mode(false);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(12.0);
+                }
                 match self.settings_section {
                     0 => {
                         ui.label(egui::RichText::new("外观").size(design::SECTION_TITLE).color(palette.text));
@@ -11949,11 +12185,68 @@ impl App {
                             .corner_radius(egui::CornerRadius::same(design::CARD_RADIUS))
                             .inner_margin(egui::Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                row(
-                                    ui,
-                                    "当前版本",
-                                    &format!("FreePlayer 2 · {}", update_check::APP_VERSION),
-                                );
+                                let version_text =
+                                    format!("FreePlayer 2 · {}", update_check::APP_VERSION);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("当前版本")
+                                            .size(13.0)
+                                            .color(palette.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let response = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&version_text)
+                                                            .size(10.5)
+                                                            .color(palette.text3),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if response.clicked() {
+                                                let now_ms = SystemTime::now()
+                                                    .duration_since(SystemTime::UNIX_EPOCH)
+                                                    .map(|value| value.as_millis())
+                                                    .unwrap_or(0);
+                                                match self.hidden_mode_taps.tap(
+                                                    now_ms,
+                                                    self.settings.hidden_advanced_mode,
+                                                ) {
+                                                    source_rules::HiddenModeTap::Hint => {
+                                                        self.hidden_mode_hint = Some(
+                                                            "再点 3 次进入高级模式".to_string(),
+                                                        );
+                                                        self.push_toast(
+                                                            ToastKind::Info,
+                                                            "再点 3 次进入高级模式".to_string(),
+                                                            None,
+                                                        );
+                                                    }
+                                                    source_rules::HiddenModeTap::Enabled => {
+                                                        self.set_hidden_advanced_mode(true);
+                                                        self.hidden_mode_hint = Some(
+                                                            "已开启高级模式".to_string(),
+                                                        );
+                                                        self.push_toast(
+                                                            ToastKind::Success,
+                                                            "已开启高级模式".to_string(),
+                                                            None,
+                                                        );
+                                                    }
+                                                    source_rules::HiddenModeTap::None => {}
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                if let Some(hint) = self.hidden_mode_hint.clone() {
+                                    ui.label(
+                                        egui::RichText::new(hint).size(10.5).color(palette.accent),
+                                    );
+                                }
                                 let update_info = match &self.update_result {
                                     Some(Ok(info)) => Some(info.clone()),
                                     _ => None,
@@ -12401,12 +12694,16 @@ impl App {
         self.error = None;
         self.cancel_source();
         self.cancel_detail();
+        let allow_adult = self.settings.hidden_advanced_mode;
         let job = source_job::Job::start(
             &self.rt,
             self.egui_ctx.clone(),
             Duration::from_secs(20),
             async move {
                 let next = load.await.map_err(|e| format!("接入失败：{e}"))?;
+                if next.manifest().adult && !allow_adult {
+                    return Err("该源标记为 18+，需先开启高级模式".to_string());
+                }
                 prepare_home(next).await
             },
         );
@@ -12744,6 +13041,17 @@ impl App {
             return true;
         }
         let local = !demo && !remote_url && lower_url.ends_with(".js");
+        let stored_adult = self.source_installs.iter().any(|install| {
+            install.adult
+                && (same_source_url(&install.path, &url) || same_source_url(&install.origin, &url))
+        });
+        if local
+            && (stored_adult || install_or_path_is_adult(&url, "", false))
+            && !self.settings.hidden_advanced_mode
+        {
+            self.error = Some("该源标记为 18+，需先开启高级模式".to_string());
+            return false;
+        }
         let args = Args {
             base: (!local && !demo).then_some(url.clone()),
             local_v2: None,
@@ -12899,72 +13207,11 @@ impl App {
                 let bytes = read_limited_response(response, 2 * 1024 * 1024).await?;
                 let value: Value =
                     serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-                let mut items = Vec::new();
-                if let Some(list) = value.get("sources").and_then(Value::as_array) {
-                    for entry in list {
-                        let url = entry
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .filter(|value| !value.is_empty())
-                            .or_else(|| {
-                                entry
-                                    .get("package_url")
-                                    .and_then(Value::as_str)
-                                    .filter(|value| !value.is_empty())
-                            })
-                            .unwrap_or("")
-                            .to_string();
-                        if url.is_empty() {
-                            continue;
-                        }
-                        let name = entry
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&url)
-                            .to_string();
-                        let kind = entry
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("online")
-                            .to_string();
-                        // Retired local-gateway/DLL entries are not installable.
-                        if kind == "gateway" || is_removed_demo_source(&url, &kind, &name) {
-                            continue;
-                        }
-                        items.push(RecommendedSource {
-                            name,
-                            url,
-                            kind,
-                            summary: entry
-                                .get("description")
-                                .or_else(|| entry.get("summary"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            source_id: entry
-                                .get("source_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            package_sha256: entry
-                                .get("package_sha256")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_ascii_lowercase(),
-                            package_size: entry
-                                .get("package_size")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0),
-                            version: entry
-                                .get("package_version")
-                                .or_else(|| entry.get("version"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                        });
-                    }
-                }
-                Ok(items)
+                Ok(source_rules::parse_recommended_sources(&value)
+                    .into_iter()
+                    .filter(|entry| !is_removed_demo_source(&entry.url, &entry.kind, &entry.name))
+                    .map(RecommendedSource::from)
+                    .collect::<Vec<_>>())
             }
             .await;
             let _ = tx.send(Msg::Recommended(result));
@@ -15519,11 +15766,45 @@ impl App {
 
     fn home_ui(&mut self, ui: &mut egui::Ui) {
         let _timer = UiTimer::start("home");
-        if self.is_short_home() {
+        if self.catalog.is_empty() {
+            self.no_source_home(ui);
+        } else if self.is_short_home() {
             self.short_home(ui);
         } else {
             self.showcase_home(ui);
         }
+    }
+
+    fn no_source_home(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette();
+        let body = Self::body_rect(ui);
+        self.paint_page_backdrop(ui, body, palette);
+        let mut area = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        area.vertical_centered(|ui| {
+            ui.add_space(body.height() * 0.28);
+            ui.label(
+                egui::RichText::new("尚未选择内容源")
+                    .size(22.0)
+                    .color(palette.text),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("请从官方推荐中选择要安装的源，或自行添加。")
+                    .size(13.0)
+                    .color(palette.text3),
+            );
+            ui.add_space(16.0);
+            if design::primary_pill(ui, "选择内容源").clicked() {
+                self.go(Screen::Sources);
+                if !self.recommended_loaded && !self.recommended_loading {
+                    self.load_recommended();
+                }
+            }
+        });
     }
 
     fn body_rect(ui: &egui::Ui) -> egui::Rect {
@@ -17548,8 +17829,8 @@ impl App {
         use design::console as c;
         ui.add_space(if wide { 26.0 } else { 20.0 });
         if !self.recommended_loaded && !self.recommended_loading {
-            // The official catalog is fetched only after an explicit tap; the
-            // source page itself stays local and does not issue this request.
+            // First install fetches official recommendations once; later visits
+            // can refresh from this page. Nothing is installed automatically.
             ui.horizontal(|ui| {
                 let (line, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
                 ui.painter().line_segment(
@@ -17565,7 +17846,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("默认不加载官方推荐源，点击查看后才会获取推荐列表。")
+                    egui::RichText::new("从官方推荐中选择要安装的内容源，不会自动安装任何源。")
                         .font(c::mono(9.0))
                         .color(c::FAINT),
                 );
@@ -17640,7 +17921,14 @@ impl App {
             });
             return;
         }
-        let entries = self.recommended_sources.clone();
+        let entries: Vec<RecommendedSource> = self
+            .recommended_sources
+            .iter()
+            .filter(|entry| {
+                source_rules::visible_when(entry.adult, self.settings.hidden_advanced_mode)
+            })
+            .cloned()
+            .collect();
         let saved = self.saved_sources.clone();
         let installs = self.source_installs.clone();
         let mut add: Option<usize> = None;
@@ -17723,6 +18011,11 @@ impl App {
     }
 
     fn add_recommended_source(&mut self, entry: RecommendedSource) {
+        if entry.adult && !self.settings.hidden_advanced_mode {
+            self.error = Some("该源标记为 18+，需先开启高级模式".to_string());
+            self.push_toast(ToastKind::Error, "该源标记为 18+，需先开启高级模式".to_string(), None);
+            return;
+        }
         let local = entry.kind == "local-js" || entry.url.to_ascii_lowercase().ends_with(".js");
         if local {
             self.install_local_package(entry);
@@ -17744,6 +18037,11 @@ impl App {
     /// Downloads a cloud-curated local JS package, verifies the announced
     /// digest and installs it so the next launch can update it in place.
     fn install_local_package(&mut self, entry: RecommendedSource) {
+        if entry.adult && !self.settings.hidden_advanced_mode {
+            self.error = Some("该源标记为 18+，需先开启高级模式".to_string());
+            self.push_toast(ToastKind::Error, "该源标记为 18+，需先开启高级模式".to_string(), None);
+            return;
+        }
         let Some(http) = self.http.clone() else {
             return;
         };
@@ -17797,6 +18095,12 @@ impl App {
         if !text.contains("__FP_SOURCE_V2") && !text.contains("__FP_SOURCE") {
             self.error = Some("该地址不是有效的源脚本".to_string());
             self.push_toast(ToastKind::Error, "该地址不是有效的源脚本".to_string(), None);
+            return;
+        }
+        let adult = source_rules::script_marks_adult(&text);
+        if adult && !self.settings.hidden_advanced_mode {
+            self.error = Some("该源标记为 18+，需先开启高级模式".to_string());
+            self.push_toast(ToastKind::Error, "该源标记为 18+，需先开启高级模式".to_string(), None);
             return;
         }
         let stem = url::Url::parse(&url)
@@ -17853,6 +18157,7 @@ impl App {
             version: String::new(),
             name: safe,
             source_id: String::new(),
+            adult,
         });
         self.save_source_installs();
         let editing = self.source_editing.take();
@@ -17914,8 +18219,23 @@ impl App {
             self.error = Some(format!("「{}」下载内容过大或为空", entry.name));
             return;
         }
+        let script = String::from_utf8_lossy(&bytes);
+        let adult = entry.adult || source_rules::script_marks_adult(&script);
+        if adult && !self.settings.hidden_advanced_mode {
+            self.error = Some("该源标记为 18+，需先开启高级模式".to_string());
+            return;
+        }
         if !recommended_source_sidecar_ok(&bytes, sidecar_sha.as_deref()) {
             self.error = Some(format!("「{}」校验失败：SHA-256 校验文件不匹配", entry.name));
+            return;
+        }
+        if entry.package_size > 0 && !source_size_matches(&bytes, entry.package_size as u64) {
+            self.error = Some(format!(
+                "「{}」下载不完整：{} / {} 字节",
+                entry.name,
+                bytes.len(),
+                entry.package_size
+            ));
             return;
         }
         let part = path.with_extension("js.part");
@@ -17939,6 +18259,7 @@ impl App {
             version: entry.version.clone(),
             name: entry.name.clone(),
             source_id: entry.source_id.clone(),
+            adult,
         });
         self.save_source_installs();
         // Write the rack entry immediately: even if loading the script fails
@@ -27901,11 +28222,69 @@ impl App {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("请选择内容来源，或稍后在「源」页切换。")
+                            egui::RichText::new("首次安装会拉取官方推荐，请自行选择要安装的源。")
                                 .size(11.5)
                                 .color(palette.text3),
                         );
-                        ui.add_space(14.0);
+                        ui.add_space(10.0);
+                        if self.recommended_loading {
+                            ui.label(
+                                egui::RichText::new("正在获取官方推荐…")
+                                    .size(11.0)
+                                    .color(palette.text3),
+                            );
+                        } else if let Some(error) = self.recommended_error.clone() {
+                            ui.label(
+                                egui::RichText::new(error).size(11.0).color(palette.accent),
+                            );
+                            if design::ghost_pill_p(ui, "重新获取推荐", palette).clicked() {
+                                self.load_recommended();
+                            }
+                        } else {
+                            let picks: Vec<RecommendedSource> = self
+                                .recommended_sources
+                                .iter()
+                                .filter(|entry| {
+                                    source_rules::visible_when(
+                                        entry.adult,
+                                        self.settings.hidden_advanced_mode,
+                                    )
+                                })
+                                .cloned()
+                                .collect();
+                            for entry in picks {
+                                let frame = egui::Frame::new()
+                                    .fill(palette.surface2)
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .stroke(egui::Stroke::new(1.0, palette.border));
+                                let response = frame
+                                    .show(ui, |ui| {
+                                        ui.set_width(396.0);
+                                        ui.label(
+                                            egui::RichText::new(&entry.name)
+                                                .size(13.0)
+                                                .color(palette.text),
+                                        );
+                                        if !entry.summary.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&entry.summary)
+                                                    .size(10.5)
+                                                    .color(palette.text3),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if response.clicked() {
+                                    self.add_recommended_source(entry);
+                                    self.finish_onboarding();
+                                }
+                                ui.add_space(6.0);
+                            }
+                        }
+                        ui.add_space(8.0);
                         let options = [
                             ("gateway", "添加网关或脚本 URL", "支持 SourceProtocol 网关地址或远程 .js 脚本 URL"),
                             ("local", "本地 JS 脚本", "填写或选择本地 .js 文件路径"),
@@ -36036,9 +36415,15 @@ fn apply_saved_source(args: &mut Args) {
         return;
     };
     match pref.kind.as_str() {
-        "local" => {
+        "local" | "v2" => {
             let path = PathBuf::from(&pref.url);
             if path.is_file() {
+                if (install_or_path_is_adult(&pref.url, "", false)
+                    || persisted_install_marks_adult(&pref.url, ""))
+                    && !hidden_advanced_mode_enabled()
+                {
+                    return;
+                }
                 args.local = Some(path);
             }
         }
@@ -36540,8 +36925,9 @@ mod v2_catalog_tests {
 
     #[test]
     fn live_v2_cli_excludes_other_sources_and_automation() {
-        // Bare launch uses the cloud V2 script; demo/extra modes are explicit opt-ins.
+        // Bare launch restores a chosen source or stays empty; demo/extra modes are explicit opt-ins.
         assert!(Args::try_parse_from(["fp-app"]).unwrap().selects_v2());
+        assert!(!Args::try_parse_from(["fp-app"]).unwrap().uses_cloud_v2());
         let live = ["fp-app", "--local-v2-config", "source.json"];
         assert!(Args::try_parse_from(live).unwrap().selects_v2());
         for extra in [

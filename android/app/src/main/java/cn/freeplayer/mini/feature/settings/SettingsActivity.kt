@@ -143,9 +143,65 @@ class SettingsActivity : BaseActivity() {
         destination(Page.STORAGE)
         destinations.addRow(SettingActionRow(this, getString(R.string.preferences_updates)) { Router.openUpdate(this) })
         destinations.addRow(SettingActionRow(this, getString(R.string.feedback_title)) { Router.openFeedback(this) })
-        destinations.addRow(SettingActionRow(this, getString(R.string.st_section_about), trailing = BuildConfig.VERSION_NAME) {
+        val aboutRow = SettingActionRow(
+            this,
+            getString(R.string.st_section_about),
+            trailing = BuildConfig.VERSION_NAME,
+        ) {
             Router.openAbout(this)
-        })
+        }
+        destinations.addRow(aboutRow)
+        val hiddenModeHost = Ui.column(this)
+        destinations.addRow(hiddenModeHost)
+        var hiddenModeRow: SettingSwitchRow? = null
+        fun removeHiddenModeRow(animate: Boolean) {
+            val row = hiddenModeRow ?: return
+            hiddenModeRow = null
+            val hadFocus = row.hasFocus()
+            row.animate().cancel()
+            val remove = {
+                (row.parent as? ViewGroup)?.removeView(row)
+                if (hadFocus && aboutRow.parent != null) aboutRow.requestFocus()
+            }
+            if (animate && Ui.motionEnabled(this)) {
+                row.animate().alpha(0f).translationY(-Ui.dp(this, 6).toFloat())
+                    .setDuration(Tokens.motionMicroMs).setInterpolator(Ui.easeInterpolator())
+                    .withEndAction(remove).start()
+            } else {
+                remove()
+            }
+        }
+        fun bindHiddenMode(enabled: Boolean, animate: Boolean = false) {
+            if (!enabled) {
+                removeHiddenModeRow(animate)
+                return
+            }
+            hiddenModeRow?.let {
+                it.setChecked(true)
+                return
+            }
+            val row = SettingSwitchRow(
+                this,
+                getString(R.string.st_hidden_mode),
+                getString(R.string.st_hidden_mode_summary),
+                checked = true,
+            ) { checked ->
+                if (!checked) {
+                    container.settings.setHiddenAdvancedMode(false)
+                    lifecycleScope.launch { container.sources.syncAdultVisibility() }
+                }
+            }
+            hiddenModeRow = row
+            hiddenModeHost.addView(row, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            if (animate && Ui.motionEnabled(this)) {
+                row.alpha = 0f
+                row.translationY = -Ui.dp(this, 6).toFloat()
+                row.animate().alpha(1f).translationY(0f).setDuration(Tokens.motionQuickMs)
+                    .setInterpolator(Ui.easeInterpolator()).start()
+            }
+        }
+        var hiddenModeSeen = settings.hiddenAdvancedMode
+        bindHiddenMode(settings.hiddenAdvancedMode, animate = false)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 // The storage page can reset all preferences while the index is stopped.
@@ -156,6 +212,12 @@ class SettingsActivity : BaseActivity() {
                         progress?.setChecked(value.feedCleanProgress)
                         progress?.visibility = if (value.feedAutoClean) View.VISIBLE else View.GONE
                         saver.setChecked(dataSaver(value))
+                        if (value.hiddenAdvancedMode != hiddenModeSeen) {
+                            hiddenModeSeen = value.hiddenAdvancedMode
+                            bindHiddenMode(value.hiddenAdvancedMode, animate = true)
+                        } else {
+                            bindHiddenMode(value.hiddenAdvancedMode, animate = false)
+                        }
                     }
                 }
                 launch { container.sources.activeRecord.collect { source.setSummary(it?.name.orEmpty()) } }
@@ -223,7 +285,7 @@ class SettingsActivity : BaseActivity() {
             setPadding(0, Ui.dp(this@SettingsActivity, 4), 0, Ui.dp(this@SettingsActivity, 14))
         }
         val applyButton = FpButton(this, getString(R.string.st_font_apply), ButtonStyle.SECONDARY).apply {
-            minimumHeight = Ui.dp(this@SettingsActivity, 46)
+            minimumHeight = Ui.dp(this@SettingsActivity, 48)
             setOnClickListener { recreate() }
         }
         applyWrap.addView(applyButton, Ui.lp())
@@ -454,7 +516,7 @@ class SettingsActivity : BaseActivity() {
             Ui.text(this, getString(R.string.st_clear_data_confirm), if (isTv) 15f else 13f, Tokens.palette(this).textDim, maxLines = 3),
         )
         val clearData = FpButton(this, getString(R.string.st_clear_data), ButtonStyle.DANGER).apply {
-            minimumHeight = Ui.dp(this@SettingsActivity, 46)
+            minimumHeight = Ui.dp(this@SettingsActivity, 48)
             setOnClickListener { confirmClearData() }
         }
         dataWrap.addView(clearData, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -502,6 +564,7 @@ class SettingsActivity : BaseActivity() {
                         clientId = it.clientId,
                         activeSourceId = it.activeSourceId,
                         sourceChosen = it.sourceChosen && it.activeSourceId.isNotBlank(),
+                        hiddenAdvancedMode = it.hiddenAdvancedMode,
                     )
                 }
                 FpToast.show(this@SettingsActivity, getString(R.string.st_data_cleared))

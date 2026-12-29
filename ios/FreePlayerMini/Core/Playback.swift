@@ -168,6 +168,10 @@ actor PlaybackResolver {
 
     private static func playableStreams(in plan: MediaPlan) throws -> [Stream] {
         try plan.extra?.checkPlaybackAccess()
+        let canDecrypt = !plan.decryption.required || plan.decryption.location.lowercased() == "server"
+        if !canDecrypt {
+            throw SourceError("iOS 暂不支持客户端 CENC 解密，请换可播放线路或使用 Android", kind: .unsupported)
+        }
         var seen = Set<String>()
         let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)

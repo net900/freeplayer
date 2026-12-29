@@ -6,7 +6,10 @@ struct AboutView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showUpdate = false
+    @State private var versionTaps = HiddenModeTaps()
+    @State private var progressTaps = 0
     @State private var showLicenses = false
     @State private var showCrashLog = false
     @State private var crashText = ""
@@ -21,8 +24,7 @@ struct AboutView: View {
                             .font(.system(size: 52, weight: .medium))
                             .foregroundStyle(FpColor.accent).frame(height: 72).accessibilityHidden(true)
                         Text("FreePlayer Mini").fpFont(.display).foregroundStyle(FpColor.text)
-                        Text("版本 \(AppInfo.version)（\(AppInfo.build)）")
-                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                        versionUnlockRow
                     }
                     .padding(.top, FpSpacing.x4)
 
@@ -31,7 +33,7 @@ struct AboutView: View {
                         infoRow("源协议", "SourceProtocol V1 / V2")
                         infoRow("脚本运行时", "JavaScriptCore · __FP_SOURCE_V2")
                         infoRow("客户端 ID", settings.settings.clientId)
-                        infoRow("内容源", "由用户添加的 SourceProtocol 脚本或远程网关")
+                        infoRow("内容源", "无默认源。首次启动从官方推荐中选择安装。")
                     }
 
                     infoCard {
@@ -203,6 +205,93 @@ struct AboutView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("当前版本 \(AppInfo.version)（\(AppInfo.build)）。iOS 版本只通过 App Store 更新。")
+        }
+    }
+
+    private var versionText: String {
+        "版本 \(AppInfo.version)（\(AppInfo.build)）"
+    }
+
+    private var versionValue: String {
+        if settings.settings.hiddenAdvancedMode { return "已开启高级模式" }
+        if progressTaps >= 2 { return "高级模式 \(progressTaps)/\(HiddenModeTaps.targetTaps)" }
+        return ""
+    }
+
+    @ViewBuilder
+    private var versionUnlockRow: some View {
+        Button(action: tapVersion) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(versionText)
+                    .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                if settings.settings.hiddenAdvancedMode {
+                    HStack(spacing: 5) {
+                        Image(systemName: FpIcons.check)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(FpColor.accent)
+                            .accessibilityHidden(true)
+                        Text("已开启高级模式")
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.accent)
+                    }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                } else if progressTaps >= 2 {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            ForEach(0..<HiddenModeTaps.targetTaps, id: \.self) { index in
+                                Capsule()
+                                    .fill(index < progressTaps ? FpColor.accent : FpColor.divider)
+                                    .frame(width: 10, height: 3)
+                            }
+                        }
+                        .accessibilityHidden(true)
+                        Text("高级模式 \(progressTaps)/\(HiddenModeTaps.targetTaps)")
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.accent)
+                    }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FpHiddenVersionButtonStyle())
+        .accessibilityLabel(versionText)
+        .accessibilityValue(versionValue)
+        .accessibilityHint(settings.settings.hiddenAdvancedMode ? "高级模式已开启" : "连续点按 5 次进入高级模式")
+        .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
+                   value: settings.settings.hiddenAdvancedMode)
+        .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: progressTaps)
+        .task(id: progressTaps) {
+            guard progressTaps > 0, !settings.settings.hiddenAdvancedMode else { return }
+            try? await Task.sleep(nanoseconds: UInt64(versionTaps.window * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if versionTaps.expire() {
+                withAnimation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion)) {
+                    progressTaps = 0
+                }
+            }
+        }
+    }
+
+    private func tapVersion() {
+        guard !settings.settings.hiddenAdvancedMode else { return }
+        switch versionTaps.tap(alreadyEnabled: false) {
+        case .hint:
+            progressTaps = versionTaps.taps
+            toast.show("再点 3 次进入高级模式")
+        case .enabled:
+            progressTaps = 0
+            settings.setHiddenAdvancedMode(true)
+            Task { await registry.syncAdultVisibility() }
+            toast.show("已开启高级模式")
+        case .none:
+            let count = versionTaps.taps
+            withAnimation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion)) {
+                progressTaps = count
+            }
+            if count >= 3 && count < HiddenModeTaps.targetTaps {
+                UIAccessibility.post(notification: .announcement,
+                                     argument: "高级模式 \(count)/\(HiddenModeTaps.targetTaps)")
+            }
         }
     }
 

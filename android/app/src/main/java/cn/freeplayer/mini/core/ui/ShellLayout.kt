@@ -9,4 +9,8 @@ object ShellLayout {
         isTablet && screenWidthDp >= 600 && screenHeightDp >= 480 -> Navigation.SIDE
         else -> Navigation.BOTTOM
     }
+
+    /** Phone browse pages sit above the text dock; the short-drama feed still draws under it. */
+    fun browseDockInset(bottomNav: Boolean, overlayVideo: Boolean, dockHeight: Int, fallback: Int): Int =
+        if (!bottomNav || overlayVideo) 0 else dockHeight.takeIf { it > 0 } ?: fallback
 }

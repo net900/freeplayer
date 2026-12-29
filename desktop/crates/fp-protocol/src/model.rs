@@ -58,6 +58,11 @@ pub fn double_or(v: Option<&Value>, fallback: f64) -> f64 {
     }
 }
 
+/// A source is 18+ only when `adult` is the JSON boolean `true`.
+pub fn json_marks_adult(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Bool(true)))
+}
+
 /// `boolOr(Object?, [fallback])`.
 pub fn bool_or(v: Option<&Value>, fallback: bool) -> bool {
     match v {
@@ -573,6 +578,8 @@ pub struct SourceManifest {
     /// {comment_id}, {album_id}; a template may also be an absolute URL.
     pub endpoints: BTreeMap<String, String>,
     pub extra: JsonMap,
+    /// True only when the source JSON marks `adult: true`.
+    pub adult: bool,
 }
 
 impl SourceManifest {
@@ -596,6 +603,7 @@ impl SourceManifest {
             decryptors: objects(v.get("decryptors"), DecryptorSpec::from_json),
             endpoints,
             extra: map_or(v.get("extra")),
+            adult: json_marks_adult(v.get("adult")),
         }
     }
 }
@@ -2095,6 +2103,16 @@ mod tests {
         assert_eq!(manifest.endpoints.get("n").map(String::as_str), Some("3"));
         assert_eq!(manifest.brand.unwrap().theme.unwrap().mode, "auto");
         assert_eq!(manifest.auth.unwrap().credential_header, "X-Token");
+        assert!(!manifest.adult);
+    }
+
+    #[test]
+    fn manifest_adult_requires_boolean_true() {
+        assert!(SourceManifest::from_json(&json!({"id": "x", "adult": true})).adult);
+        assert!(!SourceManifest::from_json(&json!({"id": "x"})).adult);
+        assert!(!SourceManifest::from_json(&json!({"id": "x", "adult": false})).adult);
+        assert!(!SourceManifest::from_json(&json!({"id": "x", "adult": "true"})).adult);
+        assert!(!SourceManifest::from_json(&json!({"id": "x", "name": "ThisAv"})).adult);
     }
 
     #[test]

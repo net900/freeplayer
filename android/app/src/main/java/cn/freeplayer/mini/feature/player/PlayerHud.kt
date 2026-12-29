@@ -76,7 +76,7 @@ internal class PlayerHud(context: Context) : FrameLayout(context) {
             translationY = Ui.dp(context, 5).toFloat()
             visibility = VISIBLE
         }
-        animate().alpha(1f).translationY(0f).setDuration(110).start()
+        animate().alpha(1f).translationY(0f).setDuration(Tokens.motionMicroMs).start()
     }
 
     fun dismiss() {
@@ -84,7 +84,7 @@ internal class PlayerHud(context: Context) : FrameLayout(context) {
         animate().cancel()
         dismissing = true
         if (!Ui.motionEnabled(context)) visibility = GONE
-        else animate().alpha(0f).setDuration(110).withEndAction { visibility = GONE }.start()
+        else animate().alpha(0f).setDuration(Tokens.motionMicroMs).withEndAction { visibility = GONE }.start()
     }
 }
 

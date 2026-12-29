@@ -454,6 +454,19 @@ struct FpCardButtonStyle: ButtonStyle {
     }
 }
 
+/// Version-row button: tactile press without moving the surrounding header.
+struct FpHiddenVersionButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.72 : 1)
+            .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? 0.985 : 1, anchor: .leading)
+            .animation(FpMotion.animation(FpMotion.micro, reduceMotion: reduceMotion), value: configuration.isPressed)
+    }
+}
+
 struct FpGhostButtonStyle: ButtonStyle {
     var destructive = false
     @Environment(\.isEnabled) private var isEnabled
@@ -574,6 +587,9 @@ struct FpTabRow: View {
                                 }
                                 .contentShape(Rectangle())
                         }.buttonStyle(FpCardButtonStyle()).id(index)
+                        .buttonStyle(FpCardButtonStyle())
+                        .accessibilityAddTraits(index == selected ? .isSelected : [])
+                        .id(index)
                     }
                 }
                 .padding(.horizontal, FpSpacing.x4)

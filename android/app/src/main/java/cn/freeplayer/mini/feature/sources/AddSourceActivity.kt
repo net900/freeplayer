@@ -60,6 +60,7 @@ class AddSourceActivity : BaseActivity() {
     private var busy = false
     private var recommendedLoading = false
     private var recommendedError = ""
+    private var recommendedCatalog: List<RecommendedSource> = emptyList()
     private var recommended: List<RecommendedSource> = emptyList()
     private var installedRecords: List<SourceRecord> = emptyList()
     private var activeId = ""
@@ -75,6 +76,21 @@ class AddSourceActivity : BaseActivity() {
         val root = FrameLayout(this).apply { background = Ui.atmosphere(context) }
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         column.addView(PageTopBar(this, getString(if (intent.getBooleanExtra(EXTRA_OFFICIAL, false)) R.string.src_official else R.string.src_add_title)))
+        val modeWrap = LinearLayout(this).apply {
+            setPadding(Ui.dp(this@AddSourceActivity, hpad()), Ui.dp(this@AddSourceActivity, 8), Ui.dp(this@AddSourceActivity, hpad()), Ui.dp(this@AddSourceActivity, 4))
+        }
+        val modes = listOf(
+            getString(R.string.src_mode_url),
+            getString(R.string.src_mode_js),
+            getString(R.string.src_mode_recommended),
+        )
+        val initialMode = if (intent.getBooleanExtra(EXTRA_OFFICIAL, false)) 2 else 0
+        modeChips = SelectableChips(this, modes, initialMode) { index -> showMode(index) }
+        modeWrap.addView(android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(modeChips)
+        }, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
+        column.addView(modeWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
@@ -103,8 +119,14 @@ class AddSourceActivity : BaseActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    container.sources.sources.collect { list ->
+                    container.sources.visibleSources.collect { list ->
                         installedRecords = list
+                        renderRecommended()
+                    }
+                }
+                launch {
+                    container.settings.settings.collect {
+                        recommended = container.sources.visibleRecommended(recommendedCatalog)
                         renderRecommended()
                     }
                 }
@@ -124,22 +146,6 @@ class AddSourceActivity : BaseActivity() {
     private fun buildContent(content: LinearLayout) {
         val palette = Tokens.palette(this)
         val isTv = Tokens.isTv(this)
-        val modeWrap = LinearLayout(this).apply {
-            setPadding(Ui.dp(this@AddSourceActivity, hpad()), Ui.dp(this@AddSourceActivity, 8), Ui.dp(this@AddSourceActivity, hpad()), Ui.dp(this@AddSourceActivity, 4))
-        }
-        val modes = listOf(
-            getString(R.string.src_mode_url),
-            getString(R.string.src_mode_js),
-            getString(R.string.src_mode_recommended),
-        )
-        val initialMode = if (intent.getBooleanExtra(EXTRA_OFFICIAL, false)) 2 else 0
-        modeChips = SelectableChips(this, modes, initialMode) { index -> showMode(index) }
-        modeWrap.addView(android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(modeChips)
-        }, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT))
-        content.addView(modeWrap)
-
         val paneWrap = Ui.column(this).apply { setPadding(0, dp(16), 0, dp(8)) }
         urlPane = buildUrlPane()
         jsPane = buildJsPane()
@@ -280,6 +286,19 @@ class AddSourceActivity : BaseActivity() {
             FpToast.show(this, getString(R.string.src_url_invalid))
             return
         }
+        if (scheme.startsWith("http://")) {
+            FpDialog.confirm(
+                this,
+                getString(R.string.src_http_warning_title),
+                getString(R.string.src_http_warning_message),
+                getString(R.string.src_http_warning_continue),
+            ) { submitUrl(url) }
+            return
+        }
+        submitUrl(url)
+    }
+
+    private fun submitUrl(url: String) {
         val isScriptUrl = Uri.parse(url).path?.endsWith(".js", ignoreCase = true) == true
         busy = true
         urlButton.setLoading(true)
@@ -421,14 +440,16 @@ class AddSourceActivity : BaseActivity() {
             if (recommended.isEmpty()) {
                 val cached = container.sources.cachedRecommended()
                 if (!cached.isNullOrEmpty()) {
-                    recommended = cached
+                    recommendedCatalog = cached
+                    recommended = container.sources.visibleRecommended(cached)
                     recommendedLoading = false
                     renderRecommended()
                 }
             }
             val result = container.sources.fetchRecommended()
             result.onSuccess {
-                recommended = it
+                recommendedCatalog = it
+                recommended = container.sources.visibleRecommended(it)
                 recommendedError = ""
             }.onFailure {
                 if (recommended.isEmpty()) recommendedError = it.message ?: getString(R.string.state_error)
@@ -498,7 +519,7 @@ class AddSourceActivity : BaseActivity() {
         head.addView(
             Ui.text(
                 this,
-                source.name.ifBlank { source.id },
+                cn.freeplayer.mini.core.source.displaySourceName(source.name).ifBlank { source.id },
                 if (isTv) 18f else 15f,
                 palette.text,
                 bold = true,

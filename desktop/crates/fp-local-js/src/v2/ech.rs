@@ -1,54 +1,79 @@
-//! DoH + ECH direct HTTPS transport for V2 sources that opt in via
-//! `manifest.ech`. No system DNS, proxy, redirect or plaintext-SNI fallback:
-//! the ECH config list is fetched over DoH (`cloudflare-ech.com` HTTPS RR),
-//! the target name is resolved via DNSPod DoH, and the TLS 1.3 handshake must
-//! report `EchStatus::Accepted`.
+//! ECH transport for V2 sources that opt in via `manifest.ech`.
+//!
+//! HTTPS, DoH, TLS ECH, the sticky edge and the BoringSSL/HTTP-2 pool come from
+//! the vendored LinDo `native-ech` gateway (GPL-3.0); this module keeps the V2
+//! redirect, cookie-jar and manual Cloudflare verification policy.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use rustls::client::{EchConfig, EchMode, EchStatus};
-use rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES;
-use rustls::pki_types::{EchConfigListBytes, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use serde_json::Value;
+use lindo_ech::proxy::GatewayRouteMode;
+use rustls::StreamOwned;
 use url::Url;
 
 use super::{validate_status, V2Error, V2HttpRequest, V2HttpResponse, MAX_RESPONSE_BYTES};
 
-const CONFIG_TTL: Duration = Duration::from_secs(300);
-const CONFIG_STALE_LIMIT: Duration = Duration::from_secs(24 * 3600);
-const DOH_TIMEOUT: Duration = Duration::from_secs(4);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+type HttpResponseParts = (u16, Vec<(String, String)>, Vec<u8>);
 
-/// Curated Cloudflare Anycast edge addresses (fallback when DoH A is empty or
-/// filtered as polluted). DoH results always come first.
-const FALLBACK_EDGE_IPS: &[&str] = &[
-    "172.66.166.61",
-    "104.20.16.234",
-    "104.18.10.118",
-    "172.67.150.25",
-    "104.18.32.47",
-    "104.18.11.118",
-];
+struct GatewayClient {
+    client: reqwest::Client,
+    runtime: tokio::runtime::Runtime,
+}
 
-struct CachedEch {
-    list: Vec<u8>,
-    fetched: Instant,
+/// Starts LinDo's local ECH gateway once and returns a reqwest client that
+/// talks to it through the generated local CA.
+fn gateway_client() -> Result<&'static GatewayClient, V2Error> {
+    static CLIENT: OnceLock<Result<GatewayClient, String>> = OnceLock::new();
+    let entry = CLIENT.get_or_init(|| {
+        let ca_json = lindo_ech::generate_ca_json()?;
+        let value: serde_json::Value =
+            serde_json::from_str(&ca_json).map_err(|e| format!("parse CA JSON: {e}"))?;
+        let cert_pem = value
+            .get("certPem")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "generated CA has no certPem".to_string())?;
+        let key_pem = value
+            .get("keyPem")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "generated CA has no keyPem".to_string())?;
+        let port = lindo_ech::start_gateway_with_mode(
+            cert_pem,
+            key_pem,
+            0,
+            false,
+            GatewayRouteMode::EchDirect,
+        )?;
+        let root = reqwest::Certificate::from_pem(cert_pem.as_bytes())
+            .map_err(|e| format!("load generated CA: {e}"))?;
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+            .map_err(|e| format!("configure gateway proxy: {e}"))?;
+        let client = reqwest::Client::builder()
+            .proxy(proxy)
+            .add_root_certificate(root)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("build gateway client: {e}"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("fp-native-ech")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build gateway runtime: {e}"))?;
+        Ok(GatewayClient { client, runtime })
+    });
+    entry
+        .as_ref()
+        .map_err(|e| V2Error::host(format!("V2 native ECH gateway unavailable: {e}")))
 }
 
 #[derive(Clone)]
 pub struct EchClient {
-    config: Arc<Mutex<Option<CachedEch>>>,
-    ips: Arc<Mutex<HashMap<String, (Instant, Vec<Ipv4Addr>)>>>,
     cookies: Arc<Mutex<HashMap<String, BTreeMap<String, String>>>>,
     cookie_path: PathBuf,
 }
@@ -64,13 +89,10 @@ impl EchClient {
         let cookie_path = ech_cookie_path();
         let cookies = load_cookie_store(&cookie_path);
         Self {
-            config: Arc::new(Mutex::new(None)),
-            ips: Arc::new(Mutex::new(HashMap::new())),
             cookies: Arc::new(Mutex::new(cookies)),
             cookie_path,
         }
     }
-
     pub async fn send(
         self,
         request: V2HttpRequest,
@@ -221,7 +243,7 @@ impl EchClient {
         raw_url: &str,
         headers: &[(String, String)],
         body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), V2Error> {
+    ) -> Result<HttpResponseParts, V2Error> {
         let url = Url::parse(raw_url).map_err(|_| V2Error::host("invalid proxy URL"))?;
         let host = url
             .host_str()
@@ -242,6 +264,7 @@ impl EchClient {
         Ok(result)
     }
 
+
     fn fetch_raw(
         &self,
         method: &str,
@@ -250,170 +273,69 @@ impl EchClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         timeout: Duration,
-    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), V2Error> {
-        let mut attempts_ips = self.resolve_target(host);
-        if attempts_ips.is_empty() {
-            return Err(V2Error::host("V2 ECH DNS returned no public addresses"));
-        }
-        attempts_ips.dedup();
-
-        let mut last_error = V2Error::host("V2 ECH request failed");
-        for round in 0..2 {
-            let list = match self.config_list(round > 0) {
-                Ok(list) => list,
-                Err(error) => {
-                    last_error = error;
-                    break;
-                }
-            };
-            let config = match ech_config(host, &list) {
-                Ok(config) => Arc::new(config),
-                Err(_) => {
-                    self.invalidate();
-                    last_error = V2Error::host("V2 ECH config is invalid");
-                    continue;
-                }
-            };
-            for ip in &attempts_ips {
-                match self.try_ip(ip, host, path, method, headers, body, timeout, &config) {
-                    Ok(Some(response)) => return Ok(response),
-                    Ok(None) => continue,
-                    Err(EchOutcome::Rejected) => {
-                        self.invalidate();
-                        last_error = V2Error::host("V2 ECH was rejected");
-                        break;
-                    }
-                    Err(EchOutcome::Failed) => continue,
-                }
+    ) -> Result<HttpResponseParts, V2Error> {
+        lindo_ech::proxy::add_mitm_host(host);
+        let gateway = gateway_client()?;
+        let url = format!("https://{host}{path}");
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| V2Error::host("V2 ECH invalid method"))?;
+        let mut forwarded: Vec<(String, String)> = Vec::with_capacity(headers.len() + 1);
+        let mut has_encoding = false;
+        for (name, value) in headers {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host" | "connection" | "content-length" | "transfer-encoding"
+            ) {
+                continue;
             }
+            if lower == "accept-encoding" {
+                has_encoding = true;
+            }
+            forwarded.push((name.clone(), value.clone()));
         }
-        Err(last_error)
+        if !has_encoding {
+            forwarded.push(("Accept-Encoding".into(), "identity".into()));
+        }
+        let body = body.map(|bytes| bytes.to_vec());
+        gateway.runtime.block_on(async {
+            let mut builder = gateway.client.request(method, &url);
+            for (name, value) in &forwarded {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            if let Some(body) = body {
+                builder = builder.body(body);
+            }
+            let mut response = builder
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| V2Error::host(format!("V2 ECH request failed: {e}")))?;
+            let status = response.status().as_u16();
+            let response_headers: Vec<(String, String)> = response
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_owned(),
+                        value.to_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect();
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| V2Error::host(format!("V2 ECH response failed: {e}")))?
+            {
+                if body.len() + chunk.len() > MAX_RESPONSE_BYTES + 64 * 1024 {
+                    return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok((status, response_headers, body))
+        })
     }
-
-    fn try_ip(
-        &self,
-        ip: &Ipv4Addr,
-        host: &str,
-        path: &str,
-        method: &str,
-        headers: &[(String, String)],
-        body: Option<&[u8]>,
-        timeout: Duration,
-        config: &Arc<ClientConfig>,
-    ) -> Result<Option<(u16, Vec<(String, String)>, Vec<u8>)>, EchOutcome> {
-        let addr = SocketAddr::new(IpAddr::V4(*ip), 443);
-        let mut tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| EchOutcome::Failed)?;
-        let _ = tcp.set_read_timeout(Some(timeout.min(HANDSHAKE_TIMEOUT)));
-        let _ = tcp.set_write_timeout(Some(timeout.min(HANDSHAKE_TIMEOUT)));
-        let server_name = ServerName::try_from(host.to_owned()).map_err(|_| EchOutcome::Failed)?;
-        let mut conn = ClientConnection::new(config.clone(), server_name).map_err(|_| EchOutcome::Failed)?;
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT.min(timeout);
-        while conn.is_handshaking() {
-            if Instant::now() >= deadline {
-                return Err(EchOutcome::Failed);
-            }
-            match conn.complete_io(&mut tcp) {
-                Ok(_) => {}
-                Err(_) => {
-                    // An ECH rejection ends the handshake with a protocol error
-                    // before acceptance; refresh the config and retry.
-                    return Err(if conn.ech_status() == EchStatus::Accepted {
-                        EchOutcome::Failed
-                    } else {
-                        EchOutcome::Rejected
-                    });
-                }
-            }
-        }
-        if conn.ech_status() != EchStatus::Accepted {
-            return Err(EchOutcome::Rejected);
-        }
-        let _ = tcp.set_read_timeout(Some(timeout));
-        let _ = tcp.set_write_timeout(Some(timeout));
-        let mut stream = StreamOwned::new(conn, tcp);
-        let request = build_http_request(host, path, method, headers, body);
-        if stream.write_all(&request).is_err() || stream.flush().is_err() {
-            return Err(EchOutcome::Failed);
-        }
-        let mut raw = Vec::new();
-        let limit = MAX_RESPONSE_BYTES + 64 * 1024;
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if raw.len() + n > limit {
-                        return Err(EchOutcome::Failed);
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if raw.is_empty() {
-                        return Err(EchOutcome::Failed);
-                    }
-                    break;
-                }
-                Err(_) => {
-                    if raw.is_empty() {
-                        return Err(EchOutcome::Failed);
-                    }
-                    break;
-                }
-            }
-        }
-        let (status, response_headers, body) = parse_http_response(&raw).map_err(|_| EchOutcome::Failed)?;
-        if body.len() > MAX_RESPONSE_BYTES {
-            return Err(EchOutcome::Failed);
-        }
-        Ok(Some((status, response_headers, body)))
-    }
-
-    fn invalidate(&self) {
-        if let Ok(mut guard) = self.config.lock() {
-            *guard = None;
-        }
-    }
-
-    fn config_list(&self, refresh: bool) -> Result<Vec<u8>, V2Error> {
-        if !refresh {
-            if let Ok(guard) = self.config.lock() {
-                if let Some(cached) = guard.as_ref() {
-                    if cached.fetched.elapsed() < CONFIG_TTL {
-                        return Ok(cached.list.clone());
-                    }
-                }
-            }
-        }
-        match fetch_ech_config_list() {
-            Ok(list) => {
-                if let Ok(mut guard) = self.config.lock() {
-                    *guard = Some(CachedEch {
-                        list: list.clone(),
-                        fetched: Instant::now(),
-                    });
-                }
-                Ok(list)
-            }
-            Err(error) => {
-                // A stale list can still work briefly if DoH is temporarily
-                // unreachable; ECH rejection above still forces a fresh round.
-                if let Ok(guard) = self.config.lock() {
-                    if let Some(cached) = guard.as_ref() {
-                        if cached.fetched.elapsed() < CONFIG_STALE_LIMIT {
-                            return Ok(cached.list.clone());
-                        }
-                    }
-                }
-                Err(error)
-            }
-        }
-    }
-
     fn apply_stored_cookies(&self, host: &str, headers: &mut Vec<(String, String)>) {
         let stored = self
             .cookies
@@ -422,6 +344,9 @@ impl EchClient {
             .and_then(|map| map.get(host).cloned())
             .unwrap_or_default();
         let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in stored {
+            merged.insert(name, value);
+        }
         if let Some(index) = headers
             .iter()
             .position(|(name, _)| name.eq_ignore_ascii_case("cookie"))
@@ -435,9 +360,6 @@ impl EchClient {
                     }
                 }
             }
-        }
-        for (name, value) in stored {
-            merged.insert(name, value);
         }
         if !merged.is_empty() {
             let value = merged
@@ -591,337 +513,6 @@ impl EchClient {
         verified.load(Ordering::Acquire) || self.has_clearance(host)
     }
 
-    fn resolve_target(&self, host: &str) -> Vec<Ipv4Addr> {
-        if let Ok(guard) = self.ips.lock() {
-            if let Some((at, ips)) = guard.get(host) {
-                if at.elapsed() < CONFIG_TTL && !ips.is_empty() {
-                    return ips.clone();
-                }
-            }
-        }
-        let mut out = Vec::new();
-        if let Ok(ips) = fetch_doh_ips(host) {
-            for ip in ips {
-                if is_public_ipv4(&ip) && !out.contains(&ip) {
-                    out.push(ip);
-                }
-            }
-        }
-        for raw in FALLBACK_EDGE_IPS {
-            if let Ok(ip) = raw.parse::<Ipv4Addr>() {
-                if !out.contains(&ip) {
-                    out.push(ip);
-                }
-            }
-        }
-        if let Ok(mut guard) = self.ips.lock() {
-            guard.insert(host.to_owned(), (Instant::now(), out.clone()));
-        }
-        out
-    }
-}
-
-enum EchOutcome {
-    Failed,
-    Rejected,
-}
-
-impl From<V2Error> for EchOutcome {
-    fn from(_: V2Error) -> Self {
-        EchOutcome::Failed
-    }
-}
-
-fn ech_config(_host: &str, list: &[u8]) -> Result<ClientConfig, ()> {
-    let ech = EchConfig::new(EchConfigListBytes::from(list), ALL_SUPPORTED_SUITES).map_err(|_| ())?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let roots = root_store();
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_ech(EchMode::Enable(ech))
-        .map_err(|_| ())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(config)
-}
-
-fn root_store() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    roots
-}
-
-fn plain_tls_get(ip: Ipv4Addr, sni: &str, path: &str) -> Result<Vec<u8>, ()> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| ())?
-        .with_root_certificates(root_store())
-        .with_no_client_auth();
-    let addr = SocketAddr::new(IpAddr::V4(ip), 443);
-    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| ())?;
-    let _ = tcp.set_read_timeout(Some(DOH_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(DOH_TIMEOUT));
-    let server_name = ServerName::try_from(sni.to_owned()).map_err(|_| ())?;
-    let conn = ClientConnection::new(Arc::new(config), server_name).map_err(|_| ())?;
-    let mut stream = StreamOwned::new(conn, tcp);
-    let headers: Vec<(String, String)> = vec![
-        ("Host".into(), sni.to_owned()),
-        ("Accept".into(), "application/dns-json".into()),
-        ("Accept-Encoding".into(), "identity".into()),
-        ("Connection".into(), "close".into()),
-    ];
-    let request = build_http_request(sni, path, "GET", &headers, None);
-    stream.write_all(&request).map_err(|_| ())?;
-    stream.flush().map_err(|_| ())?;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len() + n > 256 * 1024 {
-                    return Err(());
-                }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            Err(_) => {
-                if raw.is_empty() {
-                    return Err(());
-                }
-                break;
-            }
-        }
-    }
-    let (status, _headers, body) = parse_http_response(&raw)?;
-    if status != 200 {
-        return Err(());
-    }
-    Ok(body)
-}
-
-fn doh_json(sni: &str, path: &str, ips: &[&str]) -> Result<Value, V2Error> {
-    for raw in ips {
-        let Ok(ip) = raw.parse::<Ipv4Addr>() else {
-            continue;
-        };
-        if let Ok(body) = plain_tls_get(ip, sni, path) {
-            if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-                return Ok(value);
-            }
-        }
-    }
-    Err(V2Error::host("V2 ECH DoH request failed"))
-}
-
-fn fetch_ech_config_list() -> Result<Vec<u8>, V2Error> {
-    let value = doh_json(
-        "dns.alidns.com",
-        "/resolve?name=cloudflare-ech.com&type=HTTPS",
-        &["223.5.5.5", "223.6.6.6"],
-    )?;
-    let answers = value
-        .get("Answer")
-        .and_then(Value::as_array)
-        .ok_or_else(|| V2Error::host("V2 ECH DoH answer is missing"))?;
-    for answer in answers {
-        let record_type = answer.get("type").and_then(Value::as_u64).unwrap_or(0);
-        if record_type != 65 {
-            continue;
-        }
-        let Some(data) = answer.get("data").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(start) = data.find("ech=\"") else {
-            continue;
-        };
-        let rest = &data[start + 5..];
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        let encoded = &rest[..end];
-        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-            continue;
-        };
-        if raw.len() < 4 {
-            continue;
-        }
-        let has_prefix = (raw[0] == 0xfe && raw[1] == 0x0d)
-            || (raw[2] == 0xfe && raw[3] == 0x0d);
-        if has_prefix {
-            return Ok(raw);
-        }
-    }
-    Err(V2Error::host("V2 ECH config has no ech parameter"))
-}
-
-fn fetch_doh_ips(host: &str) -> Result<Vec<Ipv4Addr>, V2Error> {
-    let path = format!("/dns-query?name={host}&type=A");
-    let value = doh_json("doh.pub", &path, &["1.12.12.12", "120.53.53.53"])?;
-    let answers = value
-        .get("Answer")
-        .and_then(Value::as_array)
-        .ok_or_else(|| V2Error::host("V2 ECH DNS answer is missing"))?;
-    let mut out = Vec::new();
-    for answer in answers {
-        if answer.get("type").and_then(Value::as_u64) != Some(1) {
-            continue;
-        }
-        if let Some(ip) = answer
-            .get("data")
-            .and_then(Value::as_str)
-            .and_then(|raw| raw.parse::<Ipv4Addr>().ok())
-        {
-            out.push(ip);
-        }
-    }
-    if out.is_empty() {
-        return Err(V2Error::host("V2 ECH DNS returned no addresses"));
-    }
-    Ok(out)
-}
-
-fn is_public_ipv4(ip: &Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
-    !matches!(
-        [a, b],
-        [0, _] | [10, _] | [100, 64..=127] | [127, _] | [169, 254] | [172, 16..=31]
-            | [192, 0] | [192, 2] | [192, 88] | [192, 168] | [198, 18] | [198, 19]
-            | [198, 51] | [203, 0]
-    ) && a < 224
-}
-
-fn canonical_header_name(name: &str) -> String {
-    match name.to_ascii_lowercase().as_str() {
-        "host" => "Host".into(),
-        "user-agent" => "User-Agent".into(),
-        "accept" => "Accept".into(),
-        "accept-language" => "Accept-Language".into(),
-        "accept-encoding" => "Accept-Encoding".into(),
-        "referer" => "Referer".into(),
-        "origin" => "Origin".into(),
-        "content-type" => "Content-Type".into(),
-        "cookie" => "Cookie".into(),
-        "connection" => "Connection".into(),
-        _ => name.to_string(),
-    }
-}
-
-fn build_http_request(
-    host: &str,
-    path: &str,
-    method: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(512 + body.map_or(0, |b| b.len()));
-    out.extend_from_slice(format!("{method} {path} HTTP/1.1
-").as_bytes());
-    out.extend_from_slice(format!("Host: {host}
-").as_bytes());
-    let mut seen_ua = false;
-    for (name, value) in headers {
-        let lower = name.to_ascii_lowercase();
-        if lower == "accept-encoding"
-            || lower == "content-length"
-            || lower == "connection"
-            || lower == "host"
-        {
-            continue;
-        }
-        if lower == "user-agent" {
-            seen_ua = true;
-        }
-        out.extend_from_slice(format!("{}: {value}
-", canonical_header_name(name)).as_bytes());
-    }
-    if !seen_ua {
-        out.extend_from_slice(
-            b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
-",
-        );
-    }
-    out.extend_from_slice(b"Accept-Encoding: identity
-Connection: close
-");
-    if let Some(body) = body {
-        out.extend_from_slice(format!("Content-Length: {}
-", body.len()).as_bytes());
-    }
-    out.extend_from_slice(b"
-");
-    if let Some(body) = body {
-        out.extend_from_slice(body);
-    }
-    out
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<(String, String)>, Vec<u8>), ()> {
-    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or(())?;
-    let head = std::str::from_utf8(&raw[..head_end]).map_err(|_| ())?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or(())?;
-    let mut parts = status_line.split_whitespace();
-    let _version = parts.next().ok_or(())?;
-    let status: u16 = parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut response_headers = Vec::new();
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim().to_string();
-        let value = value.trim().to_string();
-        let lower = name.to_ascii_lowercase();
-        if lower == "content-length" {
-            content_length = value.parse().ok();
-        } else if lower == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        }
-        response_headers.push((name, value));
-    }
-    let body_raw = &raw[head_end + 4..];
-    let body = if chunked {
-        decode_chunked(body_raw)?
-    } else if let Some(length) = content_length {
-        let mut body = body_raw.to_vec();
-        if body.len() > length {
-            body.truncate(length);
-        }
-        body
-    } else {
-        body_raw.to_vec()
-    };
-    Ok((status, response_headers, body))
-}
-
-fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let line_end = raw[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or(())?
-            + pos;
-        let line = std::str::from_utf8(&raw[pos..line_end]).map_err(|_| ())?;
-        let size_text = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| ())?;
-        pos = line_end + 2;
-        if size == 0 {
-            break;
-        }
-        if pos + size > raw.len() {
-            return Err(());
-        }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size;
-        if raw.get(pos..pos + 2) != Some(b"\r\n") {
-            return Err(());
-        }
-        pos += 2;
-    }
-    Ok(out)
 }
 
 const DEFAULT_ECH_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -1289,6 +880,7 @@ fn launch_verification_browser(
     Some((child, profile))
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,15 +899,5 @@ mod tests {
             .expect("ECH fetch");
         assert_eq!(response.status, 200);
         assert!(response.body.contains("DLDSS-604"));
-    }
-
-    #[test]
-    fn public_ipv4_filter_rejects_local_and_documentation_ranges() {
-        for blocked in ["10.0.0.1", "127.0.0.1", "172.16.0.1", "192.168.1.1", "203.0.113.1", "224.0.0.1"] {
-            assert!(!is_public_ipv4(&blocked.parse().unwrap()), "{blocked}");
-        }
-        for public in ["104.26.6.212", "172.67.73.157"] {
-            assert!(is_public_ipv4(&public.parse().unwrap()), "{public}");
-        }
     }
 }

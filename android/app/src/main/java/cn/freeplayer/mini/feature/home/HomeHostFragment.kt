@@ -12,6 +12,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import cn.freeplayer.mini.MiniApp
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.source.isHongguoV2Source
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
 import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.MainActivity
@@ -97,6 +98,7 @@ class HomeHostFragment : Fragment() {
                 // init(); re-evaluate once it reports ready so a default_page
                 // of home.feed still switches the home shape.
                 launch { container.sources.status.collect { sync(container.sources.active.value) } }
+                launch { container.sources.initialized.collect { sync(container.sources.active.value) } }
             }
         }
         sync(container.sources.active.value)
@@ -188,10 +190,10 @@ class HomeHostFragment : Fragment() {
             currentKey = key
             return
         }
-        val next: Fragment = if (key.substringAfterLast('|') == "short") {
-            HomeFeedFragment()
-        } else {
-            ShowcaseHomeFragment()
+        val next: Fragment = when (key.substringAfterLast('|')) {
+            "none" -> NoSourceFragment()
+            "short" -> HomeFeedFragment()
+            else -> ShowcaseHomeFragment()
         }
         val transaction = childFragmentManager.beginTransaction()
         if (existing == null) {
@@ -205,6 +207,7 @@ class HomeHostFragment : Fragment() {
     }
 
     private fun keyFor(adapter: SourceAdapter?): String {
+        if (adapter == null && container.sources.awaitingSourceChoice()) return "none|none"
         val id = adapter?.record?.id ?: container.sources.activeRecord.value?.id?.takeIf { it.isNotBlank() }
             ?: container.settings.settings.value.activeSourceId.ifBlank { "hongguo-v2" }
         val short = adapter?.isShortDramaHome() ?: (id == "hongguo" || id == "hongguo-v2" || id.startsWith("hongguo-v2_"))

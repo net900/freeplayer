@@ -10,6 +10,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil.dispose
@@ -125,7 +126,7 @@ class FpStateView @JvmOverloads constructor(
             alpha = 1f
             return
         }
-        animate().alpha(0f).setDuration(140).withEndAction {
+        animate().alpha(0f).setDuration(Tokens.motionPressUpMs).withEndAction {
             visibility = GONE
             alpha = 1f
         }.start()
@@ -142,7 +143,7 @@ class FpStateView @JvmOverloads constructor(
             alpha = 0f
             visibility = VISIBLE
         }
-        animate().alpha(1f).setDuration(200).start()
+        animate().alpha(1f).setDuration(Tokens.motionQuickMs).start()
     }
 
     private fun bindAction(text: String?, onAction: (() -> Unit)?) {
@@ -172,7 +173,9 @@ class FpChip @JvmOverloads constructor(
         letterSpacing = 0.03f
         gravity = Gravity.CENTER
         minHeight = Ui.dp(context, 48)
-        setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0)
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        setPadding(Ui.dp(context, 12), 0, Ui.dp(context, 12), 0)
         isFocusable = true
         isClickable = true
         paint()
@@ -180,8 +183,11 @@ class FpChip @JvmOverloads constructor(
     }
 
     fun setSelectedChip(value: Boolean) {
-        if (isSelected == value) return
         isSelected = value
+        ViewCompat.setStateDescription(
+            this,
+            context.getString(if (value) R.string.state_selected else R.string.state_not_selected),
+        )
         paint()
     }
 
@@ -219,6 +225,7 @@ class FpChipRow(context: Context) : android.widget.HorizontalScrollView(context)
     }
 
     fun setChips(labels: List<String>, selectedIndex: Int, onSelect: (Int) -> Unit) {
+        val focused = row.findFocus()?.let { it as? TextView }?.text?.toString()
         row.removeAllViews()
         labels.forEachIndexed { index, label ->
             val chip = FpChip(context, label)
@@ -229,6 +236,16 @@ class FpChipRow(context: Context) : android.widget.HorizontalScrollView(context)
                 topMargin = Ui.dp(context, 4)
                 bottomMargin = Ui.dp(context, 4)
             })
+        }
+        if (focused != null) {
+            if (labels.isEmpty()) return
+            val target = (0 until row.childCount).firstOrNull {
+                (row.getChildAt(it) as? TextView)?.text?.toString() == focused
+            } ?: selectedIndex.takeIf { it in labels.indices } ?: 0
+            val targetView = row.getChildAt(target)
+            if (!targetView.requestFocus()) {
+                row.post { if (targetView.parent === row) targetView.requestFocus() }
+            }
         }
     }
 }

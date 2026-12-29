@@ -401,7 +401,11 @@ object DiscoverFilterSheet {
                 val options = visibleOptions(group)
                 if (options.isEmpty()) return@forEach
                 if (group.title.isNotBlank()) {
-                    val title = Ui.text(context, group.title, 14f, palette.text, bold = true)
+                    val title = Ui.text(context, group.title, 14f, palette.text, bold = true, maxLines = 2).apply {
+                        if (android.os.Build.VERSION.SDK_INT >= 23) {
+                            breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_BALANCED
+                        }
+                    }
                     body.addView(title, LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,

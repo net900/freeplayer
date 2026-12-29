@@ -49,6 +49,7 @@ import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.feature.settings.styleBrowseInput
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
+import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.FpButton
 import cn.freeplayer.mini.core.ui.widget.FpChip
 import cn.freeplayer.mini.core.ui.widget.FpStateView
@@ -1073,6 +1074,7 @@ internal class BrowserLoginPane(
         stateListAnimator = null
         if (Build.VERSION.SDK_INT >= 26) defaultFocusHighlightEnabled = false
         setOnClickListener { onOpen() }
+        FocusHelper.attach(this, 1.03f)
     }
     internal val status = Ui.text(context, "", bodySize, palette.text, bold = true).apply {
         accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE

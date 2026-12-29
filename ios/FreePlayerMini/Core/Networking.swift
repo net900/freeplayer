@@ -34,9 +34,14 @@ final class HTTPClient {
         blockRedirects: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
         var attempt = 0
+        var verified = false
+        var verifiedUserAgent: String?
         while true {
             var prepared = request
             prepared.timeoutInterval = timeout
+            if let verifiedUserAgent {
+                prepared.setValue(verifiedUserAgent, forHTTPHeaderField: "User-Agent")
+            }
             if let cookieStore, let url = prepared.url {
                 let cookie = cookieStore.header(for: url)
                 if !cookie.isEmpty {
@@ -44,6 +49,7 @@ final class HTTPClient {
                 }
             }
             do {
+                let result: (Data, HTTPURLResponse)
                 if blockRedirects {
                     // Browser-login requests are rare and short; keep the
                     // simple async seekable stream for the strict no-redirect path.
@@ -64,15 +70,32 @@ final class HTTPClient {
                         }
                         data.append(byte)
                     }
-                    if let url = http.url ?? prepared.url { cookieStore?.absorb(http, url: url) }
-                    return (data, http)
+                    result = (data, http)
+                } else {
+                    // Chunked delegate collection instead of iterating AsyncBytes
+                    // one byte at a time (multi-MB feed responses paid a suspension
+                    // per byte). Limits are enforced before and while receiving.
+                    let task = session.dataTask(with: prepared)
+                    result = try await redirects.fetch(task, limit: Self.maxBodyBytes)
                 }
-                // Chunked delegate collection instead of iterating AsyncBytes
-                // one byte at a time (multi-MB feed responses paid a suspension
-                // per byte). Limits are enforced before and while receiving.
-                let task = session.dataTask(with: prepared)
-                let (data, http) = try await redirects.fetch(task, limit: Self.maxBodyBytes)
+                let (data, http) = result
                 if let url = http.url ?? prepared.url { cookieStore?.absorb(http, url: url) }
+                if let cookieStore, !verified, let url = prepared.url,
+                   CloudflareChallenge.matches(http, data: data) {
+                    // One manual verification per send: drop the rejected ticket,
+                    // let the WebView mint a fresh one, then retry once.
+                    verified = true
+                    cookieStore.dropClearance()
+                    let userAgent = prepared.value(forHTTPHeaderField: "User-Agent")
+                        ?? CloudflareChallenge.fallbackUserAgent
+                    let cookies = await CloudflareVerify.shared.verify(url: url, userAgent: userAgent)
+                    guard let cookies, !cookies.isEmpty else {
+                        throw SourceError("需要人工安全验证，请完成验证后重试", kind: .network)
+                    }
+                    cookieStore.absorb(cookies, for: url)
+                    verifiedUserAgent = userAgent
+                    continue
+                }
                 return (data, http)
             } catch let error as SourceError {
                 throw error
@@ -352,6 +375,10 @@ final class CookieStore {
         }
         guard !fields.isEmpty else { return }
         let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        absorb(parsed, for: url)
+    }
+
+    func absorb(_ parsed: [HTTPCookie], for url: URL) {
         guard !parsed.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
@@ -367,6 +394,21 @@ final class CookieStore {
         }
         if list.count > 200 { list.removeFirst(list.count - 200) }
         cookies[host] = list
+    }
+
+    /// Drops rejected Cloudflare clearance tickets before a fresh one is minted.
+    func dropClearance() {
+        lock.lock()
+        defer { lock.unlock() }
+        for host in Array(cookies.keys) {
+            guard let list = cookies[host] else { continue }
+            let kept = list.filter { $0.name != "cf_clearance" }
+            if kept.isEmpty {
+                cookies.removeValue(forKey: host)
+            } else if kept.count != list.count {
+                cookies[host] = kept
+            }
+        }
     }
 
     func clear() {

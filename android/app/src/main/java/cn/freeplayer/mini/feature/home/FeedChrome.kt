@@ -185,7 +185,7 @@ internal class FeedChrome(context: Context) : FrameLayout(context) {
         val target = if (clean) 0f else 1f
         if (animated && isAttachedToWindow && Ui.motionEnabled(context)) {
             visibility = VISIBLE
-            animate().alpha(target).setDuration(if (clean) 240L else 160L).withEndAction {
+            animate().alpha(target).setDuration(if (clean) Tokens.motionSheetMs else Tokens.motionQuickMs).withEndAction {
                 if (hidden) visibility = INVISIBLE
             }.start()
         } else {

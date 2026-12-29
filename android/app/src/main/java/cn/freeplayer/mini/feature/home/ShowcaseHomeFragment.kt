@@ -33,6 +33,8 @@ import cn.freeplayer.mini.core.source.isFavoriteAuthError
 import cn.freeplayer.mini.core.source.usesHongguoCloudFavorites
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Router
+import cn.freeplayer.mini.core.ui.awaitingSourceChoice
+import cn.freeplayer.mini.core.ui.showNeedSource
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.storage.LibraryEntry
@@ -52,6 +54,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 internal fun SourceAdapter.hasCatalogHero(): Boolean = supports(Cap.HERO) && (!isShortDramaHome() || isHongguoV2Source)
+
+/** After the hero scrolls away, keep posters below the status bar, cutout, and a small gap. */
+internal fun homeScrolledTopInset(tv: Boolean, scrollY: Int, threshold: Int, safeTop: Int, extra: Int): Int {
+    if (tv || scrollY <= threshold) return 0
+    return (safeTop + extra).coerceAtLeast(extra)
+}
 
 /** The feed owns all recommendations; the stage, rank and releases have separate endpoints. */
 open class ShowcaseHomeFragment : Fragment() {
@@ -146,7 +154,7 @@ open class ShowcaseHomeFragment : Fragment() {
             setPadding(0, 0, 0, Ui.dp(context, when {
                 Tokens.isTv(context) -> 48
                 Tokens.isTablet(context) -> 32
-                else -> 120
+                else -> 24
             }))
         }
         scroll.addView(
@@ -167,13 +175,15 @@ open class ShowcaseHomeFragment : Fragment() {
         stage = ShowcaseStage(context, hero)
         content.addView(stage, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0))
         content.addView(channelLane, rowWrapperLp())
-        body.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+        body.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, _, oldRight, _ ->
             // Use the whole opening, including the temporary no-banner chrome, to avoid
             // resizing the artwork just because that row moved into the scroll content.
+            val widthChanged = right - left != oldRight - oldLeft
             val target = bannerHeight(right - left, bottom - top + chrome.height)
-            if (target > 0 && stage.layoutParams.height != target) {
+            if (target > 0 && (stage.layoutParams.height <= 0 || widthChanged)) {
                 stage.layoutParams = stage.layoutParams.apply { height = target }
             }
+            scroll.post { fitFirstShelf() }
         }
         noticeBar = buildNoticeBar()
         content.addView(noticeBar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -184,6 +194,7 @@ open class ShowcaseHomeFragment : Fragment() {
 
         sections = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sections, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        sections.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitFirstShelf() }
 
         if (tv) {
             (scroll as TvCatalogScroll).also {
@@ -208,11 +219,22 @@ open class ShowcaseHomeFragment : Fragment() {
             val bars = WindowInsetsCompat.toWindowInsetsCompat(insets).getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
-            val base = when { tv -> 48; Tokens.isTablet(context) -> 32; else -> 98 }
-            root.setPadding(bars.left, 0, bars.right, 0)
+            val base = when { tv -> 48; Tokens.isTablet(context) -> 32; else -> 24 }
             safeTop = if (tv) 0 else bars.top
+            val scrolledTop = homeScrolledTopInset(
+                tv = tv,
+                scrollY = scroll.scrollY,
+                threshold = Ui.dp(context, 8),
+                safeTop = safeTop,
+                extra = Ui.dp(context, 8),
+            )
+            root.setPadding(bars.left, scrolledTop, bars.right, 0)
+            root.clipToPadding = true
+            root.clipChildren = true
             renderOpening()
-            content.setPadding(0, 0, 0, Ui.dp(context, base) + bars.bottom)
+            val extraBottom = if (tv || Tokens.isTablet(context)) bars.bottom else 0
+            content.setPadding(0, 0, 0, Ui.dp(context, base) + extraBottom)
+            applyScrolledStatusInset(scroll.scrollY)
             insets
         }
         root.requestApplyInsets()
@@ -227,6 +249,7 @@ open class ShowcaseHomeFragment : Fragment() {
         val threshold = Ui.dp(context, 420)
         scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             hero.updateExposure()
+            applyScrolledStatusInset(scrollY)
             if (scrollY + scroll.height >= content.height - threshold) maybeLoadMore()
         }
 
@@ -400,6 +423,69 @@ open class ShowcaseHomeFragment : Fragment() {
         }
         chrome.setPadding(0, safeTop, 0, 0)
         chrome.visibility = if (!hasBanner && (safeTop > 0 || channels.visibility == View.VISIBLE || search != null)) View.VISIBLE else View.GONE
+    }
+
+    /** After the hero leaves, keep scrolled rows below the status bar. */
+    private fun applyScrolledStatusInset(scrollY: Int) {
+        if (Tokens.isTv(requireContext()) || !::scroll.isInitialized) return
+        if (safeTop <= 0) {
+            val insets = androidx.core.view.ViewCompat.getRootWindowInsets(scroll)
+            safeTop = insets?.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout(),
+            )?.top ?: 0
+            if (safeTop <= 0) safeTop = Ui.dp(requireContext(), 28)
+        }
+        val top = homeScrolledTopInset(
+            tv = false,
+            scrollY = scrollY,
+            threshold = Ui.dp(requireContext(), 8),
+            safeTop = safeTop,
+            extra = Ui.dp(requireContext(), 8),
+        )
+        val root = view as? ViewGroup
+        if (root != null && root.paddingTop != top) {
+            root.setPadding(root.paddingLeft, top, root.paddingRight, root.paddingBottom)
+        }
+        root?.clipToPadding = true
+        root?.clipChildren = true
+        if (scroll.paddingTop != 0) {
+            scroll.setPadding(scroll.paddingLeft, 0, scroll.paddingRight, scroll.paddingBottom)
+        }
+        scroll.clipToPadding = true
+        scroll.clipChildren = true
+    }
+
+    /** Keep the first poster shelf, including titles, fully above the dock. */
+    private fun fitFirstShelf() {
+        if (!isAdded || Tokens.isTv(requireContext()) || Tokens.isTablet(requireContext())) return
+        if (!::scroll.isInitialized || scroll.scrollY > 0 || stage.visibility != View.VISIBLE) return
+        val viewport = scroll.height
+        if (viewport <= 0 || body.width <= 0) return
+        var shelfBottom = 0
+        val sectionsTop = sections.top
+        for (i in 0 until sections.childCount) {
+            val child = sections.getChildAt(i)
+            if (child.visibility != View.VISIBLE || child.height <= 0) continue
+            val top = sectionsTop + child.top
+            if (top < viewport) shelfBottom = maxOf(shelfBottom, sectionsTop + child.bottom)
+        }
+        if (shelfBottom <= 0 && feedRowHost?.visibility == View.VISIBLE) {
+            shelfBottom = (feedRowHost?.bottom ?: 0) + sectionsTop
+        }
+        if (shelfBottom <= 0) return
+        val maxHero = bannerHeight(body.width, viewport + chrome.height)
+        val minHero = Ui.dp(requireContext(), 148)
+        val gap = Ui.dp(requireContext(), 44)
+        val current = stage.layoutParams.height.takeIf { it > 0 } ?: maxHero
+        val overflow = shelfBottom + gap - viewport
+        val target = if (overflow > 0) {
+            (current - overflow).coerceIn(minHero, maxHero)
+        } else {
+            current.coerceAtMost(maxHero)
+        }
+        if (target > 0 && stage.layoutParams.height != target) {
+            stage.layoutParams = stage.layoutParams.apply { height = target }
+        }
     }
 
     private fun resetSourceContent(keepFeed: Boolean = false) {
@@ -609,7 +695,7 @@ open class ShowcaseHomeFragment : Fragment() {
         host.addView(header, rowWrapperLp().apply {
             leftMargin = sidePadding()
             rightMargin = sidePadding() - Ui.dp(context, 10)
-            topMargin = Ui.dp(context, if (tv) 20 else 12)
+            topMargin = Ui.dp(context, if (tv) 20 else 16)
         })
         val edge = sidePadding()
         val recycler = RecyclerView(context).apply {
@@ -658,11 +744,15 @@ open class ShowcaseHomeFragment : Fragment() {
             }, Ui.lp())
         }
         if (adapter.supports(Cap.CATEGORY)) {
-            categoryShortcuts(adapter).filter { it.tag.isNotBlank() }.forEach { shortcut ->
+            val shortcuts = categoryShortcuts(adapter).filter { it.tag.isNotBlank() }
+            shortcuts.forEach { shortcut ->
                 channel(shortcut.title) { Router.openCategory(context, shortcut.title, shortcut.tag) }
             }
-            val all = getString(R.string.nav_category)
-            channel(all) { Router.openCategory(context, all) }
+            // Keep the catch-all Categories chip off a source-language genre row.
+            if (shortcuts.isEmpty()) {
+                val all = getString(R.string.nav_category)
+                channel(all) { Router.openCategory(context, all) }
+            }
         } else if (adapter.supports(Cap.FEED)) {
             val tabs = adapter.feedTabs(getString(R.string.fp_home_picks))
             if (tabs.size > 1) tabs.forEachIndexed { index, tab ->
@@ -672,7 +762,6 @@ open class ShowcaseHomeFragment : Fragment() {
                 }
             }
         }
-        if (adapter.supports(Cap.CALENDAR)) channel(getString(R.string.nav_calendar)) { Router.openCalendar(context) }
         channels.removeAllViews()
         channels.addView(row, Ui.frameLp())
         channels.visibility = if (row.childCount > 0) View.VISIBLE else View.GONE
@@ -853,6 +942,9 @@ open class ShowcaseHomeFragment : Fragment() {
             val status = sourceStatus
             if (status is SourceStatus.Error) {
                 showErrorState(status.message)
+            } else if (container.sources.awaitingSourceChoice()) {
+                stateView.showNeedSource(requireContext())
+                stateView.setSecondaryAction(null, null)
             } else {
                 showLoadingState()
             }

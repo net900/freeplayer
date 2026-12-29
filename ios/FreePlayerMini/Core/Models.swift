@@ -212,6 +212,7 @@ struct SourceRecord: Identifiable, Hashable {
     var isGateway: Bool { kind == .gateway }
     var isLocalJs: Bool { kind == .localJs }
     var needsRemoteGateway: Bool { kind == .gateway && baseUrl.trimmingCharacters(in: .whitespaces).isEmpty }
+    var isAdultSource: Bool { manifestJsonMarksAdult(manifestJson) }
 
     static let clientIdHeader = "X-Client-Id"
 }
@@ -290,6 +291,7 @@ struct SourceManifest {
     var endpoints: [String: String]
     var theme: SourceTheme?
     var raw: JSONObject?
+    var adult: Bool = false
 
     func supports(_ cap: String) -> Bool {
         Self.matches(capability: cap, in: capabilities)
@@ -352,7 +354,8 @@ struct SourceManifest {
             auth: auth,
             endpoints: json.stringMap("endpoints"),
             theme: theme,
-            raw: json
+            raw: json,
+            adult: jsonMarksAdult(json)
         )
     }
 
@@ -360,7 +363,7 @@ struct SourceManifest {
         SourceManifest(
             id: id, name: name, version: "", protocolVersion: "1", description: "",
             icon: "", capabilities: capabilities, auth: nil, endpoints: [:],
-            theme: nil, raw: nil
+            theme: nil, raw: nil, adult: false
         )
     }
 }

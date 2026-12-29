@@ -169,7 +169,7 @@ internal class EpisodePages(context: Context, private val tv: Boolean, private v
                 ink.mark(cell, isCurrent)
                 if (isDone) {
                     cell.text = "✓ $label"
-                    cell.contentDescription = cell.contentDescription.toString() + "，" +
+                    cell.contentDescription = cell.contentDescription.toString() + ", " +
                         context.getString(R.string.detail_episode_watched)
                 }
                 if (isCurrent) {

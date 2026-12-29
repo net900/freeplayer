@@ -376,6 +376,7 @@ class FeedPlaybackController(
     fun onNetworkChanged() {
         if (released) return
         unmeteredCheckedAt = null
+        environment.onNetworkChanged()
         planCache.clear()
         if (!selectionStarted || items.isEmpty()) return
         val position = slots[current]?.player?.currentPosition?.coerceAtLeast(0L) ?: 0L
