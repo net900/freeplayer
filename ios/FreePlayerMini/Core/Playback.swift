@@ -268,6 +268,9 @@ final class BackgroundTaskToken {
 enum PlaybackEngine {
     private static var audioOwners = Set<String>()
     private static var idleTimerOwners = Set<String>()
+    private static let audioLock = NSLock()
+    private static let audioQueue = DispatchQueue(label: "cn.freeplayer.mini.audio.session", qos: .userInitiated)
+    private static var audioGeneration = 0
 
     static var isPictureInPictureSupported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported()
@@ -283,6 +286,9 @@ enum PlaybackEngine {
 
     static func activateAudioSession(owner: String) {
         audioOwners.insert(owner)
+        audioLock.lock()
+        audioGeneration &+= 1
+        audioLock.unlock()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback,
                                  options: [.allowAirPlay, .allowBluetoothA2DP])
@@ -292,7 +298,31 @@ enum PlaybackEngine {
     static func deactivateAudioSession(owner: String) {
         audioOwners.remove(owner)
         guard audioOwners.isEmpty else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        audioLock.lock()
+        audioGeneration &+= 1
+        let generation = audioGeneration
+        audioLock.unlock()
+        // setActive(false) can block the main thread for a noticeable time on
+        // pause. Run it off-main and skip if another owner activated meanwhile,
+        // so the feed pause icon appears on the very next frame.
+        audioQueue.async {
+            audioLock.lock()
+            let current = audioGeneration
+            audioLock.unlock()
+            guard current == generation else { return }
+            let session = AVAudioSession.sharedInstance()
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            // A quick pause -> play tap while setActive(false) was in flight
+            // bumped the generation; restore the session for the new owner.
+            audioLock.lock()
+            let after = audioGeneration
+            audioLock.unlock()
+            if after != generation {
+                try? session.setCategory(.playback, mode: .moviePlayback,
+                                         options: [.allowAirPlay, .allowBluetoothA2DP])
+                try? session.setActive(true)
+            }
+        }
     }
 
     static func holdIdleTimer(_ owner: String) {
