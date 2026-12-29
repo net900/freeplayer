@@ -495,7 +495,7 @@ struct FeedView: View {
     }
 
     private func pagerGesture(height: CGFloat, topGuard: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 18)
+        DragGesture(minimumDistance: 14)
             .onChanged { value in
                 guard !animating else { return }
                 // Pulling down from the status bar / notch is a system gesture,
@@ -518,10 +518,13 @@ struct FeedView: View {
                 }
                 let vertical = value.translation.height
                 let predicted = value.predictedEndTranslation.height
-                let threshold = height * 0.22
-                if vertical < -threshold || predicted < -height * 0.5 {
+                // Short-drama feeds should switch on a light flick, not a
+                // quarter-screen drag. Keep a small guard against tap jitter.
+                let threshold = min(64, max(40, height * 0.06))
+                let flick = threshold * 1.4
+                if vertical < -threshold || predicted < -flick {
                     advance(1, height: height)
-                } else if vertical > threshold || predicted > height * 0.5 {
+                } else if vertical > threshold || predicted > flick {
                     advance(-1, height: height)
                 } else {
                     withAnimation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion)) { dragOffset = 0 }
