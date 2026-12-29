@@ -78,6 +78,7 @@ struct SourcesView: View {
         .sheet(isPresented: $showAdd) {
             AddSourceView()
                 .environmentObject(registry)
+                .environmentObject(navigation)
                 .environmentObject(toast)
                 .presentationDetents([.large])
         }
@@ -218,13 +219,17 @@ struct SourcesView: View {
             return
         }
         if record.needsRemoteGateway { showGateway = true; return }
-        if registry.activeRecord?.id == record.id && registry.status == .ready { dismiss(); return }
+        if registry.activeRecord?.id == record.id && registry.status == .ready {
+            navigation.returnHomeAfterSourceSwitch()
+            dismiss()
+            return
+        }
         busyId = record.id
         Task {
             await registry.select(record.id)
             busyId = ""
             if registry.status == .ready {
-                navigation.resetAll()
+                navigation.returnHomeAfterSourceSwitch()
                 dismiss()
             } else {
                 toast.show(registry.status.message.isEmpty ? "切换失败" : registry.status.message)
@@ -377,6 +382,7 @@ struct SourceSwitcherSheet: View {
     private func switchTo(_ record: SourceRecord) {
         guard busyId.isEmpty else { return }
         if registry.activeRecord?.id == record.id && registry.status == .ready {
+            navigation.returnHomeAfterSourceSwitch()
             switcher.isPresented = false
             return
         }
@@ -389,7 +395,7 @@ struct SourceSwitcherSheet: View {
             await registry.select(record.id)
             busyId = ""
             if registry.status == .ready {
-                navigation.resetAll()
+                navigation.returnHomeAfterSourceSwitch()
                 switcher.isPresented = false
             } else {
                 toast.show(registry.status.message.isEmpty ? "切换失败" : registry.status.message)
@@ -496,7 +502,7 @@ struct RemoteGatewaySheet: View {
             let record = try await registry.addProtocol(url: url)
             await registry.select(record.id)
             if registry.status == .ready {
-                navigation.resetAll()
+                navigation.returnHomeAfterSourceSwitch()
                 toast.show("远程网关已连接")
                 dismiss()
                 onConnected?()
@@ -512,6 +518,7 @@ struct RemoteGatewaySheet: View {
 
 struct AddSourceView: View {
     @EnvironmentObject private var registry: SourceRegistry
+    @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.dismiss) private var dismiss
     @State private var mode: Int
@@ -939,6 +946,7 @@ struct AddSourceView: View {
                 await registry.select(record.id, persist: true)
                 if registry.status == .ready {
                     toast.show("已安装并切换 \(record.name)")
+                    navigation.returnHomeAfterSourceSwitch()
                 } else {
                     toast.show("已安装 \(record.name)")
                 }
@@ -956,6 +964,7 @@ struct AddSourceView: View {
         await registry.select(record.id, persist: true)
         if registry.status == .ready {
             toast.show("已切换到 \(record.name)")
+            navigation.returnHomeAfterSourceSwitch()
             dismiss()
         } else {
             toast.show(registry.status.message.isEmpty ? "切换失败" : registry.status.message)

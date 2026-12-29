@@ -241,7 +241,9 @@ struct PersonView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: FpSpacing.x4) {
                         ForEach(vm.works) { item in
-                            FpPosterCard(item: item, width: nil) { open(item) }
+                            FpPosterCard(item: item, width: nil,
+                                         previewEnabled: source.uiManifest.display.hoverPreview,
+                                         previewMuted: source.uiManifest.display.previewMuted) { open(item) }
                         }
                     }
                     .padding(.horizontal, FpSpacing.x4)

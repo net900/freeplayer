@@ -1131,7 +1131,9 @@ struct DetailView: View {
                         LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                             ForEach(items) { item in
                                 if onPlay == nil {
-                                    FpPosterCard(item: item, width: shelfPosterWidth) {
+                                    FpPosterCard(item: item, width: shelfPosterWidth,
+                                                 previewEnabled: source.uiManifest.display.hoverPreview,
+                                                 previewMuted: source.uiManifest.display.previewMuted) {
                                         navigation.openDetail(item)
                                     }
                                 } else {
@@ -1316,7 +1318,9 @@ struct DetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                             ForEach(visible) { item in
-                                FpPosterCard(item: item, width: shelfPosterWidth) {
+                                FpPosterCard(item: item, width: shelfPosterWidth,
+                                             previewEnabled: source.uiManifest.display.hoverPreview,
+                                             previewMuted: source.uiManifest.display.previewMuted) {
                                     navigation.openDetail(item)
                                 }
                             }

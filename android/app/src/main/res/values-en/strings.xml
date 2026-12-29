@@ -152,10 +152,10 @@
     <string name="player_replay">Replay</string>
     <string name="player_error">Playback failed</string>
     <string name="player_error_decode">This device cannot decode this video</string>
-    <string name="speed_hold_hint">2× speed · swipe up or down to lock 2×</string>
-    <string name="speed_locked_hint">2× locked · swipe up or down to unlock</string>
+    <string name="speed_hold_hint">2× speed · swipe up to lock 2×</string>
+    <string name="speed_locked_hint">2× locked · swipe down to exit 2×</string>
     <string name="speed_release_lock">Release to lock 2×</string>
-    <string name="speed_release_unlock">Release to unlock 2×</string>
+    <string name="speed_release_unlock">Release to exit 2×</string>
     <string name="speed_locked_toast">Locked at 2× speed</string>
     <string name="speed_unlocked_toast">Restored normal speed</string>
     <string name="speed_lock_badge">2× locked</string>

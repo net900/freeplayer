@@ -3953,6 +3953,8 @@ struct App {
     feed_seen_cursors: HashSet<String>,
     feed_epoch: u64,
     feed_more_loading: bool,
+    feed_more_failed: bool,
+    feed_end_hint_at: Option<std::time::Instant>,
     suggest_task: Option<tokio::task::JoinHandle<()>>,
     search_revision: u64,
     focus_search: bool,
@@ -4622,6 +4624,8 @@ impl App {
             feed_seen_cursors: HashSet::new(),
             feed_epoch: 0,
             feed_more_loading: false,
+            feed_more_failed: false,
+            feed_end_hint_at: None,
             suggest_task: None,
             search_revision: 0,
             focus_search: false,
@@ -5588,10 +5592,12 @@ impl App {
                                 .collect();
                             self.feed_next = page.next;
                             self.feed_seen_cursors.clear();
+                            self.feed_more_failed = false;
                             self.silent_feed_error = false;
                         }
                         Err(error) => {
                             self.feed_next.clear();
+                            self.feed_more_failed = false;
                             if self.silent_feed_error {
                                 self.silent_feed_error = false;
                             } else if self.account.is_none()
@@ -5617,6 +5623,7 @@ impl App {
                     self.feed_more_loading = false;
                     match result {
                         Ok(page) => {
+                            self.feed_more_failed = false;
                             let mut seen: HashSet<String> =
                                 self.feed.iter().map(|item| item.id.clone()).collect();
                             let fresh: Vec<Item> = page
@@ -5636,6 +5643,7 @@ impl App {
                         Err(error) => {
                             self.feed_seen_cursors.remove(&cursor);
                             self.feed_next.clear();
+                            self.feed_more_failed = true;
                             if self.account.is_none()
                                 && is_login_required_error(&error)
                                 && self.supports_account()
@@ -8284,6 +8292,7 @@ impl App {
             self.hero_prev_index = None;
             self.feed_loading = false;
             self.feed_more_loading = false;
+            self.feed_more_failed = false;
         }
     }
 
@@ -9342,6 +9351,7 @@ impl App {
             self.hero_timer = 0.0;
             self.feed_loading = false;
             self.feed_more_loading = false;
+            self.feed_more_failed = false;
             return;
         }
         if let Some(cached) = self.feed_cache.remove(&channel) {
@@ -9364,6 +9374,7 @@ impl App {
             self.hero_timer = 0.0;
             self.feed_loading = false;
             self.feed_more_loading = false;
+            self.feed_more_failed = false;
             return;
         }
         self.fetch_feed(channel);
@@ -9387,6 +9398,7 @@ impl App {
         self.feed_next.clear();
         self.feed_seen_cursors.clear();
         self.feed_more_loading = false;
+        self.feed_more_failed = false;
         self.feed_loading = true;
         if channel_changed {
             // The previous tab's items must not render (or request previews)
@@ -9400,6 +9412,7 @@ impl App {
             self.feed_next.clear();
             self.feed_loading = false;
             self.feed_more_loading = false;
+            self.feed_more_failed = false;
             return;
         }
         if channel == "follow" && self.catalog.is_v2() {
@@ -12927,6 +12940,8 @@ impl App {
         self.hero_timer = 0.0;
         self.feed_loading = false;
         self.feed_more_loading = false;
+        self.feed_more_failed = false;
+        self.feed_end_hint_at = None;
         self.detail = None;
         self.player = None;
         self.screen = Screen::Home;
@@ -16457,6 +16472,7 @@ impl App {
         // Wheel / arrow keys move through the feed like the reference's
         // vertical pager.
         let mut next = index;
+        let mut at_end_attempt = false;
         let scroll = if home_shortcuts {
             ui.input(|i| i.smooth_scroll_delta.y)
         } else {
@@ -16469,12 +16485,20 @@ impl App {
         let up = home_shortcuts
             && ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::PageUp));
         if down {
-            next = (index + 1).min(self.feed.len() - 1);
+            if index + 1 < self.feed.len() {
+                next = index + 1;
+            } else {
+                at_end_attempt = true;
+            }
         } else if up {
             next = index.saturating_sub(1);
         } else if self.feed_wheel_at.elapsed() >= Duration::from_millis(450) {
             if scroll < -1.0 {
-                next = (index + 1).min(self.feed.len() - 1);
+                if index + 1 < self.feed.len() {
+                    next = index + 1;
+                } else {
+                    at_end_attempt = true;
+                }
                 self.feed_wheel_at = std::time::Instant::now();
             } else if scroll > 1.0 {
                 next = index.saturating_sub(1);
@@ -16514,6 +16538,22 @@ impl App {
                     ));
                 });
                 ui.ctx().request_repaint();
+            }
+        }
+        if at_end_attempt {
+            let show = self
+                .feed_end_hint_at
+                .map_or(true, |at| at.elapsed() >= Duration::from_millis(1_200));
+            if show {
+                self.feed_end_hint_at = Some(std::time::Instant::now());
+                if self.feed_more_loading || (!self.feed_next.is_empty() && !self.feed_more_failed) {
+                    self.notify(ToastKind::Info, "正在准备下一部…");
+                    ui.ctx().request_repaint();
+                } else if self.feed_more_failed {
+                    self.notify(ToastKind::Error, "加载失败，请稍后重试");
+                } else {
+                    self.notify(ToastKind::Info, "没有更多了");
+                }
             }
         }
     }
@@ -23575,8 +23615,13 @@ impl App {
         let mut right = body.right() - 24.0;
         let quality_label = if quality == "local" {
             "本地".to_string()
+        } else if quality.trim().is_empty()
+            || quality.trim().eq_ignore_ascii_case("auto")
+            || quality.trim().eq_ignore_ascii_case("highest")
+        {
+            "自动".to_string()
         } else {
-            quality.clone()
+            resolution_quality_label(&quality).unwrap_or_else(|| quality.clone())
         };
         let speed_label = match speed {
             value if (value - 0.5).abs() < 0.01 => "0.5×".to_string(),
@@ -31621,6 +31666,44 @@ fn stream_is_hls(stream: &Stream, source_url: &str) -> bool {
         || matches!(container.as_str(), "hls" | "m3u8" | "mpegurl")
 }
 
+/// Convert dimension-style quality names (`1920x1080`, `1920×1080`, `1080p`,
+/// `1080`) to a compact `1080P` label; custom names like `蓝光` stay intact.
+fn resolution_quality_label(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let split = lower
+        .split_once('x')
+        .or_else(|| text.split_once('×'))
+        .or_else(|| text.split_once('X'));
+    if let Some((left, right)) = split {
+        let l = left.trim();
+        let r = right.trim();
+        if (3..=4).contains(&l.len())
+            && (3..=4).contains(&r.len())
+            && l.chars().all(|c| c.is_ascii_digit())
+            && r.chars().all(|c| c.is_ascii_digit())
+        {
+            if let (Ok(a), Ok(b)) = (l.parse::<i64>(), r.parse::<i64>()) {
+                if a > 0 && b > 0 {
+                    return Some(format!("{}P", a.min(b)));
+                }
+            }
+        }
+    }
+    let digits = lower.strip_suffix('p').unwrap_or(&lower);
+    if (3..=4).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(height) = digits.parse::<i64>() {
+            if height > 0 {
+                return Some(format!("{height}P"));
+            }
+        }
+    }
+    None
+}
+
 fn quality_height(quality: &str) -> i64 {
     let digits: String = quality.chars().filter(|ch| ch.is_ascii_digit()).collect();
     digits
@@ -34630,22 +34713,34 @@ fn quality_choices(streams: &[Stream]) -> Vec<QualityChoice> {
         .filter(|stream| stream_playable(stream))
         .enumerate()
     {
-        let base = if !stream.quality.trim().is_empty() {
-            stream.quality.trim().to_string()
+        let raw_quality = stream.quality.trim();
+        let height_label = if stream.width > 0 && stream.height > 0 {
+            Some(format!("{}P", stream.width.min(stream.height)))
         } else if stream.height > 0 {
-            format!("{}P", stream.height)
+            Some(format!("{}P", stream.height))
+        } else {
+            None
+        };
+        let label = if !raw_quality.is_empty() {
+            resolution_quality_label(raw_quality).unwrap_or_else(|| raw_quality.to_string())
+        } else if let Some(label) = height_label.clone() {
+            label
         } else {
             format!("线路 {}", index + 1)
         };
+        let base = if !raw_quality.is_empty() {
+            raw_quality.to_string()
+        } else {
+            label.clone()
+        };
         // Selection travels as the quality string, so expose only the first
         // playable stream per quality (the same one playback_stream picks).
-        if !seen.insert(base.to_ascii_lowercase()) {
+        if !seen.insert(label.to_ascii_lowercase()) {
             continue;
         }
-        let label = base.clone();
         let mut details = Vec::new();
-        if stream.height > 0 {
-            details.push(format!("{}P", stream.height));
+        if let Some(height_label) = height_label {
+            details.push(height_label);
         }
         if !stream.codec.trim().is_empty() {
             details.push(stream.codec.trim().to_ascii_uppercase());

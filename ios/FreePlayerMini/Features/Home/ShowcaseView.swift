@@ -614,7 +614,9 @@ struct ShowcaseView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                     ForEach(items) { item in
-                        FpPosterCard(item: item, width: cardWidth, showBadge: false) {
+                        FpPosterCard(item: item, width: cardWidth, showBadge: false,
+                                     previewEnabled: source.uiManifest.display.hoverPreview,
+                                     previewMuted: source.uiManifest.display.previewMuted) {
                             openItem(item)
                         }
                     }

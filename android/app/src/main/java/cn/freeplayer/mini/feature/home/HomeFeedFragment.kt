@@ -4,6 +4,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -11,6 +12,7 @@ import androidx.fragment.app.Fragment
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
+import androidx.recyclerview.widget.RecyclerView
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.core.view.WindowInsetsCompat
@@ -68,6 +70,9 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
     private var dataSaverHintShown = false
     private var restoredPosition: Int? = null
     private var restoredSourceId: String? = null
+    private var feedTailTouchInstalled = false
+    private var feedTailDownY = 0f
+    private var feedTailHintAt = 0L
     private var networkWatcher: NetworkChangeWatcher? = null
     private var networkKey: String? = null
 
@@ -226,6 +231,7 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
             },
         )
         pager.adapter = adapter
+        installFeedTailTouchHint()
         val tv = Tokens.isTv(context)
         if (tv) setupTvKeys()
         pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -303,8 +309,12 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     val last = (adapter?.itemCount ?: 0) - 1
-                    if (last >= 0 && pager.currentItem < last) {
-                        pager.setCurrentItem(pager.currentItem + 1, Ui.motionEnabled(requireContext()))
+                    if (last >= 0) {
+                        if (pager.currentItem < last) {
+                            pager.setCurrentItem(pager.currentItem + 1, Ui.motionEnabled(requireContext()))
+                        } else {
+                            showFeedTailHint()
+                        }
                     }
                     true
                 }
@@ -325,6 +335,59 @@ class HomeFeedFragment : Fragment(), FeedPageView.Actions {
                 else -> false
             }
         }
+    }
+
+    /**
+     * ViewPager2 snaps back when the user drags past the last card. Watch the
+     * internal RecyclerView so that pull explains whether more is loading,
+     * failed, or the feed really ended instead of feeling like a dead end.
+     */
+    private fun installFeedTailTouchHint() {
+        if (feedTailTouchInstalled) return
+        val list = pager.getChildAt(0) as? RecyclerView
+        if (list == null) {
+            pager.post { installFeedTailTouchHint() }
+            return
+        }
+        feedTailTouchInstalled = true
+        list.addOnItemTouchListener(object : RecyclerView.OnItemTouchListener {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> feedTailDownY = e.rawY
+                    MotionEvent.ACTION_MOVE -> {
+                        val ctx = context ?: return false
+                        val threshold = Ui.dp(ctx, 48).toFloat()
+                        if (lastItems.isNotEmpty() &&
+                            feedTailDownY - e.rawY > threshold &&
+                            !rv.canScrollVertically(1)) {
+                            feedTailDownY = e.rawY
+                            showFeedTailHint()
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> feedTailDownY = 0f
+                }
+                return false
+            }
+
+            override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) = Unit
+            override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) = Unit
+        })
+    }
+
+    private fun showFeedTailHint() {
+        if (!isResumed || isHidden || lastItems.isEmpty()) return
+        val ctx = context ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - feedTailHintAt < 1_200L) return
+        feedTailHintAt = now
+        val state = vm.state.value
+        val message = if (state.loading || state.loadingMore || state.canLoadMore) {
+            if (!state.loading && !state.loadingMore) vm.loadMore()
+            ctx.getString(R.string.feed_loading_next)
+        } else {
+            ctx.getString(R.string.state_no_more)
+        }
+        cn.freeplayer.mini.core.ui.widget.FpToast.show(ctx, message)
     }
 
     private fun sameCards(a: List<Item>, b: List<Item>): Boolean {

@@ -65,38 +65,37 @@ enum FpColor {
         })
     }
 
-    // A warm charcoal canvas with a sand-gold accent, matching the app icon.
-    // Flat surfaces and transparent icons keep content in focus; only the
-    // floating bottom navigation uses glass.
-    static let bg = dynamic(dark: 0x090B10, light: 0xF4F2EC)
-    static let canvasTop = dynamic(dark: 0x11141C, light: 0xFBF9F5)
-    static let canvasBottom = dynamic(dark: 0x07080C, light: 0xECE8DF)
-    static let glowWarm = dynamic(dark: 0xE9C18E, light: 0xC99B63)
-    static let glowCool = dynamic(dark: 0x6F8BC4, light: 0x9AAED0)
-    static let surfaceRaised = dynamic(dark: 0x141821, light: 0xFFFFFF)
-    static let surfaceMuted = dynamic(dark: 0x0F1219, light: 0xF7F5F0)
-    static let surfaceStrong = dynamic(dark: 0x1C212D, light: 0xECE8DF)
-    static let surfaceElevated = dynamic(dark: 0x202533, light: 0xFFFFFF)
-    static let text = dynamic(dark: 0xF7F5F0, light: 0x15130F)
-    static let text2 = dynamic(dark: 0xB3B6C2, light: 0x59574F)
-    static let text3 = dynamic(dark: 0x777B8A, light: 0x8C887E)
-    static let accent = dynamic(dark: 0xEBC592, light: 0x77552B)
-    static let accentSoft = dynamic(dark: 0x3A2E1D, light: 0xEFE3D1)
-    static let onAccent = dynamic(dark: 0x1B1409, light: 0xFFFFFF)
+    // Neutral black/white canvas: pure monochrome accents, cool gray surfaces
+    // and no warm sand/gold tint, especially in light mode.
+    static let bg = dynamic(dark: 0x08080A, light: 0xF2F3F6)
+    static let canvasTop = dynamic(dark: 0x101114, light: 0xFBFBFD)
+    static let canvasBottom = dynamic(dark: 0x050506, light: 0xE7E9EE)
+    static let glowWarm = dynamic(dark: 0xD9DCE3, light: 0xFFFFFF)
+    static let glowCool = dynamic(dark: 0x69707D, light: 0xC9CED8)
+    static let surfaceRaised = dynamic(dark: 0x15161A, light: 0xFFFFFF)
+    static let surfaceMuted = dynamic(dark: 0x101114, light: 0xF4F5F8)
+    static let surfaceStrong = dynamic(dark: 0x1E2025, light: 0xE8EAEF)
+    static let surfaceElevated = dynamic(dark: 0x23252B, light: 0xFFFFFF)
+    static let text = dynamic(dark: 0xFAFAFA, light: 0x0B0B0D)
+    static let text2 = dynamic(dark: 0xB4B7BE, light: 0x5B5F66)
+    static let text3 = dynamic(dark: 0x7C8088, light: 0x8A8E95)
+    static let accent = dynamic(dark: 0xFFFFFF, light: 0x111111)
+    static let accentSoft = dynamic(dark: 0x2A2C31, light: 0xE9EAED)
+    static let onAccent = dynamic(dark: 0x000000, light: 0xFFFFFF)
     static let danger = dynamic(dark: 0xF29C9C, light: 0xB23A3A)
     static let success = dynamic(dark: 0x8FE0B1, light: 0x2D7A50)
     static let warning = dynamic(dark: 0xF3CA7E, light: 0x9A6A17)
     static let info = dynamic(dark: 0x91C9F5, light: 0x2D6194)
     static let purple = dynamic(dark: 0xCBAAF0, light: 0x6A3E9E)
     static let pink = dynamic(dark: 0xF3ACC5, light: 0x9E3B65)
-    static let divider = dynamic(dark: 0x282D3A, light: 0xE4E0D7)
-    static let borderStrong = dynamic(dark: 0x3B4254, light: 0xC9C5BB)
-    static let glass = dynamic(dark: 0x161A24, light: 0xFFFFFF)
+    static let divider = dynamic(dark: 0x2B2D33, light: 0xE0E2E6)
+    static let borderStrong = dynamic(dark: 0x3F424A, light: 0xC5C8CE)
+    static let glass = dynamic(dark: 0x141518, light: 0xFFFFFF)
     static let cinemaBg = Color.black
     static let cinemaPanel = dynamic(dark: 0x14161B, light: 0x14161B)
     static let cinemaText = Color.white
     static let cinemaText2 = Color.white.opacity(0.72)
-    static let cinemaAccent = dynamic(dark: 0xE9C18E, light: 0xE9C18E)
+    static let cinemaAccent = dynamic(dark: 0xFFFFFF, light: 0xFFFFFF)
 
     static func dynamic(dark: UInt32, light: UInt32, alpha: Double = 1) -> Color {
         Color(uiColor: UIColor { traits in
@@ -1063,17 +1062,41 @@ struct FpPosterCard: View {
     var subtitle: String = ""
     var width: CGFloat? = 116
     var showBadge = true
+    var previewEnabled = false
+    var previewMuted = false
     var action: () -> Void
     @Environment(\.fpDisplay) private var display
+    @ObservedObject private var previewCenter = FpCardPreviewCenter.shared
 
     private var landscape: Bool { display.landscape() }
+    private var previewing: Bool { previewEnabled && previewCenter.activeItemId == item.id }
+
+    private func handleTap() {
+        guard previewEnabled, !item.previewURL.isEmpty else {
+            action()
+            return
+        }
+        if previewCenter.activeItemId == item.id {
+            previewCenter.stop()
+            action()
+        } else {
+            previewCenter.start(itemId: item.id, urlString: item.previewURL,
+                                muted: previewMuted, onFailure: action)
+        }
+    }
 
     var body: some View {
-        Button(action: action) {
+        Button(action: handleTap) {
             VStack(alignment: .leading, spacing: 7) {
                 FpRemoteImage(url: item.cover,
                               ratio: landscape ? 16.0 / 9.0 : 3.0 / 4.0,
                               fallbackTitle: item.title)
+                    .overlay {
+                        if previewing {
+                            PlayerLayerView(player: previewCenter.player, gravity: .resizeAspectFill)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .overlay(alignment: .topLeading) {
                         if showBadge, display.showBadges, !badgeText.isEmpty {
                             Text(badgeText)
@@ -1103,6 +1126,18 @@ struct FpPosterCard: View {
                             .init(color: Color.black.opacity(0.34), location: 1)
                         ], startPoint: .top, endPoint: .bottom)
                     }
+                    .overlay(alignment: .center) {
+                        if previewing && previewCenter.loading {
+                            HStack(spacing: 5) {
+                                ProgressView().tint(.white).scaleEffect(0.8)
+                                Text("预览加载中…").fpFont(.micro).foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 28)
+                            .background(Color.black.opacity(0.58), in: Capsule())
+                            .allowsHitTesting(false)
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1128,6 +1163,7 @@ struct FpPosterCard: View {
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel(accessibleLabel)
+        .onDisappear { previewCenter.stopIfActive(item.id) }
     }
 
     private var subtitleText: String {

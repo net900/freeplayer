@@ -110,7 +110,7 @@ struct OfficialSourcesView: View {
                 await registry.select(record.id, persist: true, chosen: true)
             }
             if registry.status == .ready {
-                navigation.resetAll()
+                navigation.returnHomeAfterSourceSwitch()
                 toast.show("已选择 \(source.name)")
                 if allowsDismiss { dismiss() }
             } else if !registry.status.message.isEmpty {

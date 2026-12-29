@@ -533,6 +533,7 @@ struct FeedView: View {
         guard !animating else { return }
         let target = vm.current + direction
         guard vm.items.indices.contains(target) else {
+            if direction > 0 { showEndOfFeedHint() }
             withAnimation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion)) { dragOffset = 0 }
             return
         }
@@ -551,6 +552,19 @@ struct FeedView: View {
             }
             dragOffset = 0
             animating = false
+        }
+    }
+
+    /// Swiping past the last card used to snap back with no explanation.
+    /// Say whether more is loading, failed, or the feed really ended.
+    private func showEndOfFeedHint() {
+        if vm.loadingMore || vm.loading || vm.canLoadMore {
+            if !vm.loadingMore && !vm.loading { vm.loadMore() }
+            toast.show("正在准备下一部…")
+        } else if vm.error != nil {
+            toast.show("加载失败，请稍后重试")
+        } else {
+            toast.show("没有更多了")
         }
     }
 

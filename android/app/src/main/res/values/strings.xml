@@ -165,10 +165,10 @@
     <string name="player_error">播放失败</string>
     <string name="player_error_decode">当前设备无法解码此视频</string>
     <string name="player_error_decode_lines">%1$s\n%2$s</string>
-    <string name="speed_hold_hint">2× 倍速 · 上滑/下滑锁定 2×</string>
-    <string name="speed_locked_hint">2× 已锁定 · 上滑/下滑解锁</string>
+    <string name="speed_hold_hint">2× 倍速 · 上滑锁定 2×</string>
+    <string name="speed_locked_hint">2× 已锁定 · 下滑退出 2×</string>
     <string name="speed_release_lock">松开锁定 2×</string>
-    <string name="speed_release_unlock">松开解锁 2×</string>
+    <string name="speed_release_unlock">松开退出 2×</string>
     <string name="speed_locked_toast">已锁定为 2× 倍速</string>
     <string name="speed_unlocked_toast">已恢复为正常倍速</string>
     <string name="speed_lock_badge">2× 已锁定</string>

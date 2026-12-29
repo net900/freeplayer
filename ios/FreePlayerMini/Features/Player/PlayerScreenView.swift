@@ -120,14 +120,20 @@ struct PlayerScreen: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: vm.episodeTransitionActive)
                     .allowsHitTesting(false)
                 if vm.danmakuEnabled && source.supports(Cap.danmaku) && !vm.danmakuLines.isEmpty {
-                    DanmakuLayer(
-                        lines: vm.danmakuLines,
-                        timeProvider: { vm.currentTimeSeconds() },
-                        settings: settings.settings,
-                        playing: vm.isPlaying && scenePhase == .active,
-                        rate: vm.playbackSpeed,
-                        emojiMap: EmojiStore.shared.map(for: source.record.id)
-                    )
+                    VStack(spacing: 0) {
+                        DanmakuLayer(
+                            lines: vm.danmakuLines,
+                            timeProvider: { vm.currentTimeSeconds() },
+                            settings: settings.settings,
+                            playing: vm.isPlaying && scenePhase == .active,
+                            rate: vm.playbackSpeed,
+                            emojiMap: EmojiStore.shared.map(for: source.record.id)
+                        )
+                        .frame(height: max(120, geo.size.height * (settings.settings.danmakuAvoidOverlay ? 0.5 : 0.85)))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 4)
+                    .allowsHitTesting(false)
                 }
                 if vm.sidecarSubtitleEnabled, !vm.subtitleCues.isEmpty, sheet == nil {
                     VStack {
@@ -389,12 +395,19 @@ struct PlayerScreen: View {
                 if vm.takeAutomaticTransition() {
                     // Seamless auto-next keeps the chrome hidden.
                     hideTask?.cancel()
-                } else {
+                } else if vm.chromeVisible {
                     bumpChrome()
+                } else {
+                    hideTask?.cancel()
                 }
             } else {
                 hideTask?.cancel()
-                if !vm.isAutomaticTransition { vm.showChrome() }
+                guard !vm.isAutomaticTransition else { return }
+                if vm.state == .error || vm.state == .ended {
+                    vm.showChrome()
+                } else if vm.chromeVisible {
+                    scheduleChromeHide()
+                }
             }
         }
         .onChange(of: boosting) { held in
@@ -402,7 +415,7 @@ struct PlayerScreen: View {
                 hideTask?.cancel()
                 holdSpeed = 2.0
                 vm.setTemporaryRate(2)
-                showHUD(speedLocked ? "2× 已锁定 · 上滑解锁" : "2× 倍速 · 横滑调速 · 上滑锁定",
+                showHUD(speedLocked ? "2× 已锁定 · 下滑退出" : "2× 倍速 · 横滑调速 · 上滑锁定",
                         icon: FpIcons.speed, progress: (2.0 - 1.25) / 1.75)
             } else if speedLocked, !vm.isTogetherGuest {
                 vm.setTemporaryRate(2)
@@ -416,7 +429,11 @@ struct PlayerScreen: View {
         }
         .onChange(of: holdDragTranslation) { translation in
             guard boosting, vm.isPlaying, !vm.isTogetherGuest else { return }
-            if translation.height < -48 {
+            if speedLocked, translation.height > 48 {
+                showHUD("松开退出 2× 倍速", icon: FpIcons.speed)
+                return
+            }
+            if !speedLocked, translation.height < -48 {
                 showHUD("松开锁定 2× 倍速", icon: FpIcons.speed)
                 return
             }
@@ -444,6 +461,7 @@ struct PlayerScreen: View {
                         if pip.isActive { pip.stop() }
                     }
                     vm.showChrome()
+                    scheduleChromeHide()
                 }
             }
             if state == .buffering || state == .ready || state == .playing {
@@ -496,6 +514,7 @@ struct PlayerScreen: View {
                         showDetail = false
                     }
                 )
+                .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
             }
             .environmentObject(registry)
             .environmentObject(library)
@@ -893,12 +912,22 @@ struct PlayerScreen: View {
                     .onEnded { value in
                         guard !vm.isTogetherGuest, vm.isPlaying,
                               case .second(true, let drag) = value, let drag else { return }
-                        if drag.translation.height < -48 {
+                        if speedLocked, drag.translation.height > 48 {
+                            speedLocked = false
+                            holdSpeed = 2.0
+                            vm.setTemporaryRate(nil)
+                            toast.show("已退出 2× 倍速锁定")
+                            showHUD("已退出 2× 倍速", icon: FpIcons.speed)
+                            hideHUDSoon()
+                        } else if !speedLocked, drag.translation.height < -48 {
                             speedLocked = true
                             holdSpeed = 2.0
                             vm.setTemporaryRate(2)
-                            toast.show("已锁定 2× 倍速，按住上滑可再次锁定")
+                            toast.show("已锁定 2× 倍速，长按下滑退出")
                             showHUD("2× 已锁定", icon: FpIcons.speed)
+                            hideHUDSoon()
+                        } else if speedLocked {
+                            showHUD("2× 已锁定 · 下滑退出", icon: FpIcons.speed)
                             hideHUDSoon()
                         } else if abs(drag.translation.width) > 24 || abs(drag.translation.height) > 24 {
                             showHUD(String(format: "倍速 %.3g×", holdSpeed), icon: FpIcons.speed)
@@ -1015,7 +1044,7 @@ struct PlayerScreen: View {
         dragMode = nil
         seekPastStart = false
         if !boosting { hideHUDSoon() }
-        if !vm.isPlaying { vm.showChrome() }
+        if !vm.isPlaying && vm.chromeVisible { scheduleChromeHide() }
         guard let mode else { return }
         switch mode {
         case .seek:
@@ -1694,23 +1723,37 @@ struct PlayerScreen: View {
         }
     }
 
-    private func bumpChrome() {
-        vm.cancelAutomaticTransition()
-        vm.showChrome()
+    /// Clean screen is allowed while paused, opening, loading or buffering too;
+    /// only a blocking sheet, lock, error or ended state keeps controls pinned.
+    private var canAutoHideChrome: Bool {
+        !locked && sheet == nil && !voiceOver && !boosting && scenePhase == .active
+            && vm.state != .error && vm.state != .ended
+    }
+
+    private func scheduleChromeHide() {
         hideTask?.cancel()
-        guard !locked, sheet == nil, vm.isPlaying, !voiceOver, !boosting, scenePhase == .active else { return }
+        guard canAutoHideChrome else { return }
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if vm.isPlaying && vm.state == .playing && !boosting && !voiceOver &&
-                    sheet == nil && seekScrub == nil && scenePhase == .active { vm.hideChrome() }
+                if canAutoHideChrome && seekScrub == nil { vm.hideChrome() }
             }
         }
     }
 
+    private func bumpChrome() {
+        vm.cancelAutomaticTransition()
+        vm.showChrome()
+        scheduleChromeHide()
+    }
+
     private func toggleChrome() {
-        if vm.chromeVisible && vm.isPlaying {
+        if vm.chromeVisible {
+            guard canAutoHideChrome else {
+                bumpChrome()
+                return
+            }
             hideTask?.cancel()
             vm.hideChrome()
         } else {

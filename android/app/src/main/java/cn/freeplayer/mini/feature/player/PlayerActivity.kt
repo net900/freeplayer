@@ -1248,6 +1248,7 @@ class PlayerActivity : BaseActivity() {
             val left = max(cutout.left, nav.left)
             val right = max(cutout.right, nav.right)
             val top = cutout.top + dp(if (isTv) 27 else 10)
+            if (::danmaku.isInitialized) danmaku.topInsetPx = systemTop + dp(4)
             val edge = sidePad()
             val bottomEdge = if (isTv || isTablet) edge else dp(6)
             controlsTop.setPadding(left + edge, top, right + edge, dp(10))
@@ -3376,7 +3377,7 @@ class PlayerActivity : BaseActivity() {
             val selected = selectedVideoTrack(player, tracks) ?: return getString(R.string.player_sheet_auto_quality)
             if (selected.format.height > 0) return getString(R.string.player_sheet_resolution, selected.format.height)
         }
-        return stream?.label.orEmpty()
+        return stream?.displayLabel.orEmpty()
     }
 
     private fun showQualitySheet() {
@@ -5264,9 +5265,14 @@ class PlayerActivity : BaseActivity() {
                     }
                     if (longPressed) {
                         val dy = event.y - startY
-                        if (!speedGestureHandled && abs(dy) > Ui.dp(this@PlayerActivity, 36)) {
+                        val threshold = Ui.dp(this@PlayerActivity, 36)
+                        val directionArmed = if (speedLocked) dy > threshold else dy < -threshold
+                        if (directionArmed && !speedGestureHandled) {
                             speedGestureHandled = true
                             hud.notice(getString(if (speedLocked) R.string.speed_release_unlock else R.string.speed_release_lock))
+                        } else if (!directionArmed && speedGestureHandled) {
+                            speedGestureHandled = false
+                            hud.notice(getString(if (speedLocked) R.string.speed_locked_hint else R.string.speed_hold_hint))
                         }
                         return true
                     }

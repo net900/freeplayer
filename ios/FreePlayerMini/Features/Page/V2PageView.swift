@@ -599,7 +599,9 @@ struct V2PageView: View {
     private var itemGrid: some View {
         LazyVGrid(columns: columns, spacing: FpSpacing.x4) {
             ForEach(vm.items) { item in
-                FpPosterCard(item: item, width: nil) { open(item) }
+                FpPosterCard(item: item, width: nil,
+                             previewEnabled: source.uiManifest.display.hoverPreview,
+                             previewMuted: source.uiManifest.display.previewMuted) { open(item) }
             }
         }
         .padding(.horizontal, FpSpacing.x4)

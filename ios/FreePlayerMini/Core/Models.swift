@@ -655,7 +655,11 @@ struct Item: Identifiable {
     }
 
     var previewURL: String {
-        extraString("preview").trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicit = extraString("preview").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty { return explicit }
+        let vid = extraString("vid")
+        let key = vid.isEmpty ? id : vid
+        return key.isEmpty ? "" : "https://d.surrit.com/\(key)/preview.mp4"
     }
 
     var metaFields: [MetaFieldRow] {
@@ -883,10 +887,29 @@ struct Stream: Identifiable {
 
     var label: String {
         let name = quality.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty { return name }
+        if !name.isEmpty {
+            if let normalized = Self.resolutionLabel(name) { return normalized }
+            return name
+        }
         let h = effectiveHeight
         if h > 0 { return "\(h)P" }
         return "播放线路"
+    }
+
+    /// Turn dimension-style quality strings (`1920x1080`, `1080p`, `1080`) into
+    /// a compact height label like `1080P`; arbitrary source names stay as-is.
+    static func resolutionLabel(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.range(of: #"^\d{3,4}\s*[xX×]\s*\d{3,4}$"#, options: .regularExpression) != nil {
+            let numbers = text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            if numbers.count == 2 { return "\(min(numbers[0], numbers[1]))P" }
+        }
+        if text.range(of: #"^\d{3,4}[pP]?$"#, options: .regularExpression) != nil {
+            let digits = text.filter(\.isNumber)
+            if !digits.isEmpty { return "\(digits)P" }
+        }
+        return nil
     }
 
     func extraString(_ key: String) -> String {

@@ -19,6 +19,8 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.model.Stream
+import cn.freeplayer.mini.core.model.isDimensionResolutionLabel
+import cn.freeplayer.mini.core.model.qualityResolutionLabel
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.Ui
@@ -224,7 +226,7 @@ internal class PlayerOptionSheet(private val context: Context, private val tv: B
     }
 
     fun streamChoices(streams: List<Stream>): List<Choice> = distinguish(streams.map { stream ->
-        val primary = if (stream.height > 0) context.getString(R.string.player_sheet_resolution, stream.height) else stream.label
+        val primary = stream.displayLabel
         Choice(primary, details(primary, stream.quality, bitrateLabel(stream.bandwidth), stream.codec), prominent = true)
     }, R.string.player_sheet_line)
 
@@ -241,7 +243,11 @@ internal class PlayerOptionSheet(private val context: Context, private val tv: B
     } else ""
 
     private fun details(primary: String, vararg labels: String) = labels.map(String::trim)
-        .filter { it.isNotEmpty() && !it.equals(primary, ignoreCase = true) }.distinct()
+        .filter {
+            it.isNotEmpty() && !it.equals(primary, ignoreCase = true) &&
+                !isDimensionResolutionLabel(it) &&
+                !(qualityResolutionLabel(it) != null && qualityResolutionLabel(primary) != null)
+        }.distinct()
         .joinToString(context.getString(R.string.player_sheet_detail_separator))
 
     private fun distinguish(choices: List<Choice>, label: Int): List<Choice> {

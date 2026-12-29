@@ -40,18 +40,17 @@ struct DanmakuLayer: View {
     }
 
     private func draw(_ cg: CGContext, size: CGSize, now: Double, laneHeight: CGFloat) {
-        // `now` is media time. Keep the wall-clock flight time constant when the
-        // player runs at a non-1× rate (including the temporary 2× hold boost).
+        // `now` is media time. Flight time is expressed in media seconds, just
+        // like the video timeline, so a speed change simply moves on-screen
+        // comments faster and never re-opens old history bullets.
         let speed = min(2.5, max(0.5, Double(settings.danmakuSpeed) / 100))
-        let playbackRate = min(5.0, max(0.25, rate))
-        let travel = 8 / speed * playbackRate
-        let fixedLifetime = 4.0 * playbackRate
+        let travel = 8 / speed
+        let fixedLifetime = 4.0
         let start = now - max(travel, fixedLifetime)
-        let top: CGFloat = settings.danmakuAvoidOverlay ? 70 : 8
-        let bottom: CGFloat = settings.danmakuAvoidOverlay ? 182 : 24
+        let top: CGFloat = 4
         let areaFactor = CGFloat(min(100, max(25, settings.danmakuArea))) / 100
         let lanes = min(settings.danmakuLines,
-                        Int(((size.height - top - bottom) * areaFactor) / laneHeight))
+                        Int((size.height - top) * areaFactor / laneHeight))
         guard lanes > 0 else { return }
         let limit = reduceMotion ? lanes : max(20, settings.danmakuDensity * 2)
         var low = 0, high = prepared.count
@@ -74,9 +73,9 @@ struct DanmakuLayer: View {
             } else if now - run.time > travel {
                 continue
             }
-            if settings.danmakuDedupe && run.previous >= now - 20 { continue }
+            if settings.danmakuDedupe && run.previous >= run.time - 20 { continue }
             let lane = CGFloat(reduceMotion ? drawn : index % lanes) * laneHeight
-            let y = run.bottom ? size.height - bottom - laneHeight - lane : top + lane
+            let y = run.bottom ? size.height - laneHeight - lane : top + lane
             let x = run.fixed || reduceMotion
                 ? (size.width - run.width) / 2
                 : size.width - CGFloat((now - run.time) / travel) * (size.width + run.width)
@@ -132,6 +131,7 @@ private struct DanmakuInput: Equatable {
         let emojiSize = (fontSize * 1.12).rounded()
         let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
         var last: [String: Double] = [:]
+        var seenRows = Set<String>()
         var result: [DanmakuRun] = []
         var imageCache: [String: CGImage] = [:]
         for line in lines.sorted(by: { $0.time < $1.time }) {
@@ -139,6 +139,8 @@ private struct DanmakuInput: Equatable {
             let rawText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let text = showUser && !line.userName.isEmpty ? "\(line.userName): \(rawText)" : rawText
             guard !text.isEmpty, line.time.isFinite else { continue }
+            if !line.id.hasPrefix("local-"),
+               !seenRows.insert("\(Int((line.time * 1000).rounded()))|\(text)").inserted { continue }
             if !words.isEmpty {
                 let folded = text.lowercased()
                 if words.contains(where: { folded.contains($0) }) { continue }

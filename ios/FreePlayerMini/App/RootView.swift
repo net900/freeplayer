@@ -80,6 +80,7 @@ struct RootView: View {
         .sheet(isPresented: $showStartupChooser) {
             AddSourceView(initialMode: 2)
                 .environmentObject(registry)
+                .environmentObject(navigation)
                 .environmentObject(toast)
                 .presentationDetents([.large])
         }
@@ -161,16 +162,19 @@ struct RootView: View {
             case .home:
                 NavigationStack(path: $navigation.home) {
                     HomeRootView()
+                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
                         .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
                 }
             case .discover:
                 NavigationStack(path: $navigation.discover) {
                     DiscoverView(selectionRevision: discoverSelectionRevision)
+                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
                         .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
                 }
             case .library:
                 NavigationStack(path: $navigation.library) {
                     LibraryView()
+                        .background(FpSwipeBackEnabler().frame(width: 0, height: 0))
                         .navigationDestination(for: AppRoute.self) { RouteDestination(route: $0) }
                 }
             }

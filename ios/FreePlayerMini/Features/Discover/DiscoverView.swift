@@ -404,7 +404,9 @@ struct DiscoverGrid: View {
                     if numbered {
                         RankPoster(item: item, rank: index + 1, action: canOpen ? { open(item) } : nil)
                     } else if canOpen {
-                        FpPosterCard(item: item, subtitle: item.displaySubtitle, width: nil) { open(item) }
+                        FpPosterCard(item: item, subtitle: item.displaySubtitle, width: nil,
+                                     previewEnabled: source?.uiManifest.display.hoverPreview == true,
+                                     previewMuted: source?.uiManifest.display.previewMuted == true) { open(item) }
                     } else {
                         VStack(alignment: .leading) {
                             FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,

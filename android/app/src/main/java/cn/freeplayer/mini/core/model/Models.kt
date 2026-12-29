@@ -814,6 +814,27 @@ class MediaPlan(
     }
 }
 
+private val resolutionPairPattern = Regex("""^\s*(\d{3,4})\s*[xX×]\s*(\d{3,4})\s*$""")
+private val resolutionSinglePattern = Regex("""^\s*(\d{3,4})\s*[pP]?\s*$""")
+
+/** Returns a height-style label for dimension strings such as 1920x1080 or 1080p. */
+internal fun qualityResolutionLabel(raw: String): String? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    resolutionPairPattern.matchEntire(text)?.let { match ->
+        val width = match.groupValues[1].toIntOrNull() ?: return null
+        val height = match.groupValues[2].toIntOrNull() ?: return null
+        return "${minOf(width, height)}P"
+    }
+    resolutionSinglePattern.matchEntire(text)?.let { match ->
+        return "${match.groupValues[1]}P"
+    }
+    return null
+}
+
+internal fun isDimensionResolutionLabel(raw: String): Boolean =
+    resolutionPairPattern.matches(raw.trim())
+
 class Stream(
     val id: String,
     val quality: String,
@@ -827,16 +848,26 @@ class Stream(
     val extra: JSONObject?,
     val decryption: DecryptionSpec? = null,
 ) {
+    val effectiveHeight: Int
+        get() = if (width > 0 && height > 0) minOf(width, height) else height
+
     val label: String
         get() = when {
             quality.isNotEmpty() -> quality
-            height >= 2160 -> "4K"
-            height >= 1080 -> "1080P"
-            height >= 720 -> "720P"
-            height >= 480 -> "480P"
-            height > 0 -> "${height}P"
+            effectiveHeight >= 2160 -> "2160P"
+            effectiveHeight >= 1080 -> "1080P"
+            effectiveHeight >= 720 -> "720P"
+            effectiveHeight >= 480 -> "480P"
+            effectiveHeight > 0 -> "${effectiveHeight}P"
             else -> "自动"
         }
+
+    /** Resolution shown in the player UI: `1920x1080` / `1080p` -> `1080P`. */
+    val displayLabel: String
+        get() = qualityResolutionLabel(quality)
+            ?: quality.trim().takeIf { it.isNotEmpty() }
+            ?: effectiveHeight.takeIf { it > 0 }?.let { "${it}P" }
+            ?: "自动"
 
     companion object {
         fun from(json: JSONObject) = Stream(

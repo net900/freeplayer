@@ -42,11 +42,18 @@ final class NavigationCoordinator: ObservableObject {
 
     func resetAll() {
         feedChromeHidden = false
+        libraryTabRequest = nil
         home = NavigationPath()
         discover = NavigationPath()
         library = NavigationPath()
         selectedTab = .home
         sourceNavigationEpoch = UUID()
+    }
+
+    /// A successful source switch always returns to a clean home tab,
+    /// closing settings/source picker stacks and any pending subtab request.
+    func returnHomeAfterSourceSwitch() {
+        resetAll()
     }
 
     func openDetail(_ item: Item) {

@@ -384,7 +384,9 @@ final class PlayerViewModel: ObservableObject {
 
     var renderedResolution: String {
         guard let renderedSize else { return "" }
-        return "\(Int(renderedSize.width.rounded())) × \(Int(renderedSize.height.rounded()))"
+        let shortSide = min(renderedSize.width, renderedSize.height)
+        guard shortSide >= 1 else { return "" }
+        return "\(Int(shortSide.rounded()))P"
     }
 
     /// Resolve the next episode's signed plan ahead of time so auto-next does

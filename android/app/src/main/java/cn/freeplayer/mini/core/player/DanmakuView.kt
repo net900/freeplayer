@@ -118,6 +118,13 @@ class DanmakuView @JvmOverloads constructor(
             active.clear()
             invalidate()
         }
+    var topInsetPx: Int = 0
+        set(value) {
+            val next = value.coerceAtLeast(0)
+            if (field == next) return
+            field = next
+            invalidate()
+        }
     var showUser: Boolean = false
         set(value) {
             if (field == value) return
@@ -178,11 +185,14 @@ class DanmakuView @JvmOverloads constructor(
         items.clear()
         active.clear()
         nextIndex = 0
+        val seenRows = HashSet<String>()
         for (line in sourceLines) {
             val raw = if (showUser && line.userName.isNotEmpty()) "${line.userName}: ${line.text}" else line.text
             if (raw.isBlank()) continue
             if (blocked(raw)) continue
             val text = if (raw.length > MAX_CHARS) raw.take(MAX_CHARS - 1) + "…" else raw
+            val timeMs = (line.time * 1000).toLong().coerceAtLeast(0)
+            if (!line.id.startsWith("local-") && !seenRows.add("$timeMs|$text")) continue
             val color = runCatching { Color.parseColor(line.color) }.getOrDefault(Color.WHITE)
             val mode = line.mode.lowercase().let { if (it == "top" || it == "bottom") it else "scroll" }
             items.add(
@@ -368,10 +378,13 @@ class DanmakuView @JvmOverloads constructor(
 
     private fun blocked(text: String): Boolean = blockWords.any { it.isNotBlank() && text.contains(it, true) }
 
+    // Flight time is measured in media seconds. When the player changes speed
+    // the comment simply advances faster with the media clock; it is never
+    // rescaled or replayed as if the old timestamp window were new.
     private fun flightSeconds(): Float =
-        (8.0f * playbackRate * 100f / speedPercent.coerceIn(50, 200)).coerceIn(1.0f, 60.0f)
+        (8.0f * 100f / speedPercent.coerceIn(50, 200)).coerceIn(1.0f, 60.0f)
 
-    private fun fixedSeconds(): Float = 4.0f * playbackRate
+    private fun fixedSeconds(): Float = 4.0f
 
     private fun ensureMeasured(item: Item) {
         val size = textPaint.textSize
@@ -396,7 +409,11 @@ class DanmakuView @JvmOverloads constructor(
         val time = currentTimeMs()
         val viewWidth = width.toFloat()
         if (viewWidth <= 0f || height <= 0) return
-        val usableHeight = height * (areaPercent / 100f)
+        val top = topInsetPx.coerceIn(0, height / 2).toFloat()
+        val available = (height - top).coerceAtLeast(1f)
+        // Keep the danmaku band at the top half of the player, like Douyin /
+        // MyDouyin: "显示区域" scales that band without pushing rows downward.
+        val usableHeight = available * (areaPercent / 100f) * 0.5f
         val lineHeight = textPaint.textSize * 1.45f
         val lanes = max(1, (usableHeight / lineHeight).toInt()).coerceAtMost(MAX_LANES)
         val densityAlpha = (opacityPercent / 100f * 255).toInt().coerceIn(0, 255)
@@ -427,7 +444,7 @@ class DanmakuView @JvmOverloads constructor(
                 active.removeAt(index)
                 continue
             }
-            val baseline = (entry.lane + 1) * entry.laneHeight
+            val baseline = top + (entry.lane + 1) * entry.laneHeight
             textPaint.color = entry.item.color
             if (entry.fixed) {
                 drawSegments(canvas, entry, (viewWidth - entry.width) / 2f, baseline)
