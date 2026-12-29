@@ -31,14 +31,9 @@ struct RootView: View {
                 .id(navigation.sourceNavigationEpoch)
                 .statusBar(hidden: immersiveFeed)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
-            Group {
-                if immersiveFeed {
-                    bottomBar.fpMediaShadow()
-                } else {
-                    bottomBar
-                }
-            }
-            .padding(.top, 8)
+            bottomBar
+                .fpMediaShadow()
+                .padding(.top, 8)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
             .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))
             .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
@@ -165,7 +160,6 @@ struct RootView: View {
         }
         .onAppear { mountedTabs.insert(navigation.selectedTab) }
         .onChange(of: navigation.selectedTab) { tab in mountedTabs.insert(tab) }
-        .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: navigation.selectedTab)
     }
 
     private func tabStack(_ tab: AppTab) -> some View {

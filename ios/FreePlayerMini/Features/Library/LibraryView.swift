@@ -200,10 +200,6 @@ struct LibraryView: View {
                 .padding(.bottom, FpSpacing.x8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        // Keep the batch action bar above the app's bottom navigation inset
-        // instead of letting the floating capsule cover its buttons.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
             if selecting {
                 batchBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))

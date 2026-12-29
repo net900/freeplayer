@@ -182,7 +182,6 @@ private struct DiscoverCatalog: View {
             }
             .padding(.bottom, FpSpacing.x8)
         }
-        .refreshable { await load(reset: true) }
         .task(id: "\(selectionRevision)|\(section)") {
             loaded = false
             items = []
