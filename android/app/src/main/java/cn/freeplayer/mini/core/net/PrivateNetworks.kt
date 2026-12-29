@@ -1,9 +1,13 @@
 package cn.freeplayer.mini.core.net
 
+import cn.freeplayer.mini.core.player.MediaCdnDns
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /** Loopback / LAN / metadata / documentation address checks for untrusted JS and redirects. */
 internal object PrivateNetworks {
@@ -81,13 +85,51 @@ internal object PrivateNetworks {
     }
 }
 
-/** DNS answers for untrusted source requests must not resolve to a private/link-local target. */
+/**
+ * DNS answers for untrusted source requests must not resolve to a private or
+ * link-local target. Public hosts are resolved through China-reachable public
+ * resolvers first, then system DNS as a fallback: some Wi-Fi networks return
+ * a poisoned/unreachable edge for source API hosts while cellular works.
+ */
 internal class FilteredDns(private val allowPrivate: () -> Boolean) : Dns {
+    private data class Cached(val at: Long, val addresses: List<InetAddress>)
+
+    private val cache = ConcurrentHashMap<String, Cached>()
+
     override fun lookup(hostname: String): List<InetAddress> {
-        val resolved = Dns.SYSTEM.lookup(hostname)
-        if (allowPrivate()) return resolved
-        val safe = resolved.filter { !PrivateNetworks.isPrivateAddress(it) }
-        if (safe.isEmpty()) throw UnknownHostException("private address blocked")
-        return safe
+        if (allowPrivate()) return Dns.SYSTEM.lookup(hostname)
+        val host = hostname.trim().trimEnd('.').lowercase()
+        val now = System.currentTimeMillis()
+        cache[host]?.takeIf { now - it.at in 0 until CACHE_MS }?.let { return it.addresses }
+        val merged = LinkedHashMap<String, InetAddress>()
+        fun addAll(addresses: List<InetAddress>) {
+            for (address in addresses) {
+                if (PrivateNetworks.isPrivateAddress(address)) continue
+                val key = address.hostAddress ?: continue
+                merged.putIfAbsent(key, address)
+            }
+        }
+        val resolvers = listOf("223.5.5.5", "119.29.29.29", "114.114.114.114")
+        val queries = resolvers.map { resolver ->
+            CompletableFuture.supplyAsync {
+                runCatching { MediaCdnDns.queryA(host, resolver, 650) }.getOrDefault(emptyList())
+            }
+        }
+        for (query in queries) {
+            runCatching { query.get(850, TimeUnit.MILLISECONDS) }.getOrNull()?.let(::addAll)
+        }
+        if (merged.isEmpty()) {
+            runCatching { addAll(MediaCdnDns.lookupDoh(host)) }
+        }
+        runCatching { addAll(Dns.SYSTEM.lookup(hostname)) }
+        if (merged.isEmpty()) throw UnknownHostException("private address blocked")
+        val addresses = merged.values.toList()
+        if (cache.size > 128) cache.clear()
+        cache[host] = Cached(now, addresses)
+        return addresses
+    }
+
+    private companion object {
+        const val CACHE_MS = 60_000L
     }
 }

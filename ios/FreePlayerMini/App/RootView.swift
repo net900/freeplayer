@@ -20,24 +20,29 @@ struct RootView: View {
     @State private var mountedTabs: Set<AppTab> = [.home]
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             // Own the status-bar area even while a stack destination is in transition.
             FpCanvas()
+            // Each tab reserves the navigation height inside its own stack,
+            // while the capsule stays overlaid at the root. Switching tabs
+            // therefore never resizes the whole tab container or the feed's
+            // player layer; the immersive feed keeps its full-screen height.
             tabContent
                 .id(navigation.sourceNavigationEpoch)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !immersiveFeed {
-                        bottomBar
-                            .padding(.top, 8)
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if immersiveFeed && !navigation.feedChromeHidden {
-                        bottomBar.fpMediaShadow().transition(.opacity)
-                    }
-                }
                 .statusBar(hidden: immersiveFeed)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
+            Group {
+                if immersiveFeed {
+                    bottomBar.fpMediaShadow()
+                } else {
+                    bottomBar
+                }
+            }
+            .padding(.top, 8)
+            .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
+            .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))
+            .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
+                       value: navigation.feedChromeHidden)
         }
         .overlay {
             FpToastOverlay(center: toast)
@@ -54,6 +59,14 @@ struct RootView: View {
         .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: network.isConnected)
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [navigation.selectedTab]
+        }
+        // Mount the other tabs after the first screen settles so the first
+        // switch to Discover/Library does not build their stacks mid-tap.
+        .task(id: navigation.sourceNavigationEpoch) {
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            let all = Set(AppTab.allCases)
+            if mountedTabs != all { mountedTabs = all }
         }
         .fullScreenCover(isPresented: Binding(
             get: { registry.officialPickerPresented },
@@ -179,16 +192,25 @@ struct RootView: View {
                 }
             }
         }
+        .padding(.bottom, tab == .home && homeUsesImmersiveFeed ? 0 : bottomNavigationClearance)
         .opacity(selected ? 1 : 0)
         .allowsHitTesting(selected)
         .accessibilityHidden(!selected)
         .zIndex(selected ? 1 : 0)
     }
 
-    private var immersiveFeed: Bool {
-        guard navigation.selectedTab == .home, navigation.home.isEmpty,
-              registry.status == .ready, let source = registry.active else { return false }
+    private let bottomNavigationClearance: CGFloat = FpTouch.bottomNav + 18
+
+    /// Depends on the home stack itself, not the selected tab, so hiding the
+    /// home tab never resizes its video layer during a tab transition.
+    private var homeUsesImmersiveFeed: Bool {
+        guard navigation.home.isEmpty, registry.status == .ready,
+              let source = registry.active else { return false }
         return source.presentsShortDramaFeed
+    }
+
+    private var immersiveFeed: Bool {
+        navigation.selectedTab == .home && homeUsesImmersiveFeed
     }
 
     private var bottomBar: some View {
@@ -196,13 +218,14 @@ struct RootView: View {
             ForEach(AppTab.allCases) { tab in
                 Button {
                     mountedTabs.insert(tab)
-                    if tab == .discover {
+                    if navigation.selectedTab != tab {
+                        // Plain tab switch keeps the other tab's loaded data and
+                        // scroll position; only an explicit re-tap resets it.
+                        navigation.selectedTab = tab
+                    } else if tab == .discover {
                         // Explicit tab selection returns to the list top; popping a detail never does.
                         discoverSelectionRevision &+= 1
                         navigation.discover = NavigationPath()
-                        navigation.selectedTab = .discover
-                    } else if navigation.selectedTab != tab {
-                        navigation.selectedTab = tab
                     } else if tab == .home {
                         navigation.home = NavigationPath()
                         navigation.homeReloadToken = UUID()

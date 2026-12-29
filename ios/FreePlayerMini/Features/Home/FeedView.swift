@@ -141,14 +141,14 @@ struct FeedView: View {
                         .fpFont(.title).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .padding(.vertical, FpSpacing.x2)
-                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.22))
                         .allowsHitTesting(false)
                 } else if speedLocked && pool.isPlaying {
                     Text("2× 已锁定")
                         .fpFont(.micro).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .frame(minHeight: 28)
-                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.22))
                         .allowsHitTesting(false)
                 }
                 overlayStates
@@ -495,7 +495,7 @@ struct FeedView: View {
     }
 
     private func pagerGesture(height: CGFloat, topGuard: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 18)
+        DragGesture(minimumDistance: 14)
             .onChanged { value in
                 guard !animating else { return }
                 // Pulling down from the status bar / notch is a system gesture,
@@ -518,10 +518,13 @@ struct FeedView: View {
                 }
                 let vertical = value.translation.height
                 let predicted = value.predictedEndTranslation.height
-                let threshold = height * 0.22
-                if vertical < -threshold || predicted < -height * 0.5 {
+                // Short-drama feeds should switch on a light flick, not a
+                // quarter-screen drag. Keep a small guard against tap jitter.
+                let threshold = min(64, max(40, height * 0.06))
+                let flick = threshold * 1.4
+                if vertical < -threshold || predicted < -flick {
                     advance(1, height: height)
-                } else if vertical > threshold || predicted > height * 0.5 {
+                } else if vertical > threshold || predicted > flick {
                     advance(-1, height: height)
                 } else {
                     withAnimation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion)) { dragOffset = 0 }
@@ -629,9 +632,6 @@ struct FeedView: View {
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }
-                            if source.supportsGenericCategoryBrowse { channelLink("分类", .category(tag: "")) }
-                            if source.supports(Cap.rank) { channelLink("排行", .rank) }
-                            if source.supports(Cap.new) { channelLink("新上", .new) }
                         }
                         .frame(minWidth: geo.size.width, alignment: .center)
                     }
@@ -643,17 +643,6 @@ struct FeedView: View {
             }
             .padding(.horizontal, FpSpacing.x2).padding(.top, FpSpacing.x1)
             Spacer()
-        }
-    }
-
-    @ViewBuilder
-    private func channelLink(_ title: String, _ route: AppRoute) -> some View {
-        if !vm.tabs.contains(where: { $0.title == title }) {
-            Button { navigation.open(route) } label: {
-                Text(title).fpFont(.body).foregroundStyle(FpColor.cinemaText2)
-                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(FpCardButtonStyle())
         }
     }
 
@@ -999,7 +988,10 @@ struct FeedCardView: View {
                         } else {
                             HStack(alignment: .bottom, spacing: FpSpacing.x3) {
                                 info(compact: compact)
+                                // Raise only the right action rail; keep the
+                                // left title/meta block anchored where it was.
                                 rail(compact: compact && geo.size.width > 490)
+                                    .offset(y: -min(72, max(48, geo.size.height * 0.075)))
                             }
                         }
                     }
