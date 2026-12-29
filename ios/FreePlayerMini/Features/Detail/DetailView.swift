@@ -1271,6 +1271,14 @@ struct DetailView: View {
         }
     }
 
+    /// The album shelf above already owns "作品系列" when the source supports
+    /// it; relatedWorks often repeats the same season list under the same
+    /// title. Suppress that duplicate while still keeping it as a fallback if
+    /// the album shelf is unsupported/empty.
+    private var albumSeriesAvailable: Bool {
+        source.supports(Cap.album) && (vm.loadingSeries || vm.seriesError != nil || !vm.series.isEmpty)
+    }
+
     @ViewBuilder
     private var relatedWorksSection: some View {
         if vm.source.supports(Cap.relatedWorks),
@@ -1290,7 +1298,7 @@ struct DetailView: View {
                 let adaptations = works.adaptations.filter {
                     $0.kind != "season" && !$0.current && !$0.item.id.isEmpty
                 }.map(\.item)
-                if !seasons.isEmpty { groupShelf("作品系列", items: seasons) }
+                if !seasons.isEmpty && !albumSeriesAvailable { groupShelf("作品系列", items: seasons) }
                 if !adaptations.isEmpty { groupShelf("相关作品", items: adaptations) }
                 if !works.comics.isEmpty { groupShelf("漫剧推荐", items: works.comics) }
                 if !works.recommends.isEmpty { groupShelf("相关推荐", items: works.recommends) }
@@ -1300,7 +1308,9 @@ struct DetailView: View {
 
     @ViewBuilder
     private var relatedGroupsSection: some View {
-        let groups = vm.displayItem.relatedGroups
+        let groups = vm.displayItem.relatedGroups.filter { group in
+            !(group.title == "作品系列" && albumSeriesAvailable)
+        }
         if !groups.isEmpty {
             ForEach(groups) { group in
                 groupShelf(group.title, items: group.items)
