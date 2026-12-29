@@ -86,6 +86,7 @@ final class SourceRegistry: ObservableObject {
     func start() async {
         do {
             try await migrateLegacyBuiltins()
+            await repairLocalJsPaths()
             await refreshList()
             migrateExistingChoiceIfNeeded()
             let prefs = settings.settings
@@ -209,9 +210,17 @@ final class SourceRegistry: ObservableObject {
         let myGeneration = generation
         let found = try? await store.find(id)
         guard myGeneration == generation else { return }
-        guard let record = found else {
+        guard var record = found else {
             status = .error("内容源不存在")
             return
+        }
+        if record.kind == .localJs,
+           let repaired = Self.repairedScriptURL(for: record),
+           repaired.path != record.jsPath {
+            record.jsPath = repaired.path
+            try? await store.upsert(record)
+            await refreshList()
+            if myGeneration != generation { return }
         }
         if chosen {
             settings.setChosenSource(record.id)
@@ -1099,6 +1108,33 @@ final class SourceRegistry: ObservableObject {
         return current == nil || !SourceHashes.equivalent(bytes, current!)
     }
 
+    /// App updates can move the iOS sandbox container path, making absolute
+    /// js_path values stale even though the file still exists inside the new
+    /// sources directory. Re-link those records on launch and before selecting.
+    @discardableResult
+    func repairLocalJsPaths() async -> Int {
+        guard let records = try? await store.all() else { return 0 }
+        var repairedIds = Set<String>()
+        for var record in records where record.kind == .localJs {
+            guard let url = Self.repairedScriptURL(for: record),
+                  url.path != record.jsPath else { continue }
+            record.jsPath = url.path
+            do {
+                try await store.upsert(record)
+                repairedIds.insert(record.id)
+            } catch {
+                continue
+            }
+        }
+        if !repairedIds.isEmpty {
+            await refreshList()
+            if let activeId = activeRecord?.id, repairedIds.contains(activeId) {
+                await reloadActive()
+            }
+        }
+        return repairedIds.count
+    }
+
     func syncInstalledLocalSources() async -> [String] {
         let records = (try? await store.all())?.filter {
             $0.enabled && $0.kind == .localJs && !$0.packageUrl.isEmpty
@@ -1200,19 +1236,12 @@ final class SourceRegistry: ObservableObject {
     /// Local sources can be up to 2 MB; read them off the main thread so
     /// switching/starting a source does not stall the first frame.
     private func loadScript(_ record: SourceRecord) async -> String? {
-        let jsPath = record.jsPath
         let jsAsset = record.jsAsset
         return await Task.detached(priority: .userInitiated) {
-            if !jsPath.isEmpty {
-                let target = URL(fileURLWithPath: jsPath).standardizedFileURL
-                if Self.isInsideSourcesDirectory(target),
-                   let values = try? target.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                   values.isRegularFile == true,
-                   let size = values.fileSize, size > 0, size <= 2 * 1024 * 1024,
-                   let text = try? String(contentsOf: target, encoding: .utf8),
-                   text.utf8.count <= 2 * 1024 * 1024 {
-                    return text
-                }
+            if let target = Self.repairedScriptURL(for: record),
+               let text = try? String(contentsOf: target, encoding: .utf8),
+               text.utf8.count <= 2 * 1024 * 1024 {
+                return text
             }
             if !jsAsset.isEmpty,
                jsAsset.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil {
@@ -1231,6 +1260,44 @@ final class SourceRegistry: ObservableObject {
             }
             return nil
         }.value
+    }
+
+    private nonisolated static func validScriptFile(_ url: URL) -> Bool {
+        let target = url.standardizedFileURL
+        guard isInsideSourcesDirectory(target),
+              let values = try? target.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize, size > 0, size <= 2 * 1024 * 1024 else { return false }
+        return true
+    }
+
+    /// Resolve the current container path for a local JS record. Prefer the
+    /// stored path when valid, then fall back to the stable filename in the
+    /// current sources directory after an app update changes the sandbox UUID.
+    nonisolated static func repairedScriptURL(for record: SourceRecord) -> URL? {
+        if !record.jsPath.isEmpty {
+            let stored = URL(fileURLWithPath: record.jsPath).standardizedFileURL
+            if validScriptFile(stored) { return stored }
+        }
+        var names: [String] = []
+        names.append("\(record.id).js")
+        if !record.jsPath.isEmpty {
+            let last = URL(fileURLWithPath: record.jsPath).lastPathComponent
+            if !last.isEmpty, !names.contains(last) { names.append(last) }
+        }
+        if let manifest = parseJSONObject(record.manifestJson) {
+            let manifestId = manifest.str("id").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !manifestId.isEmpty {
+                let name = "\(manifestId).js"
+                if !names.contains(name) { names.append(name) }
+            }
+        }
+        for name in names where !name.isEmpty && name != "." && name != ".."
+            && !name.contains("/") && !name.contains("\\") {
+            let candidate = AppPaths.jsSourceDirectory.appendingPathComponent(name)
+            if validScriptFile(candidate) { return candidate.standardizedFileURL }
+        }
+        return nil
     }
 
     /// Stored script paths must remain inside the app's private sources directory.

@@ -59,6 +59,25 @@ struct SourcesView: View {
                             .foregroundStyle(FpColor.text2).frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle()).padding(.horizontal, FpSpacing.x4)
+                    Button {
+                        Task {
+                            let repaired = await registry.repairLocalJsPaths()
+                            let updated = await registry.syncInstalledLocalSources()
+                            if updated.isEmpty {
+                                toast.show(repaired > 0 ? "已修复 \(repaired) 个本地脚本路径" : "本地脚本已是最新")
+                            } else {
+                                toast.show("已更新 \(updated.count) 个本地脚本")
+                            }
+                        }
+                    } label: {
+                        Label("一键修复/更新本地脚本", systemImage: "arrow.triangle.2.circlepath")
+                            .fpFont(.body)
+                            .foregroundStyle(FpColor.text2)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FpSecondaryButtonStyle(compact: true))
+                    .padding(.horizontal, FpSpacing.x4)
                     Button { Task { await registry.refreshList() } } label: {
                         Label("刷新列表", systemImage: FpIcons.retry).fpFont(.body)
                             .foregroundStyle(FpColor.text2).frame(minHeight: 40).contentShape(Rectangle())
