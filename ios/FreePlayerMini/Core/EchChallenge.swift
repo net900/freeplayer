@@ -397,7 +397,7 @@ private struct EchWebView: UIViewRepresentable {
                      completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
             let space = challenge.protectionSpace
             if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-               !space.isProxy,
+               !space.isProxy(),
                space.port == 443,
                challenge.previousFailureCount == 0,
                space.host.lowercased() == targetHost,
