@@ -133,21 +133,29 @@ extension View {
                 .glassEffect(.clear, in: AnyShape(shape))
                 .overlay {
                     shape
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7)
+                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
         } else {
             self
                 .background {
-                    shape.fill(.ultraThinMaterial)
-                        .overlay {
-                            shape.fill(Color.white.opacity(0.06))
-                        }
-                        .compositingGroup()
-                        .shadow(color: Color.black.opacity(0.12), radius: 16, x: 0, y: 8)
+                    ZStack {
+                        // Keep the material very light so the page stays visible
+                        // through the floating bar, like liquid glass.
+                        shape.fill(.ultraThinMaterial)
+                            .opacity(0.50)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.12), Color.white.opacity(0.02)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing
+                            )
+                        )
+                    }
+                    .compositingGroup()
+                    .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
                 }
                 .overlay {
-                    shape.strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7)
+                    shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
                         .allowsHitTesting(false)
                 }
         }
@@ -586,8 +594,7 @@ struct FpTabRow: View {
                                     if index == selected { FpSelectedPillBackground() }
                                 }
                                 .contentShape(Rectangle())
-                        }.buttonStyle(FpCardButtonStyle()).id(index)
-                        .buttonStyle(FpCardButtonStyle())
+                        }.buttonStyle(FpCardButtonStyle())
                         .accessibilityAddTraits(index == selected ? .isSelected : [])
                         .id(index)
                     }
@@ -959,7 +966,10 @@ struct FpFillImage: View {
                 let result = await FpArtwork.load(url, pixels: pixels)
                 guard !Task.isCancelled, pixels > 0 else { return }
                 if let onInvalidBanner {
-                    guard let result else { return }
+                    guard let result else {
+                        onInvalidBanner()
+                        return
+                    }
                     guard result.size.width > result.size.height else {
                         onInvalidBanner()
                         return

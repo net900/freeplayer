@@ -630,7 +630,7 @@ struct DetailView: View {
                         )
                         .padding(.top, 56)
                     } else {
-                        content(width: geo.size.width)
+                        content(width: geo.size.width, safeTop: geo.safeAreaInsets.top)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -722,14 +722,14 @@ struct DetailView: View {
         }
     }
 
-    private func content(width: CGFloat) -> some View {
+    private func content(width: CGFloat, safeTop: CGFloat) -> some View {
         ScrollView {
             VStack(spacing: 0) {
-                detailHero(width: width)
+                detailHero(width: width, safeTop: safeTop)
                 VStack(alignment: .leading, spacing: FpSpacing.x5) {
                     if vm.canPlay {
                         playbackAction
-                            .padding(.top, -22)
+                            .padding(.top, FpSpacing.x2)
                     }
                     actionRow
                     if source.supports(Cap.episodes) && source.supports(Cap.play)
@@ -821,49 +821,73 @@ struct DetailView: View {
         return nil
     }
 
-    private func detailHero(width: CGFloat) -> some View {
+    private func detailHero(width: CGFloat, safeTop: CGFloat) -> some View {
         let item = vm.displayItem
         let widePath = heroArtworkPath(item)
-        let isWide = widePath != nil
-        let height: CGFloat
-        if isWide {
-            height = min(max(width * (display.landscape() ? 0.74 : 0.88), 280), 540)
+        let compact = width < 600
+        let hasCover = !item.cover.isEmpty && !typeSize.isAccessibilitySize
+        let posterWidth: CGFloat
+        let stageHeight: CGFloat
+        if widePath != nil {
+            let height = min(max(width * (compact ? 9.0 / 16.0 : 0.5), compact ? 190 : 240),
+                             compact ? 300 : 420)
+            stageHeight = height + safeTop
+            posterWidth = 0
+        } else if hasCover {
+            posterWidth = compact ? min(max(width * 0.30, 96), 124) : 144
+            stageHeight = safeTop + 58 + posterWidth * 1.5 + 12
         } else {
-            height = min(max(width * 0.96, 330), 560)
+            posterWidth = 0
+            stageHeight = safeTop + 56
         }
-        let topTint = scheme == .dark ? Color.black : FpColor.bg
-        return ZStack(alignment: .bottomLeading) {
-            if let widePath {
-                FpFillImage(url: widePath,
-                            onInvalidBanner: { rejectedHeroPaths = rejectedHeroPaths.union([widePath]) },
-                            maximumCropScale: 1.6)
-                    .frame(width: width, height: height)
-                    .clipped()
-            } else {
-                ZStack {
-                    FpInkAtmosphere()
-                    if !item.cover.isEmpty {
-                        FpFillImage(url: item.cover, maximumCropScale: 2.2)
-                            .blur(radius: 28)
-                            .opacity(0.55)
-                    }
-                    Color.black.opacity(0.30)
+        let tint = FpColor.bg
+        let topShade = scheme == .dark ? Color.black.opacity(0.42) : Color.black.opacity(0.26)
+        return VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .center) {
+                if hasCover {
+                    FpFillImage(url: item.cover, maximumCropScale: 2.2)
+                        .frame(width: width, height: stageHeight)
+                        .clipped()
+                        .blur(radius: 30)
+                        .opacity(widePath == nil ? 0.42 : 0.26)
+                } else {
+                    tint
+                        .frame(width: width, height: stageHeight)
                 }
-                .frame(width: width, height: height)
-                .clipped()
+                if let widePath {
+                    FpFillImage(url: widePath,
+                                onInvalidBanner: { rejectedHeroPaths = rejectedHeroPaths.union([widePath]) },
+                                maximumCropScale: 1.35)
+                        .frame(width: width, height: stageHeight)
+                        .clipped()
+                } else if hasCover {
+                    FpRemoteImage(url: item.cover, ratio: 2.0 / 3.0, fallbackTitle: item.title)
+                        .frame(width: posterWidth)
+                        .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                        .shadow(color: .black.opacity(0.42), radius: 18, y: 10)
+                        .padding(.top, safeTop + 58)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .accessibilityHidden(true)
+                }
+                LinearGradient(
+                    stops: [
+                        .init(color: topShade, location: 0),
+                        .init(color: Color.black.opacity(0.06), location: 0.42),
+                        .init(color: tint.opacity(0.24), location: 0.74),
+                        .init(color: tint, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(width: width, height: stageHeight)
+                .allowsHitTesting(false)
             }
-            LinearGradient(
-                stops: [
-                    .init(color: topTint.opacity(scheme == .dark ? 0.58 : 0.92), location: 0),
-                    .init(color: topTint.opacity(scheme == .dark ? 0.12 : 0.36), location: 0.20),
-                    .init(color: .black.opacity(0.10), location: 0.40),
-                    .init(color: .black.opacity(0.60), location: 0.68),
-                    .init(color: .black.opacity(0.94), location: 1),
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-            .frame(width: width, height: height)
-            .allowsHitTesting(false)
+            .frame(width: width, height: stageHeight)
+            .clipped()
 
             VStack(alignment: .leading, spacing: FpSpacing.x2) {
                 if !item.badges.isEmpty || !item.tags.isEmpty {
@@ -871,77 +895,40 @@ struct DetailView: View {
                         ForEach(Array(item.badges.prefix(2)), id: \.self) { badge in
                             Text(badge)
                                 .fpFont(.micro).fontWeight(.semibold)
-                                .foregroundStyle(.white)
+                                .foregroundStyle(FpColor.text)
                                 .padding(.horizontal, 9)
                                 .frame(minHeight: 26)
-                                .background(Color.white.opacity(0.16), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8))
+                                .background(FpColor.surfaceStrong, in: Capsule())
+                                .overlay(Capsule().strokeBorder(FpColor.divider, lineWidth: 0.8))
                         }
                         ForEach(Array(item.tags.prefix(3)), id: \.self) { tag in
                             Text(tag)
                                 .fpFont(.micro)
-                                .foregroundStyle(FpColor.cinemaAccent)
+                                .foregroundStyle(FpColor.accent)
                                 .lineLimit(1)
                         }
                     }
                 }
-                if isWide {
-                    Text(item.title)
-                        .fpFont(width > 600 ? .marquee : .display)
-                        .foregroundStyle(.white)
-                        .lineLimit(3)
-                        .minimumScaleFactor(0.82)
-                        .multilineTextAlignment(.leading)
-                        .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
-                        .accessibilityAddTraits(.isHeader)
-                    if !metaLine.isEmpty {
-                        Text(metaLine).fpFont(.body).foregroundStyle(.white.opacity(0.78))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    HStack(alignment: .bottom, spacing: FpSpacing.x4) {
-                        if !typeSize.isAccessibilitySize, !item.cover.isEmpty {
-                            FpRemoteImage(url: item.cover, ratio: 2.0 / 3.0,
-                                          fallbackTitle: item.title)
-                                .frame(width: 106)
-                                .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                                        .allowsHitTesting(false)
-                                }
-                                .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
-                                .accessibilityHidden(true)
-                        }
-                        VStack(alignment: .leading, spacing: FpSpacing.x2) {
-                            Text(item.title)
-                                .fpFont(.display)
-                                .foregroundStyle(.white)
-                                .lineLimit(3)
-                                .minimumScaleFactor(0.82)
-                                .multilineTextAlignment(.leading)
-                                .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
-                                .accessibilityAddTraits(.isHeader)
-                            if !metaLine.isEmpty {
-                                Text(metaLine).fpFont(.body).foregroundStyle(.white.opacity(0.78))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                Text(item.title)
+                    .fpFont(width > 600 ? .marquee : .display)
+                    .foregroundStyle(FpColor.text)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.82)
+                    .multilineTextAlignment(.leading)
+                    .accessibilityAddTraits(.isHeader)
+                if !metaLine.isEmpty {
+                    Text(metaLine)
+                        .fpFont(.body)
+                        .foregroundStyle(FpColor.text2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: 760, alignment: .leading)
             .padding(.horizontal, FpSpacing.x4)
-            .padding(.bottom, vm.canPlay ? 44 : FpSpacing.x5)
-            .frame(maxWidth: .infinity)
+            .padding(.top, FpSpacing.x1)
+            .padding(.bottom, FpSpacing.x3)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: width, height: height)
-        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0,
-                                          bottomLeadingRadius: 30,
-                                          bottomTrailingRadius: 30,
-                                          topTrailingRadius: 0,
-                                          style: .continuous))
         .accessibilityElement(children: .contain)
     }
 

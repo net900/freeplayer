@@ -94,7 +94,7 @@ struct LocalJsV2HTTPResponse {
 struct LocalJsV2Transport {
     let send: (LocalJsV2HTTPRequest, TimeInterval) async throws -> LocalJsV2HTTPResponse
 
-    private static let sharedSession: URLSession = {
+    static let https = Self { request, seconds in
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -104,13 +104,10 @@ struct LocalJsV2Transport {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpAdditionalHeaders = ["Accept-Encoding": "identity"]
         config.waitsForConnectivity = false
-        config.timeoutIntervalForResource = 60
-        config.timeoutIntervalForRequest = 30
-        return URLSession(configuration: config, delegate: GuardDelegate(), delegateQueue: nil)
-    }()
-
-    static let https = Self { request, seconds in
-        let session = Self.sharedSession
+        config.timeoutIntervalForResource = seconds
+        config.timeoutIntervalForRequest = seconds
+        let session = URLSession(configuration: config, delegate: GuardDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         var outgoing = URLRequest(url: request.url, timeoutInterval: seconds)
         outgoing.httpMethod = request.method
         outgoing.httpShouldHandleCookies = false

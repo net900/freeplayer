@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import WebKit
 import Security
@@ -98,6 +99,24 @@ final class EchChallengeCenter: ObservableObject {
         for continuation in pending.values {
             continuation.resume(returning: ok)
         }
+    }
+}
+
+/// Ensures a one-shot barrier callback runs exactly once even when the
+/// WebKit cache removal completion and the 1.5 s safety timeout race.
+private final class EchBarrierOnce {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ block: @escaping () -> Void) {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        done = true
+        lock.unlock()
+        block()
     }
 }
 
@@ -228,24 +247,36 @@ struct EchVerifyView: View {
             }
             // Give WebKit a network-process barrier to apply
             // proxyConfigurations and drop cached challenge state before
-            // navigating to the real HTTPS origin.
+            // navigating to the real HTTPS origin. Wait at least 50 ms after
+            // cache removal, and fall through after 1.5 s so a stuck callback
+            // cannot leave the sheet loading forever (same barrier policy as
+            // LinDo's local gateway verification).
             let cacheTypes: Set<String> = [
                 WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeDiskCache,
                 WKWebsiteDataTypeMemoryCache,
             ]
-            dataStore.removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    guard proxy === server, center.challenge?.host == challenge.host else { return }
-                    if let scheme = target.scheme?.lowercased(), scheme == "https" {
-                        localURL = target
-                    } else {
-                        localURL = URL(string: "https://\(challenge.host)/")
+            let barrierStart = CFAbsoluteTimeGetCurrent()
+            let barrierOnce = EchBarrierOnce()
+            let applyTarget: () -> Void = {
+                barrierOnce.run {
+                    Task { @MainActor in
+                        guard proxy === server, center.challenge?.host == challenge.host else { return }
+                        if let scheme = target.scheme?.lowercased(), scheme == "https" {
+                            localURL = target
+                        } else {
+                            localURL = URL(string: "https://\(challenge.host)/")
+                        }
+                        reloadToken = UUID()
+                        loading = true
+                        webError = ""
                     }
-                    reloadToken = UUID()
-                    loading = true
-                    webError = ""
                 }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { applyTarget() }
+            dataStore.removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {
+                let elapsed = CFAbsoluteTimeGetCurrent() - barrierStart
+                let delay = max(0, 0.05 - elapsed)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { applyTarget() }
             }
         } catch {
             proxy?.stop()
@@ -330,6 +361,7 @@ private struct EchWebView: UIViewRepresentable {
         view.backgroundColor = .clear
         context.coordinator.loadedURL = url
         context.coordinator.loadedToken = reloadToken
+        context.coordinator.sslRetried = false
         view.load(URLRequest(url: url))
         return view
     }
@@ -340,6 +372,7 @@ private struct EchWebView: UIViewRepresentable {
         guard context.coordinator.loadedURL != url || context.coordinator.loadedToken != reloadToken else { return }
         context.coordinator.loadedURL = url
         context.coordinator.loadedToken = reloadToken
+        context.coordinator.sslRetried = false
         uiView.load(URLRequest(url: url))
     }
 
@@ -350,6 +383,7 @@ private struct EchWebView: UIViewRepresentable {
         var pinnedCertificate: Data?
         var loadedURL: URL?
         var loadedToken: UUID?
+        var sslRetried = false
 
         init(loading: Binding<Bool>, failure: Binding<String>, targetHost: String,
              pinnedCertificate: Data?) {
@@ -361,16 +395,27 @@ private struct EchWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
                      completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-               challenge.protectionSpace.host.lowercased() == targetHost,
-               let trust = challenge.protectionSpace.serverTrust,
-               pinnedCertificate != nil {
-                // This certificate was minted by the loopback proxy for this
-                // exact host; the proxy is active only while the sheet is open.
+            let space = challenge.protectionSpace
+            if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+               !space.isProxy,
+               space.port == 443,
+               challenge.previousFailureCount == 0,
+               space.host.lowercased() == targetHost,
+               let trust = space.serverTrust,
+               let pinned = pinnedCertificate,
+               Self.leafCertificateDER(from: trust) == pinned {
+                // Only trust the exact short-lived certificate minted by the
+                // loopback proxy for this host; it stays pinned for the sheet.
                 completionHandler(.useCredential, URLCredential(trust: trust))
                 return
             }
             completionHandler(.performDefaultHandling, nil)
+        }
+
+        private static func leafCertificateDER(from trust: SecTrust) -> Data? {
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  let leaf = chain.first else { return nil }
+            return SecCertificateCopyData(leaf) as Data
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -388,12 +433,32 @@ private struct EchWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            loading.wrappedValue = false
-            failure.wrappedValue = error.localizedDescription
+            handleFailure(error, webView: webView)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                      withError error: Error) {
+            handleFailure(error, webView: webView)
+        }
+
+        private func handleFailure(_ error: Error, webView: WKWebView) {
+            let nsError = error as NSError
+            let sslCodes: Set<Int> = [-1200, -1201, -1202, -1203, -1204, -1205, -1206]
+            let sslFailure = nsError.domain == NSURLErrorDomain
+                && (sslCodes.contains(nsError.code)
+                    || nsError.localizedDescription.lowercased().contains("ssl"))
+            if sslFailure, !sslRetried {
+                // WebKit can race the proxy configuration barrier on the very
+                // first navigation. Retry once automatically before surfacing
+                // an error to the user.
+                sslRetried = true
+                loading.wrappedValue = true
+                failure.wrappedValue = ""
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak webView] in
+                    webView?.reload()
+                }
+                return
+            }
             loading.wrappedValue = false
             failure.wrappedValue = error.localizedDescription
         }

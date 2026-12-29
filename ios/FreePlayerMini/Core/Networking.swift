@@ -36,9 +36,11 @@ final class HTTPClient {
         var attempt = 0
         var verified = false
         var verifiedUserAgent: String?
+        var dohTried = false
         while true {
             var prepared = request
-            prepared.timeoutInterval = timeout
+            let canUsePublicDoh = !dohTried && !blockRedirects && PublicDohHTTP.canFallback(prepared)
+            prepared.timeoutInterval = canUsePublicDoh ? min(timeout, 15) : timeout
             if let verifiedUserAgent {
                 prepared.setValue(verifiedUserAgent, forHTTPHeaderField: "User-Agent")
             }
@@ -48,82 +50,117 @@ final class HTTPClient {
                     prepared.setValue(cookie, forHTTPHeaderField: "Cookie")
                 }
             }
+            let result: (Data, HTTPURLResponse)
             do {
-                let result: (Data, HTTPURLResponse)
-                if blockRedirects {
-                    // Browser-login requests are rare and short; keep the
-                    // simple async seekable stream for the strict no-redirect path.
-                    let (bytes, response) = try await blockedSession.bytes(for: prepared)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw SourceError("服务器响应无效", kind: .parse)
-                    }
-                    if http.expectedContentLength > Int64(Self.maxBodyBytes) {
-                        throw SourceError("响应过大", kind: .parse)
-                    }
-                    var data = Data()
-                    if http.expectedContentLength > 0 {
-                        data.reserveCapacity(min(Self.maxBodyBytes, Int(clamping: http.expectedContentLength)))
-                    }
-                    for try await byte in bytes {
-                        guard data.count < Self.maxBodyBytes else {
-                            throw SourceError("响应过大", kind: .parse)
-                        }
-                        data.append(byte)
-                    }
-                    result = (data, http)
-                } else {
-                    // Chunked delegate collection instead of iterating AsyncBytes
-                    // one byte at a time (multi-MB feed responses paid a suspension
-                    // per byte). Limits are enforced before and while receiving.
-                    let task = session.dataTask(with: prepared)
-                    result = try await redirects.fetch(task, limit: Self.maxBodyBytes)
-                }
-                let (data, http) = result
-                if let url = http.url ?? prepared.url { cookieStore?.absorb(http, url: url) }
-                if let cookieStore, !verified, let url = prepared.url,
-                   CloudflareChallenge.matches(http, data: data) {
-                    // One manual verification per send: drop the rejected ticket,
-                    // let the WebView mint a fresh one, then retry once.
-                    verified = true
-                    cookieStore.dropClearance()
-                    let userAgent = prepared.value(forHTTPHeaderField: "User-Agent")
-                        ?? CloudflareChallenge.fallbackUserAgent
-                    let cookies = await CloudflareVerify.shared.verify(url: url, userAgent: userAgent)
-                    guard let cookies, !cookies.isEmpty else {
-                        throw SourceError("需要人工安全验证，请完成验证后重试", kind: .network)
-                    }
-                    cookieStore.absorb(cookies, for: url)
-                    verifiedUserAgent = userAgent
-                    continue
-                }
-                return (data, http)
-            } catch let error as SourceError {
-                throw error
-            } catch is CancellationError {
-                throw SourceError("请求已取消", kind: .cancelled)
+                result = try await directSend(prepared, blockRedirects: blockRedirects)
             } catch let error as URLError {
                 if error.code == .cancelled || Task.isCancelled {
                     throw SourceError("请求已取消", kind: .cancelled)
                 }
-                let retryable = [.timedOut, .cannotConnectToHost, .networkConnectionLost,
-                                 .notConnectedToInternet, .dnsLookupFailed, .cannotFindHost,
-                                 .secureConnectionFailed, .resourceUnavailable]
-                    .contains(error.code)
-                if retryable && attempt < retries {
-                    attempt += 1
-                    let backoff = attempt == 1 ? 200 : 450
-                    do { try await Task.sleep(nanoseconds: UInt64(backoff) * 1_000_000) }
-                    catch { throw SourceError("请求已取消", kind: .cancelled) }
-                    continue
+                let dohCodes: Set<URLError.Code> = [
+                    .timedOut, .cannotConnectToHost, .networkConnectionLost,
+                    .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed,
+                    .resourceUnavailable,
+                ]
+                let method = (prepared.httpMethod ?? "GET").uppercased()
+                let safePostCodes: Set<URLError.Code> = [
+                    .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost,
+                    .secureConnectionFailed,
+                ]
+                let fallbackCodes = method == "POST" ? safePostCodes : dohCodes
+                if canUsePublicDoh, fallbackCodes.contains(error.code) {
+                    // Wi-Fi resolvers can poison or geo-steer a source host to
+                    // an unreachable edge while cellular works. Retry once
+                    // through pinned DoH + TLS with real SNI/certificate checks.
+                    dohTried = true
+                    do {
+                        result = try await PublicDohHTTP.shared.send(
+                            prepared, timeout: timeout, cookieStore: cookieStore
+                        )
+                    } catch is CancellationError {
+                        throw SourceError("请求已取消", kind: .cancelled)
+                    } catch let fallback as SourceError {
+                        throw fallback
+                    } catch {
+                        throw SourceError(error.localizedDescription.isEmpty ? "网络错误" : error.localizedDescription,
+                                          kind: .network)
+                    }
+                } else {
+                    let retryable = [.timedOut, .cannotConnectToHost, .networkConnectionLost,
+                                     .notConnectedToInternet, .dnsLookupFailed, .cannotFindHost,
+                                     .secureConnectionFailed, .resourceUnavailable]
+                        .contains(error.code)
+                    if retryable && attempt < retries {
+                        attempt += 1
+                        let backoff = attempt == 1 ? 200 : 450
+                        do { try await Task.sleep(nanoseconds: UInt64(backoff) * 1_000_000) }
+                        catch { throw SourceError("请求已取消", kind: .cancelled) }
+                        continue
+                    }
+                    if error.code == .timedOut {
+                        throw SourceError("请求超时", kind: .timeout)
+                    }
+                    throw SourceError(error.localizedDescription.isEmpty ? "网络错误" : error.localizedDescription,
+                                      kind: .network)
                 }
-                if error.code == .timedOut {
-                    throw SourceError("请求超时", kind: .timeout)
-                }
-                throw SourceError(error.localizedDescription.isEmpty ? "网络错误" : error.localizedDescription, kind: .network)
+            } catch let error as SourceError {
+                throw error
+            } catch is CancellationError {
+                throw SourceError("请求已取消", kind: .cancelled)
             } catch {
                 throw SourceError(error.localizedDescription, kind: .network)
             }
+            let (data, http) = result
+            if let url = http.url ?? prepared.url { cookieStore?.absorb(http, url: url) }
+            if let cookieStore, !verified, let url = prepared.url,
+               CloudflareChallenge.matches(http, data: data) {
+                // One manual verification per send: drop the rejected ticket,
+                // let the WebView mint a fresh one, then retry once.
+                verified = true
+                cookieStore.dropClearance()
+                let userAgent = prepared.value(forHTTPHeaderField: "User-Agent")
+                    ?? CloudflareChallenge.fallbackUserAgent
+                let cookies = await CloudflareVerify.shared.verify(url: url, userAgent: userAgent)
+                guard let cookies, !cookies.isEmpty else {
+                    throw SourceError("需要人工安全验证，请完成验证后重试", kind: .network)
+                }
+                cookieStore.absorb(cookies, for: url)
+                verifiedUserAgent = userAgent
+                continue
+            }
+            return (data, http)
         }
+    }
+
+    private func directSend(_ prepared: URLRequest,
+                            blockRedirects: Bool) async throws -> (Data, HTTPURLResponse) {
+        if blockRedirects {
+            // Browser-login requests are rare and short; keep the simple async
+            // seekable stream for the strict no-redirect path.
+            let (bytes, response) = try await blockedSession.bytes(for: prepared)
+            guard let http = response as? HTTPURLResponse else {
+                throw SourceError("服务器响应无效", kind: .parse)
+            }
+            if http.expectedContentLength > Int64(Self.maxBodyBytes) {
+                throw SourceError("响应过大", kind: .parse)
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(min(Self.maxBodyBytes, Int(clamping: http.expectedContentLength)))
+            }
+            for try await byte in bytes {
+                guard data.count < Self.maxBodyBytes else {
+                    throw SourceError("响应过大", kind: .parse)
+                }
+                data.append(byte)
+            }
+            return (data, http)
+        }
+        // Chunked delegate collection instead of iterating AsyncBytes one byte
+        // at a time (multi-MB feed responses paid a suspension per byte).
+        // Limits are enforced before and while receiving.
+        let task = session.dataTask(with: prepared)
+        return try await redirects.fetch(task, limit: Self.maxBodyBytes)
     }
 }
 
@@ -501,21 +538,38 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let task = session.dataTask(with: request)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                if Task.isCancelled {
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    lock.lock()
+                    if Task.isCancelled {
+                        lock.unlock()
+                        task.cancel()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    transfers[task.taskIdentifier] = Transfer(continuation, limit: limit)
                     lock.unlock()
-                    task.cancel()
-                    continuation.resume(throwing: CancellationError())
-                    return
+                    task.resume()
                 }
-                transfers[task.taskIdentifier] = Transfer(continuation, limit: limit)
-                lock.unlock()
-                task.resume()
+            } onCancel: {
+                task.cancel()
             }
-        } onCancel: {
-            task.cancel()
+        } catch let error as URLError {
+            if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
+            let retryable: Set<URLError.Code> = [
+                .timedOut, .cannotConnectToHost, .networkConnectionLost,
+                .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed,
+                .resourceUnavailable,
+            ]
+            if retryable.contains(error.code), PublicDohHTTP.canFallback(request) {
+                // Cover CDNs on the same geo-steered host must still load when
+                // the Wi-Fi DNS answer is poisoned; image GETs are idempotent.
+                return try await PublicDohHTTP.shared.send(
+                    request, timeout: timeout, cookieStore: nil, maxBytes: limit
+                )
+            }
+            throw error
         }
     }
 
