@@ -448,14 +448,13 @@ struct PlayerLayerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerHostView {
         let view = PlayerHostView()
-        view.playerLayer.videoGravity = gravity
-        view.playerLayer.backgroundColor = UIColor.clear.cgColor
+        view.videoGravity = gravity
         view.onLayerChanged = onLayer
         return view
     }
 
     func updateUIView(_ uiView: PlayerHostView, context: Context) {
-        if uiView.playerLayer.videoGravity != gravity { uiView.playerLayer.videoGravity = gravity }
+        uiView.videoGravity = gravity
         uiView.onLayerChanged = onLayer
         uiView.bind(player, onDisplay: onDisplay)
     }
@@ -466,39 +465,119 @@ struct PlayerLayerView: UIViewRepresentable {
         uiView.onLayerChanged = nil
     }
 
+    /// Two-layer host: when the episode player is replaced, the old
+    /// AVPlayerLayer stays underneath until the new player's first frame is
+    /// actually ready. The old last frame therefore remains on screen during
+    /// resolution/buffering instead of flashing black.
     final class PlayerHostView: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        override class var layerClass: AnyClass { CALayer.self }
+        var videoGravity: AVLayerVideoGravity = .resizeAspect {
+            didSet { applyGravity() }
+        }
         var onLayerChanged: ((AVPlayerLayer?) -> Void)?
+        private var activeLayer: AVPlayerLayer?
+        private var previousLayer: AVPlayerLayer?
         private var readiness: NSKeyValueObservation?
+        private weak var boundPlayer: AVPlayer?
         private weak var boundItem: AVPlayerItem?
+        private var displayCallback: ((AVPlayerItem?) -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isOpaque = false
+            layer.masksToBounds = true
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previousLayer?.frame = bounds
+            activeLayer?.frame = bounds
+            CATransaction.commit()
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            onLayerChanged?(window == nil ? nil : playerLayer)
+            onLayerChanged?(window == nil ? nil : activeLayer)
+        }
+
+        private func applyGravity() {
+            activeLayer?.videoGravity = videoGravity
+            previousLayer?.videoGravity = videoGravity
         }
 
         func bind(_ player: AVPlayer?, onDisplay: ((AVPlayerItem?) -> Void)?) {
+            displayCallback = onDisplay
             let item = player?.currentItem
-            guard playerLayer.player !== player || boundItem !== item else { return }
-            let playerChanged = playerLayer.player !== player
+            if boundPlayer === player, boundItem === item { return }
+            let playerChanged = boundPlayer !== player
             readiness?.invalidate()
             readiness = nil
+            boundPlayer = player
             boundItem = item
-            alpha = 0
-            if playerChanged { playerLayer.player = player }
-            if playerChanged {
-                onLayerChanged?(player == nil || window == nil ? nil : playerLayer)
+
+            guard let player else {
+                clearLayers()
+                onLayerChanged?(nil)
+                return
             }
-            guard let item else { return }
-            readiness = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak item] _, _ in
+
+            if playerChanged {
+                // Retain only a visible old frame; a failed/empty layer is discarded.
+                if let old = activeLayer {
+                    if old.opacity > 0.5, old.player?.currentItem != nil {
+                        old.removeFromSuperlayer()
+                        old.frame = bounds
+                        old.zPosition = 0
+                        old.videoGravity = videoGravity
+                        layer.insertSublayer(old, at: 0)
+                        previousLayer?.removeFromSuperlayer()
+                        previousLayer = old
+                    } else {
+                        old.removeFromSuperlayer()
+                    }
+                }
+                let next = AVPlayerLayer()
+                next.player = player
+                next.videoGravity = videoGravity
+                next.backgroundColor = UIColor.clear.cgColor
+                next.frame = bounds
+                next.zPosition = 1
+                next.opacity = 0
+                layer.addSublayer(next)
+                activeLayer = next
+                onLayerChanged?(window == nil ? nil : next)
+            } else if let active = activeLayer {
+                active.player = player
+            }
+
+            guard let active = activeLayer, let item else { return }
+            readiness = active.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak item, weak active] _, _ in
                 Task { @MainActor in
-                    guard let self, let item, self.boundItem === item,
-                          self.playerLayer.player?.currentItem === item, self.playerLayer.isReadyForDisplay else { return }
-                    self.alpha = 1
-                    onDisplay?(item)
+                    guard let self, let item, let active, self.boundItem === item,
+                          self.activeLayer === active,
+                          active.player?.currentItem === item, active.isReadyForDisplay else { return }
+                    active.opacity = 1
+                    self.previousLayer?.removeFromSuperlayer()
+                    self.previousLayer = nil
+                    self.displayCallback?(item)
                 }
             }
+        }
+
+        private func clearLayers() {
+            readiness?.invalidate()
+            readiness = nil
+            activeLayer?.removeFromSuperlayer()
+            previousLayer?.removeFromSuperlayer()
+            activeLayer = nil
+            previousLayer = nil
         }
     }
 }

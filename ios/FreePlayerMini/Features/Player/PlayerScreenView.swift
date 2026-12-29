@@ -110,15 +110,9 @@ struct PlayerScreen: View {
                     }
                 }) { item in
                     displayedItem = item.map { ObjectIdentifier($0) }
+                    if let item { vm.playerFrameDisplayed(item) }
                 }
                     .ignoresSafeArea()
-                // Keep the letterbox area black during episode handoff instead
-                // of showing a full-bleed cover behind landscape video.
-                Color.black
-                    .ignoresSafeArea()
-                    .opacity(vm.episodeTransitionActive ? 1 : 0)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: vm.episodeTransitionActive)
-                    .allowsHitTesting(false)
                 if vm.danmakuEnabled && source.supports(Cap.danmaku) && !vm.danmakuLines.isEmpty {
                     VStack(spacing: 0) {
                         DanmakuLayer(
