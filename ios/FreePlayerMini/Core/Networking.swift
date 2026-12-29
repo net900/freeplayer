@@ -561,8 +561,10 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
         }
         let task = session.dataTask(with: request)
         do {
-            var fetched = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
+            // Keep the cancellation handler as its own statement. Assigning its
+            // result inline makes this Swift compiler fail to type-check the call.
+            var fetched: (Data, HTTPURLResponse) = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>) in
                     lock.lock()
                     if Task.isCancelled {
                         lock.unlock()
