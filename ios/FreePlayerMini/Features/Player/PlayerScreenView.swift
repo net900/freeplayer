@@ -569,6 +569,18 @@ struct PlayerScreen: View {
         registry.active === source && source.supports(Cap.album) && !vm.series.isEmpty
     }
 
+    private var seriesEntryAvailable: Bool {
+        registry.active === source && source.supports(Cap.album)
+            && (vm.loadingSeries || vm.seriesError != nil || !vm.series.isEmpty)
+    }
+
+    private var seriesGridColumns: [GridItem] {
+        let landscape = source.uiManifest.display.landscape()
+        return [GridItem(.adaptive(minimum: landscape ? 168 : 104,
+                                   maximum: landscape ? 300 : 176),
+                         spacing: FpSpacing.x3, alignment: .top)]
+    }
+
     private var canOpenEpisodePicker: Bool { canSelectEpisodes || hasWorkSeries }
 
     private func chrome(width: CGFloat) -> some View {
@@ -1170,7 +1182,7 @@ struct PlayerScreen: View {
     private var moreActions: some View {
         if vm.state != .error {
             interactionRow
-            if hasWorkSeries || (registry.active === source && source.supports(Cap.album) && vm.seriesError != nil) {
+            if seriesEntryAvailable {
                 Button { sheet = .series } label: {
                     Label("作品系列", systemImage: FpIcons.series)
                         .fpFont(.body)
@@ -1337,7 +1349,8 @@ struct PlayerScreen: View {
                     sheet = nil
                     vm.selectEpisode(episode)
                 }, onLoad: vm.loadMoreEpisodes, onClose: closeSheet,
-                onSeries: hasWorkSeries ? { sheet = .series } : nil
+                onSeries: seriesEntryAvailable ? { sheet = .series } : nil,
+                seriesCount: hasWorkSeries ? vm.series.count : nil
             )
         case .danmaku:
             DanmakuPanel(vm: vm, clock: vm.clock, settings: settings,
@@ -1405,19 +1418,27 @@ struct PlayerScreen: View {
             }
         case .series:
             VStack(spacing: FpSpacing.x2) {
-                FpSheetHeader(title: "作品系列", onClose: closeSheet)
+                FpSheetHeader(
+                    title: "作品系列",
+                    subtitle: vm.series.isEmpty ? "" : "共 \(vm.series.count) 部，点击查看详情",
+                    onClose: closeSheet
+                )
                 if let error = vm.seriesError {
                     FpInlineError(message: error) { Task { await vm.loadSeries() } }
+                        .frame(maxHeight: .infinity)
                 } else if vm.loadingSeries {
                     FpLoadingView(text: "正在加载作品系列…")
+                        .frame(maxHeight: .infinity)
                 } else if vm.series.isEmpty {
                     FpStateView(icon: FpIcons.empty, title: "没有其他系列作品", message: "")
+                        .frame(maxHeight: .infinity)
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
+                    ScrollView {
+                        LazyVGrid(columns: seriesGridColumns, spacing: FpSpacing.x4) {
                             ForEach(vm.series) { work in
-                                FpPosterCard(item: work,
-                                             width: source.uiManifest.display.landscape() ? 216 : 132) {
+                                FpPosterCard(item: work, width: nil,
+                                             previewEnabled: source.uiManifest.display.hoverPreview,
+                                             previewMuted: source.uiManifest.display.previewMuted) {
                                     resumeAfterDetail = vm.hasPlaybackIntent
                                     vm.pause()
                                     selectedWork = work
@@ -1427,6 +1448,8 @@ struct PlayerScreen: View {
                             }
                         }
                         .padding(.horizontal, FpSpacing.x4)
+                        .padding(.top, FpSpacing.x2)
+                        .padding(.bottom, FpSpacing.x4)
                     }
                 }
             }

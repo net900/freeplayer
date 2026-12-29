@@ -169,9 +169,9 @@ struct SpeedSheet: View {
                         .accessibilityLabel("播放倍速")
                         .accessibilityValue(String(format: "%.3g 倍", current))
                     HStack {
-                        Text("0.5×")
+                        Text("0.25×")
                         Spacer()
-                        Text("3×")
+                        Text("5×")
                     }
                     .fpFont(.micro).foregroundStyle(FpColor.text3).accessibilityHidden(true)
                     if current != 1 {

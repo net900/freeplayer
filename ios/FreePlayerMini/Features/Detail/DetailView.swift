@@ -1116,8 +1116,12 @@ struct DetailView: View {
         .padding(.horizontal, FpSpacing.x4)
     }
 
-    private var shelfPosterWidth: CGFloat {
-        display.landscape() ? 216 : (typeSize.isAccessibilitySize ? 156 : 132)
+    private var shelfColumns: [GridItem] {
+        let minimum: CGFloat = display.landscape() ? 156
+            : (typeSize.isAccessibilitySize ? 128 : 104)
+        let maximum: CGFloat = display.landscape() ? 300 : 176
+        return [GridItem(.adaptive(minimum: minimum, maximum: maximum),
+                         spacing: FpSpacing.x3, alignment: .top)]
     }
 
     @ViewBuilder private func workShelf(_ title: String, items: [Item], loading: Bool, error: String?, album: Bool) -> some View {
@@ -1130,33 +1134,31 @@ struct DetailView: View {
                 } else if let error {
                     FpInlineError(message: error) { Task { await vm.loadShelf(album: album) } }
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
-                            ForEach(items) { item in
-                                if onPlay == nil {
-                                    FpPosterCard(item: item, width: shelfPosterWidth,
-                                                 previewEnabled: source.uiManifest.display.hoverPreview,
-                                                 previewMuted: source.uiManifest.display.previewMuted) {
-                                        navigation.openDetail(item)
-                                    }
-                                } else {
-                                    NavigationLink {
-                                        DetailView(source: source, library: library, itemId: item.id, initialTitle: item.title,
-                                                   initialCover: item.cover, itemType: item.type, onPlay: onPlay)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
-                                                          fallbackTitle: item.title)
-                                            Text(item.title).fpFont(.body).lineLimit(2)
-                                        }
-                                        .frame(width: shelfPosterWidth)
-                                    }
-                                    .buttonStyle(FpCardButtonStyle())
+                    LazyVGrid(columns: shelfColumns, spacing: FpSpacing.x4) {
+                        ForEach(items) { item in
+                            if onPlay == nil {
+                                FpPosterCard(item: item, width: nil,
+                                             previewEnabled: source.uiManifest.display.hoverPreview,
+                                             previewMuted: source.uiManifest.display.previewMuted) {
+                                    navigation.openDetail(item)
                                 }
+                            } else {
+                                NavigationLink {
+                                    DetailView(source: source, library: library, itemId: item.id, initialTitle: item.title,
+                                               initialCover: item.cover, itemType: item.type, onPlay: onPlay)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
+                                                      fallbackTitle: item.title)
+                                        Text(item.title).fpFont(.body).lineLimit(2)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .buttonStyle(FpCardButtonStyle())
                             }
                         }
-                        .padding(.horizontal, FpSpacing.x4)
                     }
+                    .padding(.horizontal, FpSpacing.x4)
                 }
             }
         }
@@ -1328,34 +1330,32 @@ struct DetailView: View {
                 sectionRule
                 VStack(alignment: .leading, spacing: FpSpacing.x2) {
                     FpSectionHeader(title: title)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
-                            ForEach(visible) { item in
-                                if onPlay == nil {
-                                    FpPosterCard(item: item, width: shelfPosterWidth,
-                                                 previewEnabled: source.uiManifest.display.hoverPreview,
-                                                 previewMuted: source.uiManifest.display.previewMuted) {
-                                        navigation.openDetail(item)
-                                    }
-                                } else {
-                                    NavigationLink {
-                                        DetailView(source: source, library: library, itemId: item.id,
-                                                   initialTitle: item.title, initialCover: item.cover,
-                                                   itemType: item.type, onPlay: onPlay)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
-                                                          fallbackTitle: item.title)
-                                            Text(item.title).fpFont(.body).lineLimit(2)
-                                        }
-                                        .frame(width: shelfPosterWidth)
-                                    }
-                                    .buttonStyle(FpCardButtonStyle())
+                    LazyVGrid(columns: shelfColumns, spacing: FpSpacing.x4) {
+                        ForEach(visible) { item in
+                            if onPlay == nil {
+                                FpPosterCard(item: item, width: nil,
+                                             previewEnabled: source.uiManifest.display.hoverPreview,
+                                             previewMuted: source.uiManifest.display.previewMuted) {
+                                    navigation.openDetail(item)
                                 }
+                            } else {
+                                NavigationLink {
+                                    DetailView(source: source, library: library, itemId: item.id,
+                                               initialTitle: item.title, initialCover: item.cover,
+                                               itemType: item.type, onPlay: onPlay)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        FpRemoteImage(url: item.cover, ratio: display.coverAspectRatio,
+                                                      fallbackTitle: item.title)
+                                        Text(item.title).fpFont(.body).lineLimit(2)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .buttonStyle(FpCardButtonStyle())
                             }
                         }
-                        .padding(.horizontal, FpSpacing.x4)
                     }
+                    .padding(.horizontal, FpSpacing.x4)
                 }
             }
         }
@@ -1854,6 +1854,7 @@ struct EpisodeBrowser: View {
     let onLoad: () -> Void
     let onClose: () -> Void
     var onSeries: (() -> Void)? = nil
+    var seriesCount: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.fpFontScale) private var fontScale
     @State private var group = 0
@@ -1890,13 +1891,41 @@ struct EpisodeBrowser: View {
             FpSheetHeader(title: title, subtitle: subtitle, onClose: onClose)
             if let onSeries {
                 Button(action: onSeries) {
-                    Label("作品系列", systemImage: FpIcons.series)
-                        .fpFont(.body)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
+                    HStack(spacing: FpSpacing.x3) {
+                        Image(systemName: FpIcons.series)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(FpColor.accent)
+                            .frame(width: 24, height: 24)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("作品系列")
+                                .fpFont(.title).fontWeight(.medium)
+                                .foregroundStyle(FpColor.text)
+                            Text(seriesCount.map { "共 \($0) 部 · 点击查看" } ?? "点击查看全部系列作品")
+                                .fpFont(.micro)
+                                .foregroundStyle(FpColor.text3)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: FpIcons.chevronRight)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(FpColor.text3)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, FpSpacing.x3)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .background(FpColor.surfaceRaised,
+                                in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
+                            .strokeBorder(FpColor.divider, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
                 .padding(.horizontal, FpSpacing.x4)
+                .accessibilityLabel("作品系列" + (seriesCount.map { "，共 \($0) 部" } ?? ""))
+                .accessibilityHint("查看全部系列作品")
             }
             HStack(spacing: 0) {
                 if groupCount > 1 {
