@@ -896,8 +896,6 @@ final class SourceRegistry: ObservableObject {
         updated.jsPath = file.path
         updated.packageSha256 = fpSHA256(Data(bundled.utf8))
         updated.packageVersion = manifest.version.isEmpty ? existing.packageVersion : manifest.version
-        // A source that was already installed as 18+ keeps that mark.
-        let markedAdult = existing.isAdultSource || manifest.adult
         updated.manifestJson = stampAdultManifest(
             manifest.raw.flatMap { jsonStringify($0) } ?? existing.manifestJson,
             adult: markedAdult
