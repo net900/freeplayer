@@ -57,6 +57,8 @@ struct FeedView: View {
     @State private var detailPreview: Item?
     @State private var heartVisible = false
     @State private var observedNetworkGeneration = 0
+    @State private var pendingAutoAdvance = false
+    @State private var pendingAdvanceHeight: CGFloat = 0
 
     private let timer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
     private var covered: Bool {
@@ -319,6 +321,13 @@ struct FeedView: View {
             // A refreshed first item can still be index zero, so onChange(current)
             // need not fire. Keep the pool's playback intent aligned with the UI.
             updatePlayback()
+            consumePendingAutoAdvanceIfPossible()
+        }
+        .onChange(of: vm.loadingMore) { _ in
+            consumePendingAutoAdvanceIfPossible()
+        }
+        .onChange(of: nextPlaybackState) { _ in
+            switchToPendingNextIfReady()
         }
         .onChange(of: vm.current) { newValue in
             reveal()
@@ -567,11 +576,17 @@ struct FeedView: View {
             }
     }
 
+    private var nextPlaybackState: FeedSlotState? {
+        guard vm.items.indices.contains(vm.current + 1) else { return nil }
+        return pool.state(at: vm.current + 1)
+    }
+
     private func advance(_ direction: Int, height: CGFloat) {
         guard !animating else { return }
+        pendingAutoAdvance = false
         let target = vm.current + direction
         guard vm.items.indices.contains(target) else {
-            if direction > 0 { showEndOfFeedHint() }
+            if direction > 0 { showEndOfFeedHint(height: height) }
             withAnimation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion)) { dragOffset = 0 }
             return
         }
@@ -594,15 +609,59 @@ struct FeedView: View {
     }
 
     /// Swiping past the last card used to snap back with no explanation.
-    /// Say whether more is loading, failed, or the feed really ended.
-    private func showEndOfFeedHint() {
+    /// Say whether more is loading, failed, or the feed really ended, and
+    /// switch automatically as soon as the next page arrives.
+    private func showEndOfFeedHint(height: CGFloat) {
         if vm.loadingMore || vm.loading || vm.canLoadMore {
+            pendingAutoAdvance = true
+            pendingAdvanceHeight = height
             if !vm.loadingMore && !vm.loading { vm.loadMore() }
             toast.show("正在准备下一部…")
         } else if vm.error != nil {
+            pendingAutoAdvance = false
             toast.show("加载失败，请稍后重试")
         } else {
+            pendingAutoAdvance = false
             toast.show("没有更多了")
+        }
+    }
+
+    private func consumePendingAutoAdvanceIfPossible() {
+        guard pendingAutoAdvance else { return }
+        if vm.items.indices.contains(vm.current + 1) {
+            switchToPendingNextIfReady()
+        } else if !vm.loading && !vm.loadingMore {
+            pendingAutoAdvance = false
+            if vm.error != nil {
+                toast.show("加载失败，请稍后重试")
+            } else if !vm.canLoadMore {
+                toast.show("没有更多了")
+            }
+        }
+    }
+
+    private func switchToPendingNextIfReady() {
+        guard pendingAutoAdvance, !animating,
+              vm.items.indices.contains(vm.current + 1) else { return }
+        let next = vm.current + 1
+        let state = pool.state(at: next)
+        if case .error = state {
+            pendingAutoAdvance = false
+            toast.show("下一部视频准备失败，请重试或继续滑动")
+            return
+        }
+        // With preloading enabled, wait until the next decoder is actually
+        // ready; with preloading disabled there is no standby slot, so switch
+        // as soon as the item exists and let it resolve as the active card.
+        guard state == .ready || preloadWindow == 0 else { return }
+        pendingAutoAdvance = false
+        let height = pendingAdvanceHeight
+        DispatchQueue.main.async { [self] in
+            guard !animating, vm.items.indices.contains(vm.current + 1),
+                  visible, active, vm.tabIndex >= 0 else { return }
+            let currentState = pool.state(at: vm.current + 1)
+            if preloadWindow > 0, currentState != .ready { return }
+            advance(1, height: height)
         }
     }
 
@@ -915,6 +974,7 @@ struct FeedView: View {
             }
             updatePlayback()
         } else {
+            pendingAutoAdvance = false
             recordCurrent()
             updatePlayback()
         }
