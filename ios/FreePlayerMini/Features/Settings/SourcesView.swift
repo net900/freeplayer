@@ -785,12 +785,18 @@ struct AddSourceView: View {
         installing = true
         error = nil
         do {
+            let record: SourceRecord
             if mode == 0 {
-                let record = isJsURL ? try await registry.addJsUrl(url) : try await registry.addProtocol(url: url)
-                toast.show("已添加 \(record.name)")
+                record = isJsURL ? try await registry.addJsUrl(url) : try await registry.addProtocol(url: url)
             } else {
-                let record = try await registry.addLocalJs(script: script, replace: replace)
-                toast.show("已安装 \(record.name)")
+                record = try await registry.addLocalJs(script: script, replace: replace)
+            }
+            await registry.select(record.id, persist: true, chosen: true)
+            if registry.status == .ready {
+                toast.show("已安装并切换 \(record.name)")
+                navigation.returnHomeAfterSourceSwitch()
+            } else {
+                toast.show("已添加 \(record.name)")
             }
             dismiss()
         } catch {

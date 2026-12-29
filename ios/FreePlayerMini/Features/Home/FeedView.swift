@@ -286,7 +286,13 @@ struct FeedView: View {
         .onChange(of: canHide) { eligible in if !eligible { reveal() } }
         .onChange(of: holding) { held in
             pool.setBoosting(held && active && !paused)
-            if held { reveal() }
+            if held {
+                if speedHintText != nil {
+                    speedHintText = nil
+                    speedHintRevision &+= 1
+                }
+                reveal()
+            }
         }
         // Progress ticks never restart the countdown. A touch or a new slot cancels it.
         .task(id: canHide && !touching && !hidden ? vm.current : nil) {

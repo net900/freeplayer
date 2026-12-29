@@ -1867,7 +1867,9 @@ struct EpisodeBrowser: View {
     @State private var centerCurrentToken = 0
     @ScaledMetric(relativeTo: .body) private var cellWidth: CGFloat = 92
     private let groupSize = 50
-    private var scaledCellWidth: CGFloat { cellWidth * CGFloat(fontScale) }
+    private var scaledCellWidth: CGFloat {
+        min(160, max(92, cellWidth * CGFloat(fontScale)))
+    }
 
     private var orderedEpisodes: [Episode] {
         let base = Episode.ordered(episodes)

@@ -36,6 +36,7 @@ struct RootView: View {
                 .padding(.top, 8)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
             .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))
+            .accessibilityHidden(immersiveFeed && navigation.feedChromeHidden)
             .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
                        value: navigation.feedChromeHidden)
         }
@@ -66,7 +67,9 @@ struct RootView: View {
         .fullScreenCover(isPresented: Binding(
             get: { registry.officialPickerPresented },
             set: { registry.officialPickerPresented = $0 }
-        )) {
+        ), onDismiss: {
+            presentStartupChooserIfNeeded()
+        }) {
             OfficialSourcesView(allowsDismiss: true)
                 .environmentObject(registry)
                 .environmentObject(navigation)
@@ -105,7 +108,11 @@ struct RootView: View {
             }
         }
         .onChange(of: registry.officialPickerPresented) { presented in
-            if presented, showStartupChooser { showStartupChooser = false }
+            if presented {
+                if showStartupChooser { showStartupChooser = false }
+            } else {
+                presentStartupChooserIfNeeded()
+            }
         }
         .sheet(isPresented: $switcher.isPresented) {
             SourceSwitcherSheet()
@@ -155,6 +162,15 @@ struct RootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(FpColor.cinemaBg)
                 .environment(\.colorScheme, .dark)
+            }
+        }
+    }
+
+    private func presentStartupChooserIfNeeded() {
+        guard registry.needsStartupChoice else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            if registry.needsStartupChoice && !registry.officialPickerPresented && !showStartupChooser {
+                showStartupChooser = true
             }
         }
     }

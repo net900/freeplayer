@@ -178,7 +178,7 @@ struct PlayerScreen: View {
                     .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.28))
                     // Long-press / seek / brightness HUDs stay near the bottom
                     // so they never cover the centre of the video picture.
-                    .padding(.bottom, max(84, bottomChromeInset + 64))
+                    .padding(.bottom, 84)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .allowsHitTesting(false)
                     .transition(.opacity)
