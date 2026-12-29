@@ -1138,7 +1138,11 @@ final class LocalJsV2Source: SourceAdapter {
         let deadline = DispatchTime.now() + .seconds(Int(total))
         var startArgs = args
         if !isPilot {
-            if let device = cachedDevice, !cachedDeviceText.isEmpty {
+            cacheLock.lock()
+            let device = cachedDevice
+            let deviceText = cachedDeviceText
+            cacheLock.unlock()
+            if let device, !deviceText.isEmpty {
                 startArgs["__device"] = device
             }
             if operation != "play" {
@@ -1341,9 +1345,11 @@ final class LocalJsV2Source: SourceAdapter {
             }
         }
         let nextText = jsonStringify(next) ?? ""
+        cacheLock.lock()
         let changed = cachedDeviceText != nextText
         cachedDevice = next
         cachedDeviceText = nextText
+        cacheLock.unlock()
         if changed { authStore.saveDevice(sourceId: sourceId, value: next) }
     }
 

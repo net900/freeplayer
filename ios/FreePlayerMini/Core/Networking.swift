@@ -720,6 +720,9 @@ final class ProtocolClient {
     private let routes: [String: String]
     private let imageBase: String
     private let cookieStore = CookieStore()
+    // Browser verification uses a separate cookie jar so the gateway session
+    // minted during SMS verification is kept and can be promoted after login.
+    private let browserCookieStore = CookieStore()
     private let lock = NSLock()
     private var authHeader: String
     private var authPrefix: String
@@ -764,6 +767,7 @@ final class ProtocolClient {
         token = ""
         lock.unlock()
         cookieStore.clear()
+        browserCookieStore.clear()
     }
 
     func credentialToken() -> String {
@@ -776,6 +780,10 @@ final class ProtocolClient {
     /// relaunch; the caller stores this string in the Keychain.
     func cookieHeaderForBase() -> String {
         cookieStore.header(for: baseURL)
+    }
+
+    func browserCookieHeaderForBase() -> String {
+        browserCookieStore.header(for: baseURL)
     }
 
     func meta() async throws -> JSONObject {
@@ -1183,8 +1191,8 @@ final class ProtocolClient {
             request.setValue(credential.value, forHTTPHeaderField: credential.name)
         }
         let (data, response) = try await http.send(request, timeout: timeout,
-                                                   cookieStore: browserLogin ? nil : cookieStore, retries: retries,
-                                                   blockRedirects: browserLogin)
+                                                   cookieStore: browserLogin ? browserCookieStore : cookieStore,
+                                                   retries: retries, blockRedirects: browserLogin)
         guard (200...299).contains(response.statusCode) else {
             throw SourceError("HTTP \(response.statusCode)", code: response.statusCode, kind: .http)
         }

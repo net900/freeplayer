@@ -446,15 +446,31 @@ final class ProtocolSource: SourceAdapter {
         guard payload.str("session_id", sessionId) == sessionId else {
             throw SourceError("网关返回了不同的登录会话", kind: .parse)
         }
-        return BrowserSmsStatus(payload)
+        let status = BrowserSmsStatus(payload)
+        if status.loggedIn {
+            if let user = status.user { account = user }
+            promoteBrowserLoginCookies()
+        }
+        return status
     }
 
     func browserSmsAccount() async throws -> AccountUser {
         let payload = try await requireClient().browserSmsAccount(sourceId: sourceId)
         try Task.checkCancellation()
         let verified = AccountUser.from(payload)
-        if verified.loggedIn { account = verified }
+        if verified.loggedIn {
+            account = verified
+            promoteBrowserLoginCookies()
+        }
         return verified
+    }
+
+    /// Copy the cookies minted by the browser-verification gateway session
+    /// into the durable credential so account/playback calls stay logged in
+    /// after the login sheet closes or the app relaunches.
+    private func promoteBrowserLoginCookies() {
+        guard let cookie = client?.browserCookieHeaderForBase(), !cookie.isEmpty else { return }
+        saveCredential(token: cookie, header: "Cookie", prefix: "")
     }
 
     func close() {

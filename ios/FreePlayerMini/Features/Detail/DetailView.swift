@@ -298,6 +298,10 @@ final class DetailViewModel: ObservableObject {
         guard registry?.account.loggedIn == true else {
             isFollowed = false
             isReserved = false
+            if source.supports(Cap.like), !source.usesLocalVideoLikes {
+                isLiked = false
+                episodeLikes = EpisodeInteractions(liked: false)
+            }
             return
         }
         let followRev = followRevision

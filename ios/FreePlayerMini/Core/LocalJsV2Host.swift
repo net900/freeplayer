@@ -655,10 +655,20 @@ final class V2ScriptEngine: @unchecked Sendable {
 
     func close() {
         lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
         closed = true
-        context = nil
-        entry = nil
         lock.unlock()
+        // JSContext/JSValue must be released on the serial queue that owns
+        // them; clearing them on the caller thread can race with evaluation.
+        queue.async { [self] in
+            lock.lock()
+            context = nil
+            entry = nil
+            lock.unlock()
+        }
     }
 
     func manifest(deadline: DispatchTime) async throws -> JSONObject {
