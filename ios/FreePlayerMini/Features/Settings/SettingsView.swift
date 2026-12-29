@@ -220,7 +220,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            toggleRow("预加载后续内容", subtitle: "提前解析下一集/下一部，减少起播等待",
+            toggleRow("预加载后续内容", subtitle: "提前准备当前之后的视频/剧集，不包含当前正在播放的内容",
                       value: settings.settings.preload) { value in
                 settings.update { $0.preload = value }
             }
@@ -228,8 +228,9 @@ struct SettingsView: View {
                 toggleRow("仅 Wi-Fi 预加载", value: settings.settings.wifiOnlyPreload) { value in
                     settings.update { $0.wifiOnlyPreload = value }
                 }
-                settingMenu(title: "预加载数量", value: "\(min(3, max(1, settings.settings.preloadCount))) 部",
-                            options: [("1", "1 部"), ("2", "2 部"), ("3", "3 部")]) { value in
+                let preloadCount = min(3, max(1, settings.settings.preloadCount))
+                settingMenu(title: "预加载后续数量", value: "后续 \(preloadCount) 部/集",
+                            options: [("1", "后续 1 部/集"), ("2", "后续 2 部/集"), ("3", "后续 3 部/集")]) { value in
                     if let count = Int(value) { settings.update { $0.preloadCount = count } }
                 }
             }

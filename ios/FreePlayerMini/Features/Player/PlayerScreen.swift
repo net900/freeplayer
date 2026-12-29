@@ -133,7 +133,7 @@ final class PlayerViewModel: ObservableObject {
     private var playbackRecoveryAttempts = 0
     private var recoveryTask: Task<Void, Never>?
     private var automaticTransition = false
-    private var preloadedNextEpisodeID = ""
+    private var preloadedEpisodeWindow = ""
     private var preloadTask: Task<Void, Never>?
     private var skippedOutroRevision = -1
     private var skippedSegments = Set<String>()
@@ -274,7 +274,7 @@ final class PlayerViewModel: ObservableObject {
         guard plan != nil || state == .error || state == .opening else { return }
         let episodeId = playbackEpisodeID
         guard !episodeId.isEmpty || !source.supports(Cap.episodes) else { return }
-        preloadedNextEpisodeID = ""
+        preloadedEpisodeWindow = ""
         preloadTask?.cancel()
         preloadTask = nil
         let resume = pendingSeek ?? (position > 0 ? position : Double(max(0, request.startPositionMs)) / 1000)
@@ -402,15 +402,44 @@ final class PlayerViewModel: ObservableObject {
         return renderedResolution
     }
 
-    /// Resolve the next episode's signed plan ahead of time so auto-next does
-    /// not start with a network round trip after the current item ends.
+    /// Up to `preloadCount` episodes AFTER the current one, following the
+    /// episode list order and plan-provided next id.
+    private func upcomingEpisodesForPreload() -> [Episode] {
+        let count = max(1, settings.settings.preloadCount)
+        var result: [Episode] = []
+        var cursorId = currentEpisode?.id ?? playbackEpisodeID
+        var cursorIndex = currentEpisode?.index ?? episodeIndex
+        var planNext = plan?.nextEpisodeId ?? ""
+        for _ in 0..<count {
+            guard let next = Episode.next(in: episodes, currentId: cursorId,
+                                          currentIndex: cursorIndex, planNextId: planNext),
+                  !next.id.isEmpty, next.id != cursorId,
+                  !result.contains(where: { $0.id == next.id }) else { break }
+            result.append(next)
+            cursorId = next.id
+            cursorIndex = next.index
+            planNext = ""
+        }
+        return result
+    }
+
+    /// Resolve the next N episodes' signed plans (and danmaku) ahead of time
+    /// so switching/auto-next does not start with a network round trip.
     private func preloadNextEpisodeIfNeeded() {
         guard didSetup, !Task.isCancelled, settings.settings.preload,
               !isTogetherGuest, !dataSaverActive,
               !(settings.settings.wifiOnlyPreload && !networkIsWiFi),
-              source.supports(Cap.episodes), let next = nextEpisodeTarget(),
-              !next.id.isEmpty, next.id != preloadedNextEpisodeID else { return }
-        preloadedNextEpisodeID = next.id
+              source.supports(Cap.episodes) else { return }
+        let upcoming = upcomingEpisodesForPreload()
+        guard !upcoming.isEmpty else {
+            preloadedEpisodeWindow = ""
+            preloadTask?.cancel()
+            preloadTask = nil
+            return
+        }
+        let key = upcoming.map(\.id).joined(separator: "|")
+        guard key != preloadedEpisodeWindow else { return }
+        preloadedEpisodeWindow = key
         preloadTask?.cancel()
         let resolver = playbackResolver(quality: settings.settings.defaultQuality)
         let itemId = request.itemId
@@ -418,12 +447,20 @@ final class PlayerViewModel: ObservableObject {
         let maxHeight = settings.settings.defaultMaxHeight
         preloadTask = Task { [weak self] in
             guard let self else { return }
-            guard let resolved = try? await resolver.resolve(
-                itemId: itemId, episodeId: next.id,
-                maxHeight: maxHeight, preview: false, contentType: contentType
-            ) else { return }
-            guard !Task.isCancelled else { return }
-            await self.prefetchNextDanmaku(episodeId: next.id, plan: resolved.plan)
+            var plans: [(Episode, MediaPlan)] = []
+            for episode in upcoming {
+                guard !Task.isCancelled else { return }
+                if let resolved = try? await resolver.resolve(
+                    itemId: itemId, episodeId: episode.id,
+                    maxHeight: maxHeight, preview: false, contentType: contentType
+                ) {
+                    plans.append((episode, resolved.plan))
+                }
+            }
+            for (episode, plan) in plans {
+                guard !Task.isCancelled else { return }
+                await self.prefetchNextDanmaku(episodeId: episode.id, plan: plan)
+            }
         }
     }
 
@@ -561,7 +598,7 @@ final class PlayerViewModel: ObservableObject {
         loadingEpisodes = false
         preloadTask?.cancel()
         preloadTask = nil
-        preloadedNextEpisodeID = ""
+        preloadedEpisodeWindow = ""
         episodeTransitionActive = false
         player?.currentItem?.cancelPendingSeeks()
         player?.pause()
@@ -1501,7 +1538,7 @@ final class PlayerViewModel: ObservableObject {
         if settings.settings.defaultQuality != preference {
             settings.update { $0.defaultQuality = preference }
             _ = playbackResolver(quality: preference) // Invalidate plans made for the previous preference.
-            preloadedNextEpisodeID = ""
+            preloadedEpisodeWindow = ""
             preloadTask?.cancel()
             preloadTask = nil
             if state == .playing || state == .paused || state == .ready {

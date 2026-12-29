@@ -694,13 +694,14 @@ final class FeedPlayerPool: ObservableObject {
         self.allowPreload = allowPreload
         self.defaultSpeed = Float(defaultSpeed)
         self.muted = muted
-        self.windowSize = min(3, max(1, preloadCount + 1))
+        // preloadCount is the number of videos AFTER the current one.
+        self.windowSize = max(1, preloadCount + 1)
     }
 
     func setup(allowPreload: Bool, preloadCount: Int, defaultSpeed: Double, muted: Bool) {
         self.allowPreload = allowPreload
         self.defaultSpeed = Float(defaultSpeed)
-        self.windowSize = min(3, max(1, preloadCount + 1))
+        self.windowSize = max(1, preloadCount + 1)
         setMuted(muted)
     }
 
