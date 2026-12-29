@@ -900,6 +900,38 @@ struct Stream: Identifiable {
         return snappedHeight(max(short, projected))
     }
 
+    /// Common source names mapped to standard tiers so "高清/超清" do not
+    /// fall back to a low rendition or an odd dimension label.
+    static func namedHeight(_ raw: String) -> Int? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty else { return nil }
+        if name.contains("8k") || name.contains("4320") { return 4320 }
+        if name.contains("4k") || name.contains("uhd") || name.contains("2160") { return 2160 }
+        if name.contains("2k") || name.contains("1440") { return 1440 }
+        if name.contains("蓝光") || name.contains("超清") || name.contains("原画")
+            || name.contains("fhd") || name.contains("1080") { return 1080 }
+        if name.contains("高清") || name == "hd" || name.contains("720") { return 720 }
+        if name.contains("标清") || name == "sd" || name.contains("480") { return 480 }
+        if name.contains("流畅") || name.contains("360") { return 360 }
+        return nil
+    }
+
+    /// Effective height for quality matching: real dimensions win, then an
+    /// explicit dimension label (1080p / 1920x1080), then common tier names.
+    var qualityHeight: Int {
+        if width > 0, height > 0 {
+            let h = Self.canonicalHeight(width: width, height: height)
+            if h > 0 { return h }
+        }
+        let name = quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let normalized = Self.resolutionLabel(name),
+           let h = Int(normalized.filter(\.isNumber)), h > 0 {
+            return h
+        }
+        if let named = Self.namedHeight(name) { return named }
+        return Self.snappedHeight(max(0, height))
+    }
+
     var displayQuality: String {
         if width > 0, height > 0 {
             let height = Self.canonicalHeight(width: width, height: height)
@@ -907,17 +939,14 @@ struct Stream: Identifiable {
         }
         let name = quality.trimmingCharacters(in: .whitespacesAndNewlines)
         if let normalized = Self.resolutionLabel(name) { return normalized }
+        if let named = Self.namedHeight(name) { return "\(named)P" }
         if !name.isEmpty, name.lowercased() != "auto" { return name }
         let h = effectiveHeight
         return h > 0 ? "\(h)P" : ""
     }
 
     var preferenceQuality: String? {
-        if let match = quality.range(of: #"\d{3,4}"#, options: .regularExpression) {
-            let value = Int(quality[match]) ?? 0
-            if value > 0 { return "\(value)p" }
-        }
-        let h = effectiveHeight
+        let h = qualityHeight
         return h > 0 ? "\(h)p" : nil
     }
 

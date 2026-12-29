@@ -137,7 +137,6 @@ final class PlayerViewModel: ObservableObject {
     private var skippedOutroRevision = -1
     private var skippedSegments = Set<String>()
     private var failedStreamURLs = Set<String>()
-    private var hlsResourceFallbackURLs = Set<String>()
     private var preferredAudioTrackID = ""
     private var preferredSubtitleTrackID = ""
     private var effectiveSkipEnabled: Bool {
@@ -597,7 +596,6 @@ final class PlayerViewModel: ObservableObject {
         skippedSegments.removeAll()
         if !preserveFailedStreams {
             failedStreamURLs.removeAll()
-            hlsResourceFallbackURLs.removeAll()
         }
         qualityTask?.cancel()
         pendingQuality = nil
@@ -736,9 +734,7 @@ final class PlayerViewModel: ObservableObject {
                 let unlocked = remaining.filter { !$0.extraBool("need_login") }
                 let alternativePool = source.account.loggedIn || unlocked.isEmpty ? remaining : unlocked
                 if let alternative = alternativePool.max(by: {
-                    let left = $0.height == 0 ? Int.max : $0.height
-                    let right = $1.height == 0 ? Int.max : $1.height
-                    return left < right
+                    $0.qualityHeight < $1.qualityHeight
                 }) {
                     chosen = alternative
                 }
@@ -799,8 +795,7 @@ final class PlayerViewModel: ObservableObject {
                                                 quality: preference ?? settings.settings.defaultQuality)
     }
 
-    private func loadStream(_ stream: Stream, preference: String? = nil,
-                            forceHLSResource: Bool = false) throws {
+    private func loadStream(_ stream: Stream, preference: String? = nil) throws {
         let offline = stream.extraString("offline") == "1"
         if offline {
             let path = stream.extraString("offline_path")
@@ -819,8 +814,7 @@ final class PlayerViewModel: ObservableObject {
         ensurePlayer()
         guard let player else { return }
         removeItemObservers()
-        let newItem = PlaybackEngine.makeItem(stream: stream, plan: plan, preview: false,
-                                              forceHLSResource: forceHLSResource)
+        let newItem = PlaybackEngine.makeItem(stream: stream, plan: plan, preview: false)
         applyPreferredResolution(to: newItem, preference: preference)
         AudioBoostProcessor.apply(to: newItem, gainDb: audioBoostGainDb)
         renderedSize = nil
@@ -1088,33 +1082,6 @@ final class PlayerViewModel: ObservableObject {
         let episodeId = playbackEpisodeID
         let resume = pendingSeek ?? (position > 0 ? position : requestedPosition)
         let episode = currentEpisode ?? matchingEpisode(episodeId)
-        if let current = selectedStream, !current.url.isEmpty,
-           !hlsResourceFallbackURLs.contains(current.url) {
-            let hls = current.container.lowercased() == "hls"
-                || current.mimeType.lowercased().contains("mpegurl")
-                || URL(string: current.url)?.pathExtension.lowercased() == "m3u8"
-            var mediaHeaders = URL(string: current.url).map {
-                MediaRequestPolicy.shared.headers(for: $0)
-            } ?? [:]
-            for (key, value) in plan?.mediaHeaders ?? [:] {
-                mediaHeaders[key] = value
-            }
-            if hls, !mediaHeaders.isEmpty {
-                // Native HLS header forwarding can be ignored by some iOS
-                // builds; retry the same stream once through the resource
-                // loader before abandoning the rendition.
-                hlsResourceFallbackURLs.insert(current.url)
-                state = .opening
-                error = nil
-                pendingSeek = resume > 0 ? resume : nil
-                do {
-                    try loadStream(current, forceHLSResource: true)
-                    return
-                } catch {
-                    // Fall through to the normal recovery path.
-                }
-            }
-        }
         if let currentURL = selectedStream?.url, !currentURL.isEmpty {
             failedStreamURLs.insert(currentURL)
         }
@@ -1145,7 +1112,7 @@ final class PlayerViewModel: ObservableObject {
         let unlocked = remaining.filter { !$0.extraBool("need_login") }
         let fallbackPool = source.account.loggedIn || unlocked.isEmpty ? remaining : unlocked
         if let fallback = fallbackPool
-            .sorted(by: { $0.effectiveHeight > $1.effectiveHeight })
+            .sorted(by: { $0.qualityHeight > $1.qualityHeight })
             .first {
             state = .opening
             error = nil

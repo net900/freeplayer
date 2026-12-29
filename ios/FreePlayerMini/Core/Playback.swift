@@ -143,14 +143,20 @@ actor PlaybackResolver {
         }
         try Task.checkCancellation()
         let within = maxHeight > 0
-            ? options.filter { $0.effectiveHeight == 0 || $0.effectiveHeight <= maxHeight }
+            ? options.filter { $0.qualityHeight == 0 || $0.qualityHeight <= maxHeight }
             : options
         let pool = within.isEmpty ? options : within
         let preferred = quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredHeight = AppSettings.qualityHeight(preferred)
         let requested = pool.first { stream in
-            !preferred.isEmpty && preferred.lowercased() != "auto" && preferred.lowercased() != "highest"
-                && stream.quality.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(preferred) == .orderedSame
-                && (source.account.loggedIn || !stream.extraBool("need_login"))
+            guard let preferredHeight,
+                  preferred.lowercased() != "auto", preferred.lowercased() != "highest" else { return false }
+            guard source.account.loggedIn || !stream.extraBool("need_login") else { return false }
+            // Sources label the same rendition as "1080p", "1080", "高清" or
+            // "1920x1080"; compare their canonical heights so the saved 1080P
+            // setting actually selects 1080P instead of falling back to a low
+            // stream with dimensions while the 1080 stream has no size meta.
+            return stream.qualityHeight == preferredHeight
         }
         // Some V1 catalogs (for example Jiguang) expose the free 480p rendition
         // while marking 720/1080 as need_login without offering an auth
@@ -158,7 +164,7 @@ actor PlaybackResolver {
         // instead of failing on a level the guest cannot authenticate.
         let unlocked = pool.filter { !$0.extraBool("need_login") }
         let automaticPool = source.account.loggedIn || unlocked.isEmpty ? pool : unlocked
-        guard let stream = requested ?? automaticPool.max(by: { $0.effectiveHeight < $1.effectiveHeight }) else {
+        guard let stream = requested ?? automaticPool.max(by: { $0.qualityHeight < $1.qualityHeight }) else {
             throw SourceError("当前线路没有 iOS 可播放的地址，请重试", kind: .business)
         }
         plan.streams = options
@@ -348,9 +354,9 @@ enum PlaybackEngine {
     }
 
     /// Builds a player item that honours V2 media headers, clear HLS and
-    /// client-side CENC MP4 streams.
-    static func makeItem(stream: Stream, plan: MediaPlan?, preview: Bool,
-                         forceHLSResource: Bool = false) -> AVPlayerItem {
+    /// client-side CENC MP4 streams. HLS always uses AVPlayer's native direct
+    /// connection (with the asset's HTTP headers), never the Swift proxy.
+    static func makeItem(stream: Stream, plan: MediaPlan?, preview: Bool) -> AVPlayerItem {
         if stream.extraString("offline") == "1" {
             return makeItem(offlinePath: stream.extraString("offline_path"),
                             container: stream.extraString("offline_container"))
@@ -389,26 +395,10 @@ enum PlaybackEngine {
             configure(item, preview: preview)
             return item
         }
-        // Prefer AVPlayer's native HLS loader with asset header fields: it
-        // streams variants/segments like the MyDouyin iOS client and avoids
-        // buffering whole segments. If that ever fails on a headed stream, the
-        // player retries the same stream through the custom resource loader.
-        // Preview feed items cannot retry through PlayerScreen's fallback, so
-        // headed HLS previews use the resource loader directly; full-screen
-        // playback prefers native HLS and falls back on failure.
-        if isHLS, (forceHLSResource || preview), !headers.isEmpty,
-           let customURL = HLSHeaderResource.customURL(for: url) {
-            let resource = HLSHeaderResource(headers: headers, expires: plan?.expiresAt ?? "")
-            let asset = AVURLAsset(url: customURL, options: [
-                "AVURLAssetOutOfBandMIMETypeKey": "application/vnd.apple.mpegurl",
-                "AVURLAssetHTTPHeaderFieldsKey": headers,
-            ])
-            asset.resourceLoader.setDelegate(resource, queue: resource.queue)
-            let item = AVPlayerItem(asset: asset)
-            HLSHeaderResourceRegistry.retain(resource, for: item)
-            configure(item, preview: preview)
-            return item
-        }
+        // Direct connection: let AVPlayer fetch the HLS playlist/segments
+        // natively with the required HTTP headers. Never proxy HLS through
+        // the app (proxy buffering slowed starts, lowered rendition choice and
+        // caused sporadic segment failures).
         var options: [String: Any] = [
             "AVURLAssetOutOfBandMIMETypeKey": isHLS ? "application/vnd.apple.mpegurl"
                 : (mime.isEmpty ? "video/mp4" : mime),
