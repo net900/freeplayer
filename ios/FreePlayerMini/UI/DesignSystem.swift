@@ -144,26 +144,59 @@ struct FpLiquidGlassModifier<S: InsettableShape>: ViewModifier {
                         .allowsHitTesting(false)
                 }
         } else {
+            // iOS 17–25 fallback: a real UIVisualEffectView backdrop blur
+            // preserves the colours behind the capsule (unlike a translucent
+            // fill), then layered specular gradients and a thin rim emulate
+            // the liquid-glass sheen. Only small chrome surfaces use this.
             content
                 .background {
                     ZStack {
-                        shape.fill(.ultraThinMaterial)
-                            .opacity(0.50)
+                        FpLegacyGlassBackdrop()
+                            .clipShape(AnyShape(shape))
+                            .allowsHitTesting(false)
                         shape.fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.12), Color.white.opacity(0.02)],
+                                colors: [
+                                    Color.white.opacity(0.16),
+                                    Color.white.opacity(0.04),
+                                    Color.black.opacity(0.07)
+                                ],
                                 startPoint: .topLeading, endPoint: .bottomTrailing
                             )
                         )
                         if let tint { shape.fill(tint) }
                     }
                     .compositingGroup()
-                    .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
+                    .shadow(color: Color.black.opacity(0.16), radius: 16, x: 0, y: 8)
                 }
                 .overlay {
-                    shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-                        .allowsHitTesting(false)
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.42), Color.white.opacity(0.08)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.8
+                    )
+                    .allowsHitTesting(false)
                 }
+        }
+    }
+}
+
+/// Native backdrop blur used before iOS 26's glassEffect. Kept as a tiny
+/// representable instead of a plastic translucent fill so the capsule still
+/// refracts the actual page/video colours behind it.
+private struct FpLegacyGlassBackdrop: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIVisualEffectView, context: Context) {
+        if (uiView.effect as? UIBlurEffect)?.style != .systemUltraThinMaterial {
+            uiView.effect = UIBlurEffect(style: .systemUltraThinMaterial)
         }
     }
 }
