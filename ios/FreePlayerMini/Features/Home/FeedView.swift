@@ -60,7 +60,8 @@ struct FeedView: View {
 
     private let timer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
     private var covered: Bool {
-        commentsItem != nil || synopsisItem != nil || auth.isPresented || player.request != nil
+        commentsItem != nil || synopsisItem != nil || auth.isPresented
+            || player.request != nil || player.isPlayerVisible
     }
 
     private var preloadAllowed: Bool {
@@ -873,6 +874,10 @@ struct FeedView: View {
     private func watchFull(_ item: Item) {
         guard source.supports(Cap.play), currentItem?.id == item.id, active, !animating else { return }
         recordCurrent()
+        // Stop the feed decoder before the full-screen player starts so their
+        // audio/video can never overlap during the handoff.
+        pool.pause()
+        PlaybackEngine.deactivateAudioSession(owner: audioOwner)
         let resolved = pool.episodeId(at: vm.current)
         let episodeId = resolved.isEmpty ? item.extraString("vid") : resolved
         // Zero on a live player is intentional (e.g. after a rewind). Only use

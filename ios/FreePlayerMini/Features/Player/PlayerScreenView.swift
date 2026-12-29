@@ -213,6 +213,7 @@ struct PlayerScreen: View {
     private var playerLifecycle: some View {
         playerCanvas
         .onAppear {
+            coordinator.setPlayerVisible(true)
             vm.setNetworkWiFi(network.isWiFi)
             vm.isTogetherGuest = together.isActive && !together.isHost
             vm.onUserSeek = { self.hostSeekAt = Int64(Date().timeIntervalSince1970 * 1000) }
@@ -297,6 +298,7 @@ struct PlayerScreen: View {
             vm.onUserSeek = nil
             if together.isActive { together.stop() }
             vm.stop()
+            coordinator.setPlayerVisible(false)
             PlaybackEngine.releaseIdleTimer("player")
             if let playerSet = brightnessSetByPlayer,
                abs(UIScreen.main.brightness - playerSet) < 0.03 {

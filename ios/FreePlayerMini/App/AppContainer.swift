@@ -211,6 +211,11 @@ final class NavigationCoordinator: ObservableObject {
 @MainActor
 final class PlayerCoordinator: ObservableObject {
     @Published var request: PlaybackRequest?
+    @Published private(set) var isPlayerVisible = false
+
+    func setPlayerVisible(_ visible: Bool) {
+        if isPlayerVisible != visible { isPlayerVisible = visible }
+    }
 
     func open(_ request: PlaybackRequest) {
         // A second presentation request while the full-screen player is already
