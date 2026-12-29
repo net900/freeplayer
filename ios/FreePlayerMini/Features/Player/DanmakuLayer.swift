@@ -40,13 +40,14 @@ struct DanmakuLayer: View {
     }
 
     private func draw(_ cg: CGContext, size: CGSize, now: Double, laneHeight: CGFloat) {
-        // `now` is media time. Flight time is expressed in media seconds, just
-        // like the video timeline, so a speed change simply moves on-screen
-        // comments faster and never re-opens old history bullets.
+        // `now` is media time. Keep each bullet's on-screen flight time in
+        // wall-clock seconds instead of scaling it with playback speed, so 2×
+        // fast-forward does not blur the danmaku and rate changes do not jitter.
         let speed = min(2.5, max(0.5, Double(settings.danmakuSpeed) / 100))
+        let motionRate = min(5.0, max(0.25, rate))
         let travel = 8 / speed
         let fixedLifetime = 4.0
-        let start = now - max(travel, fixedLifetime)
+        let start = now - max(travel, fixedLifetime) * motionRate
         let top: CGFloat = 4
         let areaFactor = CGFloat(min(100, max(25, settings.danmakuArea))) / 100
         let lanes = min(settings.danmakuLines,
@@ -68,9 +69,10 @@ struct DanmakuLayer: View {
             let run = prepared[index]
             if run.time > now || drawn >= limit || scanned >= maxScan { break }
             scanned += 1
+            let wallAge = max(0, (now - run.time) / motionRate)
             if run.fixed {
-                if now - run.time > fixedLifetime { continue }
-            } else if now - run.time > travel {
+                if wallAge > fixedLifetime { continue }
+            } else if wallAge > travel {
                 continue
             }
             if settings.danmakuDedupe && run.previous >= run.time - 20 { continue }
@@ -78,7 +80,7 @@ struct DanmakuLayer: View {
             let y = run.bottom ? size.height - laneHeight - lane : top + lane
             let x = run.fixed || reduceMotion
                 ? (size.width - run.width) / 2
-                : size.width - CGFloat((now - run.time) / travel) * (size.width + run.width)
+                : size.width - CGFloat(wallAge / travel) * (size.width + run.width)
             var cursorX = x
             for piece in run.pieces {
                 if let line = piece.text {
