@@ -227,7 +227,9 @@ struct RootView: View {
         }
     }
 
-    private let bottomNavigationClearance: CGFloat = FpTouch.bottomNav + 18
+    // Reserve room for the floating glass capsule, its top/bottom padding
+    // and shadow so page content never sits underneath the navigation.
+    private let bottomNavigationClearance: CGFloat = FpTouch.bottomNav + 40
 
     /// Depends on the home stack itself, not the selected tab, so hiding the
     /// home tab never resizes its video layer during a tab transition.
