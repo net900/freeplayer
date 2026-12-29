@@ -496,12 +496,12 @@ final class EchConnectProxyServer: @unchecked Sendable {
                     }
                     let connected = Self.connectTCP(ip: ip, port: port, timeoutMs: 2500)
                     lock.lock()
-                    if connected >= 0, !finished {
+                    if let connected, !finished {
                         finished = true
                         lock.unlock()
                         continuation.resume(returning: connected)
                     } else {
-                        if connected >= 0 { close(connected) }
+                        if let connected { close(connected) }
                         remaining -= 1
                         if remaining == 0, !finished {
                             finished = true
