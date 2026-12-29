@@ -36,6 +36,7 @@ struct AppSettings {
     var dataSaverUserSet: Bool = false
     var playerAspect: String = "fit"
     var seekStepSec: Int = 10
+    var doubleTapAction: String = "seek"
     var danmakuArea: Int = 100
     var danmakuShowUser: Bool = false
     /// -1 auto (series +4 dB, short drama unchanged), 0 off, 1 +4 dB, 2 +8 dB.
@@ -129,6 +130,8 @@ final class SettingsStore: ObservableObject {
                 ? (defaults.string(forKey: "player_aspect") ?? "fit") : "fit",
             seekStepSec: [5, 10, 30].contains(defaults.object(forKey: "seek_step_sec") as? Int ?? 10)
                 ? (defaults.object(forKey: "seek_step_sec") as? Int ?? 10) : 10,
+            doubleTapAction: ["seek", "playPause"].contains(defaults.string(forKey: "double_tap_action") ?? "seek")
+                ? (defaults.string(forKey: "double_tap_action") ?? "seek") : "seek",
             danmakuArea: min(100, max(25, defaults.object(forKey: "danmaku_area") as? Int ?? 100)),
             danmakuShowUser: defaults.object(forKey: "danmaku_show_user") as? Bool ?? false,
             audioBoost: min(2, max(-1, defaults.object(forKey: "audio_boost") as? Int ?? -1)),
@@ -158,6 +161,7 @@ final class SettingsStore: ObservableObject {
         next.danmakuArea = min(100, max(25, next.danmakuArea))
         if !["fit", "zoom", "fill"].contains(next.playerAspect) { next.playerAspect = "fit" }
         if ![5, 10, 30].contains(next.seekStepSec) { next.seekStepSec = 10 }
+        if !["seek", "playPause"].contains(next.doubleTapAction) { next.doubleTapAction = "seek" }
         next.audioBoost = min(2, max(-1, next.audioBoost))
         next.downloadQuotaGb = min(200, max(5, next.downloadQuotaGb))
         settings = next
@@ -258,6 +262,7 @@ final class SettingsStore: ObservableObject {
         defaults.set(value.dataSaverUserSet, forKey: "data_saver_user_set")
         defaults.set(value.playerAspect, forKey: "player_aspect")
         defaults.set(value.seekStepSec, forKey: "seek_step_sec")
+        defaults.set(value.doubleTapAction, forKey: "double_tap_action")
         defaults.set(value.danmakuArea, forKey: "danmaku_area")
         defaults.set(value.danmakuShowUser, forKey: "danmaku_show_user")
         defaults.set(value.audioBoost, forKey: "audio_boost")

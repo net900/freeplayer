@@ -185,6 +185,11 @@ struct SettingsView: View {
                         options: [("5", "5 秒"), ("10", "10 秒"), ("30", "30 秒")]) { value in
                 if let step = Int(value) { settings.update { $0.seekStepSec = step } }
             }
+            settingMenu(title: "双击播放区",
+                        value: settings.settings.doubleTapAction == "playPause" ? "播放/暂停" : "左右快进快退",
+                        options: [("seek", "左右快进快退"), ("playPause", "播放/暂停")]) { value in
+                settings.update { $0.doubleTapAction = value }
+            }
             settingMenu(title: "音量增强",
                         value: audioBoostLabel,
                         options: [("-1", "自动"), ("0", "关闭"), ("1", "标准 +4 dB"), ("2", "强 +8 dB")]) { value in

@@ -1366,7 +1366,7 @@ struct DetailView: View {
         }
     }
 
-    private var episodePageSize: Int { 24 }
+    private var episodePageSize: Int { 50 }
 
     private var detailOrderedEpisodes: [Episode] {
         let base = Episode.ordered(vm.episodes)
@@ -1552,7 +1552,7 @@ struct DetailView: View {
                     }
                     .padding(.trailing, FpSpacing.x4)
                 }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 52, maximum: 72), spacing: FpSpacing.x2)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 132), spacing: FpSpacing.x2)],
                           spacing: FpSpacing.x2) {
                     ForEach(visible) { episode in
                         EpisodeCell(episode: episode,
@@ -1825,8 +1825,8 @@ struct EpisodeBrowser: View {
     @State private var sortedDesc = false
     @State private var scrollToTopToken = 0
     @State private var centerCurrentToken = 0
-    @ScaledMetric(relativeTo: .body) private var cellWidth: CGFloat = 52
-    private let groupSize = 24
+    @ScaledMetric(relativeTo: .body) private var cellWidth: CGFloat = 92
+    private let groupSize = 50
     private var scaledCellWidth: CGFloat { cellWidth * CGFloat(fontScale) }
 
     private var orderedEpisodes: [Episode] {
@@ -1892,7 +1892,7 @@ struct EpisodeBrowser: View {
                 ScrollView {
                     Color.clear.frame(height: 0).id("episode-grid-top")
                     if !episodes.isEmpty {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: scaledCellWidth), spacing: FpSpacing.x2)],
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: scaledCellWidth, maximum: 160), spacing: FpSpacing.x2)],
                                   spacing: FpSpacing.x2) {
                             ForEach(visibleEpisodes) { episode in
                                 EpisodeCell(episode: episode, current: current?.id == episode.id,

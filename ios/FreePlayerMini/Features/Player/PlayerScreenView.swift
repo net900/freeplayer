@@ -69,6 +69,8 @@ struct PlayerScreen: View {
     @State private var seekScrub: Double?
     @State private var seekPastStart = false
     @GestureState private var boosting = false
+    @GestureState private var holdDragTranslation: CGSize = .zero
+    @State private var holdSpeed: Double = 2.0
     @State private var speedLocked = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
@@ -367,8 +369,9 @@ struct PlayerScreen: View {
         .onChange(of: boosting) { held in
             if held && vm.isPlaying && !vm.isTogetherGuest {
                 hideTask?.cancel()
+                holdSpeed = 2.0
                 vm.setTemporaryRate(2)
-                showHUD(speedLocked ? "2× 已锁定 · 上下滑动解锁" : "2× 快进中 · 上下滑动锁定", icon: FpIcons.speed)
+                showHUD(speedLocked ? "2× 已锁定 · 上滑解锁" : "2× 倍速 · 横滑调速 · 上滑锁定", icon: FpIcons.speed)
             } else if speedLocked, !vm.isTogetherGuest {
                 vm.setTemporaryRate(2)
                 hideHUDSoon()
@@ -378,6 +381,19 @@ struct PlayerScreen: View {
                 hideHUDSoon()
                 if vm.chromeVisible { bumpChrome() }
             }
+        }
+        .onChange(of: holdDragTranslation) { translation in
+            guard boosting, vm.isPlaying, !vm.isTogetherGuest else { return }
+            if translation.height < -48 {
+                showHUD("松开锁定 2× 倍速", icon: FpIcons.speed)
+                return
+            }
+            let horizontal = Double(translation.width)
+            let raw = horizontal / 140.0
+            let stepped = ((2.0 + raw) * 4).rounded() / 4
+            holdSpeed = min(3.0, max(1.25, stepped))
+            vm.setTemporaryRate(Float(holdSpeed))
+            showHUD(String(format: "%.3g× 倍速 · 上滑锁定", holdSpeed), icon: FpIcons.speed)
         }
         .onChange(of: vm.currentEpisode?.id) { _ in
             // Android keeps the 2× lock across episode changes; only the
@@ -831,17 +847,26 @@ struct PlayerScreen: View {
                     .updating($boosting) { value, state, _ in
                         if case .second(true, _) = value { state = true }
                     }
+                    .updating($holdDragTranslation) { value, state, _ in
+                        if case .second(true, let drag) = value {
+                            state = drag?.translation ?? .zero
+                        }
+                    }
                     .onEnded { value in
                         guard !vm.isTogetherGuest, vm.isPlaying,
-                              case .second(true, let drag) = value,
-                              let drag, abs(drag.translation.height) > 36 else { return }
-                        speedLocked.toggle()
-                        if speedLocked {
+                              case .second(true, let drag) = value, let drag else { return }
+                        if drag.translation.height < -48 {
+                            speedLocked = true
+                            holdSpeed = 2.0
                             vm.setTemporaryRate(2)
-                            toast.show("已锁定 2× 倍速，上下滑动可解锁")
+                            toast.show("已锁定 2× 倍速，按住上滑可再次锁定")
+                            showHUD("2× 已锁定", icon: FpIcons.speed)
+                            hideHUDSoon()
+                        } else if abs(drag.translation.width) > 24 || abs(drag.translation.height) > 24 {
+                            showHUD(String(format: "倍速 %.3g×", holdSpeed), icon: FpIcons.speed)
+                            hideHUDSoon()
                         } else {
-                            vm.setTemporaryRate(nil)
-                            toast.show("已解除倍速锁定")
+                            hideHUDSoon()
                         }
                     }
             )
@@ -865,6 +890,11 @@ struct PlayerScreen: View {
     private func handleDoubleTap(_ point: CGPoint, size: CGSize) {
         if point.y < topGestureGuard || point.y > size.height - bottomGestureGuard {
             toggleChrome()
+            return
+        }
+        if settings.settings.doubleTapAction == "playPause" {
+            vm.playPause()
+            bumpChrome()
             return
         }
         let third = size.width / 3

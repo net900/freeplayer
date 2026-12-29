@@ -552,6 +552,12 @@ struct AddSourceView: View {
                             .autocorrectionDisabled()
                             .fpFont(.body)
                             .fpInputField()
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(FpSecondaryButtonStyle(compact: true))
                     } else if mode == 1 {
                         Text("粘贴一个 `__FP_SOURCE`（V1）或 `__FP_SOURCE_V2`（V2）ES5 脚本，或从文件导入。脚本会在 JavaScriptCore 沙箱中执行，网络请求由 Swift 发起。")
                             .fpFont(.body).foregroundStyle(FpColor.text2)
@@ -567,6 +573,12 @@ struct AddSourceView: View {
                                     .allowsHitTesting(false)
                             }
                         HStack(spacing: FpSpacing.x2) {
+                            Button {
+                                pasteFromClipboard()
+                            } label: {
+                                Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                            }
+                            .buttonStyle(FpSecondaryButtonStyle(compact: true))
                             Button {
                                 showPicker = true
                             } label: {
@@ -699,6 +711,31 @@ struct AddSourceView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("替换会更新脚本文件，但保留源 id 与本地设置。")
+        }
+    }
+
+    /// MarcoMovie-style one-tap import: a copied source URL fills the URL
+    /// field, while copied JS (__FP_SOURCE / __FP_SOURCE_V2) switches to the
+    /// local script tab and fills the editor.
+    private func pasteFromClipboard() {
+        let text = (UIPasteboard.general.string ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        manifest = nil
+        error = nil
+        guard !text.isEmpty, text.utf8.count <= 2 * 1024 * 1024 else {
+            error = "剪贴板里没有可导入的内容"
+            return
+        }
+        if text.contains("__FP_SOURCE") {
+            mode = 1
+            script = text
+        } else if let parsed = URL(string: text),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" {
+            mode = 0
+            url = text
+        } else {
+            error = "剪贴板内容不是有效的网址或 JS 源脚本"
         }
     }
 
