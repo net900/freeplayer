@@ -1002,7 +1002,10 @@ struct FeedCardView: View {
                         } else {
                             HStack(alignment: .bottom, spacing: FpSpacing.x3) {
                                 info(compact: compact)
+                                // Raise only the right action rail; keep the
+                                // left title/meta block anchored where it was.
                                 rail(compact: compact && geo.size.width > 490)
+                                    .offset(y: -min(72, max(48, geo.size.height * 0.075)))
                             }
                         }
                     }
