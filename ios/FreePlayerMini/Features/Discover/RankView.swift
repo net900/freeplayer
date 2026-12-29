@@ -231,9 +231,10 @@ final class RankViewModel: ObservableObject {
             loadingMore = false
             loadedPage = false
             error = nil
-            items = []
-            next = ""
             visited.removeAll()
+            // Keep the current board visible as a fallback: a cancelled
+            // pull-to-refresh or a transient error must never wipe it and
+            // drop into the "这个榜单还没有内容" empty state.
         } else {
             loadingMore = true
         }
@@ -259,8 +260,13 @@ final class RankViewModel: ObservableObject {
                 filter: filterQuery(), cursor: cursor, limit: 30
             )
             guard token == revision, !Task.isCancelled else { return }
-            var seen = Set(items.map(\.id))
-            items.append(contentsOf: page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted })
+            if reset {
+                var seen = Set<String>()
+                items = page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            } else {
+                var seen = Set(items.map(\.id))
+                items.append(contentsOf: page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted })
+            }
             visited.insert(cursor)
             next = visited.contains(page.next) ? "" : page.next
             error = nil
@@ -376,6 +382,7 @@ struct RankContent: View {
                     filterButton.padding(FpSpacing.x2)
                 }
             }
+            .refreshable { await vm.load(force: true) }
         }
         .background { if !embedded { FpCanvas() } }
         .toolbar(.hidden, for: .navigationBar)
