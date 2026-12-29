@@ -25,11 +25,13 @@ struct RootView: View {
             FpCanvas()
             tabContent
                 .id(navigation.sourceNavigationEpoch)
-                .padding(.bottom, immersiveFeed ? 0 : FpTouch.bottomNav)
-                .overlay(alignment: .bottom) {
+                .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !immersiveFeed {
                         bottomBar
-                    } else if !navigation.feedChromeHidden {
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if immersiveFeed && !navigation.feedChromeHidden {
                         bottomBar.fpMediaShadow().transition(.opacity)
                     }
                 }
