@@ -347,6 +347,9 @@ final class LibraryStore: ObservableObject {
         if table == "history" {
             try await db.write("DELETE FROM episode_progress WHERE source_id = ? AND item_id = ?", [sourceId, itemId])
         }
+        if table == "likes" {
+            try await db.write("DELETE FROM local_video_likes WHERE source_id = ? AND item_id = ?", [sourceId, itemId])
+        }
     }
 
     // MARK: search history
