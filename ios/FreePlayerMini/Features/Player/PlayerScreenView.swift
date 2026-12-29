@@ -176,7 +176,12 @@ struct PlayerScreen: View {
                     .padding(.vertical, 10)
                     .frame(minHeight: 44)
                     .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.28))
+                    // Long-press / seek / brightness HUDs stay near the bottom
+                    // so they never cover the centre of the video picture.
+                    .padding(.bottom, max(84, bottomChromeInset + 64))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
             }
         }
@@ -922,14 +927,12 @@ struct PlayerScreen: View {
                             speedLocked = false
                             holdSpeed = 2.0
                             vm.setTemporaryRate(nil)
-                            toast.show("已退出 2× 倍速锁定")
                             showHUD("已退出 2× 倍速", icon: FpIcons.speed)
                             hideHUDSoon()
                         } else if !speedLocked, drag.translation.height < -48 {
                             speedLocked = true
                             holdSpeed = 2.0
                             vm.setTemporaryRate(2)
-                            toast.show("已锁定 2× 倍速，长按下滑退出")
                             showHUD("2× 已锁定", icon: FpIcons.speed)
                             hideHUDSoon()
                         } else if speedLocked {
@@ -954,10 +957,13 @@ struct PlayerScreen: View {
         return max(44, inset + 12)
     }
 
-    private var bottomGestureGuard: CGFloat {
-        let inset = (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    private var bottomChromeInset: CGFloat {
+        (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows).first { $0.isKeyWindow }?.safeAreaInsets.bottom) ?? 0
-        return max(20, inset + 12)
+    }
+
+    private var bottomGestureGuard: CGFloat {
+        max(20, bottomChromeInset + 12)
     }
 
     private func handleDoubleTap(_ point: CGPoint, size: CGSize) {
