@@ -376,7 +376,6 @@ struct RankContent: View {
                     filterButton.padding(FpSpacing.x2)
                 }
             }
-            .refreshable { await vm.load(force: true) }
         }
         .background { if !embedded { FpCanvas() } }
         .toolbar(.hidden, for: .navigationBar)

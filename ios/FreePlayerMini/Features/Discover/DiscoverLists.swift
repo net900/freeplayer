@@ -91,7 +91,6 @@ struct NewView: View {
             }
             .padding(.top, FpSpacing.x2).padding(.bottom, FpSpacing.x8)
         }
-        .refreshable { await load(reset: true) }
     }
 
     private func load(reset: Bool) async {
@@ -238,7 +237,6 @@ struct CalendarContent: View {
                     }
                     .padding(.top, FpSpacing.x2).padding(.bottom, FpSpacing.x8)
                 }
-                .refreshable { await load(date: selected) }
             }
         }
         .task { if dates.isEmpty { await load(date: "") } }
@@ -533,7 +531,6 @@ struct CategoryView: View {
                     .padding(.top, FpSpacing.x2)
                     .padding(.bottom, FpSpacing.x8)
             }
-            .refreshable { await load(reset: true) }
             .accessibilityLabel("正在加载分类")
         } else if let error, items.isEmpty {
             FpStateView(icon: FpIcons.warning, title: "分类暂不可用", message: error,
@@ -554,10 +551,7 @@ struct CategoryView: View {
                 if let error { FpInlineError(message: error) { Task { await load(reset: false) } } }
                 if loadingMore { FpLoadingView(text: "加载更多…") }
             }
-            .refreshable {
-                await ensureMeta(force: true)
-                await load(reset: true)
-            }
+            .scrollBounceBehavior(.basedOnSize)
             .padding(.bottom, FpSpacing.x8)
         }
     }

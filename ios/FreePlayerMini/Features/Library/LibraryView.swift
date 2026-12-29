@@ -33,6 +33,7 @@ struct LibraryView: View {
     @EnvironmentObject private var registry: SourceRegistry
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var switcher: SourceSwitcher
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var toast: ToastCenter
@@ -199,6 +200,7 @@ struct LibraryView: View {
                 .padding(.top, FpSpacing.x2)
                 .padding(.bottom, FpSpacing.x8)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if selecting {
                 batchBar
@@ -238,7 +240,7 @@ struct LibraryView: View {
         .onChange(of: coordinator.request?.id) { id in
             if id == nil { Task { await load(silent: true) } }
         }
-        .onChange(of: navigation.selectedTab) { selected in
+        .onChange(of: tabSelection.selected) { selected in
             if selected == .library { Task { await load(silent: true) } }
         }
         .onChange(of: navigation.library.count) { count in

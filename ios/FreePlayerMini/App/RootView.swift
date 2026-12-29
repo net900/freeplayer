@@ -10,6 +10,7 @@ struct RootView: View {
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var switcher: SourceSwitcher
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var together: TogetherSession
     @ObservedObject private var echChallenge = EchChallengeCenter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -53,7 +54,7 @@ struct RootView: View {
         }
         .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: network.isConnected)
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
-            mountedTabs = [navigation.selectedTab]
+            mountedTabs = [tabSelection.selected]
         }
         // Mount the other tabs after the first screen settles so the first
         // switch to Discover/Library does not build their stacks mid-tap.
@@ -158,12 +159,12 @@ struct RootView: View {
             if mountedTabs.contains(.discover) { tabStack(.discover) }
             if mountedTabs.contains(.library) { tabStack(.library) }
         }
-        .onAppear { mountedTabs.insert(navigation.selectedTab) }
-        .onChange(of: navigation.selectedTab) { tab in mountedTabs.insert(tab) }
+        .onAppear { mountedTabs.insert(tabSelection.selected) }
+        .onChange(of: tabSelection.selected) { tab in mountedTabs.insert(tab) }
     }
 
     private func tabStack(_ tab: AppTab) -> some View {
-        let selected = navigation.selectedTab == tab
+        let selected = tabSelection.selected == tab
         return Group {
             switch tab {
             case .home:
@@ -204,7 +205,7 @@ struct RootView: View {
     }
 
     private var immersiveFeed: Bool {
-        navigation.selectedTab == .home && homeUsesImmersiveFeed
+        tabSelection.selected == .home && homeUsesImmersiveFeed
     }
 
     private var bottomBar: some View {
@@ -212,10 +213,10 @@ struct RootView: View {
             ForEach(AppTab.allCases) { tab in
                 Button {
                     mountedTabs.insert(tab)
-                    if navigation.selectedTab != tab {
+                    if tabSelection.selected != tab {
                         // Plain tab switch keeps the other tab's loaded data and
                         // scroll position; only an explicit re-tap resets it.
-                        navigation.selectedTab = tab
+                        tabSelection.selected = tab
                     } else if tab == .discover {
                         // Explicit tab selection returns to the list top; popping a detail never does.
                         discoverSelectionRevision &+= 1
@@ -227,7 +228,7 @@ struct RootView: View {
                         navigation.library = NavigationPath()
                     }
                 } label: {
-                    let selected = navigation.selectedTab == tab
+                    let selected = tabSelection.selected == tab
                     HStack(spacing: 6) {
                         let name = tab == .home ? FpIcons.home : tab == .discover ? FpIcons.discover : FpIcons.library
                         Image(systemName: selected ? name + ".fill" : name)
@@ -252,7 +253,7 @@ struct RootView: View {
                 }
                 .buttonStyle(FpCardButtonStyle())
                 .accessibilityLabel(tab.title)
-                .accessibilityAddTraits(navigation.selectedTab == tab ? [.isSelected] : [])
+                .accessibilityAddTraits(tabSelection.selected == tab ? [.isSelected] : [])
             }
         }
         .padding(6)

@@ -18,6 +18,7 @@ struct FreePlayerMiniApp: App {
                 .environmentObject(container.auth)
                 .environmentObject(container.switcher)
                 .environmentObject(container.navigation)
+                .environmentObject(container.navigation.tabSelection)
                 .environmentObject(container.together)
                 .task {
                     if AppSelfTest.isUiFixtureLaunch {

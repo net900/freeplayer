@@ -178,6 +178,7 @@ struct ShowcaseView: View {
     let source: any SourceAdapter
 
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.scenePhase) private var scenePhase
@@ -372,7 +373,7 @@ struct ShowcaseView: View {
 
     private var rotationKey: String? {
         guard vm.hero.count > 1, !touchingBanner, !reduceMotion, !voiceOver,
-              scenePhase == .active, navigation.selectedTab == .home, player.request == nil,
+              scenePhase == .active, tabSelection.selected == .home, player.request == nil,
               !settings.dataSaverActive(isWiFi: network.isWiFi) else { return nil }
         return selectedBanner
     }
@@ -760,7 +761,7 @@ struct ShowcaseView: View {
             let id = source.record.id
             let entry = try? await library.historyEntry(sourceId: id, itemId: item.id)
             guard !Task.isCancelled, player.request == nil, registry.active?.record.id == id,
-                  navigation.selectedTab == .home else { return }
+                  tabSelection.selected == .home else { return }
             var request = PlaybackRequest(sourceId: id, itemId: item.id, title: item.title,
                                           cover: item.cover, episodeId: item.extraString("vid"),
                                           contentType: item.extraString("content_type"))

@@ -13,6 +13,7 @@ struct FeedView: View {
     @EnvironmentObject private var auth: AuthGate
     @EnvironmentObject private var player: PlayerCoordinator
     @EnvironmentObject private var navigation: NavigationCoordinator
+    @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var network: NetworkMonitor
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -73,7 +74,7 @@ struct FeedView: View {
 
     private var active: Bool {
         visible && UIApplication.shared.applicationState == .active
-            && navigation.selectedTab == .home && !covered
+            && tabSelection.selected == .home && !covered
     }
 
     private var currentItem: Item? {
@@ -191,7 +192,7 @@ struct FeedView: View {
         .onAppear {
             visible = true
             let sceneReady = UIApplication.shared.applicationState == .active
-                && navigation.selectedTab == .home && !covered
+                && tabSelection.selected == .home && !covered
             if configured && sceneReady {
                 let generationChanged = observedNetworkGeneration != network.generation
                 observedNetworkGeneration = network.generation
@@ -471,7 +472,7 @@ struct FeedView: View {
                 .zIndex(index == vm.current ? 2 : (index == vm.current + 1 ? 1 : 0))
                 .allowsHitTesting(index == vm.current && !animating)
             }
-            if paused, vm.items.indices.contains(vm.current), pool.state(at: vm.current) == .ready {
+            if paused, vm.items.indices.contains(vm.current) {
                 Image(systemName: FpIcons.play)
                     .font(.system(size: 34, weight: .semibold))
                     .foregroundStyle(.white)

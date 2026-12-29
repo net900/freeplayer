@@ -32,21 +32,12 @@ final class NetworkMonitor: ObservableObject {
             let signature = "\(path.status)-\(wifi)-\(cellular)-\(other)-\(interfaces)"
             Task { @MainActor in
                 guard let self else { return }
-                self.isConnected = path.status == .satisfied
-                self.isWiFi = wifi
-                let now = Date()
-                if !self.signature.isEmpty {
-                    let signatureChanged = self.signature != signature
-                    // NWPathMonitor can stay on the same interface name (en0)
-                    // across a Wi-Fi roam/DHCP renewal. Treat a later satisfied
-                    // path callback as a network transition too, debounced so
-                    // burst updates do not reload playback twice.
-                    let sameInterfaceRefresh = path.status == .satisfied
-                        && now.timeIntervalSince(self.lastSignatureChange) >= 2.0
-                    if signatureChanged || sameInterfaceRefresh {
-                        self.generation &+= 1
-                        self.lastSignatureChange = now
-                    }
+                let connected = path.status == .satisfied
+                if self.isConnected != connected { self.isConnected = connected }
+                if self.isWiFi != wifi { self.isWiFi = wifi }
+                if !self.signature.isEmpty, self.signature != signature {
+                    self.generation &+= 1
+                    self.lastSignatureChange = Date()
                 }
                 self.signature = signature
             }

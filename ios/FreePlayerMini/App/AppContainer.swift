@@ -30,11 +30,22 @@ enum AppRoute: Hashable {
 }
 
 @MainActor
+final class TabSelection: ObservableObject {
+    @Published var selected: AppTab = .home
+}
+
+@MainActor
 final class NavigationCoordinator: ObservableObject {
+    let tabSelection = TabSelection()
     @Published var home = NavigationPath()
     @Published var discover = NavigationPath()
     @Published var library = NavigationPath()
-    @Published var selectedTab: AppTab = .home
+    var selectedTab: AppTab {
+        get { tabSelection.selected }
+        set {
+            if tabSelection.selected != newValue { tabSelection.selected = newValue }
+        }
+    }
     @Published var homeReloadToken = UUID()
     @Published private(set) var sourceNavigationEpoch = UUID()
     @Published var feedChromeHidden = false
