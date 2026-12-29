@@ -288,16 +288,19 @@ struct ShowcaseView: View {
     private var topBar: some View {
         HStack(spacing: FpSpacing.x2) {
             V2NavButton(source: source, tint: FpColor.text)
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("精选片单")
+                    .fpFont(.micro)
+                    .fontWeight(.semibold)
+                    .tracking(1.2)
+                    .foregroundStyle(FpColor.accent)
+                    .lineLimit(1)
                 Text(source.record.name.isEmpty ? "首页" : source.record.name)
-                    .fpFont(.section)
+                    .fpFont(.display)
                     .foregroundStyle(FpColor.text)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .accessibilityAddTraits(.isHeader)
-                Text("精选推荐")
-                    .fpFont(.micro)
-                    .foregroundStyle(FpColor.text3)
-                    .lineLimit(1)
             }
             Spacer(minLength: FpSpacing.x2)
             if source.supports(Cap.search) {
@@ -309,8 +312,9 @@ struct ShowcaseView: View {
                 navigation.open(.settings)
             }
         }
-        .padding(.horizontal, FpSpacing.x4)
-        .frame(minHeight: 52)
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
+        .frame(minHeight: 66)
     }
 
     private var categoryShortcuts: [HomeTab] {
@@ -348,14 +352,19 @@ struct ShowcaseView: View {
 
     private func quickLink(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(FpColor.accent)
                 Text(title).fpFont(.body).fontWeight(.medium).lineLimit(1)
+                    .foregroundStyle(FpColor.text)
             }
-            .foregroundStyle(FpColor.text2)
-            .padding(.horizontal, FpSpacing.x2)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 14)
+            .frame(minHeight: 40)
+            .background(FpColor.surfaceRaised, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(FpCardButtonStyle())
         .accessibilityLabel(title)
@@ -456,11 +465,20 @@ struct ShowcaseView: View {
                     }
                 }
                 Text(item.title)
-                    .fpFont(.section)
+                    .fpFont(.display)
                     .foregroundStyle(.white)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                    .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                    .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
+                    .accessibilityAddTraits(.isHeader)
+                let heroMeta = [item.scoreText, item.displaySubtitle]
+                    .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+                if !heroMeta.isEmpty {
+                    Text(heroMeta)
+                        .fpFont(.micro)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
                 HStack(spacing: FpSpacing.x2) {
                     if source.supports(Cap.play) {
                         Button {
@@ -470,8 +488,12 @@ struct ShowcaseView: View {
                                 .fpFont(.body).fontWeight(.semibold)
                                 .foregroundStyle(FpColor.onAccent)
                                 .padding(.horizontal, FpSpacing.x4)
-                                .frame(minHeight: 42)
-                                .background(FpColor.accent, in: Capsule())
+                                .frame(minHeight: 44)
+                                .background {
+                                    Capsule().fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.84)],
+                                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                                }
                         }
                         .buttonStyle(FpCardButtonStyle())
                     } else if source.supports(Cap.detail) {
@@ -482,23 +504,27 @@ struct ShowcaseView: View {
                                 .fpFont(.body).fontWeight(.semibold)
                                 .foregroundStyle(FpColor.onAccent)
                                 .padding(.horizontal, FpSpacing.x4)
-                                .frame(minHeight: 42)
-                                .background(FpColor.accent, in: Capsule())
+                                .frame(minHeight: 44)
+                                .background {
+                                    Capsule().fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.84)],
+                                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+                                        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                                }
                         }
                         .buttonStyle(FpCardButtonStyle())
                     }
                     Spacer(minLength: 0)
                     if source.supports(Cap.play) && source.supports(Cap.detail) {
-                        FpIconButton(icon: FpIcons.info, label: "详情", tint: .white) {
+                        heroIconButton(icon: FpIcons.info, label: "详情", tint: .white) {
                             navigation.openDetail(item)
                         }
                     }
                     if source.supportsCloudCollections || !source.usesCloudCollections {
                         let saved = source.usesCloudCollections
                             ? registry.isCloudFavorite(item) : favoriteIDs.contains(item.id)
-                        FpIconButton(icon: saved ? FpIcons.bookmarkFill : FpIcons.bookmark,
-                                     label: saved ? "取消收藏" : "收藏",
-                                     tint: saved ? FpColor.accent : .white) {
+                        heroIconButton(icon: saved ? FpIcons.bookmarkFill : FpIcons.bookmark,
+                                       label: saved ? "取消收藏" : "收藏",
+                                       tint: saved ? FpColor.accent : .white) {
                             Task { await favorite(item) }
                         }
                         .accessibilityAddTraits(saved ? .isSelected : [])
@@ -512,13 +538,31 @@ struct ShowcaseView: View {
             .frame(width: width, alignment: .leading)
         }
         .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                 .allowsHitTesting(false)
         }
+        .shadow(color: Color.black.opacity(0.30), radius: 20, x: 0, y: 12)
         .accessibilityElement(children: .contain)
+    }
+
+    private func heroIconButton(icon: String, label: String, tint: Color,
+                                action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 42, height: 42)
+                .background(Color.black.opacity(0.30), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8).allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FpCardButtonStyle())
+        .accessibilityLabel(label)
     }
 
     private func shelf(_ row: ShowcaseRow, items: [Item], width: CGFloat, margin: CGFloat) -> some View {
@@ -537,7 +581,12 @@ struct ShowcaseView: View {
             ? max(208, min(300, width * 0.62))
             : max(110, min(154, width * 0.29))
         return VStack(alignment: .leading, spacing: FpSpacing.x2) {
-            HStack(alignment: .firstTextBaseline, spacing: FpSpacing.x2) {
+            HStack(alignment: .center, spacing: FpSpacing.x2) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.35)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: 3.5, height: 18)
+                    .accessibilityHidden(true)
                 Text(row.tab.title)
                     .fpFont(.section)
                     .foregroundStyle(FpColor.text)
@@ -545,14 +594,16 @@ struct ShowcaseView: View {
                 Spacer(minLength: FpSpacing.x2)
                 if let allAction {
                     Button(action: allAction) {
-                        HStack(spacing: 2) {
-                            Text("查看全部").fpFont(.micro).foregroundStyle(FpColor.text3)
+                        HStack(spacing: 3) {
+                            Text("查看全部").fpFont(.micro).fontWeight(.medium).foregroundStyle(FpColor.text2)
                             Image(systemName: FpIcons.chevronRight)
                                 .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(FpColor.text3)
+                                .foregroundStyle(FpColor.text2)
                                 .accessibilityHidden(true)
                         }
-                        .frame(minHeight: 44)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 32)
+                        .background(FpColor.surfaceMuted.opacity(0.85), in: Capsule())
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(FpCardButtonStyle())
@@ -578,11 +629,18 @@ struct ShowcaseView: View {
     private func continueShelf(width: CGFloat, margin: CGFloat) -> some View {
         let cardWidth = max(184, min(268, width * 0.52))
         return VStack(alignment: .leading, spacing: FpSpacing.x2) {
-            Text("继续观看")
-                .fpFont(.section)
-                .foregroundStyle(FpColor.text)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, margin)
+            HStack(spacing: FpSpacing.x2) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.35)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: 3.5, height: 18)
+                    .accessibilityHidden(true)
+                Text("继续观看")
+                    .fpFont(.section)
+                    .foregroundStyle(FpColor.text)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, margin)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: FpSpacing.x3) {
                     ForEach(continuing) { entry in
@@ -595,10 +653,18 @@ struct ShowcaseView: View {
                             Button(action: resume) {
                                 FpRemoteImage(url: entry.cover, ratio: 16 / 9, fallbackTitle: entry.title)
                                     .overlay(alignment: .bottom) { FpProgressLine(progress: entry.progress) }
-                                    .clipShape(RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
+                                    .overlay(alignment: .center) {
+                                        Image(systemName: FpIcons.playFill)
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 40, height: 40)
+                                            .background(Color.black.opacity(0.36), in: Circle())
+                                            .overlay(Circle().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.8))
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                                     .overlay {
-                                        RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                                            .strokeBorder(FpColor.divider, lineWidth: 1)
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
                                             .allowsHitTesting(false)
                                     }
                             }

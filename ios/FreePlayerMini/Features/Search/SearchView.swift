@@ -255,7 +255,7 @@ struct SearchView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(FpColor.text)
-        .background(FpColor.bg.ignoresSafeArea())
+        .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
         .tint(FpColor.accent)
         .scrollDismissesKeyboard(.interactively)
@@ -327,16 +327,21 @@ struct SearchView: View {
             }
             .padding(.leading, FpSpacing.x3).padding(.trailing, vm.query.isEmpty ? FpSpacing.x3 : 0)
             .frame(minHeight: 48)
-            .background(FpColor.surfaceRaised, in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+            .background(FpColor.surfaceStrong.opacity(0.85),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
-                    .strokeBorder(focused ? FpColor.accent : FpColor.text3, lineWidth: focused ? 2 : 1)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(focused ? FpColor.accent.opacity(0.9) : FpColor.divider,
+                                  lineWidth: focused ? 1.5 : 1)
                     .allowsHitTesting(false)
                     .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: focused)
             }
             Button("搜索") { submit() }
-                .fpFont(.body).fontWeight(.semibold).foregroundStyle(empty ? FpColor.text3 : FpColor.accent)
-                .frame(minWidth: 48, minHeight: 44).fixedSize()
+                .fpFont(.body).fontWeight(.semibold)
+                .foregroundStyle(empty ? FpColor.text3 : FpColor.onAccent)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 42).fixedSize()
+                .background(empty ? FpColor.surfaceMuted : FpColor.accent, in: Capsule())
                 .buttonStyle(FpCardButtonStyle()).disabled(empty)
         }
         .padding(.horizontal, FpSpacing.x4).padding(.top, FpSpacing.x1).padding(.bottom, FpSpacing.x3)

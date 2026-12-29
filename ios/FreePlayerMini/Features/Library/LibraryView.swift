@@ -256,25 +256,25 @@ struct LibraryView: View {
                     }
                 }
                 .frame(width: 48, height: 48)
-                VStack(alignment: .leading, spacing: 2) {
+                .overlay {
+                    Circle().strokeBorder(FpColor.accent.opacity(0.45), lineWidth: 1.5).allowsHitTesting(false)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(logged ? "已登录" : "账号")
+                        .fpFont(.micro).fontWeight(.semibold).tracking(0.6)
+                        .foregroundStyle(FpColor.accent)
                     Text(logged ? registry.account.displayName : "登录账号")
                         .fpFont(.title).foregroundStyle(FpColor.text)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Image(systemName: FpIcons.chevronRight)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(FpColor.text3)
             }
-            .frame(minHeight: 52)
-            .padding(14)
-            .background(FpColor.surfaceRaised,
-                        in: RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: FpRadius.lg, style: .continuous)
-                    .strokeBorder(FpColor.divider, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .frame(minHeight: 56)
             .contentShape(Rectangle())
+            .fpSurfaceCard(padding: 14, radius: FpRadius.xl)
             .padding(.horizontal, FpSpacing.x4)
         }
         .buttonStyle(FpCardButtonStyle())

@@ -163,6 +163,7 @@ private struct DiscoverCatalog: View {
             LazyVStack(alignment: .leading, spacing: FpSpacing.x4) {
                 if hasPosters {
                     FpSectionHeader(title: currentTab?.title ?? (categoryFirst ? "全部作品" : caps.has(Cap.new) ? "最近上新" : "推荐"))
+                        .padding(.top, FpSpacing.x2)
                     if items.isEmpty && (loading || (!loaded && error == nil)) {
                         DiscoverSkeleton()
                     } else if items.isEmpty && next.isEmpty && error == nil {
@@ -210,13 +211,18 @@ private struct DiscoverCatalog: View {
     private func tool(_ title: String, _ symbol: String, _ route: AppRoute) -> some View {
         Button { navigation.open(route) } label: {
             HStack(spacing: 5) {
-                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
-                Text(title).fpFont(.micro)
+                Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(FpColor.accent)
+                Text(title).fpFont(.micro).fontWeight(.medium)
             }
             .foregroundStyle(FpColor.text)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background(FpColor.surfaceRaised, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
         }.buttonStyle(FpCardButtonStyle()).accessibilityLabel(title)
     }
 

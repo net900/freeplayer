@@ -60,6 +60,7 @@ struct PlayerScreen: View {
     @State private var dragSeekTarget = 0.0
     @State private var hudText: String?
     @State private var hudIcon = FpIcons.speed
+    @State private var hudProgress: Double?
     @State private var hudTask: Task<Void, Never>?
     @State private var hideTask: Task<Void, Never>?
     @State private var backgroundPauseTask: Task<Void, Never>?
@@ -158,14 +159,24 @@ struct PlayerScreen: View {
                     overlays
                 }
                 if !locked, sheet == nil, let hudText {
-                    HStack(spacing: FpSpacing.x2) {
-                        Image(systemName: hudIcon).font(.system(size: 15, weight: .semibold))
-                        Text(hudText).fpFont(.body).fontWeight(.semibold)
+                    VStack(spacing: 8) {
+                        HStack(spacing: FpSpacing.x2) {
+                            Image(systemName: hudIcon).font(.system(size: 15, weight: .semibold))
+                            Text(hudText).fpFont(.body).fontWeight(.semibold)
+                        }
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+                        if let hudProgress {
+                            FpProgressLine(progress: min(1, max(0, hudProgress)),
+                                           tint: .white, thickness: 3)
+                                .frame(width: 148)
+                        }
                     }
-                    .foregroundStyle(.white)
                     .padding(.horizontal, FpSpacing.x4)
-                    .frame(height: 44)
-                    .fpMediaShadow().allowsHitTesting(false)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.28))
+                    .allowsHitTesting(false)
                 }
             }
         }
@@ -300,6 +311,7 @@ struct PlayerScreen: View {
                 hideTask?.cancel()
                 hudTask?.cancel()
                 hudText = nil
+                hudProgress = nil
                 dragMode = nil
                 seekScrub = nil
                 vm.setTemporaryRate(nil)
@@ -326,6 +338,7 @@ struct PlayerScreen: View {
                 hideTask?.cancel()
                 hudTask?.cancel()
                 hudText = nil
+                hudProgress = nil
                 dragMode = nil
                 seekScrub = nil
                 vm.showChrome()
@@ -389,7 +402,8 @@ struct PlayerScreen: View {
                 hideTask?.cancel()
                 holdSpeed = 2.0
                 vm.setTemporaryRate(2)
-                showHUD(speedLocked ? "2× 已锁定 · 上滑解锁" : "2× 倍速 · 横滑调速 · 上滑锁定", icon: FpIcons.speed)
+                showHUD(speedLocked ? "2× 已锁定 · 上滑解锁" : "2× 倍速 · 横滑调速 · 上滑锁定",
+                        icon: FpIcons.speed, progress: (2.0 - 1.25) / 1.75)
             } else if speedLocked, !vm.isTogetherGuest {
                 vm.setTemporaryRate(2)
                 hideHUDSoon()
@@ -411,7 +425,8 @@ struct PlayerScreen: View {
             let stepped = ((2.0 + raw) * 4).rounded() / 4
             holdSpeed = min(3.0, max(1.25, stepped))
             vm.setTemporaryRate(holdSpeed)
-            showHUD(String(format: "%.3g× 倍速 · 上滑锁定", holdSpeed), icon: FpIcons.speed)
+            showHUD(String(format: "%.3g× 倍速 · 上滑锁定", holdSpeed),
+                    icon: FpIcons.speed, progress: (holdSpeed - 1.25) / 1.75)
         }
         .onChange(of: vm.currentEpisode?.id) { _ in
             // Android keeps the 2× lock across episode changes; only the
@@ -556,6 +571,7 @@ struct PlayerScreen: View {
                         hideTask?.cancel()
                         hudTask?.cancel()
                         hudText = nil
+                        hudProgress = nil
                         seekScrub = nil
                         dragMode = nil
                         if !speedLocked { vm.setTemporaryRate(nil) }
@@ -964,11 +980,11 @@ struct PlayerScreen: View {
             let next = min(1, max(0, dragStart - Double(dy / size.height)))
             UIScreen.main.brightness = CGFloat(next)
             brightnessSetByPlayer = CGFloat(next)
-            showHUD("亮度 \(Int(next * 100))%", icon: FpIcons.sun)
+            showHUD("亮度 \(Int(next * 100))%", icon: FpIcons.sun, progress: next)
         case .volume:
             let next = min(1, max(0, dragStart - Double(dy / size.height)))
             vm.setVolume(Float(next))
-            showHUD("音量 \(Int(next * 100))%", icon: FpIcons.volume)
+            showHUD("音量 \(Int(next * 100))%", icon: FpIcons.volume, progress: next)
         case .seek:
             let span = min(180, max(30, vm.duration * 0.5))
             let delta = Double(dx / size.width) * span
@@ -982,7 +998,8 @@ struct PlayerScreen: View {
                 dragSeekTarget = min(max(0, raw), max(0, vm.duration))
                 showHUD(
                     "\(fpDuration(fpMillis(dragSeekTarget))) / \(fpDuration(fpMillis(vm.duration)))",
-                    icon: FpIcons.forward
+                    icon: FpIcons.forward,
+                    progress: vm.duration > 0 ? dragSeekTarget / vm.duration : nil
                 )
             }
         case .episode:
@@ -1025,10 +1042,11 @@ struct PlayerScreen: View {
         }
     }
 
-    private func showHUD(_ text: String, icon: String) {
+    private func showHUD(_ text: String, icon: String, progress: Double? = nil) {
         hudTask?.cancel()
         hudIcon = icon
         hudText = text
+        hudProgress = progress
     }
 
     private func hideHUDSoon() {
@@ -1036,7 +1054,10 @@ struct PlayerScreen: View {
         hudTask = Task {
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard !Task.isCancelled else { return }
-            await MainActor.run { hudText = nil }
+            await MainActor.run {
+                hudText = nil
+                hudProgress = nil
+            }
         }
     }
 
@@ -1069,9 +1090,11 @@ struct PlayerScreen: View {
                         .buttonStyle(FpSecondaryButtonStyle(compact: true))
                 }
             }
-            .padding(FpSpacing.x6)
-            .fpMediaShadow()
-            .padding(.horizontal, 12)
+            .padding(FpSpacing.x5)
+            .frame(maxWidth: 420)
+            .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous),
+                           tint: Color.black.opacity(0.42))
+            .padding(.horizontal, 16)
         } else if vm.state == .opening || vm.isBuffering {
             if !vm.isAutomaticTransition {
                 PlaybackWait(text: vm.state == .opening ? "正在打开…" : "正在缓冲…")
@@ -1097,7 +1120,8 @@ struct PlayerScreen: View {
                     }
                 }
                 .padding(FpSpacing.x4)
-                .fpMediaShadow()
+                .fpLiquidGlass(in: RoundedRectangle(cornerRadius: FpRadius.xl, style: .continuous),
+                               tint: Color.black.opacity(0.42))
 
                 Spacer()
             }
