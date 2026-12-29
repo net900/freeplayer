@@ -31,6 +31,7 @@ final class PlayerViewModel: ObservableObject {
     @Published private(set) var request: PlaybackRequest
 
     @Published private(set) var player: AVPlayer?
+    private var outgoingPlayer: AVPlayer?
     @Published private(set) var item: Item {
         didSet { updateNowPlaying() }
     }
@@ -515,6 +516,17 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// Called once the new item's first frame is actually on screen; only now
+    /// is it safe to drop the retained previous-episode frame.
+    func playerFrameDisplayed(_ item: AVPlayerItem) {
+        guard player?.currentItem === item else { return }
+        episodeTransitionActive = false
+        if outgoingPlayer != nil {
+            outgoingPlayer?.pause()
+            outgoingPlayer = nil
+        }
+    }
+
     func stop() {
         guard didSetup else { return }
         didSetup = false
@@ -546,6 +558,8 @@ final class PlayerViewModel: ObservableObject {
         playerObservation = nil
         player?.replaceCurrentItem(with: nil)
         player = nil
+        outgoingPlayer?.pause()
+        outgoingPlayer = nil
         if let resolver { Task { await resolver.clear() } }
         resolver = nil
         removeAudioSessionObservers()
@@ -592,6 +606,20 @@ final class PlayerViewModel: ObservableObject {
             // events must not be applied to the newly selected episode.
             player?.currentItem?.cancelPendingSeeks()
             player?.replaceCurrentItem(with: nil)
+        }
+        if keepFrame, let old = player {
+            // Keep the old AVPlayer attached to its last frame (retained by the
+            // previous AVPlayerLayer) and load the next episode into a fresh
+            // player. The layer host swaps only after the new first frame is
+            // ready, so there is no black frame during episode handoff.
+            old.pause()
+            outgoingPlayer = old
+            if let timeObserver { old.removeTimeObserver(timeObserver) }
+            timeObserver = nil
+            playerObservation?.invalidate()
+            playerObservation = nil
+            player = nil
+            ensurePlayer()
         }
         removeItemObservers()
         player?.pause()
@@ -745,6 +773,9 @@ final class PlayerViewModel: ObservableObject {
             wantsPlayback = false
             backgroundAudioActive = false
             episodeTransitionActive = false
+            outgoingPlayer?.pause()
+            outgoingPlayer = nil
+            player?.replaceCurrentItem(with: nil)
             self.error = (error as? SourceError)?.message ?? "播放地址加载失败"
             state = .error
             PlaybackEngine.deactivateAudioSession(owner: audioOwner)
@@ -921,7 +952,6 @@ final class PlayerViewModel: ObservableObject {
                         }
                     }
                     guard let player = self.player, player.currentItem === item, self.state != .error else { return }
-                    self.episodeTransitionActive = false
                     if self.wantsPlayback && self.playbackActive {
                         self.state = .ready
                         player.playImmediately(atRate: Float(self.rate))
@@ -1109,6 +1139,8 @@ final class PlayerViewModel: ObservableObject {
         wantsPlayback = false
         backgroundAudioActive = false
         episodeTransitionActive = false
+        outgoingPlayer?.pause()
+        outgoingPlayer = nil
         state = .error
         error = message
         recordDiagnostics(errorMessage: message)
