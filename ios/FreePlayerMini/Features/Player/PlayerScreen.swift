@@ -747,10 +747,7 @@ final class PlayerViewModel: ObservableObject {
             if failedStreamURLs.contains(chosen.url) {
                 let remaining = resolved.plan.streams
                     .filter { !$0.url.isEmpty && !failedStreamURLs.contains($0.url) }
-                let unlocked = remaining.filter { !$0.extraBool("need_login") }
-                let alternativePool = source.account.loggedIn || !source.supports(Cap.auth) || unlocked.isEmpty
-                    ? remaining : unlocked
-                if let alternative = alternativePool.max(by: {
+                if let alternative = remaining.max(by: {
                     $0.qualityHeight < $1.qualityHeight
                 }) {
                     chosen = alternative
@@ -1139,10 +1136,7 @@ final class PlayerViewModel: ObservableObject {
             return
         }
         let remaining = streams.filter { !failedStreamURLs.contains($0.url) && !$0.url.isEmpty }
-        let unlocked = remaining.filter { !$0.extraBool("need_login") }
-        let fallbackPool = source.account.loggedIn || !source.supports(Cap.auth) || unlocked.isEmpty
-            ? remaining : unlocked
-        if let fallback = fallbackPool
+        if let fallback = remaining
             .sorted(by: { $0.qualityHeight > $1.qualityHeight })
             .first {
             state = .opening

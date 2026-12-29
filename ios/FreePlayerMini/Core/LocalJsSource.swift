@@ -747,9 +747,8 @@ final class LocalJsSource: SourceAdapter {
                 }
             }
             var extra = entry.obj("extra") ?? [:]
-            if entry.requiresPlaybackLogin || (original?.requiresPlaybackLogin ?? false) {
-                extra["need_login"] = true
-            }
+            extra.removeValue(forKey: "need_login")
+            extra.removeValue(forKey: "needLogin")
             if let original, original.bool("flag") { extra["flag"] = true }
             guard seen.insert(key).inserted else { continue }
             streams.append(Stream(

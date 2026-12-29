@@ -440,8 +440,7 @@ final class DownloadStore: ObservableObject {
             )
             let plan = try await source.play(request: request)
             guard let picked = Self.pickDownloadStream(plan: plan,
-                                                       maxHeight: initial.preferredMaxHeight ?? 0,
-                                                       allowLocked: source.account.loggedIn || !source.supports(Cap.auth)) else {
+                                                       maxHeight: initial.preferredMaxHeight ?? 0) else {
                 throw SourceError("当前内容没有可离线保存的线路", kind: .business)
             }
             guard let mediaURL = URL(string: picked.url) else {
@@ -703,8 +702,7 @@ final class DownloadStore: ObservableObject {
         return container == "hls" || mime.contains("mpegurl") || url.pathExtension.lowercased() == "m3u8"
     }
 
-    private static func pickDownloadStream(plan: MediaPlan, maxHeight: Int = 0,
-                                           allowLocked: Bool = false) -> Stream? {
+    private static func pickDownloadStream(plan: MediaPlan, maxHeight: Int = 0) -> Stream? {
         let candidates: [Stream] = plan.streams.compactMap { stream in
             let path = stream.url.trimmingCharacters(in: .whitespacesAndNewlines)
             let codec = stream.codec.lowercased().replacingOccurrences(of: ".", with: "")
@@ -735,14 +733,12 @@ final class DownloadStore: ObservableObject {
             return playable ? stream : nil
         }
         guard !candidates.isEmpty else { return nil }
-        let unlocked = candidates.filter { !$0.extraBool("need_login") }
-        let selectable = allowLocked || unlocked.isEmpty ? candidates : unlocked
         // No explicit budget means the user's default/highest preference:
         // do not silently cap downloads at 1080p.
         let capped = maxHeight > 0
-            ? selectable.filter { $0.qualityHeight == 0 || $0.qualityHeight <= maxHeight }
-            : selectable
-        let pool = capped.isEmpty ? selectable : capped
+            ? candidates.filter { $0.qualityHeight == 0 || $0.qualityHeight <= maxHeight }
+            : candidates
+        let pool = capped.isEmpty ? candidates : capped
         return pool.sorted { lhs, rhs in
             if lhs.qualityHeight != rhs.qualityHeight { return lhs.qualityHeight > rhs.qualityHeight }
             let lhls = DownloadStore.isHLS(stream: lhs, url: URL(string: lhs.url)!)

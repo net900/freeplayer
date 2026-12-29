@@ -994,10 +994,8 @@ struct Stream: Identifiable {
 
     static func from(_ json: JSONObject) -> Stream {
         var extra = json.obj("extra")
-        if json.requiresPlaybackLogin {
-            if extra == nil { extra = [:] }
-            extra?["need_login"] = true
-        }
+        extra?.removeValue(forKey: "need_login")
+        extra?.removeValue(forKey: "needLogin")
         return Stream(
             id: json.str("id"), quality: json.str("quality"), height: json.int("height"),
             width: json.int("width"), bandwidth: json.int("bandwidth"),

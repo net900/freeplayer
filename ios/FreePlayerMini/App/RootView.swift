@@ -33,9 +33,6 @@ struct RootView: View {
                 .statusBar(hidden: immersiveFeed)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
             bottomBar
-                // Only a soft text shadow over video; no dark slab behind it.
-                .shadow(color: immersiveFeed ? Color.black.opacity(0.32) : Color.clear,
-                        radius: 1.5, x: 0, y: 1)
                 .padding(.top, 8)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
             .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))
@@ -188,7 +185,11 @@ struct RootView: View {
             homeImmersive: homeUsesImmersiveFeed,
             pathBinding: pathBinding(for: tab)
         ))
-        .padding(.bottom, tab == .home && homeUsesImmersiveFeed ? 0 : bottomNavigationClearance)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !(tab == .home && homeUsesImmersiveFeed) {
+                Color.clear.frame(height: bottomNavigationClearance)
+            }
+        }
         .opacity(selected ? 1 : 0)
         .allowsHitTesting(selected)
         .accessibilityHidden(!selected)
@@ -278,7 +279,9 @@ struct RootView: View {
         }
         .padding(6)
         .frame(maxWidth: 440)
-        // Floating navigation: no capsule fill/blur slab behind the tabs.
+        // Floating liquid-glass capsule over every page (clear on iOS 26+,
+        // lighter translucent fallback below 26).
+        .fpFrostedNavigation(in: Capsule())
         .padding(.horizontal, FpSpacing.x4)
         .padding(.bottom, 6)
         .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }

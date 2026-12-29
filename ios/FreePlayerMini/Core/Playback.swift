@@ -150,27 +150,17 @@ actor PlaybackResolver {
         let pool = within.isEmpty ? options : within
         let preferred = quality.trimmingCharacters(in: .whitespacesAndNewlines)
         let preferredHeight = AppSettings.qualityHeight(preferred)
-        // Sources without an auth capability (for example Jiguang) cannot
-        // sign in at all; their upstream need_login flags must not hide the
-        // 720P/1080P streams the user explicitly selected.
-        let canAuthenticate = source.supports(Cap.auth)
         let requested = pool.first { stream in
             guard let preferredHeight,
                   preferred.lowercased() != "auto", preferred.lowercased() != "highest" else { return false }
-            guard source.account.loggedIn || !stream.extraBool("need_login") || !canAuthenticate else { return false }
             // Sources label the same rendition as "1080p", "1080", "高清" or
             // "1920x1080"; compare their canonical heights so the saved 1080P
-            // setting actually selects 1080P instead of falling back to a low
-            // stream with dimensions while the 1080 stream has no size meta.
+            // setting actually selects 1080P.
             return stream.qualityHeight == preferredHeight
         }
-        // Some V1 catalogs (for example Jiguang) mark 720/1080 as need_login
-        // without offering an auth capability; those flags are advisory, not
-        // a reason to always fall back to the lowest rendition. Only enforce
-        // need_login when the source actually supports an account login.
-        let unlocked = pool.filter { !$0.extraBool("need_login") }
-        let automaticPool = source.account.loggedIn || !canAuthenticate || unlocked.isEmpty ? pool : unlocked
-        guard let stream = requested ?? automaticPool.max(by: { $0.qualityHeight < $1.qualityHeight }) else {
+        // Stream availability is the source's responsibility. Pick the
+        // user's requested quality, otherwise the highest returned stream.
+        guard let stream = requested ?? pool.max(by: { $0.qualityHeight < $1.qualityHeight }) else {
             throw SourceError("当前线路没有 iOS 可播放的地址，请重试", kind: .business)
         }
         plan.streams = options
