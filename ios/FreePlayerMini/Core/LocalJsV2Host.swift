@@ -568,6 +568,9 @@ final class V2ScriptEngine: @unchecked Sendable {
     static let maxScriptBytes = 2 * 1024 * 1024
     static let maxResultCharacters = 16 * 1024 * 1024
     static let maxInputBytes = 4 * 1024 * 1024
+    // Parallel related-works batches can legitimately return several large
+    // catalogue responses at once; JSON wrapping adds escaping overhead too.
+    static let maxParallelInputBytes = 32 * 1024 * 1024
 
     private let queue: DispatchQueue
     private let watchdog: DispatchQueue
@@ -682,11 +685,13 @@ final class V2ScriptEngine: @unchecked Sendable {
     }
 
     func resumeParallel(_ state: JSONObject, responses: [V2HTTPResponse], deadline: DispatchTime) async throws -> JSONObject {
-        guard let payload = jsonStringify(state), payload.utf8.count <= Self.maxInputBytes,
-              let parallelData = jsonStringify(responses.map {
+        guard let payload = jsonStringify(state), payload.utf8.count <= Self.maxInputBytes else {
+            throw SourceError("V2 state exceeds the input limit", kind: .parse)
+        }
+        guard let parallelData = jsonStringify(responses.map {
                   ["status": $0.status, "body": $0.body, "headers": $0.headers] as JSONObject
               }),
-              parallelData.utf8.count <= Self.maxInputBytes else {
+              parallelData.utf8.count <= Self.maxParallelInputBytes else {
             throw SourceError("V2 parallel response exceeds the input limit", kind: .parse)
         }
         return try await evaluate(action: "resumeParallel", operation: "", payload: payload,
