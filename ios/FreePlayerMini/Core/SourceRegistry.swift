@@ -886,6 +886,10 @@ final class SourceRegistry: ObservableObject {
 
     private func applyBundledScript(_ bundled: String, manifest: SourceManifest,
                                     to existing: SourceRecord) async throws {
+        let markedAdult = existing.isAdultSource || manifest.adult
+        if markedAdult && !existing.isAdultSource && !settings.settings.hiddenAdvancedMode {
+            throw SourceError("该源标记为 18+，需先开启高级模式")
+        }
         let file = AppPaths.jsSourceDirectory.appendingPathComponent("\(existing.id).js")
         try writeScript(bundled, to: file)
         var updated = existing

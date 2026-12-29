@@ -114,14 +114,14 @@ struct JsMeta {
             brand: json.obj("brand"),
             ui: json.obj("ui"),
             auth: json.obj("auth"),
-            adult: jsonMarksAdult(json),
             flags: Flags(
                 headers: flags.bool("headers"),
                 rankMeta: flags.bool("rankMeta"),
                 hero: flags.bool("hero"),
                 suggest: flags.bool("suggest"),
                 categoryMeta: flags.bool("categoryMeta")
-            )
+            ),
+            adult: jsonMarksAdult(json)
         )
     }
 
