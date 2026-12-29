@@ -34,6 +34,8 @@ struct FeedView: View {
     @State private var animating = false
     @State private var paused = false
     @State private var speedLocked = false
+    @State private var speedHintText: String?
+    @State private var speedHintRevision = 0
     @State private var configured = false
     @State private var dataSaverOptIn = false
     @State private var dataSaverHintShown = false
@@ -147,19 +149,17 @@ struct FeedView: View {
                     }
                 }
                 if !hidden { topChrome.fpMediaShadow().transition(.opacity) }
-                if holding && pool.isPlaying {
-                    Text(speedLocked ? "2× 已锁定 · 上下滑动解锁" : "2× 快进中 · 上下滑动锁定")
+                let activeSpeedHint: String? = holding && pool.isPlaying
+                    ? (speedLocked ? "2× 已锁定 · 上下滑动解锁" : "2× 快进中 · 上下滑动锁定")
+                    : speedHintText
+                if let activeSpeedHint {
+                    Text(activeSpeedHint)
                         .fpFont(.title).foregroundStyle(.white)
                         .padding(.horizontal, FpSpacing.x3)
                         .padding(.vertical, FpSpacing.x2)
                         .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.22))
-                        .allowsHitTesting(false)
-                } else if speedLocked && pool.isPlaying {
-                    Text("2× 已锁定")
-                        .fpFont(.micro).foregroundStyle(.white)
-                        .padding(.horizontal, FpSpacing.x3)
-                        .frame(minHeight: 28)
-                        .fpLiquidGlass(in: Capsule(), tint: Color.black.opacity(0.22))
+                        .padding(.top, FpTouch.tabHeight + 14)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .allowsHitTesting(false)
                 }
                 overlayStates
@@ -276,6 +276,12 @@ struct FeedView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .fpTabDidChange)) { note in
             handleTabDidChange(note)
+        }
+        .task(id: speedHintRevision) {
+            guard speedHintText != nil else { return }
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            speedHintText = nil
         }
         .onChange(of: canHide) { eligible in if !eligible { reveal() } }
         .onChange(of: holding) { held in
@@ -478,7 +484,8 @@ struct FeedView: View {
                                   let drag, abs(drag.translation.height) > 36 else { return }
                             speedLocked.toggle()
                             pool.setSpeedLocked(speedLocked)
-                            toast.show(speedLocked ? "已锁定为 2× 倍速" : "已恢复为正常倍速")
+                            speedHintText = speedLocked ? "2× 已锁定 · 上下滑动解锁" : "已恢复为正常倍速"
+                            speedHintRevision &+= 1
                             reveal()
                         }
                 )
