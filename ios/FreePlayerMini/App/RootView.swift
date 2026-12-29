@@ -30,7 +30,11 @@ struct RootView: View {
             // player layer; the immersive feed keeps its full-screen height.
             tabContent
                 .id(navigation.sourceNavigationEpoch)
-                .statusBar(hidden: immersiveFeed)
+                // Keep the status bar visible while feed chrome is visible so
+                // switching between feed and ScrollView tabs does not change
+                // the window safe area (which makes mounted ScrollViews bounce).
+                // Only enter true immersive mode once the chrome auto-hides.
+                .statusBar(hidden: immersiveFeed && navigation.feedChromeHidden)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
             bottomBar
                 .padding(.top, 8)
@@ -40,6 +44,7 @@ struct RootView: View {
             .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion),
                        value: navigation.feedChromeHidden)
         }
+        .preferredColorScheme(immersiveFeed && !navigation.feedChromeHidden ? .dark : nil)
         .overlay {
             FpToastOverlay(center: toast)
                 .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }
