@@ -195,7 +195,9 @@ private struct FpLegacyGlassBackdrop: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIVisualEffectView, context: Context) {
-        if (uiView.effect as? UIBlurEffect)?.style != .systemUltraThinMaterial {
+        // UIBlurEffect does not expose its style, so restore the blur whenever
+        // the effect view has lost it.
+        if !(uiView.effect is UIBlurEffect) {
             uiView.effect = UIBlurEffect(style: .systemUltraThinMaterial)
         }
     }
