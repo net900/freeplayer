@@ -1263,6 +1263,25 @@ struct LibraryView: View {
         }
     }
 
+    /// `Item` stores `extra` as `[String: Any]`, so the like groups cannot use `!=`.
+    /// Compare the fields the like sheet and captions actually read.
+    private func sameLikeGroups(_ lhs: [String: [Item]], _ rhs: [String: [Item]]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (id, rows) in lhs {
+            guard let other = rhs[id], other.count == rows.count else { return false }
+            for (left, right) in zip(rows, other) {
+                if left.id != right.id || left.title != right.title || left.cover != right.cover
+                    || left.collectionVideoId != right.collectionVideoId
+                    || left.extraString("episode_id") != right.extraString("episode_id")
+                    || left.extraInt("episode_index") != right.extraInt("episode_index")
+                    || left.extraInt("vid_index") != right.extraInt("vid_index") {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     private func cloudShelfEntry(_ item: Item, sourceId: String, table: String) -> LibraryEntry {
         if table == "history" { return LibraryEntry.fromCloudHistory(item, sourceId: sourceId) }
         let info = item.extraString("sub_info")
@@ -1325,7 +1344,7 @@ struct LibraryView: View {
                             if buckets[item.id] == nil { order.append(item.id) }
                             buckets[item.id, default: []].append(item)
                         }
-                        if cloudLikeGroups != buckets { cloudLikeGroups = buckets }
+                        if !sameLikeGroups(cloudLikeGroups, buckets) { cloudLikeGroups = buckets }
                         unique = order.compactMap { id in
                             guard let rows = buckets[id] else { return nil }
                             return rows.first { !$0.collectionVideoId.isEmpty } ?? rows.first
