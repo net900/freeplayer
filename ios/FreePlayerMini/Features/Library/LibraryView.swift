@@ -41,6 +41,7 @@ struct LibraryView: View {
     @EnvironmentObject private var network: NetworkMonitor
     @Environment(\.dismiss) private var dismiss
     @Environment(\.fpDisplay) private var display
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var downloadStore = DownloadStore.shared
 
     @State private var tab: LibraryTab = .history
@@ -199,10 +200,16 @@ struct LibraryView: View {
                 .padding(.bottom, FpSpacing.x8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        // Keep the batch action bar above the app's bottom navigation inset
+        // instead of letting the floating capsule cover its buttons.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if selecting {
                 batchBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: selecting)
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
         .task(id: "\(sourceId)|\(registry.account.loggedIn)|\(registry.account.userId)") {
