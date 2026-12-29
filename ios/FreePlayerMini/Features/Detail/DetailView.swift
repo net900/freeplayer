@@ -1487,22 +1487,19 @@ struct DetailView: View {
                                             episodeGroup = index
                                             episodeUserBrowsing = true
                                         } label: {
-                                            Text(label)
-                                                .fpFont(.micro)
-                                                .fontWeight(index == activeGroup ? .semibold : .regular)
-                                                .monospacedDigit()
-                                                .foregroundStyle(index == activeGroup ? FpColor.onAccent : FpColor.text2)
-                                                .padding(.horizontal, 12)
-                                                .frame(minHeight: 36)
-                                                .background(index == activeGroup ? FpColor.accent : FpColor.surfaceRaised,
-                                                            in: Capsule())
-                                                .overlay {
-                                                    if index != activeGroup {
-                                                        Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
-                                                            .allowsHitTesting(false)
-                                                    }
-                                                }
-                                                .contentShape(Capsule())
+                                            VStack(spacing: 4) {
+                                                Text(label)
+                                                    .fpFont(.micro)
+                                                    .fontWeight(index == activeGroup ? .semibold : .regular)
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(index == activeGroup ? FpColor.accent : FpColor.text2)
+                                                Capsule()
+                                                    .fill(index == activeGroup ? FpColor.accent : Color.clear)
+                                                    .frame(width: 16, height: 2)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
                                         }
                                         .buttonStyle(FpCardButtonStyle())
                                         .accessibilityLabel("第 \(label) 集")
@@ -1730,15 +1727,14 @@ struct DetailActionButton: View {
                     .fpFont(.micro).fontWeight(.semibold)
                     .lineLimit(1)
             }
-            .foregroundStyle(active ? FpColor.onAccent : FpColor.text)
+            .foregroundStyle(active ? color : FpColor.text)
             .padding(.horizontal, 14)
             .frame(minHeight: 44)
-            .background(active ? color : FpColor.surfaceRaised, in: Capsule())
+            .background(FpColor.surfaceRaised, in: Capsule())
             .overlay {
-                if !active {
-                    Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
+                Capsule().strokeBorder(active ? color.opacity(0.55) : FpColor.divider,
+                                       lineWidth: active ? 1.2 : 1)
+                    .allowsHitTesting(false)
             }
             .contentShape(Capsule())
         }
@@ -1761,15 +1757,21 @@ struct EpisodeCell: View {
             Text(episode.index > 0 ? String(episode.index) : episode.displayTitle)
                 .fpFont(.body).fontWeight(current ? .bold : .medium).monospacedDigit()
                 .lineLimit(2).multilineTextAlignment(.center)
-                .foregroundStyle(current ? FpColor.onAccent : watched ? FpColor.text3 : FpColor.text)
+                .foregroundStyle(current ? FpColor.accent : watched ? FpColor.text3 : FpColor.text)
                 .padding(.horizontal, 4).padding(.vertical, 6)
                 .frame(maxWidth: .infinity, minHeight: 48)
-                .background(current ? FpColor.accent : FpColor.surfaceRaised,
+                .background(FpColor.surfaceRaised,
                             in: RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous)
+                        .strokeBorder(current ? FpColor.accent.opacity(0.65) : FpColor.divider,
+                                      lineWidth: current ? 1.4 : 1)
+                        .allowsHitTesting(false)
+                }
                 .overlay(alignment: .bottom) {
                     if resumeProgress > 0 && resumeProgress < 0.98 {
                         FpProgressLine(progress: resumeProgress,
-                                       tint: current ? FpColor.onAccent : FpColor.accent, thickness: 2)
+                                       tint: FpColor.accent, thickness: 2)
                             .padding(.horizontal, current ? 9 : 4).padding(.bottom, 5)
                     }
                 }

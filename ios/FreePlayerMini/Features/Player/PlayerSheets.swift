@@ -321,10 +321,17 @@ struct PlayerSettingsSheet: View {
                                     settings.update { $0.playerAspect = value }
                                 }
                                 .fpFont(.body)
-                                .foregroundStyle(settings.settings.playerAspect == value ? FpColor.onAccent : FpColor.text)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .background(settings.settings.playerAspect == value ? FpColor.accent : FpColor.surfaceRaised,
-                                            in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                                .foregroundStyle(settings.settings.playerAspect == value ? FpColor.accent : FpColor.text2)
+                                .fontWeight(settings.settings.playerAspect == value ? .semibold : .regular)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.clear)
+                                .overlay(alignment: .bottom) {
+                                    Capsule()
+                                        .fill(settings.settings.playerAspect == value ? FpColor.accent : Color.clear)
+                                        .frame(width: 20, height: 2)
+                                        .offset(y: 2)
+                                        .accessibilityHidden(true)
+                                }
                                 .buttonStyle(FpCardButtonStyle())
                                 .accessibilityAddTraits(settings.settings.playerAspect == value ? .isSelected : [])
                             }

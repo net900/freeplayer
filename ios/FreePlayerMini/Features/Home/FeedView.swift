@@ -601,14 +601,17 @@ struct FeedView: View {
                                     recordCurrent()
                                     vm.selectTab(index)
                                 } label: {
-                                    Text(tab.title).fpFont(.body).lineLimit(1)
-                                        .fontWeight(index == vm.tabIndex ? .semibold : .regular)
-                                        .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaBg : FpColor.cinemaText2)
-                                        .padding(.horizontal, 12)
-                                        .frame(minWidth: 44, minHeight: 34)
-                                        .background {
-                                            if index == vm.tabIndex { FpSelectedPillBackground() }
-                                        }
+                                    VStack(spacing: 3) {
+                                        Text(tab.title).fpFont(.body).lineLimit(1)
+                                            .fontWeight(index == vm.tabIndex ? .semibold : .regular)
+                                            .foregroundStyle(index == vm.tabIndex ? FpColor.cinemaText : FpColor.cinemaText2)
+                                        Capsule()
+                                            .fill(index == vm.tabIndex ? FpColor.cinemaAccent : Color.clear)
+                                            .frame(width: 16, height: 2.5)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .frame(minWidth: 44, minHeight: 36)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(FpCardButtonStyle())
                             }
@@ -956,14 +959,15 @@ struct FeedCardView: View {
         GeometryReader { geo in
             let usable = geo.size.height - insets.top - insets.bottom
             let compact = usable < 510 || geo.size.width < 350
-            // Landscape clips in the vertical feed should sit slightly above
-            // the geometric center, with the info/action rail lifted together
-            // so the composition is not pushed down toward the bottom bar.
+            // Landscape clips in the vertical feed sit slightly above the
+            // geometric center. Keep the title/meta overlay anchored as before
+            // and only lift the video frame itself.
             let landscapeInPortrait = landscapeVideo == true && geo.size.height > geo.size.width
             let videoLift: CGFloat = landscapeInPortrait
                 ? min(64, max(40, geo.size.height * 0.065))
                 : 0
             let bottom = insets.bottom + FpTouch.bottomNav
+            let progressBottom = hidden ? 0 : bottom + 14
             ZStack(alignment: .bottom) {
                 Color.black
                 PlayerLayerView(player: player, gravity: gravity(for: geo.size))
@@ -987,15 +991,15 @@ struct FeedCardView: View {
                     }
                     .fpMediaShadow().transition(.opacity)
                     .padding(.horizontal, FpSpacing.x4)
-                    .padding(.bottom, bottom + (compact ? 6 : 18) + videoLift)
+                    .padding(.bottom, bottom + 18)
                 }
                 if !hidden || keepProgress {
                     if let progressModel {
                         FeedProgressLine(model: progressModel)
-                            .padding(.bottom, hidden ? 0 : bottom)
+                            .padding(.bottom, progressBottom)
                     } else {
                         FpProgressLine(progress: 0)
-                            .padding(.bottom, hidden ? 0 : bottom)
+                            .padding(.bottom, progressBottom)
                     }
                 }
             }

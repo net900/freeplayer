@@ -337,12 +337,16 @@ struct CommentsSheet: View {
 
     private func commentKindTab(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .fpFont(.body).fontWeight(selected ? .semibold : .regular)
-                .foregroundStyle(selected ? FpColor.accent : FpColor.text2)
-                .padding(.horizontal, FpSpacing.x3)
-                .frame(minHeight: 36)
-                .background(selected ? FpColor.accent.opacity(0.14) : Color.clear, in: Capsule())
+            VStack(spacing: 4) {
+                Text(title)
+                    .fpFont(.body).fontWeight(selected ? .semibold : .regular)
+                    .foregroundStyle(selected ? FpColor.accent : FpColor.text2)
+                Capsule()
+                    .fill(selected ? FpColor.accent : Color.clear)
+                    .frame(width: 18, height: 2.5)
+            }
+            .padding(.horizontal, FpSpacing.x3)
+            .frame(minHeight: 44)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])

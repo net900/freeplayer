@@ -104,7 +104,7 @@ final class PlayerViewModel: ObservableObject {
     private var pendingSeek: Double?
     private var didSetup = false
     private var sceneActive = true
-    private var wantsPlayback = true
+    @Published private(set) var wantsPlayback = true
     private var pipActive = false
     private var backgroundAudioActive = false
     private var interruptedResume = false

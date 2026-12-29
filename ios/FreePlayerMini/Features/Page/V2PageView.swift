@@ -452,15 +452,14 @@ struct V2PageView: View {
                             Image(systemName: filtersExpanded ? FpIcons.chevronDown : FpIcons.chevronRight)
                                 .font(.system(size: 10, weight: .semibold))
                         }
-                        .foregroundStyle(filtersExpanded ? FpColor.onAccent : FpColor.text2)
+                        .foregroundStyle(filtersExpanded ? FpColor.accent : FpColor.text2)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
-                        .background(filtersExpanded ? FpColor.accent : FpColor.surfaceRaised, in: Capsule())
+                        .frame(minHeight: 40)
+                        .background(Color.clear)
                         .overlay {
-                            if !filtersExpanded {
-                                Capsule().strokeBorder(FpColor.divider, lineWidth: 1)
-                                    .allowsHitTesting(false)
-                            }
+                            Capsule().strokeBorder(filtersExpanded ? FpColor.accent.opacity(0.55) : FpColor.divider,
+                                                   lineWidth: filtersExpanded ? 1.2 : 1)
+                                .allowsHitTesting(false)
                         }
                         .contentShape(Rectangle())
                     }

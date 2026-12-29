@@ -213,10 +213,18 @@ struct DownloadEpisodeSheet: View {
                                 pickedMaxHeight = option.height
                             }
                             .fpFont(.body)
-                            .foregroundStyle(pickedMaxHeight == option.height ? FpColor.onAccent : FpColor.text)
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                            .background(pickedMaxHeight == option.height ? FpColor.accent : FpColor.surfaceRaised,
+                            .foregroundStyle(pickedMaxHeight == option.height ? FpColor.accent : FpColor.text2)
+                            .fontWeight(pickedMaxHeight == option.height ? .semibold : .regular)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(FpColor.surfaceRaised,
                                         in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
+                                    .strokeBorder(pickedMaxHeight == option.height
+                                                  ? FpColor.accent.opacity(0.65) : FpColor.divider,
+                                                  lineWidth: pickedMaxHeight == option.height ? 1.4 : 1)
+                                    .allowsHitTesting(false)
+                            }
                             .buttonStyle(FpCardButtonStyle())
                             .accessibilityAddTraits(pickedMaxHeight == option.height ? .isSelected : [])
                         }
@@ -250,11 +258,12 @@ struct DownloadEpisodeSheet: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 44)
-                                .background(selected ? FpColor.accent.opacity(0.14) : FpColor.surfaceRaised,
+                                .background(FpColor.surfaceRaised,
                                             in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous)
-                                        .strokeBorder(selected ? FpColor.accent : FpColor.divider, lineWidth: 1)
+                                        .strokeBorder(selected ? FpColor.accent.opacity(0.55) : FpColor.divider,
+                                                      lineWidth: selected ? 1.2 : 1)
                                         .allowsHitTesting(false)
                                 }
                                 .contentShape(Rectangle())

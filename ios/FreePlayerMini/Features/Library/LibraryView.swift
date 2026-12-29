@@ -73,6 +73,7 @@ struct LibraryView: View {
     @State private var reservations: [LibraryEntry] = []
     @State private var reservationsError: String?
     @State private var loading = true
+    @State private var hasLoadedOnce = false
     @State private var deleteConfirm: String?
     @State private var deleteTask: Task<Void, Never>?
     @State private var showClearHistory = false
@@ -121,7 +122,7 @@ struct LibraryView: View {
             tabRow
                 .padding(.bottom, FpSpacing.x1)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: FpSpacing.x3) {
+                VStack(alignment: .leading, spacing: FpSpacing.x3) {
                     switch availableTabs.contains(tab) ? tab : .history {
                     case .history: historyContent
                     case .favorites, .likes: shelfContent
@@ -136,7 +137,9 @@ struct LibraryView: View {
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
-        .task(id: "\(sourceId)|\(registry.account.loggedIn)|\(registry.account.userId)") { await load() }
+        .task(id: "\(sourceId)|\(registry.account.loggedIn)|\(registry.account.userId)") {
+            await load(silent: hasLoadedOnce)
+        }
         .onAppear {
             if let requested = navigation.libraryTabRequest {
                 tab = requested
@@ -151,7 +154,7 @@ struct LibraryView: View {
         }
         .onChange(of: tab) { _ in
             clearSelection()
-            Task { await load() }
+            Task { await load(silent: true) }
         }
         .onChange(of: sourceId) { _ in resetState() }
         .onChange(of: registry.account.loggedIn) { _ in clearSelection() }
@@ -160,13 +163,13 @@ struct LibraryView: View {
             if cloudCollections && !removingFavorites { Task { await loadCloudFavorites(reset: true) } }
         }
         .onChange(of: coordinator.request?.id) { id in
-            if id == nil { Task { await load() } }
+            if id == nil { Task { await load(silent: true) } }
         }
         .onChange(of: navigation.selectedTab) { selected in
-            if selected == .library { Task { await load() } }
+            if selected == .library { Task { await load(silent: true) } }
         }
         .onChange(of: navigation.library.count) { count in
-            if count == 0 { Task { await load() } }
+            if count == 0 { Task { await load(silent: true) } }
         }
         .confirmationDialog("使用移动网络下载？", isPresented: Binding(
             get: { pendingDownloadAction != nil },
@@ -484,7 +487,9 @@ struct LibraryView: View {
             } else if tab == .likes && source?.videoLikeNeedsLogin == true && !registry.account.loggedIn {
                 FpStateView(icon: FpIcons.heart, title: "登录后查看点赞", message: "点赞由当前内容源管理。",
                             actionTitle: "登录", action: { if let source { auth.require(source) } })
-            } else if loading || (tab == .likes && loadingLikes) || (cloudShelf && list.isEmpty && loadingCloudFavorites) {
+            } else if (loading && list.isEmpty)
+                        || (tab == .likes && list.isEmpty && loadingLikes)
+                        || (cloudShelf && list.isEmpty && loadingCloudFavorites) {
                 skeletonGrid
             } else if tab == .favorites, !cloudShelf, list.isEmpty, let favoritesError {
                 FpInlineError(message: favoritesError) { Task { await load() } }
@@ -1002,6 +1007,7 @@ struct LibraryView: View {
         reservationsError = nil
         historyFilter = 0
         loading = true
+        hasLoadedOnce = false
         tab = .history
     }
 
@@ -1013,11 +1019,12 @@ struct LibraryView: View {
         deleteTask = nil
     }
 
-    private func load() async {
+    private func load(silent: Bool = false) async {
         let revision = UUID()
         loadID = revision
         guard let source else { loading = false; return }
-        loading = true
+        let showLoading = !silent || !hasLoadedOnce
+        if showLoading { loading = true }
         let id = source.record.id
         let account = registry.account
         let cloudCollections = source.usesCloudCollections
@@ -1031,17 +1038,17 @@ struct LibraryView: View {
         let reservationsResult = try? await library.reservations(sourceId: id)
         guard !Task.isCancelled, let active = registry.active, active === source, revision == loadID,
               registry.account.loggedIn == account.loggedIn, registry.account.userId == account.userId else { return }
-        entries = historyResult ?? []
-        progressByItem = Dictionary(grouping: progressResult ?? [], by: \.itemId)
-        historyError = historyResult == nil ? "观看记录读取失败" : nil
-        favoritesError = (!cloudCollections && savedResult == nil) ? "收藏读取失败" : nil
-        if !cloudCollections || !account.loggedIn || cloudFavoritesAccount != account.userId {
-            favorites = savedResult ?? []
+        if let historyResult { entries = historyResult }
+        if let progressResult { progressByItem = Dictionary(grouping: progressResult, by: \.itemId) }
+        historyError = historyResult == nil && entries.isEmpty ? "观看记录读取失败" : nil
+        favoritesError = (!cloudCollections && savedResult == nil && favorites.isEmpty) ? "收藏读取失败" : nil
+        if let savedResult, !cloudCollections || !account.loggedIn || cloudFavoritesAccount != account.userId {
+            favorites = savedResult
         }
-        follows = followsResult ?? []
-        followsError = followsResult == nil ? "追更读取失败" : nil
-        reservations = reservationsResult ?? []
-        reservationsError = reservationsResult == nil ? "预约读取失败" : nil
+        if let followsResult { follows = followsResult }
+        followsError = followsResult == nil && follows.isEmpty ? "追更读取失败" : nil
+        if let reservationsResult { reservations = reservationsResult }
+        reservationsError = reservationsResult == nil && reservations.isEmpty ? "预约读取失败" : nil
         if cloudCollections && !account.loggedIn {
             cloudFavoritesAccount = nil
             cloudFavoritesLoadID = UUID()
@@ -1052,19 +1059,19 @@ struct LibraryView: View {
             cloudFavoritesCursors = []
             loadingCloudFavorites = false
         }
-        likes = []
-        likesError = nil
         loadingLikes = source.supports(Cap.likes) && (account.loggedIn || !source.videoLikeNeedsLogin)
         loading = false
+        hasLoadedOnce = true
         if source.usesLocalVideoLikes {
             loadingLikes = true
             do {
                 let savedLikes = try await library.localVideoLikes(sourceId: id)
                 guard !Task.isCancelled, revision == loadID, registry.active === source else { return }
                 likes = savedLikes
+                likesError = nil
             } catch {
                 guard !Task.isCancelled, revision == loadID else { return }
-                likesError = "本机点赞读取失败"
+                if likes.isEmpty { likesError = "本机点赞读取失败" }
             }
             loadingLikes = false
         } else if !account.loggedIn && loadingLikes {
@@ -1140,12 +1147,13 @@ struct LibraryView: View {
         }
         switch table {
         case "likes": loadingLikes = true
-        default: loading = true
+        case "history": if entries.isEmpty { loading = true }
+        case "follows": if follows.isEmpty { loading = true }
+        case "reservations": if reservations.isEmpty { loading = true }
+        default: break
         }
         var history = localHistory
         var collected: [Item] = []
-        if table == "likes" { cloudLikeGroups = [:] }
-        if table == "reservations" { cloudReservationIds = [:] }
         var cursor = ""
         var seenCursors = Set<String>()
         var pages = 0
@@ -1214,25 +1222,25 @@ struct LibraryView: View {
         switch table {
         case "likes":
             loadingLikes = false
-            if collected.isEmpty, let anyError {
+            if collected.isEmpty, let anyError, likes.isEmpty {
                 likesError = (anyError as? SourceError)?.message ?? "点赞记录加载失败"
-            } else { likesError = nil }
+            } else if !collected.isEmpty { likesError = nil }
             loading = false
         case "history":
             loading = false
-            if history.isEmpty, let anyError {
+            if history.isEmpty, let anyError, entries.isEmpty {
                 historyError = (anyError as? SourceError)?.message ?? "云端观看记录加载失败"
-            } else { historyError = nil }
+            } else if !collected.isEmpty || !history.isEmpty { historyError = nil }
         case "follows":
             loading = false
             if follows.isEmpty, let anyError {
                 followsError = (anyError as? SourceError)?.message ?? "追更读取失败"
-            } else { followsError = nil }
+            } else if !collected.isEmpty { followsError = nil }
         case "reservations":
             loading = false
             if reservations.isEmpty, let anyError {
                 reservationsError = (anyError as? SourceError)?.message ?? "预约读取失败"
-            } else { reservationsError = nil }
+            } else if !collected.isEmpty { reservationsError = nil }
         default:
             loading = false
         }
@@ -1433,7 +1441,9 @@ struct LibraryView: View {
             } catch {
                 guard !Task.isCancelled, registry.active === source, revision == loadID,
                       registry.account.loggedIn == loggedIn, registry.account.userId == accountId else { return }
-                likesError = (error as? SourceError)?.message ?? "点赞记录加载失败"
+                if likes.isEmpty {
+                    likesError = (error as? SourceError)?.message ?? "点赞记录加载失败"
+                }
             }
             loadingLikes = false
         }

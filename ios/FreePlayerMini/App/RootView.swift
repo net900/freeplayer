@@ -28,6 +28,7 @@ struct RootView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !immersiveFeed {
                         bottomBar
+                            .padding(.top, 8)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -217,10 +218,14 @@ struct RootView: View {
                             .lineLimit(1)
                     }
                     .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: selected)
-                    .foregroundStyle(selected ? FpColor.onAccent : FpColor.text2)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background {
-                        if selected { FpSelectedPillBackground() }
+                    .foregroundStyle(selected ? FpColor.accent : FpColor.text2)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .overlay(alignment: .bottom) {
+                        Capsule()
+                            .fill(selected ? FpColor.accent : Color.clear)
+                            .frame(width: 18, height: 2.5)
+                            .offset(y: -3)
+                            .accessibilityHidden(true)
                     }
                     .contentShape(Rectangle())
                 }

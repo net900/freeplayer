@@ -631,21 +631,14 @@ struct FpChip: View {
                 }
                 Text(text).fpFont(.body).fontWeight(selected ? .semibold : .regular)
             }
-            .foregroundStyle(selected ? FpColor.onAccent : FpColor.text)
+            .foregroundStyle(selected ? FpColor.accent : FpColor.text2)
             .padding(.horizontal, 14)
-            .frame(minWidth: 44, minHeight: 38)
-            .background {
-                if selected {
-                    Capsule().fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.86)],
-                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
-                } else {
-                    Capsule().fill(FpColor.surfaceRaised.opacity(0.9))
-                }
-            }
+            .frame(minWidth: 44, minHeight: 40)
+            .background(Color.clear)
             .overlay {
-                if !selected {
-                    Capsule().strokeBorder(FpColor.divider, lineWidth: 1).allowsHitTesting(false)
-                }
+                Capsule().strokeBorder(selected ? FpColor.accent.opacity(0.55) : FpColor.divider,
+                                       lineWidth: selected ? 1.2 : 1)
+                    .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
         }
@@ -666,26 +659,17 @@ struct FpTabRow: View {
                 HStack(spacing: 6) {
                     ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
                         Button { selected = index } label: {
-                            Text(title).fpFont(.body)
-                                .fontWeight(index == selected ? .semibold : .regular)
-                                .foregroundStyle(index == selected ? FpColor.onAccent : FpColor.text2)
-                                .padding(.horizontal, 16)
-                                .frame(minWidth: 44, minHeight: 38)
-                                .background {
-                                    if index == selected {
-                                        Capsule().fill(LinearGradient(colors: [FpColor.accent, FpColor.accent.opacity(0.86)],
-                                                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-                                    } else {
-                                        Capsule().fill(FpColor.surfaceMuted.opacity(0.65))
-                                    }
-                                }
-                                .overlay {
-                                    if index != selected {
-                                        Capsule().strokeBorder(FpColor.divider.opacity(0.8), lineWidth: 1)
-                                            .allowsHitTesting(false)
-                                    }
-                                }
-                                .contentShape(Rectangle())
+                            VStack(spacing: 4) {
+                                Text(title).fpFont(.body)
+                                    .fontWeight(index == selected ? .semibold : .regular)
+                                    .foregroundStyle(index == selected ? FpColor.accent : FpColor.text2)
+                                Capsule()
+                                    .fill(index == selected ? FpColor.accent : Color.clear)
+                                    .frame(width: 18, height: 2.5)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                         }.buttonStyle(FpCardButtonStyle())
                         .accessibilityAddTraits(index == selected ? .isSelected : [])
                         .id(index)
@@ -718,19 +702,15 @@ struct FpSegmented<T: Hashable>: View {
                 Button {
                     selection = item.value
                 } label: {
-                    Text(item.label)
-                        .fpFont(.body).fontWeight(active ? .semibold : .regular)
-                        .foregroundStyle(active ? FpColor.text : FpColor.text2)
-                        .frame(maxWidth: .infinity, minHeight: 38)
-                        .background(active ? FpColor.surfaceElevated : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous))
-                        .overlay {
-                            if active {
-                                RoundedRectangle(cornerRadius: FpRadius.sm, style: .continuous)
-                                    .strokeBorder(FpColor.accent.opacity(0.45), lineWidth: 1)
-                                    .allowsHitTesting(false)
-                            }
-                        }
+                    VStack(spacing: 3) {
+                        Text(item.label)
+                            .fpFont(.body).fontWeight(active ? .semibold : .regular)
+                            .foregroundStyle(active ? FpColor.accent : FpColor.text2)
+                        Capsule()
+                            .fill(active ? FpColor.accent : Color.clear)
+                            .frame(width: 20, height: 2)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(FpCardButtonStyle())
