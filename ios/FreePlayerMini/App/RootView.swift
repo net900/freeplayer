@@ -33,7 +33,9 @@ struct RootView: View {
                 .statusBar(hidden: immersiveFeed)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
             bottomBar
-                .fpMediaShadow()
+                // Only a soft text shadow over video; no dark slab behind it.
+                .shadow(color: immersiveFeed ? Color.black.opacity(0.55) : Color.clear,
+                        radius: 2, x: 0, y: 1)
                 .padding(.top, 8)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
             .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))
@@ -262,7 +264,7 @@ struct RootView: View {
         }
         .padding(6)
         .frame(maxWidth: 440)
-        .fpFrostedNavigation(in: Capsule())
+        // Floating navigation: no capsule fill/blur slab behind the tabs.
         .padding(.horizontal, FpSpacing.x4)
         .padding(.bottom, 6)
         .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }
