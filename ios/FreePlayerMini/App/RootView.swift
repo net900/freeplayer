@@ -34,8 +34,8 @@ struct RootView: View {
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
             bottomBar
                 // Only a soft text shadow over video; no dark slab behind it.
-                .shadow(color: immersiveFeed ? Color.black.opacity(0.55) : Color.clear,
-                        radius: 2, x: 0, y: 1)
+                .shadow(color: immersiveFeed ? Color.black.opacity(0.32) : Color.clear,
+                        radius: 1.5, x: 0, y: 1)
                 .padding(.top, 8)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
             .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))

@@ -144,10 +144,10 @@ struct FpLiquidGlassModifier<S: InsettableShape>: ViewModifier {
                         .allowsHitTesting(false)
                 }
         } else {
-            // iOS 17–25 fallback: a real UIVisualEffectView backdrop blur
-            // preserves the colours behind the capsule (unlike a translucent
-            // fill), then layered specular gradients and a thin rim emulate
-            // the liquid-glass sheen. Only small chrome surfaces use this.
+            // iOS 17–25 fallback: keep the real backdrop blur but make it
+            // noticeably clearer/lighter than the system material, with only
+            // a faint sheen and rim. Toasts, prompts and floating controls
+            // should let the page/video show through more on pre-iOS 26.
             content
                 .background {
                     ZStack {
@@ -157,25 +157,25 @@ struct FpLiquidGlassModifier<S: InsettableShape>: ViewModifier {
                         shape.fill(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.16),
-                                    Color.white.opacity(0.04),
-                                    Color.black.opacity(0.07)
+                                    Color.white.opacity(0.09),
+                                    Color.white.opacity(0.02),
+                                    Color.black.opacity(0.025)
                                 ],
                                 startPoint: .topLeading, endPoint: .bottomTrailing
                             )
                         )
-                        if let tint { shape.fill(tint) }
+                        if let tint { shape.fill(tint.opacity(0.38)) }
                     }
                     .compositingGroup()
-                    .shadow(color: Color.black.opacity(0.16), radius: 16, x: 0, y: 8)
+                    .shadow(color: Color.black.opacity(0.07), radius: 10, x: 0, y: 5)
                 }
                 .overlay {
                     shape.strokeBorder(
                         LinearGradient(
-                            colors: [Color.white.opacity(0.42), Color.white.opacity(0.08)],
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.05)],
                             startPoint: .topLeading, endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.8
+                        lineWidth: 0.7
                     )
                     .allowsHitTesting(false)
                 }
@@ -187,10 +187,13 @@ struct FpLiquidGlassModifier<S: InsettableShape>: ViewModifier {
 /// representable instead of a plastic translucent fill so the capsule still
 /// refracts the actual page/video colours behind it.
 private struct FpLegacyGlassBackdrop: UIViewRepresentable {
+    private let backdropAlpha: CGFloat = 0.52
+
     func makeUIView(context: Context) -> UIVisualEffectView {
         let view = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
+        view.alpha = backdropAlpha
         return view
     }
 
@@ -200,6 +203,7 @@ private struct FpLegacyGlassBackdrop: UIViewRepresentable {
         if !(uiView.effect is UIBlurEffect) {
             uiView.effect = UIBlurEffect(style: .systemUltraThinMaterial)
         }
+        if uiView.alpha != backdropAlpha { uiView.alpha = backdropAlpha }
     }
 }
 
