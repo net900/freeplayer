@@ -636,7 +636,6 @@ struct DetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
                 detailTopControls
-                    .padding(.top, geo.safeAreaInsets.top)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

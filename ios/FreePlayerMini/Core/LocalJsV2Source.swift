@@ -263,6 +263,9 @@ final class LocalJsV2Source: SourceAdapter {
         } else {
             echDomains = []
         }
+        if pilot == nil && !probeMode && !echDomains.isEmpty {
+            V2EchClient.shared.prewarm(hosts: echDomains)
+        }
         if probeMode {
             try SourceImageDecryptPolicy.validate(images: raw.obj("images"))
         } else {

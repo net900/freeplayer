@@ -147,42 +147,41 @@ struct EchVerifyView: View {
                                    userAgent: challenge.userAgent,
                                    pinnedCertificate: proxy?.certificateDER)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    if loading || localURL == nil {
+                        if loading {
+                            VStack {
+                                HStack(spacing: FpSpacing.x2) {
+                                    ProgressView().controlSize(.small).tint(FpColor.accent)
+                                    Text("正在加载验证页面…")
+                                        .fpFont(.micro)
+                                        .foregroundStyle(FpColor.text2)
+                                }
+                                .padding(.horizontal, FpSpacing.x3)
+                                .padding(.vertical, FpSpacing.x2)
+                                .background(FpColor.surfaceRaised, in: Capsule())
+                                .padding(.top, FpSpacing.x2)
+                                Spacer()
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            .allowsHitTesting(false)
+                        }
+                        if !loading && !webError.isEmpty {
+                            verifyErrorCard(title: "验证页面加载失败",
+                                            detail: webError) { reloadProxy(challenge) }
+                        }
+                    } else if message.isEmpty {
                         ProgressView("正在加载验证页面…")
                             .tint(FpColor.accent)
                             .padding(FpSpacing.x4)
                             .background(FpColor.surfaceRaised,
                                         in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
-                    } else if !webError.isEmpty {
-                        VStack(spacing: FpSpacing.x3) {
-                            Text("验证页面加载失败")
-                                .fpFont(.body).fontWeight(.semibold)
-                                .foregroundStyle(FpColor.text)
-                            Text(webError)
-                                .fpFont(.micro).foregroundStyle(FpColor.text3)
-                                .multilineTextAlignment(.center)
-                            Button("重新加载") {
-                                webError = ""
-                                message = ""
-                                loading = true
-                                proxy?.stop()
-                                proxy = nil
-                                fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
-                                localURL = nil
-                                startProxy(challenge, replacing: true)
-                            }
-                            .buttonStyle(FpPrimaryButtonStyle(compact: true))
-                        }
-                        .padding(FpSpacing.x4)
-                        .background(FpColor.surfaceRaised,
-                                    in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
-                        .padding(FpSpacing.x4)
+                    } else {
+                        verifyErrorCard(title: "验证页面加载失败",
+                                        detail: message) { reloadProxy(challenge) }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .layoutPriority(1)
-                if !message.isEmpty {
+                if !message.isEmpty && localURL != nil {
                     Text(message)
                         .fpFont(.micro).foregroundStyle(FpColor.danger)
                         .padding(.horizontal, FpSpacing.x4)
@@ -214,6 +213,36 @@ struct EchVerifyView: View {
             // calling close(); always release any suspended source operation.
             center.dismiss()
         }
+    }
+
+    @ViewBuilder
+    private func verifyErrorCard(title: String, detail: String,
+                                 retry: @escaping () -> Void) -> some View {
+        VStack(spacing: FpSpacing.x3) {
+            Text(title)
+                .fpFont(.body).fontWeight(.semibold)
+                .foregroundStyle(FpColor.text)
+            Text(detail)
+                .fpFont(.micro).foregroundStyle(FpColor.text3)
+                .multilineTextAlignment(.center)
+            Button("重新加载", action: retry)
+                .buttonStyle(FpPrimaryButtonStyle(compact: true))
+        }
+        .padding(FpSpacing.x4)
+        .background(FpColor.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: FpRadius.md, style: .continuous))
+        .padding(FpSpacing.x4)
+    }
+
+    private func reloadProxy(_ challenge: EchChallengeRequest) {
+        webError = ""
+        message = ""
+        loading = true
+        proxy?.stop()
+        proxy = nil
+        fp_wk_clear_ech_proxy(Unmanaged.passUnretained(dataStore).toOpaque())
+        localURL = nil
+        startProxy(challenge, replacing: true)
     }
 
     private func close() {

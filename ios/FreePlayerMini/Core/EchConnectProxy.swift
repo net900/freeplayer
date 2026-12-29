@@ -476,18 +476,52 @@ final class EchConnectProxyServer: @unchecked Sendable {
         tlsWrite(conn, output, &errorBuffer)
     }
 
+    private func connectTunnel(ips: [String], port: Int) async -> Int32? {
+        guard !ips.isEmpty else { return nil }
+        if ips.count == 1 {
+            return Self.connectTCP(ip: ips[0], port: port, timeoutMs: 2500)
+        }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Int32?, Never>) in
+            let lock = NSLock()
+            var finished = false
+            var remaining = min(ips.count, 4)
+            for (index, ip) in ips.prefix(4).enumerated() {
+                Task.detached(priority: .userInitiated) {
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(index) * 500_000_000)
+                        lock.lock()
+                        let skip = finished
+                        lock.unlock()
+                        if skip { return }
+                    }
+                    let connected = Self.connectTCP(ip: ip, port: port, timeoutMs: 2500)
+                    lock.lock()
+                    if connected >= 0, !finished {
+                        finished = true
+                        lock.unlock()
+                        continuation.resume(returning: connected)
+                    } else {
+                        if connected >= 0 { close(connected) }
+                        remaining -= 1
+                        if remaining == 0, !finished {
+                            finished = true
+                            lock.unlock()
+                            continuation.resume(returning: nil)
+                        } else {
+                            lock.unlock()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func handleTunnel(_ fd: Int32, host: String, port: Int) {
         let done = DispatchSemaphore(value: 0)
         Task {
             defer { done.signal() }
             let ips = await V2EchClient.shared.resolveTunnelIPs(host: host)
-            var upstream: Int32 = -1
-            for ip in ips {
-                if let connected = Self.connectTCP(ip: ip, port: port, timeoutMs: 4000) {
-                    upstream = connected
-                    break
-                }
-            }
+            let upstream = await connectTunnel(ips: ips, port: port) ?? -1
             guard upstream >= 0 else {
                 writePlain(fd, status: 502, message: "Bad Gateway")
                 return
@@ -664,8 +698,17 @@ final class EchConnectProxyServer: @unchecked Sendable {
 struct EchTLSCertificate {
     let certificateDER: Data
     let privateKeyDER: Data
+    private static let cacheLock = NSLock()
+    private static var cache: [String: EchTLSCertificate] = [:]
 
     static func generate(host: String) throws -> EchTLSCertificate {
+        let key = host.lowercased()
+        cacheLock.lock()
+        if let cached = cache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
             kSecAttrKeySizeInBits as String: 2048,
@@ -737,7 +780,12 @@ struct EchTLSCertificate {
             signatureAlgorithm,
             der.bitString(signature),
         ])
-        return EchTLSCertificate(certificateDER: certificate, privateKeyDER: privateData)
+        let result = EchTLSCertificate(certificateDER: certificate, privateKeyDER: privateData)
+        cacheLock.lock()
+        if cache.count >= 16 { cache.removeAll() }
+        cache[key] = result
+        cacheLock.unlock()
+        return result
     }
 }
 

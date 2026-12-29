@@ -37,6 +37,7 @@ final class V2EchClient: @unchecked Sendable {
     private var cachedConfig: Data?
     private var cachedConfigAt = Date.distantPast
     private var dnsCache: [String: (at: Date, ips: [String])] = [:]
+    private var stickyIPs: [String: String] = [:]
     private var cookies: [String: [String: String]] = [:]
     private let cookieURL: URL = AppPaths.applicationSupport.appendingPathComponent("ech_cookies.json")
 
@@ -98,7 +99,7 @@ final class V2EchClient: @unchecked Sendable {
         var lastError: Error = SourceError("V2 ECH request failed", kind: .network)
         var attempts = 0
         var refreshConfig = false
-        while attempts < 4 {
+        while attempts < 3 {
             attempts += 1
             try Task.checkCancellation()
             guard Date() < deadline else {
@@ -110,65 +111,61 @@ final class V2EchClient: @unchecked Sendable {
             guard !ips.isEmpty else {
                 throw SourceError("V2 ECH DNS returned no public addresses", kind: .network)
             }
-            var rejected = false
-            var challengeVerified = false
-            for ip in ips {
-                try Task.checkCancellation()
-                let remaining = deadline.timeIntervalSinceNow
-                guard remaining > 0 else {
-                    throw SourceError("V2 ECH deadline exceeded", kind: .timeout)
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                throw SourceError("V2 ECH deadline exceeded", kind: .timeout)
+            }
+            let rawRequest = try buildRawRequest(request, host: host)
+            // Hedge a few edges with short timeouts instead of blocking 30s on
+            // the first unreachable/poisoned Cloudflare IP (LinDo style).
+            let candidates = Array(ips.prefix(4))
+            let timeoutMs = Int(max(1000, min(remaining, 6)) * 1000)
+            do {
+                let (ip, raw) = try await raceRaw(
+                    ips: candidates, host: host, request: rawRequest,
+                    config: config, timeoutMs: timeoutMs, maxBytes: rawLimit
+                )
+                rememberStickyIP(ip, host: host)
+                let parsed = try Self.parseRawResponse(raw)
+                if !allowChallenge && Self.isChallenge(status: parsed.status,
+                                                       headers: parsed.headers,
+                                                       body: parsed.body) {
+                    clearCloudflareCookies(host: host)
+                    let challengeURL = request.url.absoluteString
+                    let userAgent = request.headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
+                        ?? Self.defaultUserAgent
+                    let verified = await EchChallengeCenter.shared.presentAndWait(
+                        host: host, urlString: challengeURL, userAgent: userAgent
+                    )
+                    if verified {
+                        // Human verification can take minutes; retry with a
+                        // fresh request budget instead of treating the wait as a timeout.
+                        deadline = Date().addingTimeInterval(max(1.0, timeout))
+                        attempts = 0
+                        refreshConfig = false
+                        continue
+                    }
+                    throw SourceError("V2 ECH 需要人工安全验证，请在验证页面完成后重试", code: 428, kind: .network)
                 }
-                let timeoutMs = Int(max(1000, min(remaining, 30) * 1000))
-                let rawRequest = try buildRawRequest(request, host: host)
-                do {
-                    let raw = try await performRaw(ip: ip, host: host, request: rawRequest,
-                                                   config: config, timeoutMs: timeoutMs,
-                                                   maxBytes: rawLimit)
-                    let parsed = try Self.parseRawResponse(raw)
-                    if !allowChallenge && Self.isChallenge(status: parsed.status,
-                                                           headers: parsed.headers,
-                                                           body: parsed.body) {
-                        clearCloudflareCookies(host: host)
-                        let challengeURL = request.url.absoluteString
-                        let userAgent = request.headers.first { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame }?.value
-                            ?? Self.defaultUserAgent
-                        let verified = await EchChallengeCenter.shared.presentAndWait(
-                            host: host, urlString: challengeURL, userAgent: userAgent
-                        )
-                        if verified {
-                            challengeVerified = true
-                            break
-                        }
-                        throw SourceError("V2 ECH 需要人工安全验证，请在验证页面完成后重试", code: 428, kind: .network)
-                    }
-                    captureCookies(parsed.setCookies, host: host)
-                    if parsed.body.count > maxResponseBytes {
-                        throw SourceError("V2 response byte budget exceeded", kind: .parse)
-                    }
-                    return parsed
-                } catch let error as V2EchBridgeError {
-                    if error.code == 2 {
-                        invalidateConfig()
-                        lastError = SourceError("V2 ECH 被服务器拒绝或握手失败", kind: .network)
-                        rejected = true
-                        break
-                    }
+                captureCookies(parsed.setCookies, host: host)
+                if parsed.body.count > maxResponseBytes {
+                    throw SourceError("V2 response byte budget exceeded", kind: .parse)
+                }
+                return parsed
+            } catch let error as V2EchBridgeError {
+                if error.code == 2 {
+                    invalidateConfig()
+                    lastError = SourceError("V2 ECH 被服务器拒绝或握手失败", kind: .network)
+                    refreshConfig = true
+                } else {
+                    clearStickyIP(host: host)
                     lastError = SourceError(
                         error.code == 5 ? "V2 ECH 请求超时" : error.message,
                         kind: error.code == 5 ? .timeout : .network
                     )
-                    continue
+                    refreshConfig = true
                 }
             }
-            if challengeVerified {
-                // Human verification can take minutes; retry with a fresh
-                // request budget instead of treating the wait as a timeout.
-                deadline = Date().addingTimeInterval(max(1.0, timeout))
-                attempts = 1
-                continue
-            }
-            if rejected { refreshConfig = true; continue }
-            refreshConfig = true
         }
         throw lastError
     }
@@ -243,13 +240,124 @@ final class V2EchClient: @unchecked Sendable {
         await resolveIPs(host: host)
     }
 
+    /// Warm DoH ECH config, edge addresses, Turnstile host and the loopback
+    /// certificate in the background, matching LinDo's gateway startup.
+    func prewarm(hosts: Set<String>) {
+        let list = hosts.map {
+            $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }.filter { !$0.isEmpty }
+        guard !list.isEmpty else { return }
+        Task.detached(priority: .utility) { [self] in
+            _ = try? await self.configList(refresh: false)
+            for host in list {
+                _ = await self.resolveIPs(host: host)
+                _ = try? EchTLSCertificate.generate(host: host)
+            }
+            _ = await self.resolveTunnelIPs(host: "challenges.cloudflare.com")
+        }
+    }
+
+    private func rememberStickyIP(_ ip: String, host: String) {
+        let key = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        lock.lock()
+        stickyIPs[key] = ip
+        lock.unlock()
+    }
+
+    private func clearStickyIP(host: String) {
+        let key = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        lock.lock()
+        stickyIPs.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    private static func orderIPs(_ ips: [String], sticky: String?) -> [String] {
+        guard let sticky, !sticky.isEmpty else { return ips }
+        var out = ips.filter { $0 != sticky }
+        out.insert(sticky, at: 0)
+        return out
+    }
+
+    private final class IPRaceState: @unchecked Sendable {
+        let lock = NSLock()
+        var finished = false
+        var remaining: Int
+        var lastError: Error?
+
+        init(_ remaining: Int) { self.remaining = remaining }
+    }
+
+    /// Race candidate IPs with a delayed hedge. The primary edge is tried
+    /// first; if it stalls, alternates start ~700ms apart so an unreachable
+    /// Wi-Fi edge cannot hold up verification or page loads.
+    private func raceRaw(ips: [String], host: String, request: Data, config: Data,
+                         timeoutMs: Int, maxBytes: Int) async throws -> (String, Data) {
+        guard !ips.isEmpty else {
+            throw SourceError("V2 ECH DNS returned no public addresses", kind: .network)
+        }
+        if ips.count == 1 {
+            let raw = try await performRaw(ip: ips[0], host: host, request: request,
+                                           config: config, timeoutMs: timeoutMs, maxBytes: maxBytes)
+            return (ips[0], raw)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            let state = IPRaceState(ips.count)
+            for (index, ip) in ips.enumerated() {
+                Task.detached(priority: .userInitiated) { [self] in
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(index) * 700_000_000)
+                        state.lock.lock()
+                        let skip = state.finished
+                        state.lock.unlock()
+                        if skip { return }
+                    }
+                    do {
+                        let raw = try await self.performRaw(
+                            ip: ip, host: host, request: request, config: config,
+                            timeoutMs: timeoutMs, maxBytes: maxBytes
+                        )
+                        state.lock.lock()
+                        let first = !state.finished
+                        if first { state.finished = true }
+                        state.lock.unlock()
+                        if first { continuation.resume(returning: (ip, raw)) }
+                    } catch {
+                        state.lock.lock()
+                        if state.finished {
+                            state.lock.unlock()
+                            return
+                        }
+                        if let bridge = error as? V2EchBridgeError, bridge.code == 2 {
+                            state.finished = true
+                            state.lock.unlock()
+                            continuation.resume(throwing: bridge)
+                            return
+                        }
+                        state.remaining -= 1
+                        state.lastError = error
+                        if state.remaining == 0 {
+                            state.finished = true
+                            let finalError = state.lastError
+                                ?? SourceError("V2 ECH request failed", kind: .network)
+                            state.lock.unlock()
+                            continuation.resume(throwing: finalError)
+                        } else {
+                            state.lock.unlock()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func resolveIPs(host: String) async -> [String] {
         let key = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         let now = Date()
         lock.lock()
         if let cached = dnsCache[key], now.timeIntervalSince(cached.at) < Self.dnsTTL {
+            let sticky = stickyIPs[key]
             lock.unlock()
-            return cached.ips
+            return Self.orderIPs(cached.ips, sticky: sticky)
         }
         lock.unlock()
         var found: [String] = []
@@ -273,8 +381,9 @@ final class V2EchClient: @unchecked Sendable {
         }
         lock.lock()
         dnsCache[key] = (Date(), found)
+        let sticky = stickyIPs[key]
         lock.unlock()
-        return found
+        return Self.orderIPs(found, sticky: sticky)
     }
 
     private func fetchJSON(_ url: URL, headers: [String: String]) async throws -> JSONObject {
