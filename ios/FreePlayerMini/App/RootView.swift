@@ -21,7 +21,11 @@ struct RootView: View {
     @State private var mountedTabs: Set<AppTab> = [.home]
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        // Anchor tab content to the top. With a bottom-aligned ZStack, a
+        // shorter tab frame (reserved bottom navigation clearance) was pushed
+        // down by that clearance, leaving a blank ~96pt strip above the top
+        // bar and animating the page height/bounce whenever layout changed.
+        ZStack(alignment: .top) {
             // Own the status-bar area even while a stack destination is in transition.
             FpCanvas()
             // Each tab reserves the navigation height inside its own stack,
@@ -37,8 +41,10 @@ struct RootView: View {
                 .statusBar(hidden: immersiveFeed && navigation.feedChromeHidden)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
                 .background(BounceLayoutProbe())
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             bottomBar
                 .padding(.top, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
             .allowsHitTesting(!(immersiveFeed && navigation.feedChromeHidden))
             .accessibilityHidden(immersiveFeed && navigation.feedChromeHidden)
@@ -208,7 +214,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var tabContent: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             if mountedTabs.contains(.home) { tabStack(.home) }
             if mountedTabs.contains(.discover) { tabStack(.discover) }
             if mountedTabs.contains(.library) { tabStack(.library) }
@@ -232,6 +238,7 @@ struct RootView: View {
             homeImmersive: homeUsesImmersiveFeed,
             pathBinding: pathBinding(for: tab)
         ))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.bottom, tab == .home && homeUsesImmersiveFeed ? 0 : bottomNavigationClearance)
         .opacity(selected ? 1 : 0)
         .allowsHitTesting(selected)
