@@ -55,7 +55,7 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 <p align="center">
   <img src="screenshots/home.png" width="88%" alt="桌面端首页">
 </p>
-<p align="center"><sub>桌面端首页 · 红果短剧推荐流</sub></p>
+<p align="center"><sub>桌面端首页 · 某短剧推荐流</sub></p>
 
 <p align="center">
   <img src="screenshots/detail.png" width="48%" alt="桌面端详情页">
@@ -65,14 +65,14 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 
 ### iOS
 
-模拟器截图，内容源为红果短剧和极光影视。
+模拟器截图，内容源为某短剧和极光影视。
 
 <p align="center">
-  <img src="screenshots/ios-hongguo-feed.png" width="23%" alt="iOS 红果短剧推荐流">
-  <img src="screenshots/ios-hongguo-discover.png" width="23%" alt="iOS 红果短剧排行榜">
-  <img src="screenshots/ios-hongguo-detail.png" width="23%" alt="iOS 红果短剧详情页">
+  <img src="screenshots/ios-hongguo-feed.png" width="23%" alt="iOS 某短剧推荐流">
+  <img src="screenshots/ios-hongguo-discover.png" width="23%" alt="iOS 某短剧排行榜">
+  <img src="screenshots/ios-hongguo-detail.png" width="23%" alt="iOS 某短剧详情页">
 </p>
-<p align="center"><sub>iOS · 红果短剧：推荐、发现与详情</sub></p>
+<p align="center"><sub>iOS · 某短剧：推荐、发现与详情</sub></p>
 
 <p align="center">
   <img src="screenshots/ios-jiguang-home.png" width="23%" alt="iOS 极光影视首页">
@@ -89,7 +89,7 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 
 | 推荐源 | 内容 |
 | --- | --- |
-| 红果短剧 | 真人短剧、漫剧，支持推荐、分类、搜索、评论弹幕与登录同步 |
+| 某短剧 | 真人短剧、漫剧，支持推荐、分类、搜索、评论弹幕与登录同步 |
 | 黄果短剧 | 18+ 短剧，包含 AI 短剧、AI 漫剧、专题、排行榜、评论回复等 |
 | 极光影视 | 全网影视剧、番剧、Netflix、海外剧等，支持 1080P 直连播放 |
 | ThisAv | 18+ 内容，支持多清晰度 HLS 播放与相关推荐 |
