@@ -185,6 +185,27 @@ final class PlayerViewModel: ObservableObject {
         updateNowPlaying()
     }
 
+    /// The user closed the PiP window without restoring the inline player.
+    /// Do not route this through backgroundPlay: that path treats
+    /// setSceneActive(false) as "keep audio running", which left playback
+    /// continuing invisibly after PiP was dismissed.
+    func pauseAfterPictureInPictureClosed() {
+        backgroundAudioActive = false
+        resumeAfterBackground = false
+        wantsPlayback = false
+        temporaryRate = nil
+        isBuffering = false
+        bufferTimeout?.cancel()
+        bufferTimeout = nil
+        PlaybackEngine.deactivateAudioSession(owner: audioOwner)
+        player?.pause()
+        if state != .error && state != .ended && state != .opening { state = .paused }
+        isPlaying = false
+        saveProgress()
+        persistRate()
+        updateNowPlaying()
+    }
+
     func flushProgress() {
         guard didSetup else { return }
         persistRate()
@@ -649,7 +670,10 @@ final class PlayerViewModel: ObservableObject {
         if wantsPlayback && playbackActive {
             PlaybackEngine.activateAudioSession(owner: audioOwner)
         }
-        let keepFrame = softTransition && player?.currentItem != nil
+        // While PiP is active keep the same AVPlayer/layer so the PiP entity
+        // stays attached; creating a fresh player would make PlayerLayerView
+        // detach and stop PiP on auto-next/episode switches.
+        let keepFrame = softTransition && player?.currentItem != nil && !pipActive
         if softTransition {
             episodeTransitionActive = true
         } else {
@@ -1015,7 +1039,7 @@ final class PlayerViewModel: ObservableObject {
                     guard let player = self.player, player.currentItem === item, self.state != .error else { return }
                     if self.wantsPlayback && self.playbackActive {
                         self.state = .ready
-                        player.playImmediately(atRate: Float(self.rate))
+                        player.playImmediately(atRate: self.temporaryRate ?? Float(self.rate))
                         if player.timeControlStatus == .playing { self.state = .playing }
                     } else {
                         self.state = .paused

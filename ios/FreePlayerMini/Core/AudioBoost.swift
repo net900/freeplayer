@@ -24,8 +24,28 @@ enum AudioBoostProcessor {
             existing.gainDb = gainDb
             return
         }
-        let tracks = item.asset.tracks(withMediaType: .audio)
-        guard !tracks.isEmpty else { return }
+        if item.status == .readyToPlay {
+            let tracks = item.asset.tracks(withMediaType: .audio)
+            guard !tracks.isEmpty else { return }
+            applyTracks(to: item, tracks: tracks, gainDb: gainDb)
+            return
+        }
+        // Loading tracks synchronously on a not-yet-ready remote asset can
+        // block the main thread on network metadata. Defer until metadata is
+        // available; the readyToPlay observer also calls apply() afterwards.
+        let asset = item.asset
+        Task { @MainActor in
+            let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            guard !tracks.isEmpty else { return }
+            if let existing = boxes.object(forKey: item) {
+                existing.gainDb = gainDb
+                return
+            }
+            applyTracks(to: item, tracks: tracks, gainDb: gainDb)
+        }
+    }
+
+    private static func applyTracks(to item: AVPlayerItem, tracks: [AVAssetTrack], gainDb: Int) {
         let box = AudioBoostBox()
         box.gainDb = gainDb
         var parameters: [AVMutableAudioMixInputParameters] = []

@@ -462,11 +462,14 @@ final class EchConnectProxyServer: @unchecked Sendable {
                 if size == 0 {
                     return out
                 }
-                let dataEnd = dataStart + size
-                if raw.count < dataEnd + 2 {
+                guard size <= 24 * 1024 * 1024 else { return nil }
+                let remaining = raw.count - dataStart
+                guard remaining >= 0 else { return nil }
+                if size > remaining || remaining - size < 2 {
                     if !fill() { return nil }
                     continue
                 }
+                let dataEnd = dataStart + size
                 out.append(raw[dataStart..<dataEnd])
                 cursor = dataEnd + 2
                 if out.count > 12 * 1024 * 1024 { return nil }

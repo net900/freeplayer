@@ -121,7 +121,8 @@ struct JsMeta {
                 suggest: flags.bool("suggest"),
                 categoryMeta: flags.bool("categoryMeta")
             ),
-            adult: jsonMarksAdult(json)
+            adult: jsonMarksAdult(json) || jsonMarksAdult(json.obj("meta"))
+                || jsonMarksAdult(json.obj("manifest"))
         )
     }
 
@@ -902,11 +903,29 @@ final class LocalJsSource: SourceAdapter {
             runtimeLock.unlock()
             if disable { throw SourceError("本地源连续超时，已停用", kind: .js) }
             let fresh = try await runtimeInstance()
-            let value = try await work(fresh)
-            runtimeLock.lock()
-            timeoutCount = 0
-            runtimeLock.unlock()
-            return value
+            do {
+                let value = try await work(fresh)
+                runtimeLock.lock()
+                timeoutCount = 0
+                runtimeLock.unlock()
+                return value
+            } catch let retryError as SourceError where retryError.kind == .timeout {
+                guard !Task.isCancelled else { throw CancellationError() }
+                fresh.invalidate()
+                runtimeLock.lock()
+                timeoutCount += 1
+                if self.runtime === fresh { self.runtime = nil }
+                let disable = timeoutCount >= 2
+                if disable { disabled = true }
+                runtimeLock.unlock()
+                if disable { throw SourceError("本地源连续超时，已停用", kind: .js) }
+                throw retryError
+            } catch {
+                runtimeLock.lock()
+                timeoutCount = 0
+                runtimeLock.unlock()
+                throw error
+            }
         } catch {
             // A healthy runtime returning a business/parse error still breaks
             // any consecutive-timeout streak.

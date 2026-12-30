@@ -588,10 +588,15 @@ final class V2ScriptEngine: @unchecked Sendable {
         let serial = DispatchQueue(label: "fp.v2.\(label).\(UUID().uuidString)", qos: .userInitiated)
         self.queue = serial
         self.watchdog = DispatchQueue(label: "fp.v2.watch.\(label)", qos: .userInitiated)
-        var ctx: JSContext?
-        var entry: JSValue?
-        var failure: Error?
-        serial.sync {
+        final class InitState: @unchecked Sendable {
+            var ctx: JSContext?
+            var entry: JSValue?
+            var failure: Error?
+        }
+        let state = InitState()
+        let ready = DispatchSemaphore(value: 0)
+        serial.async {
+            defer { ready.signal() }
             do {
                 guard let vm = JSVirtualMachine(), let created = JSContext(virtualMachine: vm) else {
                     throw SourceError("Unable to create V2 JS runtime", kind: .js)
@@ -625,7 +630,7 @@ final class V2ScriptEngine: @unchecked Sendable {
                       throw Error('action');
                     }
                     var wire = JSON.stringify(result);
-                    if (typeof wire !== 'string' || wire.length > \(Self.maxResultCharacters)) throw Error('output');
+                    if (typeof wire !== 'string' || wire.length > \(V2ScriptEngine.maxResultCharacters)) throw Error('output');
                     return wire;
                   };
                 })()
@@ -633,14 +638,19 @@ final class V2ScriptEngine: @unchecked Sendable {
                 guard let fn = created.evaluateScript(factory), created.exception == nil, fn.isObject else {
                     throw SourceError("Unable to initialize V2 JS entry", kind: .js)
                 }
-                ctx = created
-                entry = fn
+                state.ctx = created
+                state.entry = fn
             } catch {
-                failure = error
+                state.failure = error
             }
         }
-        if let failure { throw failure }
-        guard let ctx, let entry else {
+        // Top-level script evaluation can loop forever; bound it like normal
+        // evaluations instead of hanging load()/repository startup indefinitely.
+        if ready.wait(timeout: .now() + .seconds(8)) == .timedOut {
+            throw SourceError("V2 JavaScript load timed out", kind: .timeout)
+        }
+        if let failure = state.failure { throw failure }
+        guard let ctx = state.ctx, let entry = state.entry else {
             throw SourceError("Unable to initialize V2 JS runtime", kind: .js)
         }
         self.context = ctx

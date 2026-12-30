@@ -104,12 +104,14 @@ extension SourceAdapter {
     private func readFavoritePages(stop: ([Item]) -> Bool) async throws -> Bool {
         var cursor = ""
         var visited = Set<String>()
+        var pages = 0
         repeat {
             try Task.checkCancellation()
             let page = try await favorites(cursor: cursor, limit: 50)
             if stop(page.items) { return true }
             cursor = page.next
-        } while !cursor.isEmpty && visited.insert(cursor).inserted
+            pages += 1
+        } while !cursor.isEmpty && pages < 50 && visited.insert(cursor).inserted
         return false
     }
 

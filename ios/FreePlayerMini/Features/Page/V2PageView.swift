@@ -135,7 +135,6 @@ final class V2PageViewModel: ObservableObject {
         } catch {
             guard myToken == token, !Task.isCancelled else { return }
             self.error = (error as? SourceError)?.message ?? "页面加载失败"
-            hasMore = false
         }
         if myToken == token {
             loading = false

@@ -803,7 +803,8 @@ final class V2EchClient: @unchecked Sendable {
             }
             cursor = lineEnd.upperBound
             if size == 0 { break }
-            guard data.endIndex - cursor >= size + 2 else {
+            let remaining = data.endIndex - cursor
+            guard remaining >= 0, size <= remaining, remaining - size >= 2 else {
                 throw SourceError("V2 ECH chunked response is truncated", kind: .parse)
             }
             let chunk = data.subdata(in: cursor..<(cursor + size))

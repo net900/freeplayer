@@ -45,24 +45,36 @@ struct LoginSheet: View {
     @State private var customBusy = false
     @State private var fieldError: String?
 
-    private var auth: AuthInfo? { source.manifest?.auth }
+    /// The adapter currently backing this source id. Updating the source script
+    /// replaces `registry.active` with a fresh adapter instance; using the stale
+    /// `source` reference after that fails with "source closed" and cancels the
+    /// pending login action.
+    private var loginSource: (any SourceAdapter) {
+        if let active = registry.active, active.record.id == source.record.id { return active }
+        return source
+    }
+
+    private var auth: AuthInfo? { loginSource.manifest?.auth }
     private var methods: [String] {
         let values = auth?.methodsOrDefault
-            ?? (source.supports(Cap.auth) ? ["qrcode", "browser"] : ["qrcode"])
+            ?? (loginSource.supports(Cap.auth) ? ["qrcode", "browser"] : ["qrcode"])
         var out: [String] = []
         var kinds = Set<MethodKind>()
         for value in values {
             let kind = methodKind(for: value)
-            if kind == .sms && !source.supportsBrowserSms { continue }
+            if kind == .sms && !loginSource.supportsBrowserSms { continue }
             guard kind != .unsupported else { continue }
             guard kinds.insert(kind).inserted else { continue }
             out.append(value)
         }
-        if source.supportsBrowserSms, !kinds.contains(.sms) { out.append("browser_sms") }
+        if loginSource.supportsBrowserSms, !kinds.contains(.sms) { out.append("browser_sms") }
         return out.isEmpty ? values : out
     }
     private var flow: LoginFlow? { auth?.login }
-    private var isCurrentSource: Bool { registry.active === source && registry.isReady }
+    private var isCurrentSource: Bool {
+        guard registry.isReady, let active = registry.active else { return false }
+        return active.record.id == source.record.id
+    }
     private var smsPollKey: String? {
         // Keep polling while the system browser is in front; the login sheet
         // holds a limited background assertion during the handoff.
@@ -72,7 +84,7 @@ struct LoginSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            FpSheetHeader(title: "登录", subtitle: source.record.name, onClose: closeLogin)
+            FpSheetHeader(title: "登录", subtitle: loginSource.record.name, onClose: closeLogin)
             if methods.count > 1 {
                 FpTabRow(
                     titles: methods.map(methodTitle),
@@ -123,7 +135,9 @@ struct LoginSheet: View {
             if let key = smsPollKey { await pollBrowserSms(sessionId: key) }
         }
         .onChange(of: isCurrentSource) { current in
-            if !current { closeLogin() }
+            // A script update briefly puts the registry into .loading while it
+            // swaps adapters for the same source id; keep the sheet alive.
+            if !current && !updatingSource { closeLogin() }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -168,10 +182,10 @@ struct LoginSheet: View {
                     icon: FpIcons.warning,
                     title: qrUnsupported ? "登录脚本需要更新" : "二维码加载失败",
                     message: error,
-                    actionTitle: qrUnsupported && !source.record.packageUrl.isEmpty
+                    actionTitle: qrUnsupported && !loginSource.record.packageUrl.isEmpty
                         ? (updatingSource ? "正在更新…" : "更新源") : "重试",
                     action: {
-                        if qrUnsupported, !source.record.packageUrl.isEmpty {
+                        if qrUnsupported, !loginSource.record.packageUrl.isEmpty {
                             updateSourceAndRetry()
                         } else {
                             requestQr()
@@ -247,7 +261,7 @@ struct LoginSheet: View {
         photoMessage = nil
         qrLoadTask = Task { @MainActor in
             do {
-                let value = try await source.loginQr()
+                let value = try await loginSource.loginQr()
                 try Task.checkCancellation()
                 let image = try await Self.loadQrImage(value)
                 guard !Task.isCancelled, methodKind == .qr, isCurrentSource else { return }
@@ -374,7 +388,7 @@ struct LoginSheet: View {
                     return
                 }
                 do {
-                    let status = try await source.loginQrStatus(token: token)
+                    let status = try await loginSource.loginQrStatus(token: token)
                     guard !Task.isCancelled, methodKind == .qr, isCurrentSource, qr?.token == token else { return }
                     failures = 0
                     if status.expired {
@@ -430,7 +444,7 @@ struct LoginSheet: View {
                 VStack(alignment: .leading, spacing: FpSpacing.x2) {
                     Label(smsError, systemImage: FpIcons.warning).fpFont(.body).foregroundStyle(FpColor.danger)
                         .fixedSize(horizontal: false, vertical: true)
-                    if smsError.contains("更新源"), !source.record.packageUrl.isEmpty {
+                    if smsError.contains("更新源"), !loginSource.record.packageUrl.isEmpty {
                         Button(updatingSource ? "正在更新…" : "更新源") { updateSourceAndRetry() }
                             .buttonStyle(FpGhostButtonStyle())
                             .disabled(updatingSource)
@@ -461,7 +475,7 @@ struct LoginSheet: View {
     }
 
     private func createBrowserSms() {
-        guard source.supportsBrowserSms, isCurrentSource, !smsCreating, !loginFinished else { return }
+        guard loginSource.supportsBrowserSms, isCurrentSource, !smsCreating, !loginFinished else { return }
         smsCreationTask?.cancel()
         smsSession = nil
         smsConfirmedAt = nil
@@ -471,7 +485,7 @@ struct LoginSheet: View {
         smsCreating = true
         smsCreationTask = Task { @MainActor in
             do {
-                let session = try await source.createBrowserSmsSession()
+                let session = try await loginSource.createBrowserSmsSession()
                 guard !Task.isCancelled, methodKind == .sms, isCurrentSource else { return }
                 smsCreating = false
                 guard Date() < session.deadline else { failBrowserSms("登录会话已过期，请重新创建。"); return }
@@ -510,7 +524,7 @@ struct LoginSheet: View {
             do {
                 var latestStatus: BrowserSmsStatus?
                 if smsConfirmedAt == nil {
-                    let result = try await source.browserSmsStatus(sessionId: sessionId)
+                    let result = try await loginSource.browserSmsStatus(sessionId: sessionId)
                     latestStatus = result
                     guard !Task.isCancelled, smsPollKey == sessionId else { return }
                     switch result.status {
@@ -666,7 +680,7 @@ struct LoginSheet: View {
         }
         customBusy = true
         do {
-            _ = try await source.login(method: flow?.method.isEmpty == false ? flow!.method : "custom",
+            _ = try await loginSource.login(method: flow?.method.isEmpty == false ? flow!.method : "custom",
                                        fields: fieldValues)
             await registry.refreshAccount()
             if !registry.account.loggedIn {
@@ -695,7 +709,7 @@ struct LoginSheet: View {
     private func methodKind(for raw: String) -> MethodKind {
         let value = raw.lowercased()
         if value.contains("qr") || value.contains("scan") || value == "qrcode" { return .qr }
-        if Self.isBrowserSmsValue(value) { return source.supportsBrowserSms ? .sms : .unsupported }
+        if Self.isBrowserSmsValue(value) { return loginSource.supportsBrowserSms ? .sms : .unsupported }
         if value.contains("custom") || value.contains("password") || value.contains("login") { return .custom }
         return .unsupported
     }
@@ -718,10 +732,19 @@ struct LoginSheet: View {
     private func updateSourceAndRetry() {
         guard !updatingSource else { return }
         updatingSource = true
-        let record = source.record
+        let record = loginSource.record
         qrLoadTask?.cancel()
+        pollTask?.cancel()
+        pollTask = nil
+        pollActive = false
+        pollRunID = UUID()
+        smsCreationTask?.cancel()
+        smsCreating = false
         qrLoadTask = Task { @MainActor in
-            defer { updatingSource = false }
+            defer {
+                updatingSource = false
+                if !isCurrentSource { closeLogin() }
+            }
             do {
                 let changed = try await registry.updateLocalJsSource(record)
                 if changed {
@@ -731,6 +754,19 @@ struct LoginSheet: View {
                     qrError = nil
                     qrUnsupported = false
                     smsError = nil
+                    guard isCurrentSource, !loginFinished else { return }
+                    // Continue with the freshly loaded login script instead of
+                    // leaving the sheet on the old error/loading state.
+                    switch methodKind {
+                    case .qr:
+                        requestQr()
+                    case .sms:
+                        createBrowserSms()
+                    case .custom:
+                        break
+                    case .unsupported:
+                        if let first = methods.first, first != method { select(first) }
+                    }
                 } else {
                     qrUnsupported = false
                     qrError = "当前源脚本已是最新，但登录脚本仍不包含此登录方式，请更换内容源。"

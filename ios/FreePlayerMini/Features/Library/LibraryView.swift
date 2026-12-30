@@ -256,10 +256,12 @@ struct LibraryView: View {
                 guard !Task.isCancelled, navigation.selectedTab == .library else { return }
                 let id = sourceId
                 guard !id.isEmpty else { return }
-                if let history = try? await library.history(sourceId: id), history != entries {
-                    entries = history
+                if let history = try? await library.history(sourceId: id) {
+                    guard !Task.isCancelled, sourceId == id, navigation.selectedTab == .library else { return }
+                    if history != entries { entries = history }
                 }
                 if let progress = try? await library.allEpisodeProgress(sourceId: id) {
+                    guard !Task.isCancelled, sourceId == id, navigation.selectedTab == .library else { return }
                     let grouped = Dictionary(grouping: progress, by: \.itemId)
                     if grouped != progressByItem { progressByItem = grouped }
                 }

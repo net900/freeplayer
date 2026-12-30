@@ -556,6 +556,7 @@ final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate {
                headers: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
         guard limit > 0, let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty,
+              !HostPolicy.isPrivate(host),
               url.user == nil, url.password == nil else {
             throw SourceError("图片地址无效", kind: .parse)
         }

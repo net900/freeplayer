@@ -111,12 +111,14 @@ actor PlaybackResolver {
         )
         var plan = try await source.play(request: request)
         var options = try Self.playableStreams(in: plan)
+        var fallbackRequest = request
         if options.isEmpty, request.preview {
             // V2 previews may return only a codec AVPlayer cannot decode (for
             // example VVC) while the full play operation retries a decodable
             // rendition. Re-resolve once without preview before giving up.
             var full = request
             full.preview = false
+            fallbackRequest = full
             do {
                 let fullPlan = try await source.play(request: full)
                 let fullOptions = try Self.playableStreams(in: fullPlan)
@@ -134,7 +136,7 @@ actor PlaybackResolver {
             // Use the existing compatibility path only for media AVPlayer cannot use,
             // never to get another URL after an authorization refusal.
             do {
-                let remux = try await source.play(request: request.withTranscode())
+                let remux = try await source.play(request: fallbackRequest.withTranscode())
                 options = try Self.playableStreams(in: remux)
                 plan = remux
             } catch let error as SourceError where error.isPlaybackAccessDenied {
@@ -721,8 +723,10 @@ final class FeedPlayerPool: ObservableObject {
 
     func updatePreferences(source: any SourceAdapter, quality: String, speed: Double) {
         defaultSpeed = Float(speed)
-        if isPlaying && !boosting && !speedLocked && players[current]?.rate != defaultSpeed {
-            players[current]?.rate = defaultSpeed
+        if wantsPlayback, !boosting, !speedLocked, let player = players[current],
+           player.rate != defaultSpeed,
+           player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            player.rate = defaultSpeed
         }
         guard preferredQuality != quality else { return }
         let activeIndex = current

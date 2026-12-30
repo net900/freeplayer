@@ -403,7 +403,8 @@ private struct RawHTTP1Response {
             }
             cursor = lineEnd.upperBound
             if size == 0 { break }
-            guard data.endIndex - cursor >= size + 2 else {
+            let remaining = data.endIndex - cursor
+            guard remaining >= 0, size <= remaining, remaining - size >= 2 else {
                 throw SourceError("分块响应被截断", kind: .parse)
             }
             out.append(data.subdata(in: cursor..<(cursor + size)))

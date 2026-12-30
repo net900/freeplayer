@@ -991,7 +991,7 @@ private struct ReplyThreadContent: View {
                                         toast.show("已回复")
                                     } else if vm.actionNeedsLogin {
                                         auth.require(vm.source)
-                                    } else if let failure = vm.error {
+                                    } else if let failure = vm.actionError {
                                         toast.show(failure)
                                     }
                                 }

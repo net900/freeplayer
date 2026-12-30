@@ -251,12 +251,30 @@ struct CalendarContent: View {
         let cloud = source.supports(Cap.auth) && registry.account.loggedIn
         let ids: Set<String>
         if cloud {
-            ids = Set(((try? await source.reservations(cursor: "", limit: 100))?.items ?? []).map(\.id))
+            ids = await cloudReservedIds()
         } else {
             ids = Set(((try? await library.reservations(sourceId: id)) ?? []).map(\.itemId))
         }
         guard !Task.isCancelled, source.record.id == id, registry.active?.record.id == id else { return }
         reservedIds = ids
+    }
+
+    /// Sweep all reservation pages (bounded) so items past the first 100 are
+    /// not shown/treated as unreserved.
+    private func cloudReservedIds() async -> Set<String> {
+        var ids = Set<String>()
+        var cursor = ""
+        var visited = Set<String>()
+        var pages = 0
+        repeat {
+            guard let page = try? await source.reservations(cursor: cursor, limit: 100) else { break }
+            ids.formUnion(page.items.map(\.id))
+            let next = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if next.isEmpty || next == cursor || !visited.insert(next).inserted { break }
+            cursor = next
+            pages += 1
+        } while pages < 50
+        return ids
     }
 
     private func toggleReservation(_ item: Item) async {
@@ -278,8 +296,7 @@ struct CalendarContent: View {
             let sourceId = source.record.id
             let reserved: Bool
             if cloud {
-                reserved = ((try? await source.reservations(cursor: "", limit: 100))?.items ?? [])
-                    .contains { $0.id == item.id }
+                reserved = await cloudReservedIds().contains(item.id)
             } else {
                 reserved = (try? await library.isReserved(sourceId: sourceId, itemId: item.id)) ?? false
             }
@@ -402,6 +419,7 @@ struct CategoryView: View {
     @State private var next = ""
     @State private var showFilters = false
     @State private var loadRevision: UInt64 = 0
+    @State private var visitedCursors = Set<String>()
 
     init(tag: String) {
         initialTag = tag
@@ -639,6 +657,7 @@ struct CategoryView: View {
             error = nil
             items = []
             next = ""
+            visitedCursors.removeAll()
         } else {
             loadingMore = true
         }
@@ -646,11 +665,18 @@ struct CategoryView: View {
         do {
             let page = try await source.category(params: categoryParams(), cursor: cursor, limit: 30)
             guard revision == loadRevision, !Task.isCancelled else { return }
-            if reset { items = page.items } else {
+            if reset {
+                var seen = Set<String>()
+                items = page.items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            } else {
                 var seen = Set(items.map(\.id))
-                for item in page.items where !seen.contains(item.id) { items.append(item); seen.insert(item.id) }
+                for item in page.items where !item.id.isEmpty && !seen.contains(item.id) {
+                    items.append(item); seen.insert(item.id)
+                }
             }
-            next = page.next == cursor ? "" : page.next
+            visitedCursors.insert(cursor)
+            let nextCursor = page.next.trimmingCharacters(in: .whitespacesAndNewlines)
+            next = nextCursor.isEmpty || nextCursor == cursor || visitedCursors.contains(nextCursor) ? "" : nextCursor
             error = nil
         } catch {
             guard revision == loadRevision, !Task.isCancelled else { return }

@@ -237,7 +237,8 @@ final class HLSHeaderResource: NSObject, AVAssetResourceLoaderDelegate, @uncheck
 }
 
 enum HLSHeaderResourceRegistry {
-    private static let table = NSMapTable<AVPlayerItem, HLSHeaderResource>.strongToStrongObjects()
+    // Weak keys: avoid pinning every AVPlayerItem that used this resource.
+    private static let table = NSMapTable<AVPlayerItem, HLSHeaderResource>.weakToStrongObjects()
     static func retain(_ resource: HLSHeaderResource, for item: AVPlayerItem) {
         table.setObject(resource, forKey: item)
     }

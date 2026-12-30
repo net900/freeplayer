@@ -295,7 +295,7 @@ struct DownloadEpisodeSheet: View {
 
     private func openPicker() {
         pickedIds = Set(rows.map(\.id))
-        pickedMaxHeight = 0
+        pickedMaxHeight = settings.settings.defaultMaxHeight
         showPicker = true
     }
 
@@ -340,7 +340,8 @@ struct DownloadEpisodeSheet: View {
     private func enqueue(_ episode: Episode) {
         store.enqueue(
             source: source, item: item, episodeId: episode.id,
-            episodeIndex: episode.index, episodeTitle: episode.displayTitle
+            episodeIndex: episode.index, episodeTitle: episode.displayTitle,
+            maxHeight: settings.settings.defaultMaxHeight
         )
         toast.show("已加入离线下载")
     }

@@ -794,7 +794,10 @@ final class LocalJsV2Source: SourceAdapter {
     }
 
     func emojis() async throws -> [String: String] {
-        if let emojiCache { return emojiCache }
+        cacheLock.lock()
+        let cached = emojiCache
+        cacheLock.unlock()
+        if let cached { return cached }
         let data = try await operateAs(Cap.emojis, operation: "emojis", args: [:]) { $0 }
         var out: [String: String] = [:]
         if let map = data.obj("map") {
@@ -806,7 +809,11 @@ final class LocalJsV2Source: SourceAdapter {
                 if trimmed.hasPrefix("https://") { out[key] = trimmed }
             }
         }
-        if !out.isEmpty { emojiCache = out }
+        if !out.isEmpty {
+            cacheLock.lock()
+            emojiCache = out
+            cacheLock.unlock()
+        }
         return out
     }
 
@@ -1242,7 +1249,6 @@ final class LocalJsV2Source: SourceAdapter {
                                 let response = try await self.executeRequest(
                                     request, remaining: remaining, maxResponseBytes: perResponse
                                 )
-                                try Self.requireV2ResponseStatus(response.status)
                                 return (index, response)
                             } catch {
                                 if Date() >= deadlineEpoch {
@@ -1760,8 +1766,8 @@ final class LocalJsV2Source: SourceAdapter {
         detailCache.removeAll()
         episodeCache.removeAll()
         feedCache.removeAll()
-        cacheLock.unlock()
         emojiCache = nil
+        cacheLock.unlock()
     }
 
     // MARK: - follow cursor

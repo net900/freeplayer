@@ -773,7 +773,8 @@ struct ShowcaseView: View {
             var request = PlaybackRequest(sourceId: id, itemId: item.id, title: item.title,
                                           cover: item.cover, episodeId: item.extraString("vid"),
                                           contentType: item.extraString("content_type"))
-            if let entry, !entry.episodeId.isEmpty, entry.positionMs > 0,
+            if let entry, !entry.episodeId.isEmpty, entry.positionMs >= 5_000,
+               entry.progress < 0.98,
                entry.durationMs <= 0 || entry.positionMs < entry.durationMs {
                 request.episodeId = entry.episodeId
                 request.startPositionMs = entry.positionMs

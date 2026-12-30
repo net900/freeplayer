@@ -355,7 +355,8 @@ struct SourceManifest {
             endpoints: json.stringMap("endpoints"),
             theme: theme,
             raw: json,
-            adult: jsonMarksAdult(json)
+            adult: jsonMarksAdult(json) || jsonMarksAdult(json.obj("meta"))
+                || jsonMarksAdult(json.obj("manifest"))
         )
     }
 
@@ -526,8 +527,11 @@ struct UIManifest {
         if !PageType.iosSupported.contains(page) && !["home", "list.category", "list.rank", "list.new", "list.search", "list.calendar"].contains(page) {
             return false
         }
-        if page == PageType.libraryFollow || page == "library.follows" || page == PageType.libraryReservations {
-            return capabilities.has(Cap.follow) || capabilities.has(Cap.reservation)
+        if page == PageType.libraryFollow || page == "library.follows" {
+            return capabilities.has(Cap.follow)
+        }
+        if page == PageType.libraryReservations {
+            return capabilities.has(Cap.reservation)
         }
         if page == PageType.homeFeed || page == "home" { return capabilities.has(Cap.feed) }
         if page == PageType.listCategory { return capabilities.has(Cap.category) }

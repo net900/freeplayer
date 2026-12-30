@@ -364,13 +364,14 @@ struct PlayerScreen: View {
                 backgroundPauseTask = nil
                 hideTask?.cancel()
                 if scenePhase != .active { vm.resumeForPictureInPicture() }
-            } else if scenePhase != .active {
-                if !pip.lastStopWasRestore {
-                    backgroundPauseTask?.cancel()
-                    backgroundPauseTask = nil
-                    vm.setSceneActive(false)
-                }
-            } else {
+            } else if !pip.lastStopWasRestore {
+                // PiP closed by the user (not restored): pause explicitly.
+                // Routing through setSceneActive(false) kept audio playing when
+                // backgroundPlay is enabled.
+                backgroundPauseTask?.cancel()
+                backgroundPauseTask = nil
+                vm.pauseAfterPictureInPictureClosed()
+            } else if scenePhase == .active {
                 vm.setSceneActive(true)
             }
             reapplySpeedLockIfNeeded()

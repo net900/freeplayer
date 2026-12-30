@@ -427,6 +427,7 @@ final class DownloadStore: ObservableObject {
             return
         }
         let fileBase = UUID().uuidString
+        var cancellationCleanup: [URL] = []
         do {
             try DownloadFileOps.prepareDirectory(AppPaths.downloadsDirectory)
             update(id) { record in
@@ -514,6 +515,8 @@ final class DownloadStore: ObservableObject {
                     }
                 }
                 finalURL = directory.appendingPathComponent("index.m3u8")
+                cancellationCleanup = [directory]
+                try Task.checkCancellation()
             } else {
                 guard let partialURL else {
                     throw SourceError("无法创建离线下载文件", kind: .business)
@@ -543,6 +546,8 @@ final class DownloadStore: ObservableObject {
                     }
                 }
                 let final = AppPaths.downloadsDirectory.appendingPathComponent("\(fileBase).mp4")
+                cancellationCleanup = needsCenc ? [temp, final] : [temp]
+                try Task.checkCancellation()
                 if needsCenc {
                     updateProgress(id: id, progress: 0.82, bytes: nil, total: nil)
                     let keyHex = decryption.keyHex
@@ -575,6 +580,11 @@ final class DownloadStore: ObservableObject {
             enforceQuota()
         } catch {
             if error is CancellationError || Task.isCancelled {
+                // cancel() may have already removed the record and its files;
+                // remove any temp/final artifact created in the race window.
+                if item(id: id) == nil {
+                    for url in cancellationCleanup { try? FileManager.default.removeItem(at: url) }
+                }
                 finishTask(id: id, token: token)
                 return
             }
@@ -1370,7 +1380,9 @@ final class OfflineHLSResource: NSObject, AVAssetResourceLoaderDelegate, @unchec
 }
 
 enum OfflineHLSResourceRegistry {
-    private static let table = NSMapTable<AVPlayerItem, OfflineHLSResource>.strongToStrongObjects()
+    // Weak keys: the resource must stay alive while AVPlayer holds the item,
+    // but must not pin every played AVPlayerItem forever.
+    private static let table = NSMapTable<AVPlayerItem, OfflineHLSResource>.weakToStrongObjects()
     static func retain(_ resource: OfflineHLSResource, for item: AVPlayerItem) {
         table.setObject(resource, forKey: item)
     }

@@ -115,7 +115,7 @@ final class SourceRegistry: ObservableObject {
         guard !installed.isEmpty else { return }
         let preferred = settings.settings.activeSourceId
         let visible = installed.filter { settings.settings.hiddenAdvancedMode || !$0.isAdultSource }
-        if let target = visible.first(where: { $0.id == preferred }) ?? visible.first ?? installed.first {
+        if let target = visible.first(where: { $0.id == preferred }) ?? visible.first {
             settings.setChosenSource(target.id)
         }
     }
