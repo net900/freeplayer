@@ -113,6 +113,16 @@ enum DownloadFileOps {
     }
 }
 
+/// HLS variant row parsed from a master playlist (kept outside the
+/// @MainActor store so the nonisolated download chain can build it).
+private struct HLSVariant {
+    let url: URL
+    let bandwidth: Int
+    let width: Int
+    let height: Int
+    var effectiveHeight: Int { width > 0 && height > 0 ? min(width, height) : max(0, height) }
+}
+
 @MainActor
 final class DownloadStore: ObservableObject {
     static let shared = DownloadStore()
@@ -123,22 +133,53 @@ final class DownloadStore: ObservableObject {
     private var pending: [String] = []
     private var pendingInputs: [String: (source: any SourceAdapter, item: Item)] = [:]
     private let maxConcurrent = 2
-    private var loaded = false
     private var backgroundTask: BackgroundTaskToken?
+    private var loadTask: Task<Void, Never>?
+    private var didStartLoad = false
 
     private var indexURL: URL { AppPaths.downloadsDirectory.appendingPathComponent("downloads.json") }
 
     init() {
-        loadFromDisk()
+        startLoadingFromDisk()
     }
 
-    private func loadFromDisk() {
-        guard !loaded else { return }
-        loaded = true
-        guard let data = try? Data(contentsOf: indexURL),
-              let decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
+    private func startLoadingFromDisk() {
+        guard !didStartLoad else { return }
+        didStartLoad = true
+        let url = indexURL
+        loadTask = Task { [weak self] in
+            let records = await Task.detached(priority: .utility) {
+                DownloadStore.scanDownloadsIndex(url: url)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.mergeLoadedItems(records)
+        }
+    }
+
+    /// Waits for the asynchronous startup index scan (used by background
+    /// recovery and lifecycle self-tests that need the persisted records).
+    func waitUntilLoaded() async {
+        if let loadTask { await loadTask.value }
+    }
+
+    private func mergeLoadedItems(_ records: [DownloadItem]) {
+        if items.isEmpty {
+            items = records
+        } else {
+            // Rows created while the index scan was in flight (for example a
+            // self-test seed or a resume) win over the on-disk snapshot.
+            let existing = Set(items.map(\.id))
+            let missing = records.filter { !existing.contains($0.id) }
+            if !missing.isEmpty { items.append(contentsOf: missing) }
+        }
+        persist()
+    }
+
+    private nonisolated static func scanDownloadsIndex(url: URL) -> [DownloadItem] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return [] }
         let fm = FileManager.default
-        items = decoded.compactMap { record in
+        return decoded.compactMap { record in
             var value = record
             // The playable file is written only after the transfer finishes.
             // A late progress write can leave a finished item marked downloading;
@@ -193,7 +234,6 @@ final class DownloadStore: ObservableObject {
             }
             return value
         }
-        persist()
     }
 
     private func persist() {
@@ -615,8 +655,9 @@ final class DownloadStore: ObservableObject {
         let fm = FileManager.default
         defer { try? fm.removeItem(at: stagedURL) }
         let id = metadata.str("downloadId").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard metadata.str("kind") == "direct", !id.isEmpty,
-              let existing = item(id: id), !existing.isCompleted else { return }
+        guard metadata.str("kind") == "direct", !id.isEmpty else { return }
+        await waitUntilLoaded()
+        guard let existing = item(id: id), !existing.isCompleted else { return }
         let partialRelative = metadata.str("partialFile")
         let finalRelative = metadata.str("finalFile")
         guard !partialRelative.isEmpty, !finalRelative.isEmpty else { return }
@@ -763,12 +804,12 @@ final class DownloadStore: ObservableObject {
 
     // MARK: - HLS
 
-    private static func cachedFileSize(_ url: URL) -> Int64 {
+    private nonisolated static func cachedFileSize(_ url: URL) -> Int64 {
         ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
             .int64Value) ?? 0
     }
 
-    private static func downloadHLS(playlistURL: URL, headers: [String: String],
+    private nonisolated static func downloadHLS(playlistURL: URL, headers: [String: String],
                                     directory: URL, maxHeight: Int = 0,
                                     progress: @escaping (Double, Int64, Int64) -> Void) async throws -> Int64 {
         var text = try await fetchPlaylist(playlistURL, headers: headers)
@@ -944,7 +985,7 @@ final class DownloadStore: ObservableObject {
         return totalBytes
     }
 
-    private static func fetchPlaylist(_ url: URL, headers: [String: String]) async throws -> String {
+    private nonisolated static func fetchPlaylist(_ url: URL, headers: [String: String]) async throws -> String {
         let data = try await fetchData(url, headers: headers, maxBytes: 4 * 1024 * 1024)
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             throw SourceError("播放列表编码无效", kind: .parse)
@@ -952,8 +993,8 @@ final class DownloadStore: ObservableObject {
         return text
     }
 
-    private static func fetchData(_ url: URL, headers: [String: String], maxBytes: Int,
-                                  range: String? = nil) async throws -> Data {
+    private nonisolated static func fetchData(_ url: URL, headers: [String: String], maxBytes: Int,
+                                               range: String? = nil) async throws -> Data {
         var merged = headers
         if let range { merged["Range"] = range }
         let (data, _) = try await BackgroundDownloadManager.shared.downloadData(
@@ -962,22 +1003,14 @@ final class DownloadStore: ObservableObject {
         return data
     }
 
-    private static func validMediaURL(_ url: URL) -> URL? {
+    private nonisolated static func validMediaURL(_ url: URL) -> URL? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty, !HostPolicy.isPrivate(host),
               url.user == nil, url.password == nil else { return nil }
         return url
     }
 
-    private struct HLSVariant {
-        let url: URL
-        let bandwidth: Int
-        let width: Int
-        let height: Int
-        var effectiveHeight: Int { width > 0 && height > 0 ? min(width, height) : max(0, height) }
-    }
-
-    private static func parseVariants(_ text: String, base: URL) -> [HLSVariant] {
+    private nonisolated static func parseVariants(_ text: String, base: URL) -> [HLSVariant] {
         var out: [HLSVariant] = []
         let lines = text.components(separatedBy: CharacterSet.newlines)
         var pendingBandwidth = 0
@@ -1012,7 +1045,7 @@ final class DownloadStore: ObservableObject {
         return out
     }
 
-    private static func parseAttributes(_ raw: String) -> [String: String] {
+    private nonisolated static func parseAttributes(_ raw: String) -> [String: String] {
         var out: [String: String] = [:]
         var current = ""
         var inQuotes = false
@@ -1035,7 +1068,7 @@ final class DownloadStore: ObservableObject {
         return out
     }
 
-    private static func parseHexIV(_ raw: String) -> Data? {
+    private nonisolated static func parseHexIV(_ raw: String) -> Data? {
         var text = raw.lowercased()
         if text.hasPrefix("0x") { text = String(text.dropFirst(2)) }
         guard text.count <= 32, text.count % 2 == 0,
@@ -1052,7 +1085,7 @@ final class DownloadStore: ObservableObject {
         return data.count == 16 ? data : nil
     }
 
-    private static func sequenceIV(_ sequence: Int) -> Data {
+    private nonisolated static func sequenceIV(_ sequence: Int) -> Data {
         var out = Data(repeating: 0, count: 8)
         var value = UInt64(max(0, sequence)).bigEndian
         withUnsafeBytes(of: &value) { out.append(contentsOf: $0) }

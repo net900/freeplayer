@@ -26,6 +26,7 @@ enum BackgroundLifecycleTest {
     }
 
     static func start() async {
+        await DownloadStore.shared.waitUntilLoaded()
         let env = environment
         let mode = env["FP_BG_MODE"] ?? "suspend"
         let id = env["FP_BG_ID"] ?? "selftest-\(mode)"
@@ -104,6 +105,7 @@ enum BackgroundLifecycleTest {
         let finalRelative = "\(id).mp4"
         let finalURL = directory.appendingPathComponent(finalRelative)
         let store = DownloadStore.shared
+        await store.waitUntilLoaded()
         if let record = store.item(id: id), record.isCompleted,
            let data = try? Data(contentsOf: finalURL), data == fullData {
             writeResult("bg_\(mode)_verify.txt",

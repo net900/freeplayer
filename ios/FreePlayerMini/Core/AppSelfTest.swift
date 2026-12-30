@@ -318,6 +318,7 @@ enum AppSelfTest {
     /// a ranged direct download and DownloadStore must append + finalize it.
     private static func testBackgroundRecovery() async throws {
         let store = DownloadStore.shared
+        await store.waitUntilLoaded()
         let fileManager = FileManager.default
         let id = "selftest-bg-\(UUID().uuidString)"
         let directory = AppPaths.downloadsDirectory
