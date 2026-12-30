@@ -20,7 +20,7 @@ Windows · Android · Android TV · iOS
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="Windows">
   <img src="https://img.shields.io/badge/Android-7.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android">
   <img src="https://img.shields.io/badge/Android%20TV-supported-3DDC84?style=flat-square&logo=androidtv&logoColor=white" alt="Android TV">
-  <img src="https://img.shields.io/badge/iOS-16.0%2B%20source-000000?style=flat-square&logo=apple&logoColor=white" alt="iOS">
+  <img src="https://img.shields.io/badge/iOS-17.0%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="iOS">
   <img src="https://img.shields.io/badge/Rust-1.92%2B-000000?style=flat-square&logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/Kotlin-Media3-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin">
   <img src="https://img.shields.io/badge/Swift-5-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift">
@@ -44,7 +44,7 @@ Windows · Android · Android TV · iOS
 
 Free Player 是一个开源的多端播放器客户端，只提供播放器、协议宿主和通用界面，不内置、不托管、不分发任何影视内容。内容和页面由用户自行添加的 SourceProtocol V2 脚本提供。
 
-Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kotlin + Media3，手机、平板和 Android TV 共用一个安装包；iOS 版使用 SwiftUI + AVPlayer，提供完整工程源码，可通过 GitHub Actions 手动打包未签名 IPA。
+Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kotlin + Media3，手机、平板和 Android TV 共用一个安装包；iOS 版使用 SwiftUI + AVPlayer，Release 提供未签名 IPA，需自行签名后安装。
 
 旧的 Flutter 版本已归档，不再维护：<https://github.com/net900/freeplayer_old_flutter>
 
@@ -53,12 +53,33 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 ## 截图
 
 <p align="center">
-  <img src="screenshots/home.png" width="780" alt="首页">
+  <img src="screenshots/home.png" width="88%" alt="桌面端首页">
 </p>
+<p align="center"><sub>桌面端首页 · 红果短剧推荐流</sub></p>
 
-| 详情页 | 搜索 |
-| :---: | :---: |
-| <img src="screenshots/detail.png" width="380" alt="详情页"> | <img src="screenshots/search.png" width="380" alt="搜索"> |
+<p align="center">
+  <img src="screenshots/detail.png" width="48%" alt="桌面端详情页">
+  <img src="screenshots/search.png" width="48%" alt="桌面端搜索">
+</p>
+<p align="center"><sub>桌面端详情页与搜索</sub></p>
+
+### iOS
+
+模拟器截图，内容源为红果短剧和极光影视。
+
+<p align="center">
+  <img src="screenshots/ios-hongguo-feed.png" width="23%" alt="iOS 红果短剧推荐流">
+  <img src="screenshots/ios-hongguo-discover.png" width="23%" alt="iOS 红果短剧排行榜">
+  <img src="screenshots/ios-hongguo-detail.png" width="23%" alt="iOS 红果短剧详情页">
+</p>
+<p align="center"><sub>iOS · 红果短剧：推荐、发现与详情</sub></p>
+
+<p align="center">
+  <img src="screenshots/ios-jiguang-home.png" width="23%" alt="iOS 极光影视首页">
+  <img src="screenshots/ios-jiguang-discover.png" width="23%" alt="iOS 极光影视排行榜">
+  <img src="screenshots/ios-jiguang-detail.png" width="23%" alt="iOS 极光影视详情页">
+</p>
+<p align="center"><sub>iOS · 极光影视：首页、发现与详情</sub></p>
 
 ---
 
@@ -97,8 +118,8 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 | 项目 | Free Player（当前版本） | 旧版 Free Player（Flutter） |
 | --- | --- | --- |
 | 实现 | Windows：Rust + egui + Media Foundation；Android：Kotlin + Media3；iOS：SwiftUI + AVPlayer | Flutter + Dart；播放使用 media_kit；Windows 更新器为 Go |
-| 支持平台 | Windows 10 / 11 x64；Android 7.0+（arm64-v8a、armeabi-v7a）；iOS 16+（源码） | Windows；Android（仅 arm64） |
-| 安装包 | Windows 约 11 MB；Android 约 9 MB（包含两个 ABI） | 包含 Flutter 引擎；Windows 运行目录另附 ffmpeg / ffprobe |
+| 支持平台 | Windows 10 / 11 x64；Android 7.0+（arm64-v8a、armeabi-v7a）；iOS 17.0+ | Windows；Android（仅 arm64） |
+| 安装包 | Windows 约 11 MB；Android 约 9 MB（包含两个 ABI）；iOS 未签名 IPA 约 8 MB | 包含 Flutter 引擎；Windows 运行目录另附 ffmpeg / ffprobe |
 | 视频解码 | Windows：Media Foundation，VVC 按需下载 FFmpeg 转码；Android：硬解优先，不支持的编码按需下载约 2.5 MB 软解组件 | 使用 media_kit（libmpv）；Windows 运行目录另附 ffmpeg / ffprobe |
 | 扩展协议 | SourceProtocol V2：单个 ES5 JavaScript 文件（不超过 2 MB），无网关或本地组件 | SourceProtocol v1：在线网关或本地 JS；部分功能依赖源提供的本地网关 / 核心组件 |
 | ECH | 支持 DoH + ECH（视协议声明） | 未实现 ECH |
@@ -115,13 +136,16 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
   <a href="https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk">
     <img src="https://img.shields.io/badge/Android-Download%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android">
   </a>
+  <a href="https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-iOS-unsigned.ipa">
+    <img src="https://img.shields.io/badge/iOS-Download%20IPA-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download for iOS">
+  </a>
 </p>
 
 | 平台 | 文件 | 安装说明 |
 | --- | --- | --- |
 | Windows | `FreePlayer-Setup.exe` | Windows 10 / 11 x64；安装到 `%LOCALAPPDATA%\Programs\FreePlayer`，不需要管理员权限 |
 | Android | `FreePlayer-Android.apk` | Android 7.0+（minSdk 24）；包名 `cn.freeplayer.mini`；手机、平板和 Android TV 通用 |
-| iOS | 源码构建 | iOS 16.0+；可在 GitHub Actions 手动触发 `ios.yml` 生成未签名 IPA，或自行用 Xcode 构建并签名 |
+| iOS | `FreePlayer-iOS-unsigned.ipa` | iOS 17.0+；包名 `cn.freeplayer.mini`；未签名 IPA，需用全能签等工具自行签名后安装 |
 
 下载安装后：
 
@@ -129,7 +153,7 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 2. 添加你自己的 SourceProtocol V2 脚本或网关地址；
 3. 返回首页即可开始使用。播放、搜索、评论、下载等功能取决于添加的协议脚本。
 
-Release 同时提供 `version.txt`、`sha256.txt` 和 `apk-sha256.txt`。客户端更新前会对多个下载线路测速，下载完成后校验 SHA-256。
+Release 同时提供 `version.txt`、`sha256.txt`、`apk-sha256.txt` 和 `ios-sha256.txt`。Windows 和 Android 客户端更新前会对多个下载线路测速，下载完成后校验 SHA-256。
 
 <details>
 <summary>镜像下载地址（GitHub 直连不可用时）</summary>
@@ -137,6 +161,7 @@ Release 同时提供 `version.txt`、`sha256.txt` 和 `apk-sha256.txt`。客户�
 
 - Windows：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe>
 - Android：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk>
+- iOS：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-iOS-unsigned.ipa>
 
 </details>
 
@@ -180,7 +205,7 @@ xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 ```
 
-也可以在 GitHub Actions 手动触发 `ios.yml`，下载未签名 IPA 后自行签名安装。
+正式版 Release 提供未签名 IPA。也可以在 GitHub Actions 手动触发 `ios.yml`，或按上面的命令自行构建，再签名安装。
 
 ---
 
@@ -193,10 +218,10 @@ xcodebuild -project ios/FreePlayerMini.xcodeproj -scheme FreePlayerMini \
 三端分别使用 Rust + egui + Media Foundation、Kotlin + Media3 和 SwiftUI + AVPlayer，不打包 Chromium、WebView、Flutter 或 Electron 运行时。Android 软解组件约 2.5 MB，Windows 的 VVC 转码组件约 119 MB，均只在需要时下载，不随安装包分发。
 
 **如何更新？**
-Windows 和 Android 支持应用内检查更新，下载前会做多线路测速，下载后校验 SHA-256。也可以从 [GitHub Releases](https://github.com/net900/freeplayer/releases/latest) 手动下载覆盖安装。
+Windows 和 Android 支持应用内检查更新，下载前会做多线路测速，下载后校验 SHA-256。也可以从 [GitHub Releases](https://github.com/net900/freeplayer/releases/latest) 手动下载覆盖安装。iOS 从同一页面下载未签名 IPA，签名后再安装。
 
 **iOS 怎么安装？**
-仓库提供完整 iOS 源码和 Xcode 工程。可以在 GitHub Actions 手动触发 `ios.yml` 下载未签名 IPA，再自行签名或侧载安装。
+从 [GitHub Releases](https://github.com/net900/freeplayer/releases/latest) 下载 `FreePlayer-iOS-unsigned.ipa`，用全能签等工具自行签名后安装。仓库也提供完整 iOS 源码和 Xcode 工程。
 
 ---
 
