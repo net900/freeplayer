@@ -323,7 +323,12 @@ struct RankContent: View {
         let hasSub = !vm.subOptions.isEmpty
         VStack(spacing: 0) {
             if !embedded {
-                FpTopBar(title: "排行榜", subtitle: source.record.name, onBack: { dismiss() }) { filterButton }
+                FpTopBar(title: "排行榜", subtitle: source.record.name, onBack: { dismiss() }) {
+                    HStack(spacing: 2) {
+                        refreshButton
+                        filterButton
+                    }
+                }
             }
             if let group = vm.outerGroup, !group.options.isEmpty {
                 ZStack(alignment: .trailing) {
@@ -383,14 +388,31 @@ struct RankContent: View {
                     filterButton.padding(FpSpacing.x2)
                 }
             }
-            .refreshable { await vm.load(force: true) }
+            // No SwiftUI `.refreshable` here. On iOS 26 a refreshable
+            // ScrollView that swaps its content between skeleton and grid
+            // (or sits inside a ScrollViewReader) re-arms the refresh
+            // control and keeps the top pulled down/bouncing continuously.
+            // Refresh stays available through the top-bar button, the
+            // current-tab re-tap, and re-tapping the Discover tab.
         }
         .background { if !embedded { FpCanvas() } }
         .toolbar(.hidden, for: .navigationBar)
         .task { await vm.load() }
+        .onChange(of: topRequest.tab) { _ in
+            Task { await vm.load(force: true) }
+        }
+        .onChange(of: topRequest.section) { _ in
+            Task { await vm.load(force: true) }
+        }
         .sheet(isPresented: $showFilters) {
             RankFilterSheet(vm: vm)
                 .presentationDetents([.medium, .large])
+        }
+    }
+
+    private var refreshButton: some View {
+        FpIconButton(icon: FpIcons.retry, label: "刷新") {
+            Task { await vm.load(force: true) }
         }
     }
 
@@ -413,7 +435,7 @@ struct RankContent: View {
     }
 
     @ViewBuilder private var results: some View {
-        if vm.loading {
+        if vm.loading && vm.items.isEmpty {
             DiscoverSkeleton()
         } else if let error = vm.error, vm.items.isEmpty {
             FpStateView(icon: FpIcons.rank, title: "榜单暂不可用", message: error, actionTitle: "重试",

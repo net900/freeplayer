@@ -343,7 +343,11 @@ struct DiscoverScroll<Content: View>: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .onAppear { scrollIfRequested(proxy) }
+            // A new list already starts at the top; do not issue a
+            // programmatic scroll-to-top on first appearance. On iOS 18/26
+            // that snap can trigger the refreshable indicator on a pull-to-
+            // refresh ScrollView before the user ever drags it.
+            .onAppear { appliedRequest = topRequest }
             .onChange(of: topRequest) { _ in scrollIfRequested(proxy) }
         }
     }

@@ -447,9 +447,11 @@ enum PlaybackEngine {
     private static func configure(_ item: AVPlayerItem, preview: Bool) {
         item.preferredForwardBufferDuration = preview ? 6 : 15
         if #available(iOS 14.0, *) {
-            // Wait for the preferred (highest) variant instead of visibly
-            // starting low and switching up after playback begins.
-            item.startsOnFirstEligibleVariant = false
+            // Start on the first eligible variant. Waiting for the preferred
+            // (highest) variant made every episode switch sit on
+            // “正在打开…/正在缓冲…” until the top rendition had buffered;
+            // ABR still steps up later and preferredMaximumResolution caps it.
+            item.startsOnFirstEligibleVariant = true
         }
     }
 }
@@ -694,14 +696,16 @@ final class FeedPlayerPool: ObservableObject {
         self.allowPreload = allowPreload
         self.defaultSpeed = Float(defaultSpeed)
         self.muted = muted
-        // preloadCount is the number of videos AFTER the current one.
-        self.windowSize = max(1, preloadCount + 1)
+        // preloadCount is the number of videos AFTER the current one. Keep
+        // the documented three-decoder cap: a fourth simultaneous player
+        // starves the other preloads and makes every swipe buffer.
+        self.windowSize = min(3, max(1, preloadCount + 1))
     }
 
     func setup(allowPreload: Bool, preloadCount: Int, defaultSpeed: Double, muted: Bool) {
         self.allowPreload = allowPreload
         self.defaultSpeed = Float(defaultSpeed)
-        self.windowSize = max(1, preloadCount + 1)
+        self.windowSize = min(3, max(1, preloadCount + 1))
         setMuted(muted)
     }
 
@@ -1033,16 +1037,23 @@ final class FeedPlayerPool: ObservableObject {
 
     // MARK: - resolution
 
+    /// Feed previews stay at 720p or lower (the SourceProtocol `preview`
+    /// contract). Switching this to uncapped “highest” made every preloaded
+    /// card download a 1080p+ stream, so switching showed 正在缓冲… while
+    /// the standby players competed for bandwidth. An explicit lower choice
+    /// is still respected.
+    private var previewMaxHeight: Int {
+        let chosen = AppSettings.qualityHeight(preferredQuality) ?? 720
+        return min(chosen, 720)
+    }
+
     private func resolve(_ index: Int, refresh: Bool = false) {
         guard let resolver, index >= 0, index < items.count else { return }
         let item = items[index]
         states[index] = .resolving
         let itemId = item.id
         let videoId = item.extraString("vid")
-        // Auto and highest both resolve the best available rendition and let
-        // PlaybackResolver choose the maximum height; only an explicit height
-        // budget (for example 720p) caps the feed preview.
-        let maxHeight = AppSettings.qualityHeight(preferredQuality) ?? 0
+        let maxHeight = previewMaxHeight
         let token = UUID()
         resolutionTokens[index] = token
         tasks[index] = Task { [weak self] in
@@ -1095,15 +1106,14 @@ final class FeedPlayerPool: ObservableObject {
             return
         }
         let item = PlaybackEngine.makeItem(stream: resolved.stream, plan: resolved.plan, preview: true)
-        PlaybackEngine.applyPreferredResolution(to: item, quality: preferredQuality)
+        PlaybackEngine.applyPreferredResolution(to: item, quality: "\(previewMaxHeight)p")
         AudioBoostProcessor.apply(to: item, gainDb: audioBoostDb)
         let player = AVPlayer(playerItem: item)
-        // HLS needs AVPlayer's stall-wait enabled (same rule as MyDouyin's
-        // iOS playback engine); disabling it only helps progressive MP4 previews.
-        let streamIsHLS = resolved.stream.container.lowercased() == "hls"
-            || resolved.stream.mimeType.lowercased().contains("mpegurl")
-            || URL(string: resolved.stream.url)?.pathExtension.lowercased() == "m3u8"
-        player.automaticallyWaitsToMinimizeStalling = streamIsHLS
+        // Feed previews are preloaded and prerolled; keep stall-wait off so
+        // playImmediately() starts the standby player at once. With it on,
+        // HLS previews entered waitingToPlayAtSpecifiedRate on every swipe,
+        // which surfaced as “正在缓冲…” even when preload was ready.
+        player.automaticallyWaitsToMinimizeStalling = false
         player.isMuted = true
         player.volume = 0
         players[index] = player

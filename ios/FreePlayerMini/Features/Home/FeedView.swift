@@ -74,7 +74,8 @@ struct FeedView: View {
 
     private var preloadWindow: Int {
         guard preloadAllowed else { return 0 }
-        return min(3, settings.settings.preloadCount)
+        // Keep the 3-decoder pool (current + 2 ahead).
+        return min(2, settings.settings.preloadCount)
     }
 
     private var dataSaverBlocking: Bool {
@@ -90,9 +91,21 @@ struct FeedView: View {
         vm.items.indices.contains(vm.current) ? vm.items[vm.current] : nil
     }
 
+    /// Stable across transient buffering / loop-seek blips: requiring
+    /// `isPlaying` and `.ready` made every brief buffering stall reveal the
+    /// chrome (and toggle the status bar) and then hide it again 4 s later,
+    /// so the top area kept dropping in and out while a preview looped.
+    /// Only genuinely non-playing states (error, resolving, pause, tab cover,
+    /// data saver) should bring the chrome back.
     private var canHide: Bool {
-        active && !dataSaverBlocking && settings.settings.feedAutoHide && !voiceOver && !paused
-            && pool.isPlaying && !animating && !holding && pool.state(at: vm.current) == .ready
+        guard active, !dataSaverBlocking, settings.settings.feedAutoHide, !voiceOver, !paused,
+              !animating, !holding, vm.items.indices.contains(vm.current) else { return false }
+        switch pool.state(at: vm.current) {
+        case .ready, .buffering:
+            return true
+        case .idle, .resolving, .error:
+            return false
+        }
     }
 
     private var hidden: Bool { navigation.feedChromeHidden && canHide }
