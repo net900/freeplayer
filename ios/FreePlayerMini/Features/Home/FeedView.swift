@@ -101,8 +101,12 @@ struct FeedView: View {
         guard active, !dataSaverBlocking, settings.settings.feedAutoHide, !voiceOver, !paused,
               !animating, !holding, vm.items.indices.contains(vm.current) else { return false }
         switch pool.state(at: vm.current) {
-        case .ready, .buffering:
+        case .ready:
             return true
+        case .buffering:
+            // Stay hidden through a buffering blip, but never auto-hide the
+            // chrome before the first frame of a card has actually played.
+            return navigation.feedChromeHidden
         case .idle, .resolving, .error:
             return false
         }
