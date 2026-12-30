@@ -624,7 +624,7 @@ final class DownloadStore: ObservableObject {
             if error is CancellationError || Task.isCancelled {
                 // cancel() may have already removed the record and its files;
                 // remove any temp/final artifact created in the race window.
-                if item(id: id) == nil {
+                if self.item(id: id) == nil {
                     for url in cancellationCleanup { try? FileManager.default.removeItem(at: url) }
                 }
                 finishTask(id: id, token: token)
