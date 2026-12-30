@@ -9,6 +9,7 @@ import UIKit
 /// bounded to a small ring buffer.
 final class BounceDiagnostics: @unchecked Sendable {
     static let shared = BounceDiagnostics()
+    static let layoutMarker = "top-anchor/static-skeleton"
 
     private let lock = NSLock()
     private let writeQueue = DispatchQueue(label: "cn.freeplayer.mini.bounce.diag", qos: .utility)
@@ -33,13 +34,19 @@ final class BounceDiagnostics: @unchecked Sendable {
 
     func start() {
         guard monitorTimer == nil else { return }
-        log("=== start app=\(AppInfo.version)(\(AppInfo.build)) layout=top-anchor device=\(UIDevice.current.model) os=\(UIDevice.current.systemName) \(UIDevice.current.systemVersion) ===")
+        log("=== start app=\(AppInfo.version)(\(AppInfo.build)) layout=\(Self.layoutMarker) device=\(UIDevice.current.model) os=\(UIDevice.current.systemName) \(UIDevice.current.systemVersion) ===")
         logWindowState("launch")
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.sample()
         }
         RunLoop.main.add(timer, forMode: .common)
         monitorTimer = timer
+    }
+
+    func rootSnapshot() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastRootEnv.isEmpty ? "—" : lastRootEnv
     }
 
     func log(_ message: String) {
@@ -225,6 +232,7 @@ func fpDiagnosticReport(registry: SourceRegistry, settings: SettingsStore,
     source: \(sourceName) [\(sourceId)]
     sourceKind: \(sourceKind) · version \(packageVersion) · enabled \(enabled)
     protocol: \(protocolText) · caps: \(caps)
+    layout: \(BounceDiagnostics.layoutMarker) · root: \(BounceDiagnostics.shared.rootSnapshot())
     network: \(networkText)
     settings: \(settingsText)
     \(logHeader)

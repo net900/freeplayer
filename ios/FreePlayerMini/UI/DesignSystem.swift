@@ -851,20 +851,15 @@ struct FpStateView: View {
 
 struct FpSkeleton: View {
     var height: CGFloat = 16
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
 
     var body: some View {
+        // Static fill on purpose: the old withAnimation(.repeatForever)
+        // opacity pulse leaked its transaction into ancestor layout on iOS 18
+        // and kept a ScrollView frame oscillating at the 1.2s pulse period.
         RoundedRectangle(cornerRadius: min(FpRadius.md, height / 2), style: .continuous)
             .fill(FpColor.surfaceStrong)
             .frame(height: height)
-            .opacity(reduceMotion ? 1 : (pulse ? 0.55 : 1))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(FpMotion.animation(FpMotion.skeleton, reduceMotion: reduceMotion)?.repeatForever(autoreverses: true)) {
-                    pulse = true
-                }
-            }
+            .opacity(0.78)
             .accessibilityHidden(true)
     }
 }
@@ -872,10 +867,10 @@ struct FpSkeleton: View {
 /// Skeleton matching FpPosterCard's real cover aspect and text block.
 struct FpPosterSkeleton: View {
     var ratio: CGFloat = 3.0 / 4.0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
 
     var body: some View {
+        // Static fill; see FpSkeleton for why the repeating opacity pulse
+        // must not use withAnimation on the SwiftUI transaction.
         VStack(alignment: .leading, spacing: 7) {
             Color.clear
                 .aspectRatio(ratio, contentMode: .fit)
@@ -892,13 +887,7 @@ struct FpPosterSkeleton: View {
                 .padding(.trailing, 28)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(reduceMotion ? 1 : (pulse ? 0.55 : 1))
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(FpMotion.animation(FpMotion.skeleton, reduceMotion: reduceMotion)?.repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        }
+        .opacity(0.78)
         .accessibilityHidden(true)
     }
 }
