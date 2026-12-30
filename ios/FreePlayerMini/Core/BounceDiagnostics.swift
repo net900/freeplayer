@@ -76,6 +76,19 @@ final class BounceDiagnostics: @unchecked Sendable {
         return (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
     }
 
+    /// Only joins the requested tail so copying stays small and fast even
+    /// when the ring buffer is full.
+    func readTail(maxLines: Int = 140) -> (tail: String, shown: Int, total: Int) {
+        lock.lock()
+        let total = lines.count
+        let tail = lines.suffix(max(1, maxLines)).joined(separator: "\n")
+        lock.unlock()
+        if !tail.isEmpty { return (tail + "\n", min(maxLines, total), total) }
+        let disk = ((try? String(contentsOf: fileURL, encoding: .utf8)) ?? "")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        return (disk.suffix(max(1, maxLines)).joined(separator: "\n"), min(maxLines, disk.count), disk.count)
+    }
+
     func clear() {
         lock.lock()
         lines.removeAll()
@@ -100,9 +113,10 @@ final class BounceDiagnostics: @unchecked Sendable {
         log("NW status=\(pathStatus) wifi=\(wifi) cell=\(cellular) other=\(other) ifaces=[\(interfaces)]\(same ? " (same)" : "")")
     }
 
-    func logRootEnvironment(top: CGFloat, size: CGSize, window: UIWindow?, statusHidden: Bool) {
-        let snapshot = String(format: "top=%.1f size=%.1fx%.1f windowTop=%.1f statusHidden=%@",
-                              top, size.width, size.height, window?.safeAreaInsets.top ?? -1,
+    func logRootEnvironment(top: CGFloat, originY: CGFloat, size: CGSize,
+                            window: UIWindow?, statusHidden: Bool) {
+        let snapshot = String(format: "top=%.1f originY=%.1f size=%.1fx%.1f windowTop=%.1f statusHidden=%@",
+                              top, originY, size.width, size.height, window?.safeAreaInsets.top ?? -1,
                               statusHidden ? "1" : "0")
         lock.lock()
         let changed = snapshot != lastRootEnv
@@ -150,9 +164,11 @@ final class BounceDiagnostics: @unchecked Sendable {
                scroll.contentSize.height <= scroll.bounds.height + 4 { continue }
             let pointer = String(describing: Unmanaged.passUnretained(scroll).toOpaque())
             let id = "\(type(of: scroll))@\(pointer)"
-            let state = String(format: "off=%.2f adjTop=%.1f insetTop=%.1f contentH=%.1f boundsH=%.1f drag=%d decel=%d track=%d",
-                               scroll.contentOffset.y, scroll.adjustedContentInset.top, scroll.contentInset.top,
-                               scroll.contentSize.height, scroll.bounds.height,
+            let frame = scroll.convert(scroll.bounds, to: nil)
+            let state = String(format: "y=%.1f h=%.1f off=%.2f adjTop=%.1f insetTop=%.1f contentH=%.1f drag=%d decel=%d track=%d",
+                               frame.minY, frame.height, scroll.contentOffset.y,
+                               scroll.adjustedContentInset.top, scroll.contentInset.top,
+                               scroll.contentSize.height,
                                scroll.isDragging ? 1 : 0, scroll.isDecelerating ? 1 : 0, scroll.isTracking ? 1 : 0)
             current[id] = state
             if lastScroll[id] == nil {
@@ -185,9 +201,8 @@ func fpDiagnosticReport(registry: SourceRegistry, settings: SettingsStore,
     let source = registry.active
     let caps = source?.capabilities.sorted().joined(separator: ",") ?? "—"
     let connected = network.isConnected ? (network.isWiFi ? "wifi" : "cellular/other") : "offline"
-    let logLines = BounceDiagnostics.shared.read()
-        .split(separator: "\n", omittingEmptySubsequences: true)
-    let tail = logLines.suffix(220).joined(separator: "\n")
+    let log = BounceDiagnostics.shared.readTail(maxLines: 140)
+    let tail = log.tail
     let version = "\(AppInfo.version) (\(AppInfo.build))"
     let deviceText = "\(device.model) · \(device.systemName) \(device.systemVersion)"
     let screenText = "\(Int(bounds.width))x\(Int(bounds.height)) @\(Int(UIScreen.main.scale))x"
@@ -200,7 +215,7 @@ func fpDiagnosticReport(registry: SourceRegistry, settings: SettingsStore,
     let networkText = "\(connected) · connected=\(network.isConnected) · gen=\(network.generation)"
     let dataSaver = settings.dataSaverActive(isWiFi: network.isWiFi)
     let settingsText = "quality=\(settings.settings.defaultQuality) preload=\(settings.settings.preload) count=\(settings.settings.preloadCount) dataSaver=\(dataSaver) theme=\(settings.settings.themeMode)"
-    let logHeader = "--- top bounce log (last \(min(220, logLines.count)) of \(logLines.count) lines) ---"
+    let logHeader = "--- top bounce log (last \(log.shown) of \(log.total) lines) ---"
     return """
     FreePlayer Mini iOS diagnostics
     version: \(version)
@@ -217,29 +232,50 @@ func fpDiagnosticReport(registry: SourceRegistry, settings: SettingsStore,
     """
 }
 
+/// Copies the diagnostic report to the general pasteboard and verifies the
+/// write; retries through setValue and falls back to the raw text API.
+@MainActor
+func fpCopyDiagnosticReport(registry: SourceRegistry, settings: SettingsStore,
+                            navigation: NavigationCoordinator, network: NetworkMonitor) -> Bool {
+    let text = fpDiagnosticReport(registry: registry, settings: settings,
+                                  navigation: navigation, network: network)
+    guard !text.isEmpty else { return false }
+    let pasteboard = UIPasteboard.general
+    pasteboard.string = text
+    if pasteboard.string == text { return true }
+    pasteboard.setValue(text, forPasteboardType: "public.utf8-plain-text")
+    if pasteboard.string == text || pasteboard.hasStrings { return true }
+    return false
+}
+
 /// Invisible probe that reports RootView's top safe-area/layout changes.
 struct BounceLayoutProbe: View {
     var body: some View {
         GeometryReader { geo in
             Color.clear
-                .onAppear { report(top: geo.safeAreaInsets.top, size: geo.size) }
+                .onAppear { report(top: geo.safeAreaInsets.top, size: geo.size, originY: geo.frame(in: .global).minY) }
                 .onChange(of: geo.safeAreaInsets.top) { _ in
-                    report(top: geo.safeAreaInsets.top, size: geo.size)
+                    report(top: geo.safeAreaInsets.top, size: geo.size, originY: geo.frame(in: .global).minY)
                 }
                 .onChange(of: geo.size) { size in
-                    report(top: geo.safeAreaInsets.top, size: size)
+                    report(top: geo.safeAreaInsets.top, size: size, originY: geo.frame(in: .global).minY)
+                }
+                .onChange(of: geo.frame(in: .global).minY) { y in
+                    report(top: geo.safeAreaInsets.top, size: geo.size, originY: y)
                 }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private func report(top: CGFloat, size: CGSize) {
+    private func report(top: CGFloat, size: CGSize, originY: CGFloat) {
         let window = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first(where: { $0.isKeyWindow })
         let hidden = window?.windowScene?.statusBarManager?.isStatusBarHidden ?? false
-        BounceDiagnostics.shared.logRootEnvironment(top: top, size: size, window: window, statusHidden: hidden)
+        BounceDiagnostics.shared.logRootEnvironment(
+            top: top, originY: originY, size: size, window: window, statusHidden: hidden
+        )
     }
 }

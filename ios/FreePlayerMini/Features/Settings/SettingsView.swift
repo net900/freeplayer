@@ -432,11 +432,11 @@ struct SettingsView: View {
     private var diagnostics: some View {
         section("诊断") {
             Button {
-                UIPasteboard.general.string = fpDiagnosticReport(
+                let copied = fpCopyDiagnosticReport(
                     registry: registry, settings: settings,
                     navigation: navigation, network: network
                 )
-                toast.show("诊断信息已复制")
+                toast.show(copied ? "诊断信息已复制" : "复制失败，请重试")
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {

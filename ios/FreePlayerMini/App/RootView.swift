@@ -69,6 +69,21 @@ struct RootView: View {
         .onAppear {
             BounceDiagnostics.shared.log("RootView appear tab=\(tabSelection.selected.rawValue) connected=\(network.isConnected) wifi=\(network.isWiFi) immersive=\(immersiveFeed)")
         }
+        .onChange(of: tabSelection.selected) { tab in
+            BounceDiagnostics.shared.log("RootView tab=\(tab.rawValue)")
+        }
+        .onChange(of: registry.activeRecord?.id) { id in
+            BounceDiagnostics.shared.log("RootView source=\(id ?? "nil") name=\(registry.activeRecord?.name ?? "")")
+        }
+        .onChange(of: navigation.home.count) { count in
+            BounceDiagnostics.shared.log("RootView homePath=\(count)")
+        }
+        .onChange(of: navigation.discover.count) { count in
+            BounceDiagnostics.shared.log("RootView discoverPath=\(count)")
+        }
+        .onChange(of: navigation.library.count) { count in
+            BounceDiagnostics.shared.log("RootView libraryPath=\(count)")
+        }
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [tabSelection.selected]
         }
