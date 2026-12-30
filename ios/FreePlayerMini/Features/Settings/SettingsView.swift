@@ -62,20 +62,8 @@ struct SettingsView: View {
                     }
                     appearance
                     source
-                    DisclosureGroup {
-                        storage
-                        diagnostics
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "externaldrive")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(FpColor.accent)
-                            Text("缓存与诊断").fpFont(.title).fontWeight(.semibold)
-                                .foregroundStyle(FpColor.text)
-                        }
-                        .frame(minHeight: 44)
-                    }
-                    .tint(FpColor.text)
+                    storage
+                    diagnostics
                 }
                 .padding(.horizontal, FpSpacing.x4)
                 .padding(.vertical, FpSpacing.x4)
@@ -443,6 +431,29 @@ struct SettingsView: View {
 
     private var diagnostics: some View {
         section("诊断") {
+            Button {
+                UIPasteboard.general.string = fpDiagnosticReport(
+                    registry: registry, settings: settings,
+                    navigation: navigation, network: network
+                )
+                toast.show("诊断信息已复制")
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("复制诊断信息").fpFont(.title).foregroundStyle(FpColor.text)
+                        Text("版本、设备、当前源、网络与顶部回弹记录")
+                            .fpFont(.micro).fontWeight(.regular).foregroundStyle(FpColor.text3)
+                    }
+                    Spacer()
+                    Image(systemName: FpIcons.copy)
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(FpColor.text3)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 56)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .accessibilityLabel("复制诊断信息")
             toggleRow("记录播放诊断", subtitle: "仅在本机保存最近一次播放状态与错误，不收集遥测",
                       value: settings.settings.diagnostics) { value in
                 settings.update { $0.diagnostics = value }

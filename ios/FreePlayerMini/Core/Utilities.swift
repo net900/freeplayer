@@ -30,6 +30,10 @@ final class NetworkMonitor: ObservableObject {
                 .sorted()
                 .joined(separator: ",")
             let signature = "\(path.status)-\(wifi)-\(cellular)-\(other)-\(interfaces)"
+            BounceDiagnostics.shared.logNetwork(
+                pathStatus: "\(path.status)", wifi: wifi, cellular: cellular,
+                other: other, interfaces: interfaces
+            )
             Task { @MainActor in
                 guard let self else { return }
                 let connected = path.status == .satisfied

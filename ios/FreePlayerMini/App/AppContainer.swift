@@ -327,6 +327,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         CrashLogger.install()
+        BounceDiagnostics.shared.start()
         BackgroundDownloadManager.shared.start()
         return true
     }

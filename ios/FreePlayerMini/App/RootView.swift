@@ -36,6 +36,7 @@ struct RootView: View {
                 // Only enter true immersive mode once the chrome auto-hides.
                 .statusBar(hidden: immersiveFeed && navigation.feedChromeHidden)
                 .persistentSystemOverlays(immersiveFeed && navigation.feedChromeHidden ? .hidden : .automatic)
+                .background(BounceLayoutProbe())
             bottomBar
                 .padding(.top, 8)
             .opacity(immersiveFeed && navigation.feedChromeHidden ? 0 : 1)
@@ -54,9 +55,20 @@ struct RootView: View {
                 FpOfflineBar()
                     .transformEnvironment(\.colorScheme) { if immersiveFeed { $0 = .dark } }
                     .transition(.opacity)
+                    .onAppear { BounceDiagnostics.shared.log("offlineBar appear") }
+                    .onDisappear { BounceDiagnostics.shared.log("offlineBar disappear") }
             }
         }
         .animation(FpMotion.animation(FpMotion.quick, reduceMotion: reduceMotion), value: network.isConnected)
+        .onChange(of: network.isConnected) { connected in
+            BounceDiagnostics.shared.log("RootView isConnected=\(connected) wifi=\(network.isWiFi) tab=\(tabSelection.selected.rawValue) immersive=\(immersiveFeed) chromeHidden=\(navigation.feedChromeHidden)")
+        }
+        .onChange(of: navigation.feedChromeHidden) { hidden in
+            BounceDiagnostics.shared.log("RootView feedChromeHidden=\(hidden) tab=\(tabSelection.selected.rawValue) immersive=\(immersiveFeed)")
+        }
+        .onAppear {
+            BounceDiagnostics.shared.log("RootView appear tab=\(tabSelection.selected.rawValue) connected=\(network.isConnected) wifi=\(network.isWiFi) immersive=\(immersiveFeed)")
+        }
         .onChange(of: navigation.sourceNavigationEpoch) { _ in
             mountedTabs = [tabSelection.selected]
         }
