@@ -33,7 +33,7 @@ final class BounceDiagnostics: @unchecked Sendable {
 
     func start() {
         guard monitorTimer == nil else { return }
-        log("=== start app=\(AppInfo.version)(\(AppInfo.build)) device=\(UIDevice.current.model) os=\(UIDevice.current.systemName) \(UIDevice.current.systemVersion) ===")
+        log("=== start app=\(AppInfo.version)(\(AppInfo.build)) layout=top-anchor device=\(UIDevice.current.model) os=\(UIDevice.current.systemName) \(UIDevice.current.systemVersion) ===")
         logWindowState("launch")
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.sample()
