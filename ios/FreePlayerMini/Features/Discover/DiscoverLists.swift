@@ -487,9 +487,9 @@ struct CategoryView: View {
         .sheet(isPresented: $showFilters) {
             CategoryFilterSheet(groups: groups, selection: $selection,
                                 metaLoading: metaLoading,
-                                onSelectionChanged: {
-                                    guard metaRequestKey != loadedMetaKey else { return }
-                                    Task { await ensureMeta() }
+                                onSelectionChanged: { draft in
+                                    guard metaKey(for: draft) != loadedMetaKey else { return }
+                                    Task { await ensureMeta(selectionOverride: draft) }
                                 }, onApply: {
                                     Task { await applySelection() }
                                 })
@@ -573,7 +573,9 @@ struct CategoryView: View {
         }
     }
 
-    private var metaRequestKey: String {
+    private var metaRequestKey: String { metaKey(for: selection) }
+
+    private func metaKey(for selection: [String: Set<String>]) -> String {
         let genre = CategoryFilterQuery.joinedValue(of: "genre", groups: groups, selection: selection)
         let contentType = CategoryFilterQuery.joinedValue(of: "content_type", groups: groups, selection: selection)
         return "\(initialTag)|\(genre)|\(contentType)"
@@ -598,9 +600,11 @@ struct CategoryView: View {
         await load(reset: true)
     }
 
-    private func ensureMeta(force: Bool = false) async {
+    private func ensureMeta(force: Bool = false,
+                            selectionOverride: [String: Set<String>]? = nil) async {
         guard let source, source.supportsGenericCategoryBrowse else { return }
-        let key = metaRequestKey
+        let draft = selectionOverride ?? selection
+        let key = metaKey(for: draft)
         if !force && key == loadedMetaKey { return }
         if !force, let pending = metaTask, metaTaskKey == key {
             await pending.value
@@ -608,17 +612,20 @@ struct CategoryView: View {
         }
         metaTask?.cancel()
         let tag = initialTag
-        let params = metaParams()
+        let params = CategoryFilterQuery.metaParams(groups: groups, selection: draft, tag: tag)
         metaTaskKey = key
+        let reconcileCurrent = selectionOverride == nil
         let task = Task { @MainActor in
-            await loadMeta(source: source, tag: tag, params: params, key: key)
+            await loadMeta(source: source, tag: tag, params: params, key: key,
+                           reconcileCurrent: reconcileCurrent)
         }
         metaTask = task
         await task.value
         if metaTaskKey == key { metaTask = nil }
     }
 
-    private func loadMeta(source: any SourceAdapter, tag: String, params: [String: String], key: String) async {
+    private func loadMeta(source: any SourceAdapter, tag: String, params: [String: String], key: String,
+                          reconcileCurrent: Bool = true) async {
         metaRevision &+= 1
         let revision = metaRevision
         metaLoading = true
@@ -628,8 +635,10 @@ struct CategoryView: View {
             guard !Task.isCancelled, revision == metaRevision else { return }
             groups = result
             loadedMetaKey = key
-            let reconciled = CategoryFilterQuery.reconcile(groups: result, selection: selection)
-            if reconciled != selection { selection = reconciled }
+            if reconcileCurrent {
+                let reconciled = CategoryFilterQuery.reconcile(groups: result, selection: selection)
+                if reconciled != selection { selection = reconciled }
+            }
             metaError = nil
         } catch let error as SourceError where error.kind == .unsupported {
             guard !Task.isCancelled, revision == metaRevision else { return }
@@ -689,13 +698,13 @@ struct CategoryFilterSheet: View {
     let groups: [FilterGroup]
     @Binding var selection: [String: Set<String>]
     var metaLoading: Bool = false
-    var onSelectionChanged: (() -> Void)? = nil
+    var onSelectionChanged: (([String: Set<String>]) -> Void)? = nil
     let onApply: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: [String: Set<String>]
 
     init(groups: [FilterGroup], selection: Binding<[String: Set<String>]>,
-         metaLoading: Bool = false, onSelectionChanged: (() -> Void)? = nil,
+         metaLoading: Bool = false, onSelectionChanged: (([String: Set<String>]) -> Void)? = nil,
          onApply: @escaping () -> Void) {
         self.groups = groups
         self._selection = selection
@@ -741,7 +750,7 @@ struct CategoryFilterSheet: View {
                                             else { draft[group.key] = [option.id] }
                                         }
                                         draft = CategoryFilterQuery.reconcile(groups: groups, selection: draft)
-                                        onSelectionChanged?()
+                                        onSelectionChanged?(draft)
                                     }
                                 }
                             }

@@ -551,13 +551,15 @@ final class DownloadStore: ObservableObject {
                 if needsCenc {
                     updateProgress(id: id, progress: 0.82, bytes: nil, total: nil)
                     let keyHex = decryption.keyHex
-                    try DownloadFileOps.prepareDirectory(final.deletingLastPathComponent())
                     try await Task.detached(priority: .utility) {
+                        try DownloadFileOps.prepareDirectory(final.deletingLastPathComponent())
                         try DownloadMediaDecoder.decodeCenc(input: temp, output: final, keyHex: keyHex)
+                        try? FileManager.default.removeItem(at: temp)
                     }.value
-                    try? FileManager.default.removeItem(at: temp)
                 } else {
-                    try DownloadFileOps.move(temp, to: final)
+                    try await Task.detached(priority: .utility) {
+                        try DownloadFileOps.move(temp, to: final)
+                    }.value
                 }
                 bytes = (try? FileManager.default.attributesOfItem(atPath: final.path)[.size] as? NSNumber)?.int64Value ?? 0
                 finalURL = final
@@ -624,24 +626,26 @@ final class DownloadStore: ObservableObject {
             guard (200...299).contains(response.statusCode) || response.statusCode == 416 else {
                 throw SourceError("下载请求失败 HTTP \(response.statusCode)", kind: .http)
             }
-            let temp = try DownloadTaskRunner.processDownloaded(
-                staged: stagedURL, response: response, resumeFile: resumeFile,
-                resumeOffset: metadata.long("resumeOffset"),
-                maxBytes: 4 * 1024 * 1024 * 1024
-            )
-            if metadata.bool("needsCenc") {
-                if fm.fileExists(atPath: finalURL.path) {
-                    try fm.removeItem(at: finalURL)
-                }
-                let keyHex = metadata.str("keyHex")
-                try await Task.detached(priority: .utility) {
+            let resumeOffset = metadata.long("resumeOffset")
+            let needsCenc = metadata.bool("needsCenc")
+            let keyHex = metadata.str("keyHex")
+            let bytes = try await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                let temp = try DownloadTaskRunner.processDownloaded(
+                    staged: stagedURL, response: response, resumeFile: resumeFile,
+                    resumeOffset: resumeOffset, maxBytes: 4 * 1024 * 1024 * 1024
+                )
+                if needsCenc {
+                    if fm.fileExists(atPath: finalURL.path) {
+                        try fm.removeItem(at: finalURL)
+                    }
                     try DownloadMediaDecoder.decodeCenc(input: temp, output: finalURL, keyHex: keyHex)
-                }.value
-                try? fm.removeItem(at: temp)
-            } else {
-                try DownloadFileOps.move(temp, to: finalURL)
-            }
-            let bytes = (try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    try? fm.removeItem(at: temp)
+                } else {
+                    try DownloadFileOps.move(temp, to: finalURL)
+                }
+                return (try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            }.value
             update(id) { record in
                 record.container = "mp4"
                 record.relativePath = finalRelative

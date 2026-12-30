@@ -125,7 +125,7 @@ private struct DanmakuInput: Equatable {
     let defaultColor: String
     let emojiMap: [String: String]
 
-    @MainActor
+    nonisolated
     func prepare() async -> [DanmakuRun] {
         let words = blocked.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "，" })
             .map { $0.lowercased() }

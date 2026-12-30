@@ -43,7 +43,7 @@ final class EmojiStore: ObservableObject {
         Self.segments(text, map: map(for: sourceId))
     }
 
-    static func segments(_ text: String, map: [String: String]) -> [EmojiSegment] {
+    nonisolated static func segments(_ text: String, map: [String: String]) -> [EmojiSegment] {
         guard !text.isEmpty, !map.isEmpty, text.contains("["),
               let pattern = try? NSRegularExpression(pattern: "\\[[^\\[\\]]{1,12}\\]") else {
             return [EmojiSegment(text: text, url: nil)]

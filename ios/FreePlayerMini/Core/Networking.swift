@@ -426,15 +426,64 @@ final class CookieStore {
     }
 
     func absorb(_ response: HTTPURLResponse, url: URL) {
-        var fields: [String: String] = [:]
+        var rawValues: [String] = []
         for (key, value) in response.allHeaderFields {
-            if let key = key as? String, key.lowercased() == "set-cookie" {
-                fields[key] = "\(value)"
+            guard let key = key as? String, key.lowercased() == "set-cookie" else { continue }
+            if let list = value as? [String] {
+                rawValues.append(contentsOf: list)
+            } else {
+                rawValues.append("\(value)")
             }
         }
-        guard !fields.isEmpty else { return }
-        let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        guard !rawValues.isEmpty else { return }
+        var parsed: [HTTPCookie] = []
+        for raw in rawValues {
+            for single in Self.splitSetCookie(raw) {
+                parsed.append(contentsOf: HTTPCookie.cookies(
+                    withResponseHeaderFields: ["Set-Cookie": single], for: url
+                ))
+            }
+        }
         absorb(parsed, for: url)
+    }
+
+    /// URLSession/allHeaderFields may coalesce multiple Set-Cookie lines with
+    /// commas (which also appear inside Expires dates). Split only on a comma
+    /// followed by a new `name=` cookie start, or on real newlines.
+    private static func splitSetCookie(_ header: String) -> [String] {
+        let normalized = header.replacingOccurrences(of: "\r\n", with: "\n")
+        var pieces: [String] = []
+        for line in normalized.components(separatedBy: "\n") {
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            var start = line.startIndex
+            var index = line.startIndex
+            while index < line.endIndex {
+                if line[index] == "," {
+                    var token = line.index(after: index)
+                    while token < line.endIndex, line[token] == " " || line[token] == "\t" {
+                        token = line.index(after: token)
+                    }
+                    var eq = token
+                    while eq < line.endIndex {
+                        let c = line[eq]
+                        if c == "=" || c == ";" || c == "," || c == " " || c == "\t" { break }
+                        eq = line.index(after: eq)
+                    }
+                    if eq < line.endIndex, line[eq] == "=", eq > token {
+                        let candidate = String(line[start..<index])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !candidate.isEmpty { pieces.append(candidate) }
+                        start = token
+                        index = token
+                        continue
+                    }
+                }
+                index = line.index(after: index)
+            }
+            let last = String(line[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !last.isEmpty { pieces.append(last) }
+        }
+        return pieces
     }
 
     func absorb(_ parsed: [HTTPCookie], for url: URL) {

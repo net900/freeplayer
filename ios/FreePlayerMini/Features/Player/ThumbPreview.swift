@@ -79,7 +79,7 @@ final class ThumbPreviewStore: ObservableObject {
         }
     }
 
-    private static func fetchSheet(_ url: URL) async -> UIImage? {
+    private nonisolated static func fetchSheet(_ url: URL) async -> UIImage? {
         let headers = MediaRequestPolicy.shared.headers(for: url)
         guard let result = try? await BoundedHTTPFetcher.shared.fetch(
             url, limit: 30 * 1024 * 1024, timeout: 20, headers: headers

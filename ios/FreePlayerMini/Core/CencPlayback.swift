@@ -391,6 +391,7 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
     private let expiresAt: Date?
     private let indexLock = NSLock()
     private let sizeLock = NSLock()
+    private let concurrency = DispatchSemaphore(value: 4)
     private var index: CencIndex?
     private var fileSize: Int64 = -1
 
@@ -407,7 +408,13 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
-        queue.async { [weak self] in self?.handle(loadingRequest) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            // Bound how many GCD workers can block in fetchSync().
+            self.concurrency.wait()
+            defer { self.concurrency.signal() }
+            self.handle(loadingRequest)
+        }
         return true
     }
 
@@ -584,7 +591,7 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
 
     private func fetchRange(from: Int64, to: Int64) throws -> (Data, Int64) {
         try checkExpiry()
-        guard from >= 0, to >= from, to - from + 1 <= Self.maxFetch else {
+        guard from >= 0, to >= from, to - from + 1 <= 64 * 1024 * 1024 else {
             throw CencIndexError(message: "V2 media range is invalid")
         }
         var cursor = from
@@ -594,8 +601,11 @@ final class CencPlaybackResource: NSObject, AVAssetResourceLoaderDelegate, @unch
         var rounds = 0
         while true {
             try checkExpiry()
-            let limitEnd = total > 0 ? min(to, total - 1) : to
-            if cursor > limitEnd { break }
+            let upper = total > 0 ? min(to, total - 1) : to
+            if cursor > upper { break }
+            // A sample-expanded span can be larger than one bounded fetch;
+            // fetch it in maxFetch slices instead of rejecting the range.
+            let limitEnd = min(upper, cursor + Self.maxFetch - 1)
             rounds += 1
             if rounds > 512 { throw CencIndexError(message: "V2 media range is too large") }
             var requestHeaders = headers
