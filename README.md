@@ -53,12 +53,33 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 ## 截图
 
 <p align="center">
-  <img src="screenshots/home.png" width="780" alt="首页">
+  <img src="screenshots/home.png" width="88%" alt="桌面端首页">
 </p>
+<p align="center"><sub>桌面端首页 · 红果短剧推荐流</sub></p>
 
-| 详情页 | 搜索 |
-| :---: | :---: |
-| <img src="screenshots/detail.png" width="380" alt="详情页"> | <img src="screenshots/search.png" width="380" alt="搜索"> |
+<p align="center">
+  <img src="screenshots/detail.png" width="48%" alt="桌面端详情页">
+  <img src="screenshots/search.png" width="48%" alt="桌面端搜索">
+</p>
+<p align="center"><sub>桌面端详情页与搜索</sub></p>
+
+### iOS
+
+模拟器截图，内容源为红果短剧和极光影视。
+
+<p align="center">
+  <img src="screenshots/ios-hongguo-feed.png" width="23%" alt="iOS 红果短剧推荐流">
+  <img src="screenshots/ios-hongguo-discover.png" width="23%" alt="iOS 红果短剧排行榜">
+  <img src="screenshots/ios-hongguo-detail.png" width="23%" alt="iOS 红果短剧详情页">
+</p>
+<p align="center"><sub>iOS · 红果短剧：推荐、发现与详情</sub></p>
+
+<p align="center">
+  <img src="screenshots/ios-jiguang-home.png" width="23%" alt="iOS 极光影视首页">
+  <img src="screenshots/ios-jiguang-discover.png" width="23%" alt="iOS 极光影视排行榜">
+  <img src="screenshots/ios-jiguang-detail.png" width="23%" alt="iOS 极光影视详情页">
+</p>
+<p align="center"><sub>iOS · 极光影视：首页、发现与详情</sub></p>
 
 ---
 
