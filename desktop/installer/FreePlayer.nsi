@@ -3,7 +3,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !define APP_NAME "Free Player"
-!define APP_VERSION "0.3.2"
+!define APP_VERSION "0.3.3"
 !define APP_PUBLISHER "net900"
 !define APP_EXE "free_player.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FreePlayer"
@@ -22,12 +22,12 @@ ShowUninstDetails nevershow
 BrandingText "Free Player"
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.3.2.0"
+VIProductVersion "0.3.3.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey /LANG=1033 "FileVersion" "0.3.2.0"
-VIAddVersionKey /LANG=1033 "ProductVersion" "0.3.2"
+VIAddVersionKey /LANG=1033 "FileVersion" "0.3.3.0"
+VIAddVersionKey /LANG=1033 "ProductVersion" "0.3.3"
 
 Var FP_PID
 Var FP_NOLAUNCH
@@ -65,7 +65,8 @@ Function .onInit
   ${EndIf}
 
   ; Keep the previous install folder (NSIS or legacy Inno Setup), unless the
-  ; caller explicitly supplied /DIR=.
+  ; caller explicitly supplied /DIR=. Only accept a real absolute folder:
+  ; an empty/root/relative value must never become the install target.
   ${GetOptions} $R0 "/DIR=" $R1
   ${If} ${Errors}
     ReadRegStr $R2 HKCU "${UNINST_KEY}" "InstallLocation"
@@ -80,6 +81,14 @@ Function .onInit
   ${Else}
     StrCpy $INSTDIR $R1
   ${EndIf}
+  ; Reject empty, drive-root, or relative install paths (must look like X:\dir).
+  StrCpy $R4 $INSTDIR 1 1
+  StrLen $R5 $INSTDIR
+  ${If} $INSTDIR == ""
+  ${OrIf} $R4 != ":"
+  ${OrIf} $R5 < 4
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\FreePlayer"
+  ${EndIf}
 FunctionEnd
 
 Section "Install"
@@ -91,19 +100,50 @@ Section "Install"
   ExecWait '"$SYSDIR\taskkill.exe" /F /IM ${APP_EXE}' $0
   Sleep 800
 
+  CreateDirectory "$INSTDIR"
   SetOutPath "$INSTDIR"
-  ; Remove legacy Inno Setup / Flutter payload so the directory only holds
-  ; the current Rust desktop app.
+  ; Remove legacy Inno Setup / Flutter payload only when this really is the
+  ; old Flutter install. Never recursively delete data/tools from an arbitrary
+  ; user-selected folder.
+  IfFileExists "$INSTDIR\flutter_windows.dll" 0 no_legacy_flutter
+    RMDir /r "$INSTDIR\data"
+    RMDir /r "$INSTDIR\tools"
+  no_legacy_flutter:
+  IfFileExists "$INSTDIR\unins000.exe" 0 no_legacy_inno
+    RMDir /r "$INSTDIR\data"
+    RMDir /r "$INSTDIR\tools"
+  no_legacy_inno:
   Delete "$INSTDIR\unins000.exe"
   Delete "$INSTDIR\unins000.dat"
   Delete "$INSTDIR\flutter_windows.dll"
   Delete "$INSTDIR\update.exe"
-  RMDir /r "$INSTDIR\data"
-  RMDir /r "$INSTDIR\tools"
   DeleteRegKey HKCU "${OLD_INNO_KEY}"
 
+  ClearErrors
   File "/oname=${APP_EXE}" "${SOURCE_EXE}"
+  IfErrors install_failed
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  IfErrors install_failed
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 install_failed
+  IfFileExists "$INSTDIR\uninstall.exe" 0 install_failed
+  Goto install_ok
+  install_failed:
+    CreateDirectory "$APPDATA\FreePlayer2"
+    FileOpen $9 "$APPDATA\FreePlayer2\install.log" a
+    FileSeek $9 0 END
+    FileWrite $9 "[${APP_VERSION}] FAILED to write files into $INSTDIR (blocked by antivirus/permissions?)$\r$\n"
+    FileClose $9
+    IfSilent install_abort
+    MessageBox MB_OK|MB_ICONSTOP "Free Player install failed: cannot write $INSTDIR. Check antivirus quarantine or folder permissions and retry."
+  install_abort:
+    Abort
+  install_ok:
+  CreateDirectory "$APPDATA\FreePlayer2"
+  FileOpen $9 "$APPDATA\FreePlayer2\install.log" a
+  FileSeek $9 0 END
+  FileWrite $9 "[${APP_VERSION}] installed to $INSTDIR$\r$\n"
+  FileClose $9
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"

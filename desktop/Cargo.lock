@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "fp-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes",
  "axum",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "fp-bench"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "fp-cenc",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "fp-cenc"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes",
  "cipher",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "fp-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "env_logger",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "fp-demo"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "fp-media",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "fp-hls"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "rand",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "fp-local-js"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "fp-media"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "fp-cenc",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "fp-playback"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "alhazen-core",
  "fp-media",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "fp-protocol"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "httpmock",
  "log",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "fp-real"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "fp-media",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "fp-store"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "rusqlite",
  "serde",

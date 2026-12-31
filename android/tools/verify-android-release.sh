@@ -85,15 +85,21 @@ if ! echo "$BADGING" | grep -q "leanback-launchable-activity: name='cn.freeplaye
   exit 1
 fi
 
-# The APK ships no native .so; the optional decoder is downloaded at runtime.
+# Only the bundled native-ech JNI library is expected; the optional FFmpeg
+# software decoder is downloaded at runtime.
 if command -v python >/dev/null 2>&1; then
   if python - "$APK" <<'PY'
 import sys, zipfile
-bad = [n for n in zipfile.ZipFile(sys.argv[1]).namelist() if n.endswith('.so')]
+allowed = {
+    'lib/arm64-v8a/liblindo_ech.so',
+    'lib/armeabi-v7a/liblindo_ech.so',
+}
+bad = [n for n in zipfile.ZipFile(sys.argv[1]).namelist()
+       if n.endswith('.so') and n not in allowed]
 if bad:
     print('unexpected bundled .so:', bad[:5], file=sys.stderr)
     raise SystemExit(1)
 PY
-  then echo "native-libs: none (expected)"; else exit 1; fi
+  then echo "native-libs: native-ech only (expected)"; else exit 1; fi
 fi
 echo "verify: OK"

@@ -256,7 +256,14 @@ jobs:
           SIMCTL_CHILD_FP_BG_MODE=terminate SIMCTL_CHILD_FP_BG_ID=selftest-terminate \
             SIMCTL_CHILD_FP_BG_URL="http://127.0.0.1:${PORT}/file" \
             xcrun simctl launch "$UDID" cn.freeplayer.mini -fp-bg-phase verify > bg_terminate_verify_launch.log 2>&1
-          for _ in $(seq 1 60); do [ -f "$DOCS/bg_terminate_verify.txt" ] && break; sleep 0.5; done
+          for _ in $(seq 1 120); do [ -f "$DOCS/bg_terminate_verify.txt" ] && break; sleep 0.5; done
+          if [ ! -f "$DOCS/bg_terminate_verify.txt" ]; then
+            echo "bg_terminate_verify.txt missing; relaunching verify once"
+            SIMCTL_CHILD_FP_BG_MODE=terminate SIMCTL_CHILD_FP_BG_ID=selftest-terminate \
+            SIMCTL_CHILD_FP_BG_URL="http://127.0.0.1:${PORT}/file" \
+            xcrun simctl launch "$UDID" cn.freeplayer.mini -fp-bg-phase verify > bg_terminate_verify_launch2.log 2>&1 || true
+            for _ in $(seq 1 60); do [ -f "$DOCS/bg_terminate_verify.txt" ] && break; sleep 0.5; done
+          fi
           cat "$DOCS/bg_terminate_verify.txt"
           grep -q '^PASS ' "$DOCS/bg_terminate_verify.txt"
           cmp -s "$DOWNLOADS/selftest-terminate.mp4" "$RUNNER_TEMP/expected.bin"

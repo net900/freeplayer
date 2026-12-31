@@ -5118,11 +5118,23 @@ impl App {
         #[cfg(windows)]
         {
             let pid = std::process::id();
+            let log = data_dir().join("update.log");
+            let _ = std::fs::create_dir_all(data_dir());
             let spawned = std::process::Command::new(installer)
                 .arg("/S")
                 .arg(format!("/FP_PID={pid}"))
                 .arg("/FP_RESTART=1")
                 .spawn();
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    file,
+                    "[{}] launch installer {} (spawned={})",
+                    now_iso(),
+                    installer.display(),
+                    spawned.is_ok()
+                );
+            }
             match spawned {
                 Ok(_) => {
                     self.push_toast(
