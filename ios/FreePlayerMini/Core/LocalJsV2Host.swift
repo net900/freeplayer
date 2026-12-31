@@ -18,6 +18,8 @@ struct V2HTTPResponse {
     var body: String
     var location: String? = nil
     var headers: [String: String] = [:]
+    /// Base64 of raw bytes for binary payloads (application/octet-stream or non-UTF-8).
+    var bodyBase64: String? = nil
 }
 
 /// Host-owned V2 HTTP policy. A plugin can be restricted to exact HTTPS origins
@@ -439,14 +441,14 @@ final class V2HTTPTransport: @unchecked Sendable {
             guard remaining > 0 else {
                 throw SourceError("V2 HTTP deadline exceeded", kind: .timeout)
             }
-            let (status, body, location, headers) = try await executeOnce(
+            let (status, body, location, headers, bodyBase64) = try await executeOnce(
                 current, timeout: remaining, maxResponseBytes: maxResponseBytes
             )
             if (300...399).contains(status) && !current.followRedirects {
-                return V2HTTPResponse(status: status, body: body, location: location, headers: headers)
+                return V2HTTPResponse(status: status, body: body, location: location, headers: headers, bodyBase64: bodyBase64)
             }
             if status >= 100 && status <= 599 && !(300...399).contains(status) {
-                return V2HTTPResponse(status: status, body: body, location: nil, headers: headers)
+                return V2HTTPResponse(status: status, body: body, location: nil, headers: headers, bodyBase64: bodyBase64)
             }
             guard Self.redirectCodes.contains(status) else {
                 throw SourceError("V2 redirects are forbidden", kind: .http)
@@ -543,7 +545,7 @@ final class V2HTTPTransport: @unchecked Sendable {
     }
 
     private func executeOnce(_ request: V2HTTPRequest, timeout: TimeInterval,
-                             maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
+                             maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String], String?) {
         if request.ech {
             let host = request.url.host ?? ""
             if Self.prefersDirect(host) {
@@ -586,7 +588,7 @@ final class V2HTTPTransport: @unchecked Sendable {
     }
 
     private func executeDirect(_ request: V2HTTPRequest, timeout: TimeInterval,
-                               maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
+                               maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String], String?) {
         var outgoing = URLRequest(url: request.url, timeoutInterval: max(0.1, timeout))
         outgoing.httpMethod = request.method
         outgoing.httpShouldHandleCookies = false
@@ -621,12 +623,16 @@ final class V2HTTPTransport: @unchecked Sendable {
         if (300...399).contains(status) {
             let location = Self.header("Location", in: http)
             let text = String(data: data, encoding: .utf8) ?? ""
-            return (status, text, location, headers)
+            return (status, text, location, headers, nil)
         }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw SourceError("V2 HTTP response is not UTF-8", kind: .parse)
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("application/octet-stream") {
+            return (status, "", nil, headers, data.base64EncodedString())
         }
-        return (status, text, nil, headers)
+        if let text = String(data: data, encoding: .utf8) {
+            return (status, text, nil, headers, nil)
+        }
+        return (status, "", nil, headers, data.base64EncodedString())
     }
 
     private static func header(_ name: String, in response: HTTPURLResponse) -> String? {
@@ -695,7 +701,7 @@ final class V2ScriptEngine: @unchecked Sendable {
                   if (typeof __FP_SOURCE_V2 !== 'object' || !__FP_SOURCE_V2) throw Error('source');
                   var s = __FP_SOURCE_V2;
                   if (typeof s.start !== 'function' || typeof s.resume !== 'function') throw Error('entry points');
-                  return function (action, operation, payload, status, body, parallelPayload, headersPayload) {
+                  return function (action, operation, payload, status, body, parallelPayload, headersPayload, bodyBase64Payload) {
                     var result;
                     if (action === 'manifest') {
                       result = s.manifest;
@@ -704,7 +710,9 @@ final class V2ScriptEngine: @unchecked Sendable {
                     } else if (action === 'resume') {
                       var hdr = {};
                       try { hdr = JSON.parse(headersPayload || '{}'); } catch (_) {}
-                      result = s.resume(JSON.parse(payload), { status: status, body: body, headers: hdr });
+                      var resp = { status: status, body: body, headers: hdr };
+                      if (bodyBase64Payload) resp.body_base64 = bodyBase64Payload;
+                      result = s.resume(JSON.parse(payload), resp);
                     } else if (action === 'resumeParallel') {
                       result = s.resume(JSON.parse(payload), { responses: JSON.parse(parallelPayload) });
                     } else {
@@ -782,15 +790,17 @@ final class V2ScriptEngine: @unchecked Sendable {
         return try await evaluate(action: "resume", operation: "", payload: payload,
                                   status: response.status, body: response.body, parallelJSON: "",
                                   headersJSON: jsonStringify(response.headers) ?? "{}",
-                                  deadline: deadline)
+                                  bodyBase64: response.bodyBase64 ?? "", deadline: deadline)
     }
 
     func resumeParallel(_ state: JSONObject, responses: [V2HTTPResponse], deadline: DispatchTime) async throws -> JSONObject {
         guard let payload = jsonStringify(state), payload.utf8.count <= Self.maxInputBytes else {
             throw SourceError("V2 state exceeds the input limit", kind: .parse)
         }
-        guard let parallelData = jsonStringify(responses.map {
-                  ["status": $0.status, "body": $0.body, "headers": $0.headers] as JSONObject
+        guard let parallelData = jsonStringify(responses.map { response -> JSONObject in
+                  var row: JSONObject = ["status": response.status, "body": response.body, "headers": response.headers]
+                  if let encoded = response.bodyBase64 { row["body_base64"] = encoded }
+                  return row
               }),
               parallelData.utf8.count <= Self.maxParallelInputBytes else {
             throw SourceError("V2 parallel response exceeds the input limit", kind: .parse)
@@ -801,7 +811,7 @@ final class V2ScriptEngine: @unchecked Sendable {
 
     private func evaluate(action: String, operation: String, payload: String, status: Int,
                           body: String, parallelJSON: String, headersJSON: String = "{}",
-                          deadline: DispatchTime) async throws -> JSONObject {
+                          bodyBase64: String = "", deadline: DispatchTime) async throws -> JSONObject {
         try Task.checkCancellation()
         let localDeadline = min(deadline, DispatchTime.now() + .seconds(60))
         guard DispatchTime.now() < localDeadline else {
@@ -830,7 +840,7 @@ final class V2ScriptEngine: @unchecked Sendable {
                         throw SourceError("V2 JS runtime is closed", kind: .js)
                     }
                     ctx.exception = nil
-                    let args: [Any] = [action, operation, payload, status, body, parallelJSON, headersJSON]
+                    let args: [Any] = [action, operation, payload, status, body, parallelJSON, headersJSON, bodyBase64]
                     guard let value = entry.call(withArguments: args), ctx.exception == nil,
                           value.isString, let wire = value.toString() else {
                         let detail = ctx.exception?.toString() ?? "failed"

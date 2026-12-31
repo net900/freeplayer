@@ -256,7 +256,7 @@ class PosterAdapter(
                             onClick(item)
                             true
                         }
-                        video.setVideoURI(Uri.parse(preview))
+                        video.setVideoURI(Uri.parse(preview), cn.freeplayer.mini.core.player.MediaRequestPolicy.headersFor(preview))
                     }
                 } else {
                     onClick(item)

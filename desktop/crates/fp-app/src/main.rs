@@ -15684,7 +15684,19 @@ impl App {
         match &self.catalog {
             Catalog::Gateway(_) => true,
             Catalog::LocalV2(source, _, _) => {
-                source.manifest().supports("feed") && source.manifest().supports("play")
+                let manifest = source.manifest();
+                let legacy_hongguo = manifest.id == "hongguo"
+                    || manifest.id == "hongguo-v2"
+                    || manifest.id.starts_with("hongguo-v2_")
+                    || manifest.name.contains("红果");
+                let declared = manifest
+                    .extra
+                    .get("short_drama")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                (legacy_hongguo || declared)
+                    && manifest.supports("feed")
+                    && manifest.supports("play")
             }
             _ => false,
         }
@@ -17884,42 +17896,41 @@ impl App {
         let installs = self.source_installs.clone();
         let mut add: Option<usize> = None;
         let mut remove: Option<usize> = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("recommended-rail")
-            .max_height(112.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (index, entry) in entries.iter().enumerate() {
-                        let added = saved.iter().any(|source| {
-                            same_source_url(&source.url, &entry.url)
-                                || (!entry.name.is_empty() && source.name == entry.name)
-                        }) || installs.iter().any(|install| {
-                            (!entry.url.is_empty() && install.origin == entry.url)
-                                || (!entry.name.is_empty() && install.name == entry.name)
-                        });
-                        let tile_width = if wide { 292.0 } else { 262.0 };
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let response = console_incoming_tile(
-                                ui,
-                                &entry.name,
-                                &entry.summary,
-                                &entry.kind,
-                                added,
-                                tile_width,
-                            );
-                            if response.clicked() && !added {
-                                add = Some(index);
-                            }
-                            if added && console_text_key(ui, "卸载", c::FAINT).clicked()
-                            {
-                                remove = Some(index);
-                            }
-                        });
-                    }
-                });
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            let available = ui.available_width();
+            let preferred: f32 = if wide { 292.0 } else { 262.0 };
+            let tile_width = preferred.min(available.max(220.0));
+            ui.horizontal_wrapped(|ui| {
+                for (index, entry) in entries.iter().enumerate() {
+                    let added = saved.iter().any(|source| {
+                        same_source_url(&source.url, &entry.url)
+                            || (!entry.name.is_empty() && source.name == entry.name)
+                    }) || installs.iter().any(|install| {
+                        (!entry.url.is_empty() && install.origin == entry.url)
+                            || (!entry.name.is_empty() && install.name == entry.name)
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let response = console_incoming_tile(
+                            ui,
+                            &entry.name,
+                            &entry.summary,
+                            &entry.kind,
+                            added,
+                            tile_width,
+                        );
+                        if response.clicked() && !added {
+                            add = Some(index);
+                        }
+                        if added && console_text_key(ui, "卸载", c::FAINT).clicked()
+                        {
+                            remove = Some(index);
+                        }
+                    });
+                }
             });
+        });
         if let Some(error) = self.recommended_error.clone() {
             ui.label(
                 egui::RichText::new(error)

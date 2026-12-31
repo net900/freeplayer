@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use lindo_ech::proxy::GatewayRouteMode;
 use rustls::StreamOwned;
 use url::Url;
@@ -55,6 +56,7 @@ fn gateway_client() -> Result<&'static GatewayClient, V2Error> {
             .map_err(|e| format!("configure gateway proxy: {e}"))?;
         let client = reqwest::Client::builder()
             .proxy(proxy)
+            .no_proxy()
             .add_root_certificate(root)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -224,9 +226,26 @@ impl EchClient {
                 if raw_body.len() > MAX_RESPONSE_BYTES {
                     return Err(V2Error::host("V2 HTTP response exceeds size limit"));
                 }
-                let text = String::from_utf8(raw_body)
-                    .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
-                return Ok(V2HttpResponse { status, body: text });
+                let content_type = response_headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, value)| value.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !content_type.starts_with("application/octet-stream") {
+                    if let Ok(text) = String::from_utf8(raw_body.clone()) {
+                        return Ok(V2HttpResponse {
+                            status,
+                            body: text,
+                            body_base64: None,
+                        });
+                    }
+                }
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&raw_body);
+                return Ok(V2HttpResponse {
+                    status,
+                    body: String::new(),
+                    body_base64: Some(encoded),
+                });
             }
             if !followed {
                 return Err(V2Error::host("V2 ECH request failed after verification"));

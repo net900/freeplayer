@@ -195,7 +195,7 @@ internal class DetailShelf(private val widthDp: Int, private val tv: Boolean, pr
                             open.invoke(getItem(index))
                             true
                         }
-                        holder.video.setVideoURI(Uri.parse(preview))
+                        holder.video.setVideoURI(Uri.parse(preview), cn.freeplayer.mini.core.player.MediaRequestPolicy.headersFor(preview))
                     }
                 } else {
                     open.invoke(getItem(index))

@@ -1109,7 +1109,7 @@ internal class LocalJsV2Source(
                     job.ensureActive()
                     remaining(deadline)
                     requireV2ResponseStatus(response.status)
-                    val bodyBytes = utf8Length(response.body)
+                    val bodyBytes = response.responseBytes()
                     if (bodyBytes > responseBytes) invalidV2("V2 response byte budget exceeded")
                     responseBytes -= bodyBytes
                     step = runtime.resume(state, response)
@@ -1160,7 +1160,7 @@ internal class LocalJsV2Source(
                     remaining(deadline)
                     var consumed = 0L
                     for (response in responses) {
-                        val bodyBytes = utf8Length(response.body)
+                        val bodyBytes = response.responseBytes()
                         if (bodyBytes > perResponseCap || consumed + bodyBytes > responseBytes) {
                             invalidV2("V2 response byte budget exceeded")
                         }

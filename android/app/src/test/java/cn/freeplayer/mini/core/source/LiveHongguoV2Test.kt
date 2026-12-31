@@ -169,7 +169,7 @@ class LiveHongguoV2Test {
     private fun firstRange(plan: MediaPlan, stage: String) {
         val stream = plan.streams.firstOrNull { it.codec.contains("hevc", true) } ?: plan.streams.first()
         val client = directMediaHttpClient()
-        val source = DirectMedia(plan, stream, "live|$stage", client, System::currentTimeMillis).dataSource()
+        val source = DirectMedia(plan, stream, "live|$stage", client, now = { System.currentTimeMillis() }).dataSource()
         val start = System.nanoTime()
         val buffer = ByteArray(64 * 1024)
         var count = 0

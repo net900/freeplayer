@@ -8,6 +8,8 @@ import cn.freeplayer.mini.core.model.Cap
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.model.SourceKind
 import cn.freeplayer.mini.core.model.SourceManifest
+import cn.freeplayer.mini.core.player.MediaRequestPolicy
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import cn.freeplayer.mini.core.model.SourceRecord
 import cn.freeplayer.mini.core.net.BodyTooLargeException
 import cn.freeplayer.mini.core.net.readBytesBounded
@@ -246,6 +248,7 @@ class SourceRegistry(
                 val current = store.find(id)?.takeIf { it.enabled } ?: return@withLock
                 runCatching { previous?.close() }
                 _active.value = candidate
+                configureMediaPolicy(candidate.manifest)
                 adapter = null // now owned by the registry
                 _activeRecord.value = current
                 _status.value = SourceStatus.Ready
@@ -378,9 +381,48 @@ class SourceRegistry(
         }
     }
 
+    private fun configureMediaPolicy(manifest: SourceManifest?) {
+        val policy = manifest?.raw?.optJSONObject("policy")
+        if (policy == null) {
+            MediaRequestPolicy.clear()
+            return
+        }
+        val headers = LinkedHashMap<String, String>()
+        policy.optJSONObject("media_headers")?.let { map ->
+            val keys = map.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val value = map.opt(name) as? String ?: continue
+                headers[name] = value
+            }
+        }
+        val domains = LinkedHashSet<String>()
+        fun addDomains(key: String) {
+            val array = policy.optJSONArray(key) ?: return
+            for (i in 0 until array.length()) {
+                val text = (array.opt(i) as? String)?.trim().orEmpty()
+                if (text.isNotEmpty()) domains.add(text)
+            }
+        }
+        addDomains("media_domains")
+        addDomains("request_domains")
+        addDomains("metadata_domains")
+        fun addOrigins(key: String) {
+            val array = policy.optJSONArray(key) ?: return
+            for (i in 0 until array.length()) {
+                val host = (array.opt(i) as? String)?.toHttpUrlOrNull()?.host
+                if (!host.isNullOrEmpty()) domains.add(host)
+            }
+        }
+        addOrigins("origins")
+        addOrigins("media_origins")
+        MediaRequestPolicy.configure(headers, domains)
+    }
+
     private fun closeActive() {
         runCatching { _active.value?.close() }
         _active.value = null
+        MediaRequestPolicy.clear()
     }
 
     suspend fun reloadActive() {

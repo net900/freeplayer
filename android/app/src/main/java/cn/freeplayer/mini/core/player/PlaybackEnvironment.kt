@@ -189,7 +189,7 @@ class PlaybackEnvironment(private val context: Context) {
         containerOverride: String? = null,
     ) {
         if (plan.directPlayback != null) {
-            val source = DirectMedia(plan, stream, tag, directMediaCalls).mediaSource(containerOverride)
+            val source = DirectMedia(plan, stream, tag, directMediaCalls, mediaCdnDns).mediaSource(containerOverride)
             if (startMs == null) player.setMediaSource(source) else player.setMediaSource(source, startMs)
         } else {
             val item = mediaItem(plan, stream, tag, containerOverride)

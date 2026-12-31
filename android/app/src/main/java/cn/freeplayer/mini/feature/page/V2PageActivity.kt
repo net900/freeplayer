@@ -1046,7 +1046,7 @@ private class PageAdapter(
                             onOpen(item)
                             true
                         }
-                        holder.video.setVideoURI(Uri.parse(preview))
+                        holder.video.setVideoURI(Uri.parse(preview), cn.freeplayer.mini.core.player.MediaRequestPolicy.headersFor(preview))
                     } else {
                         onOpen(item)
                     }

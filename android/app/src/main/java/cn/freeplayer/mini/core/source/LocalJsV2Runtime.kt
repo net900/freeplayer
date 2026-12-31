@@ -113,6 +113,9 @@ internal class LocalJsV2Runtime(
             val scriptResponse = cx.newObject(activeScope)
             ScriptableObject.putProperty(scriptResponse, "status", response.status.toDouble())
             ScriptableObject.putProperty(scriptResponse, "body", response.body)
+            if (response.bodyBase64 != null) {
+                ScriptableObject.putProperty(scriptResponse, "body_base64", response.bodyBase64)
+            }
             project(activeResume.call(cx, activeScope, activeSource, arrayOf(scriptState, scriptResponse)))
         }
 
@@ -125,6 +128,9 @@ internal class LocalJsV2Runtime(
                 val item = cx.newObject(activeScope)
                 ScriptableObject.putProperty(item, "status", response.status.toDouble())
                 ScriptableObject.putProperty(item, "body", response.body)
+                if (response.bodyBase64 != null) {
+                    ScriptableObject.putProperty(item, "body_base64", response.bodyBase64)
+                }
                 ScriptableObject.putProperty(array, index, item)
             }
             val scriptResponse = cx.newObject(activeScope)

@@ -59,7 +59,9 @@ internal fun Request.Builder.applyMediaHeaders(mediaHeaders: Map<String, String>
 /** A progressive source bound to one validated plan/stream. No generic URI or header input. */
 internal class DirectMedia(
     private val plan: MediaPlan, private val stream: Stream, mediaId: String,
-    private val calls: Call.Factory, private val now: () -> Long = System::currentTimeMillis,
+    private val calls: Call.Factory,
+    private val mediaDns: MediaCdnDns = MediaCdnDns(),
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val validUntil = requireNotNull(plan.directPlayback).expiresAtMs
     init { require(plan.streams.any { it === stream }) }
@@ -88,21 +90,11 @@ internal class DirectMedia(
             .setMimeType(if (hls) "application/vnd.apple.mpegurl" else "video/mp4")
             .build()
         if (hls && (stream.decryption?.required != true && !plan.decryption.required)) {
-            val headers = HashMap<String, String>()
-            headers["Accept-Encoding"] = "identity"
-            for ((name, value) in plan.mediaHeaders) {
-                if (name.lowercase(Locale.ROOT) in FIXED_MEDIA_HEADERS) continue
-                if (value.length > 2048 || value.any { it < ' ' || it == '' }) continue
-                headers[name] = value
-            }
-            val manifestUserAgent = plan.mediaHeaders.entries
-                .firstOrNull { it.key.equals("User-Agent", true) }?.value
-            val factory = DefaultHttpDataSource.Factory()
-                .setUserAgent(manifestUserAgent ?: MEDIA_USER_AGENT)
-                .setDefaultRequestProperties(headers)
-                .setConnectTimeoutMs(12_000)
-                .setReadTimeoutMs(30_000)
-                .setAllowCrossProtocolRedirects(false)
+            // Use OkHttp instead of HttpURLConnection: the latter silently drops
+            // Origin on some Android/JVM stacks, while CDNs such as surrit.com
+            // check the same browser headers iOS MediaRequestPolicy sends. This
+            // also gives HLS playlists/segments the CDN DNS + 403 edge failover.
+            val factory = OkHttpMediaDataSource.Factory(mediaDns, plan.mediaHeaders)
             return HlsMediaSource.Factory(factory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(item)

@@ -1,5 +1,6 @@
 package cn.freeplayer.mini.core.source
 
+import android.util.Base64
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.net.FilteredDns
 import cn.freeplayer.mini.core.net.PrivateNetworks
@@ -45,7 +46,32 @@ data class LocalJsV2Request internal constructor(
     val echFallback: Boolean = true,
 )
 
-data class LocalJsV2Response(val status: Int, val body: String, val location: String? = null)
+data class LocalJsV2Response(
+    val status: Int,
+    val body: String,
+    val location: String? = null,
+    /** Base64 of the raw response bytes when the payload is binary (e.g. application/octet-stream). */
+    val bodyBase64: String? = null,
+)
+
+internal fun LocalJsV2Response.responseBytes(): Int {
+    val encoded = bodyBase64
+    if (encoded != null) return (encoded.length * 3) / 4
+    var bytes = 0
+    var i = 0
+    val text = body
+    while (i < text.length) {
+        val c = text[i]
+        when {
+            c.code < 0x80 -> bytes += 1
+            c.code < 0x800 -> bytes += 2
+            c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate() -> { bytes += 4; i++ }
+            else -> bytes += 3
+        }
+        i++
+    }
+    return bytes
+}
 
 internal fun interface EchChallengeVerifier {
     suspend fun verify(client: EchClient, host: String, path: String): Boolean
@@ -325,7 +351,9 @@ internal class OkHttpLocalJsV2Transport(
         // working route first; retry ECH after the short TTL.
         if (EchClient.shouldPreferDirect(host)) {
             try {
-                return executeOnce(client, request, remaining(), maxResponseBytes)
+                val direct = executeOnce(client, request, remaining(), maxResponseBytes)
+                if (!isBlockedEchFallback(direct.status)) return direct
+                EchClient.preferEch(host)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -349,8 +377,22 @@ internal class OkHttpLocalJsV2Transport(
         // remembers the working route for this host.
         return try {
             val response = executeOnce(client, request, remaining(), maxResponseBytes)
-            EchClient.preferDirect(host)
-            response
+            if (!isBlockedEchFallback(response.status)) {
+                EchClient.preferDirect(host)
+                return response
+            }
+            // A direct 403/429/503 is usually a Cloudflare block/challenge, not
+            // a working route: never cache it as the direct route, and retry
+            // ECH once before surfacing the blocked page.
+            try {
+                val retry = executeEch(request, deadline, maxResponseBytes)
+                EchClient.preferEch(host)
+                return retry
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                response
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (directError: Throwable) {
@@ -361,6 +403,9 @@ internal class OkHttpLocalJsV2Transport(
             )
         }
     }
+
+    private fun isBlockedEchFallback(status: Int): Boolean =
+        status == 403 || status == 429 || status == 503
 
     private suspend fun executeEch(
         request: LocalJsV2Request, deadline: Long, maxResponseBytes: Int,
@@ -448,17 +493,27 @@ internal class OkHttpLocalJsV2Transport(
                         }
                         requireV2ResponseStatus(it.code)
                         val body = it.body
-                        LocalJsV2Response(it.code, if (body == null) "" else {
+                        if (body == null) {
+                            LocalJsV2Response(it.code, "")
+                        } else {
                             val source = body.source()
                             if (body.contentLength() > maxResponseBytes || source.request(maxResponseBytes.toLong() + 1)) {
                                 invalidV2("V2 response byte budget exceeded")
                             }
-                            try {
-                                Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(source.readByteArray())).toString()
+                            val bytes = source.readByteArray()
+                            val contentType = body.contentType()?.toString()?.lowercase(Locale.ROOT).orEmpty()
+                            val binary = contentType.startsWith("application/octet-stream")
+                            val text = if (binary) null else try {
+                                Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
                             } catch (_: CharacterCodingException) {
-                                invalidV2("V2 HTTP response is not UTF-8")
+                                null
                             }
-                        })
+                            if (text == null) {
+                                LocalJsV2Response(it.code, "", bodyBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP))
+                            } else {
+                                LocalJsV2Response(it.code, text)
+                            }
+                        }
                     }
                     continuation.resume(result)
                 } catch (e: IOException) {

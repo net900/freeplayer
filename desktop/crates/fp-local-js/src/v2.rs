@@ -598,6 +598,18 @@ impl V2HttpRequest {
 pub struct V2HttpResponse {
     pub status: u16,
     pub body: String,
+    /// Base64 of raw bytes when the response is binary (octet-stream or non-UTF-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+impl V2HttpResponse {
+    pub fn wire_bytes(&self) -> usize {
+        match &self.body_base64 {
+            Some(encoded) => (encoded.len() * 3) / 4,
+            None => self.body.len(),
+        }
+    }
 }
 
 pub type V2HttpFuture<'a> =
@@ -742,9 +754,35 @@ impl V2ReqwestTransport {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let body = String::from_utf8(bytes)
-                .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
-            return Ok(V2HttpResponse { status, body });
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let binary = content_type.starts_with("application/octet-stream");
+            let (body, body_base64) = if binary {
+                (
+                    String::new(),
+                    Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                )
+            } else {
+                match String::from_utf8(bytes) {
+                    Ok(text) => (text, None),
+                    Err(error) => (
+                        String::new(),
+                        Some(
+                            base64::engine::general_purpose::STANDARD
+                                .encode(error.as_bytes()),
+                        ),
+                    ),
+                }
+            };
+            return Ok(V2HttpResponse {
+                status,
+                body,
+                body_base64,
+            });
         }
     }
 }
@@ -804,6 +842,10 @@ fn ech_mark_ech(host: &str) {
 
 /// native-ech answers a failed local MITM fetch with a plain-text 502 whose
 /// body starts with its own error ("doh ...", "tcp connect: ...", "tls ...").
+fn is_blocked_fallback_status(status: u16) -> bool {
+    matches!(status, 403 | 429 | 503)
+}
+
 fn ech_gateway_failure(status: u16, body: &str) -> bool {
     if status != 502 || body.is_empty() || body.len() > 4096 {
         return false;
@@ -855,7 +897,7 @@ impl V2HttpTransport for V2ReqwestTransport {
                         log_method,
                         log_url,
                         response.status,
-                        response.body.len()
+                        response.wire_bytes()
                     );
                 }
             };
@@ -863,8 +905,10 @@ impl V2HttpTransport for V2ReqwestTransport {
                 let host = request.url.host_str().unwrap_or("").to_string();
                 if ech_prefers_direct(&host) {
                     if let Ok(response) = self.send_direct_request(&request, timeout).await {
-                        log("direct", &response);
-                        return Ok(response);
+                        if !is_blocked_fallback_status(response.status) {
+                            log("direct", &response);
+                            return Ok(response);
+                        }
                     }
                     ech_mark_ech(&host);
                 }
@@ -885,7 +929,21 @@ impl V2HttpTransport for V2ReqwestTransport {
                         let verification = matches!(&error, V2Error::Host(message) if message.contains("安全验证"));
                         if request.ech_fallback() && !verification {
                             if let Ok(response) = self.send_direct_request(&request, timeout).await {
-                                ech_mark_direct(&host);
+                                if !is_blocked_fallback_status(response.status) {
+                                    ech_mark_direct(&host);
+                                    log("direct", &response);
+                                    return Ok(response);
+                                }
+                                // A direct 403/429/503 is a Cloudflare block/challenge,
+                                // not a working route: leave the route cache on ECH and
+                                // retry ECH once before surfacing the blocked page.
+                                if let Ok(retry) = self.ech.as_ref().clone().send(request.clone(), timeout).await {
+                                    if !ech_gateway_failure(retry.status, &retry.body) {
+                                        ech_mark_ech(&host);
+                                        log("ech", &retry);
+                                        return Ok(retry);
+                                    }
+                                }
                                 log("direct", &response);
                                 return Ok(response);
                             }
@@ -1029,6 +1087,10 @@ struct Manifest {
     ech: Option<EchDeclaration>,
     #[serde(default)]
     adult: Value,
+    #[serde(default)]
+    short_drama: bool,
+    #[serde(default)]
+    extra: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1238,13 +1300,22 @@ impl LocalV2Source {
             ui: m.ui.as_ref().map(UIManifest::from_json).unwrap_or_default(),
             policy,
             transport,
-            manifest: SourceManifest {
-                id: m.id,
-                name: m.name,
-                protocol: m.protocol,
-                capabilities: m.capabilities,
-                adult: fp_protocol::json_marks_adult(Some(&m.adult)),
-                ..Default::default()
+            manifest: {
+                let mut extra = fp_protocol::map_or(m.extra.as_ref());
+                let short_drama = m.short_drama
+                    || extra.get("short_drama").and_then(Value::as_bool) == Some(true);
+                if short_drama {
+                    extra.insert("short_drama".to_string(), Value::Bool(true));
+                }
+                SourceManifest {
+                    id: m.id,
+                    name: m.name,
+                    protocol: m.protocol,
+                    capabilities: m.capabilities,
+                    adult: fp_protocol::json_marks_adult(Some(&m.adult)),
+                    extra,
+                    ..Default::default()
+                }
             },
             device: std::sync::Mutex::new(None),
             device_init: tokio::sync::Mutex::new(()),
@@ -2251,7 +2322,7 @@ impl LocalV2Source {
                     .map_err(|_| V2Error::host("V2 HTTP request timed out"))??;
                     count += 1;
                     validate_status(response.status)?;
-                    if response.body.len() > MAX_RESPONSE_BYTES {
+                    if response.wire_bytes() > MAX_RESPONSE_BYTES {
                         return Err(V2Error::host("V2 HTTP response exceeds size limit"));
                     }
                     let state_json = Value::Object(state).to_string();
@@ -2304,10 +2375,15 @@ impl LocalV2Source {
                                 Ok(Ok(response)) => {
                                     if validate_status(response.status).is_err() {
                                         Ok(json!({"status": 0, "body": ""}))
-                                    } else if response.body.len() > per_response_cap {
+                                    } else if response.wire_bytes() > per_response_cap {
                                         Err(V2Error::host("V2 HTTP response exceeds size limit"))
                                     } else {
-                                        Ok(json!({"status": response.status, "body": response.body}))
+                                        let mut row =
+                                            json!({"status": response.status, "body": response.body});
+                                        if let Some(encoded) = response.body_base64 {
+                                            row["body_base64"] = Value::String(encoded);
+                                        }
+                                        Ok(row)
                                     }
                                 }
                                 Ok(Err(_)) | Err(_) => Ok(json!({"status": 0, "body": ""})),
@@ -2319,9 +2395,17 @@ impl LocalV2Source {
                     for handle in handles {
                         let response = handle.await.map_err(|e| V2Error::host(e.to_string()))??;
                         let bytes = response
-                            .get("body")
+                            .get("body_base64")
                             .and_then(Value::as_str)
-                            .map_or(0, str::len);
+                            .map_or_else(
+                                || {
+                                    response
+                                        .get("body")
+                                        .and_then(Value::as_str)
+                                        .map_or(0, str::len)
+                                },
+                                |encoded| (encoded.len() * 3) / 4,
+                            );
                         total_bytes = total_bytes.saturating_add(bytes);
                         responses.push(response);
                     }

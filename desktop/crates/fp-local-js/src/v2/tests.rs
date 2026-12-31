@@ -65,6 +65,7 @@ impl V2HttpTransport for Fake {
             Ok(V2HttpResponse {
                 status: self.status,
                 body: self.body.clone(),
+                body_base64: None,
             })
         })
     }
@@ -147,6 +148,7 @@ impl V2HttpTransport for ParallelFake {
             Ok(V2HttpResponse {
                 status: 200,
                 body: format!("r{index}"),
+                body_base64: None,
             })
         })
     }
@@ -217,6 +219,7 @@ async fn parallel_step_degrades_transport_failure_and_rejects_bad_batches() {
                     Ok(V2HttpResponse {
                         status: 200,
                         body: format!("ok{index}"),
+                        body_base64: None,
                     })
                 }
             })

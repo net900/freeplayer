@@ -60,13 +60,16 @@ final class V2EchClient: @unchecked Sendable {
     // MARK: - request
 
     func execute(_ request: V2HTTPRequest, timeout: TimeInterval,
-                 maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
+                 maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String], String?) {
         let raw = try await performRequest(request, timeout: timeout,
                                           maxResponseBytes: maxResponseBytes, allowChallenge: false)
-        guard let text = String(data: raw.body, encoding: .utf8) else {
-            throw SourceError("V2 HTTP response is not UTF-8", kind: .parse)
+        let headers = Self.responseHeaders(raw.headers)
+        let contentType = headers["content-type"]?.lowercased() ?? ""
+        if !contentType.contains("application/octet-stream"),
+           let text = String(data: raw.body, encoding: .utf8) {
+            return (raw.status, text, raw.location, headers, nil)
         }
-        return (raw.status, text, raw.location, Self.responseHeaders(raw.headers))
+        return (raw.status, "", raw.location, headers, raw.body.base64EncodedString())
     }
 
     /// Raw ECH fetch used by the local WebView verification proxy. Challenge

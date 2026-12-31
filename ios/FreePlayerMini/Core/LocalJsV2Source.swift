@@ -1215,7 +1215,7 @@ final class LocalJsV2Source: SourceAdapter {
                 }
                 let response = try await executeRequest(request, remaining: remaining,
                                                         maxResponseBytes: responseBytes)
-                let bodyBytes = response.body.utf8.count
+                let bodyBytes = response.bodyBase64.map { ($0.utf8.count * 3) / 4 } ?? response.body.utf8.count
                 guard bodyBytes <= responseBytes else {
                     throw SourceError("V2 response byte budget exceeded", kind: .parse)
                 }
@@ -1279,7 +1279,7 @@ final class LocalJsV2Source: SourceAdapter {
                 }
                 var consumed = 0
                 for response in responses {
-                    let bodyBytes = response.body.utf8.count
+                    let bodyBytes = response.bodyBase64.map { ($0.utf8.count * 3) / 4 } ?? response.body.utf8.count
                     guard bodyBytes <= perResponse, consumed + bodyBytes <= responseBytes else {
                         throw SourceError("V2 response byte budget exceeded", kind: .parse)
                     }
