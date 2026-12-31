@@ -52,7 +52,7 @@ struct OfficialSourcesView: View {
         }
         .background(FpCanvas())
         .toolbar(.hidden, for: .navigationBar)
-        .task { await load(force: registry.cachedRecommended().isEmpty) }
+        .task { await load(force: true) }
     }
 
     private func recommendedRow(_ source: RecommendedSource) -> some View {

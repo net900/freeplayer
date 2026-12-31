@@ -53,6 +53,8 @@ data class RecommendedSource(
     val adult: Boolean = false,
 )
 
+private const val RECOMMENDED_CACHE_TTL_MS = 5 * 60 * 1000L
+
 /**
  * Owns the installed source list and the one active adapter. All UI reads the
  * active adapter's capabilities and UI manifest from here; switching a source
@@ -1003,7 +1005,7 @@ class SourceRegistry(
             val now = System.currentTimeMillis()
             if (!force) {
                 if (recommendedCache.isEmpty()) loadRecommendedDisk()
-                if (recommendedCache.isNotEmpty() && now - recommendedAtMs in 0..12 * 60 * 60 * 1000L) {
+                if (recommendedCache.isNotEmpty() && now - recommendedAtMs in 0..RECOMMENDED_CACHE_TTL_MS) {
                     return@withLock Result.success(recommendedCache)
                 }
             }

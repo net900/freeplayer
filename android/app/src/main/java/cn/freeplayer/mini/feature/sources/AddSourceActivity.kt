@@ -446,7 +446,9 @@ class AddSourceActivity : BaseActivity() {
                     renderRecommended()
                 }
             }
-            val result = container.sources.fetchRecommended()
+            // Always revalidate when the user opens the recommended list; cached
+            // entries are shown above immediately while this runs.
+            val result = container.sources.fetchRecommended(force = true)
             result.onSuccess {
                 recommendedCatalog = it
                 recommended = container.sources.visibleRecommended(it)

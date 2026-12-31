@@ -758,7 +758,7 @@ final class SourceRegistry: ObservableObject {
         let now = Date().timeIntervalSince1970
         if !force {
             if recommendedCache.isEmpty { _ = cachedRecommended() }
-            if !recommendedCache.isEmpty, now - recommendedAt >= 0, now - recommendedAt < 12 * 3600 {
+            if !recommendedCache.isEmpty, now - recommendedAt >= 0, now - recommendedAt < 5 * 60 {
                 return visibleRecommendedList(recommendedCache)
             }
         }

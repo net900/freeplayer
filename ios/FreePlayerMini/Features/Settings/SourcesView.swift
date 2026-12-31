@@ -700,7 +700,7 @@ struct AddSourceView: View {
         }
         .background(FpCanvas())
         .task(id: mode) {
-            if mode == 2 { await loadRecommended() }
+            if mode == 2 { await loadRecommended(force: true) }
         }
         .onChange(of: url) { _ in
             guard mode == 0 else { return }
