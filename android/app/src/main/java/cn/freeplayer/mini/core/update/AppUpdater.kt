@@ -64,11 +64,24 @@ class AppUpdater(
         .writeTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
+    // Full APK downloads must outlive the short metadata-check timeout: a
+    // 10+ MB package on a slower mirror can take minutes, not 30 seconds.
+    private val downloadClient by lazy {
+        http.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.MINUTES)
+            .build()
+    }
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
     private val downloadMutex = Mutex()
+    private val checkMutex = Mutex()
+    @Volatile private var lastCheckedAt: Long = 0L
 
     suspend fun check(): UpdateState = withContext(Dispatchers.IO) {
+        checkMutex.withLock {
         _state.value = UpdateState.Checking
         val result = runCatching {
             var lastError: String? = null
@@ -93,8 +106,21 @@ class AppUpdater(
             }
             checkVersionFile(lastError) ?: throw IOException(lastError ?: "检查更新失败")
         }.getOrElse { UpdateState.Failed(it.message ?: "检查更新失败") }
+        lastCheckedAt = System.currentTimeMillis()
         _state.value = result
         result
+        }
+    }
+
+    /**
+     * Periodic/foreground background check. Returns null when a result was
+     * already obtained within [maxAgeMs] or no check has run yet.
+     */
+    suspend fun checkIfStale(maxAgeMs: Long = DEFAULT_CHECK_INTERVAL_MS): UpdateState? {
+        if (_state.value is UpdateState.Idle) return null
+        val age = System.currentTimeMillis() - lastCheckedAt
+        if (lastCheckedAt > 0L && age in 0 until maxAgeMs) return null
+        return check()
     }
 
     private fun parseGithubRelease(root: JSONObject): UpdateState? {
@@ -229,11 +255,20 @@ class AppUpdater(
                     if (!response.isSuccessful) return@withContext null
                     val body = response.body ?: return@withContext null
                     var received = 0
+                    var zipMagicChecked = false
                     val buffer = ByteArray(32 * 1024)
                     body.byteStream().use { input ->
                         while (received < probeBytes) {
                             val read = input.read(buffer)
                             if (read <= 0) break
+                            if (!zipMagicChecked && read >= 2) {
+                                zipMagicChecked = true
+                                // Mirrors sometimes answer 200 with an HTML error
+                                // page; only real APK/ZIP bytes may win the race.
+                                if (buffer[0] != 0x50.toByte() || buffer[1] != 0x4b.toByte()) {
+                                    return@withContext null
+                                }
+                            }
                             received += read
                         }
                     }
@@ -290,10 +325,11 @@ class AppUpdater(
                         val request = Request.Builder()
                             .url(url)
                             .header("Accept", "application/octet-stream")
+                            .header("Accept-Encoding", "identity")
                             .header("User-Agent", "FreePlayer/${BuildConfig.VERSION_NAME}")
                             .get()
                             .build()
-                        val call = http.newCall(request)
+                        val call = downloadClient.newCall(request)
                         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                             if (cause is CancellationException) runCatching { call.cancel() }
                         }
@@ -447,6 +483,7 @@ class AppUpdater(
     }
 
     companion object {
+        const val DEFAULT_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val APK_NAME = "FreePlayer-Android.apk"
         private const val APK_MIRROR =
             "https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk"

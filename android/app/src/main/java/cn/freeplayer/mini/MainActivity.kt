@@ -185,6 +185,9 @@ class MainActivity : BaseActivity() {
     override fun onResume() {
         super.onResume()
         maybeOpenSourcePicker()
+        // Background update check also runs periodically in AppContainer; this
+        // covers long-lived processes that return from background after 6h.
+        lifecycleScope.launch { runCatching { container.updater.checkIfStale() } }
     }
 
     override fun onStop() {

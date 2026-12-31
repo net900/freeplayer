@@ -17,6 +17,7 @@ struct SettingsView: View {
     @State private var showClearAll = false
     @State private var clearingAll = false
     @StateObject private var downloadStore = DownloadStore.shared
+    @ObservedObject private var appUpdates = AppUpdateCenter.shared
     @State private var showUpdate = false
     @State private var showFeedback = false
     @State private var cacheBytes: Int64 = 0
@@ -116,10 +117,19 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {}
         }
         .alert("应用更新", isPresented: $showUpdate) {
+            if let info = appUpdates.available {
+                Button("查看更新") { AppFeedback.openURL(info.htmlURL) }
+            }
             Button("打开 App Store") { AppFeedback.openURL(AppInfo.appStoreURL) }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("FreePlayer Mini 不提供自更新。iOS 版本请前往 App Store 更新，已安装版本为 \(AppInfo.version)（\(AppInfo.build)）。")
+            if let info = appUpdates.available {
+                Text("发现新版本 \(info.version)（当前 \(AppInfo.version)（\(AppInfo.build)））。\(info.changelog.isEmpty ? "" : "\n" + info.changelog)")
+            } else {
+                Text(appUpdates.statusMessage.isEmpty
+                     ? "当前版本 \(AppInfo.version)（\(AppInfo.build)）。"
+                     : "\(appUpdates.statusMessage)\n当前版本 \(AppInfo.version)（\(AppInfo.build)）。")
+            }
         }
     }
 
@@ -411,10 +421,16 @@ struct SettingsView: View {
             }
             .buttonStyle(FpCardButtonStyle())
             Button {
-                showUpdate = true
+                Task {
+                    await appUpdates.check(manual: true)
+                    showUpdate = true
+                }
             } label: {
                 HStack {
-                    Text("检查更新").fpFont(.title).foregroundStyle(FpColor.text)
+                    Text(appUpdates.checking
+                         ? "正在检查更新…"
+                         : (appUpdates.available.map { "发现新版本 \($0.version)" } ?? "检查更新"))
+                        .fpFont(.title).foregroundStyle(FpColor.text)
                     Spacer()
                     Image(systemName: FpIcons.external)
                         .font(.system(size: 14, weight: .semibold)).foregroundStyle(FpColor.text3)

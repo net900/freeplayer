@@ -13,6 +13,7 @@ struct RootView: View {
     @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var together: TogetherSession
     @ObservedObject private var echChallenge = EchChallengeCenter.shared
+    @ObservedObject private var appUpdates = AppUpdateCenter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var discoverSelectionRevision: UInt64 = 0
     @State private var showStartupChooser = false
@@ -100,6 +101,27 @@ struct RootView: View {
             guard !Task.isCancelled else { return }
             let all = Set(AppTab.allCases)
             if mountedTabs != all { mountedTabs = all }
+        }
+        .task {
+            await appUpdates.backgroundCheckIfNeeded()
+        }
+        .alert(item: Binding(
+            get: { appUpdates.prompt },
+            set: { appUpdates.prompt = $0 }
+        )) { info in
+            Alert(
+                title: Text("发现新版本 \(info.version)"),
+                message: Text(info.changelog.isEmpty
+                    ? "当前版本 \(AppInfo.version)（\(AppInfo.build)）"
+                    : info.changelog),
+                primaryButton: .default(Text("查看更新")) {
+                    AppFeedback.openURL(info.htmlURL)
+                    appUpdates.dismissPrompt()
+                },
+                secondaryButton: .cancel(Text("稍后")) {
+                    appUpdates.dismissPrompt()
+                }
+            )
         }
         .fullScreenCover(isPresented: Binding(
             get: { registry.officialPickerPresented },

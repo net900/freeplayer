@@ -8,6 +8,7 @@ struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showUpdate = false
+    @ObservedObject private var appUpdates = AppUpdateCenter.shared
     @State private var versionTaps = HiddenModeTaps()
     @State private var progressTaps = 0
     @State private var showLicenses = false
@@ -136,11 +137,16 @@ struct AboutView: View {
                     }
 
                     Button {
-                        showUpdate = true
+                        Task {
+                            await appUpdates.check(manual: true)
+                            showUpdate = true
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: FpIcons.external).font(.system(size: 13, weight: .semibold))
-                            Text("在 App Store 检查更新")
+                            Text(appUpdates.checking
+                                 ? "正在检查更新…"
+                                 : (appUpdates.available.map { "发现新版本 \($0.version)" } ?? "检查更新"))
                         }
                     }
                     .buttonStyle(FpSecondaryButtonStyle())
@@ -152,7 +158,7 @@ struct AboutView: View {
                         Text("复制版本信息")
                     }
                     .buttonStyle(FpGhostButtonStyle())
-                    Text("应用不提供自更新，所有版本升级均通过 App Store。")
+                    Text("应用不提供自更新；发现新版本后可前往 GitHub Release 或 App Store 更新。")
                         .fpFont(.micro).fontWeight(.regular)
                         .foregroundStyle(FpColor.text3)
                         .multilineTextAlignment(.center)
@@ -201,10 +207,19 @@ struct AboutView: View {
             .presentationDetents([.medium, .large])
         }
         .alert("应用更新", isPresented: $showUpdate) {
+            if let info = appUpdates.available {
+                Button("查看更新") { AppFeedback.openURL(info.htmlURL) }
+            }
             Button("打开 App Store") { AppFeedback.openURL(AppInfo.appStoreURL) }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("当前版本 \(AppInfo.version)（\(AppInfo.build)）。iOS 版本只通过 App Store 更新。")
+            if let info = appUpdates.available {
+                Text("发现新版本 \(info.version)（当前 \(AppInfo.version)（\(AppInfo.build)））。\(info.changelog.isEmpty ? "" : "\n" + info.changelog)")
+            } else {
+                Text(appUpdates.statusMessage.isEmpty
+                     ? "当前版本 \(AppInfo.version)（\(AppInfo.build)）。"
+                     : "\(appUpdates.statusMessage)\n当前版本 \(AppInfo.version)（\(AppInfo.build)）。")
+            }
         }
     }
 

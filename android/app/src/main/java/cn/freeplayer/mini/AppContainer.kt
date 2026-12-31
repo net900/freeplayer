@@ -146,9 +146,15 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
                     kotlinx.coroutines.delay(8_000)
                     runCatching { sources.syncInstalledLocalSources() }
                 }
-                launch {
-                    kotlinx.coroutines.delay(15_000)
+            }
+            launch {
+                // Background app-update check: shortly after first frame, then
+                // every six hours while the process stays alive. MainActivity
+                // also calls checkIfStale() when returning to the foreground.
+                kotlinx.coroutines.delay(8_000)
+                while (true) {
                     runCatching { updater.check() }
+                    kotlinx.coroutines.delay(cn.freeplayer.mini.core.update.AppUpdater.DEFAULT_CHECK_INTERVAL_MS)
                 }
             }
         }
