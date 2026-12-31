@@ -23,6 +23,7 @@ jobs:
             ios/FreePlayerMini/Core/JSON.swift \
             ios/FreePlayerMini/Core/Models.swift \
             ios/FreePlayerMini/Core/AdultSource.swift \
+            ios/FreePlayerMini/Core/RecommendedSources.swift \
             ios/FreePlayerMini/Core/SettingsStore.swift \
             ios/FreePlayerMini/Core/PlaybackDiagnostics.swift \
             ios/FreePlayerMini/Core/SubtitleSupport.swift \
