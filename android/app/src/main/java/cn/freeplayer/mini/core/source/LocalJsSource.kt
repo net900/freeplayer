@@ -227,46 +227,67 @@ class LocalJsSource(
             put("quality", request.quality)
             put("preview", request.preview)
         }
-        val text = fetch("play", ctx)
-        // Only explicit protocol error codes gate playback. Source row flags are
-        // informational and never hide or block returned stream URLs.
-        val upstream = runCatching { JSONObject(text) }.getOrNull()
-        upstream?.checkPlayAccess()
-        val upstreamData = upstream?.obj("data")
-        upstreamData?.checkPlayAccess()
-        val upstreamByUrl = upstreamData?.arr("list")?.objects().orEmpty()
-            .groupBy { directMediaKey(it.str("url")) }
-        val raw = parseJson("parsePlay", text, ctx)
-        raw?.checkPlayAccess()
-        if (raw == null) throw SourceException(message = "源没有返回播放地址", kind = SourceException.Kind.BUSINESS)
-        val entries = raw.arr("streams")?.objects().orEmpty().ifEmpty { listOf(raw) }
-        val seen = HashSet<HttpUrl>()
-        val streams = entries.mapIndexedNotNull { index, entry ->
-            val url = entry.str("url").ifEmpty { entry.str("play_url") }
-            val key = directMediaKey(url) ?: return@mapIndexedNotNull null
-            if (!seen.add(key)) return@mapIndexedNotNull null
-            val upstreamRow = upstreamByUrl[key]?.firstOrNull { it.str("url") == url }
-            val container = entry.str("container").ifEmpty { upstreamRow?.str("container").orEmpty() }
-            val mime = entry.str("mime_type").ifEmpty { upstreamRow?.str("mime_type").orEmpty() }
-            val height = entry.int("height").takeIf { it > 0 }
-                ?: entry.str("name").filter { it.isDigit() }.toIntOrNull()
-                ?: 0
-            Stream(
-                id = index.toString(),
-                quality = entry.str("name").ifEmpty { if (height > 0) "${height}P" else "自动" },
-                height = height,
-                width = entry.int("width"),
-                bandwidth = entry.int("bandwidth"),
-                codec = entry.str("codec").ifEmpty { upstreamRow?.str("codec").orEmpty() },
-                container = container,
-                url = url,
-                mimeType = directMediaMime(mime, container, key),
-                extra = entry.obj("extra"),
-            )
-        }.sortedByDescending { it.height }
-        if (streams.isEmpty()) {
-            throw SourceException(message = "源没有返回可用清晰度", kind = SourceException.Kind.BUSINESS)
+        // Some CDNs bind a signed URL to the requesting IP (whip=). When the
+        // play API returns such a URL but the media edge sees a different
+        // egress IP (Wi-Fi NAT / dual path), the CDN answers 403 "the source
+        // ip is forbidden". Probe it once; if it is rejected, ask the play
+        // API again because it also returns non-IP-bound auth_key URLs.
+        val allowProbe = request.skipWarm
+        var attempts = 0
+        var chosenRaw: JSONObject? = null
+        var chosenStreams: List<Stream>? = null
+        while (true) {
+            val text = fetch("play", ctx)
+            // Only explicit protocol error codes gate playback. Source row flags are
+            // informational and never hide or block returned stream URLs.
+            val upstream = runCatching { JSONObject(text) }.getOrNull()
+            upstream?.checkPlayAccess()
+            val upstreamData = upstream?.obj("data")
+            upstreamData?.checkPlayAccess()
+            val upstreamByUrl = upstreamData?.arr("list")?.objects().orEmpty()
+                .groupBy { directMediaKey(it.str("url")) }
+            val raw = parseJson("parsePlay", text, ctx)
+            raw?.checkPlayAccess()
+            if (raw == null) throw SourceException(message = "源没有返回播放地址", kind = SourceException.Kind.BUSINESS)
+            val entries = raw.arr("streams")?.objects().orEmpty().ifEmpty { listOf(raw) }
+            val seen = HashSet<HttpUrl>()
+            val parsedStreams = entries.mapIndexedNotNull { index, entry ->
+                val url = entry.str("url").ifEmpty { entry.str("play_url") }
+                val key = directMediaKey(url) ?: return@mapIndexedNotNull null
+                if (!seen.add(key)) return@mapIndexedNotNull null
+                val upstreamRow = upstreamByUrl[key]?.firstOrNull { it.str("url") == url }
+                val container = entry.str("container").ifEmpty { upstreamRow?.str("container").orEmpty() }
+                val mime = entry.str("mime_type").ifEmpty { upstreamRow?.str("mime_type").orEmpty() }
+                val height = entry.int("height").takeIf { it > 0 }
+                    ?: entry.str("name").filter { it.isDigit() }.toIntOrNull()
+                    ?: 0
+                Stream(
+                    id = index.toString(),
+                    quality = entry.str("name").ifEmpty { if (height > 0) "${height}P" else "自动" },
+                    height = height,
+                    width = entry.int("width"),
+                    bandwidth = entry.int("bandwidth"),
+                    codec = entry.str("codec").ifEmpty { upstreamRow?.str("codec").orEmpty() },
+                    container = container,
+                    url = url,
+                    mimeType = directMediaMime(mime, container, key),
+                    extra = entry.obj("extra"),
+                )
+            }.sortedByDescending { it.height }
+            if (parsedStreams.isEmpty()) {
+                throw SourceException(message = "源没有返回可用清晰度", kind = SourceException.Kind.BUSINESS)
+            }
+            val unbound = parsedStreams.filterNot { isIpBoundMediaUrl(it.url) }
+            val preferred = if (unbound.isNotEmpty()) unbound else parsedStreams
+            chosenRaw = raw
+            chosenStreams = preferred
+            if (!allowProbe || unbound.isNotEmpty() || attempts >= 2) break
+            val probe = probeIpBoundMedia(preferred.first().url)
+            if (probe != false) break
+            attempts++
         }
+        val raw = chosenRaw!!
+        val streams = chosenStreams!!
         val next = cached?.episodes?.let { list ->
             val index = list.indexOfFirst { it.id == episodeId }
             if (index >= 0 && index + 1 < list.size) list[index + 1].id else ""
@@ -284,6 +305,32 @@ class LocalJsSource(
             skipSegments = cn.freeplayer.mini.core.model.SkipSegment.listFrom(raw),
             mediaHeaders = mediaPlaybackHeaders(streams.first().url),
         )
+    }
+
+    internal fun isIpBoundMediaUrl(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return parsed.queryParameter("whip")?.isNotEmpty() == true
+    }
+
+    /** true = edge accepts the URL, false = rejected (4xx), null = inconclusive. */
+    private suspend fun probeIpBoundMedia(url: String, force: Boolean = false): Boolean? {
+        if (!force && !isIpBoundMediaUrl(url)) return true
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if (!allowedTarget(parsed)) return null
+        val headers = mediaPlaybackHeaders(url)
+        val request = Request.Builder().url(parsed).header("Range", "bytes=0-0").apply {
+            headers.forEach { (key, value) -> runCatching { header(key, value) } }
+        }.get().build()
+        val response = kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+            awaitSourceCall(client.newCall(request))
+        } ?: return null
+        return response.use { res ->
+            when (res.code) {
+                in 200..399 -> true
+                in 400..499 -> false
+                else -> null
+            }
+        }
     }
 
     private suspend fun mediaPlaybackHeaders(mediaUrl: String): Map<String, String> {

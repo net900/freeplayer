@@ -102,6 +102,7 @@ final class LocalJsV2Source: SourceAdapter {
     private var policy: V2HttpPolicy
     private var mediaHeaders: [String: String] = [:]
     private var echDomains: Set<String> = []
+    private var echFallback = true
     private var fixtureTransport: LocalJsV2Transport?
     private var engine: V2ScriptEngine?
     private var engineTask: Task<V2ScriptEngine, Error>?
@@ -264,8 +265,17 @@ final class LocalJsV2Source: SourceAdapter {
         }
         if let ech = raw.obj("ech"), ech.bool("enabled") {
             echDomains = try V2HttpPolicy.echDomains(raw, policy: policy)
+            if let fallback = ech["fallback"] {
+                guard let flag = fallback as? Bool else {
+                    throw SourceError("Invalid V2 manifest ech fallback", kind: .parse)
+                }
+                echFallback = flag
+            } else {
+                echFallback = true
+            }
         } else {
             echDomains = []
+            echFallback = true
         }
         if pilot == nil && !probeMode && !echDomains.isEmpty {
             V2EchClient.shared.prewarm(hosts: echDomains)
@@ -1292,6 +1302,7 @@ final class LocalJsV2Source: SourceAdapter {
         guard enabled else { return request }
         var copy = request
         copy.ech = true
+        copy.echFallback = echFallback
         return copy
     }
 

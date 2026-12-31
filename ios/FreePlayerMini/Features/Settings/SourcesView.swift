@@ -582,7 +582,7 @@ struct AddSourceView: View {
                     if mode == 2 {
                         recommendedContent
                     } else if mode == 0 {
-                        Text("填写 HTTPS SourceProtocol 网关地址，或直接填写以 .js 结尾的 V2/本地 JS 脚本地址；下载脚本时会校验同目录 .sha256 文件。")
+                        Text("填写 HTTPS SourceProtocol 网关地址，或直接填写以 .js 结尾的 V2/本地 JS 脚本地址。")
                             .fpFont(.body).foregroundStyle(FpColor.text2)
                         TextField("https://example.com 或 https://…/source.js", text: $url)
                             .keyboardType(.URL)

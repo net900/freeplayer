@@ -109,7 +109,7 @@ function cleanCover(raw) {
     var u = trim(txt(raw));
     if (!u) return '';
     if (u.charAt(0) === '/') u = IMAGE_ORIGIN + u;
-    if (/^https?:\/\/pic\.bnghgs\.cn\//i.test(u)) {
+    if (/^https?:\/\/pic\.(?:bnghgs|efzstic|aluxvl)\.cn\//i.test(u)) {
         var q = u.indexOf('?');
         if (q >= 0) u = u.substring(0, q);
     }
@@ -1623,12 +1623,21 @@ function resumeInner(state, response) {
 
 return {
     manifest: {
-        id: SOURCE_ID, name: '黄果短剧', protocol: '2', version: '1.0.2',
+        id: SOURCE_ID, name: '黄果短剧', protocol: '2', version: '1.0.3',
         short_drama: true,
         extra: { short_drama: true },
         policy: {
             origins: ['https://d2f1636icqru0f.cloudfront.net', 'https://d2prlw64zv3q3a.cloudfront.net'],
-            media_domains: ['bustvg.cn', 'bnghgs.cn']
+            media_domains: ['bustvg.cn', 'bnghgs.cn', 'aluxvl.cn', 'efzstic.cn']
+        },
+        images: {
+            decrypt: [{
+                hosts: ['bnghgs.cn', 'aluxvl.cn', 'efzstic.cn'],
+                algorithm: 'aes-128-cbc',
+                padding: 'none',
+                key: 'f5d965df75336270',
+                iv: '97b60394abc2fbe1'
+            }]
         },
         ui: {
             default_page: 'home.feed',

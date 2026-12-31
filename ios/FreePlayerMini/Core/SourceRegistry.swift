@@ -804,14 +804,6 @@ final class SourceRegistry: ObservableObject {
         case "local-js":
             guard !source.packageUrl.isEmpty else { throw SourceError("推荐源没有下载地址") }
             let bytes = try await downloadBytes(source.packageUrl, maxBytes: 2 * 1024 * 1024)
-            if !source.packageSha256.isEmpty,
-               !SourceHashes.matches(bytes, expected: source.packageSha256) {
-                throw SourceError("源包 SHA-256 与目录校验值不匹配")
-            }
-            let sidecar = await fetchSidecarSha(source.packageUrl)
-            if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
-                throw SourceError("源包 SHA-256 与校验文件不匹配")
-            }
             guard let script = String(data: bytes, encoding: .utf8) else {
                 throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
             }
@@ -835,10 +827,6 @@ final class SourceRegistry: ObservableObject {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw SourceError("地址不能为空") }
         let bytes = try await downloadBytes(trimmed, maxBytes: 2 * 1024 * 1024)
-        let sidecar = await fetchSidecarSha(trimmed)
-        if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
-            throw SourceError("源脚本 SHA-256 与校验文件不一致")
-        }
         guard let script = String(data: bytes, encoding: .utf8) else {
             throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
         }
@@ -850,10 +838,6 @@ final class SourceRegistry: ObservableObject {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw SourceError("地址不能为空") }
         let bytes = try await downloadBytes(trimmed, maxBytes: 2 * 1024 * 1024)
-        let sidecar = await fetchSidecarSha(trimmed)
-        if let sidecar, !SourceHashes.matches(bytes, expected: sidecar) {
-            throw SourceError("源脚本 SHA-256 与校验文件不一致")
-        }
         guard let script = String(data: bytes, encoding: .utf8) else {
             throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
         }
@@ -1043,14 +1027,7 @@ final class SourceRegistry: ObservableObject {
             return true
         }
         let current = currentScriptBytes(existing)
-        let announced = await fetchSidecarSha(record.packageUrl)
-        if let announced, let current, SourceHashes.matches(current, expected: announced) {
-            return false
-        }
         let bytes = try await downloadBytes(record.packageUrl, maxBytes: 2 * 1024 * 1024)
-        if let announced, !SourceHashes.matches(bytes, expected: announced) {
-            throw SourceError("源脚本 SHA-256 与校验文件不一致")
-        }
         if let current, SourceHashes.equivalent(bytes, current) { return false }
         guard let scriptRaw = String(data: bytes, encoding: .utf8) else {
             throw SourceError("源脚本不是 UTF-8 文本", kind: .parse)
@@ -1102,9 +1079,6 @@ final class SourceRegistry: ObservableObject {
            let current, let bundled = bundledScript(manifestId: manifest.id),
            SourceHashes.equivalent(Data(bundled.utf8), current) {
             return false
-        }
-        if let announced = await fetchSidecarSha(record.packageUrl) {
-            return current == nil || !SourceHashes.matches(current!, expected: announced)
         }
         guard let bytes = try? await downloadBytes(record.packageUrl, maxBytes: 2 * 1024 * 1024) else {
             return false
@@ -1179,10 +1153,7 @@ final class SourceRegistry: ObservableObject {
         var bytes: Data?
         if !record.packageUrl.isEmpty,
            let downloaded = try? await downloadBytes(record.packageUrl, maxBytes: 2 * 1024 * 1024) {
-            let sidecar = await fetchSidecarSha(record.packageUrl)
-            if sidecar == nil || SourceHashes.matches(downloaded, expected: sidecar!) {
-                bytes = downloaded
-            }
+            bytes = downloaded
         }
         if bytes == nil {
             var ids = [record.id]
@@ -1248,16 +1219,6 @@ final class SourceRegistry: ObservableObject {
         guard !data.isEmpty else { throw SourceError("下载为空", kind: .parse) }
         guard data.count <= maxBytes else { throw SourceError("下载内容过大", kind: .parse) }
         return data
-    }
-
-    private func fetchSidecarSha(_ packageUrl: String) async -> String? {
-        guard let url = SourceHashes.sidecarURL(for: packageUrl) else { return nil }
-        var request = URLRequest(url: url)
-        request.setValue("text/plain, */*", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await http.send(request, timeout: 8, cookieStore: nil, retries: 0),
-              (200...299).contains(response.statusCode), data.count <= 8192,
-              let text = String(data: data, encoding: .utf8) else { return nil }
-        return SourceHashes.parseSidecar(text)
     }
 
     // MARK: - internals

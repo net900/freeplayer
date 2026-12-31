@@ -170,6 +170,8 @@ pub struct V2HttpPolicy {
     /// Per-source hosts allowed to use the DoH + ECH transport. Empty by
     /// default; filled only from a validated `manifest.ech` declaration.
     ech_domains: HashSet<String>,
+    /// Manifest `ech.fallback` (default true): allow direct HTTPS if ECH fails.
+    ech_fallback: bool,
 }
 
 impl V2HttpPolicy {
@@ -184,6 +186,7 @@ impl V2HttpPolicy {
             headers: HashSet::from([ACCEPT, CONTENT_TYPE]),
             media_headers: BTreeMap::new(),
             ech_domains: HashSet::new(),
+            ech_fallback: true,
         })
     }
 
@@ -200,6 +203,7 @@ impl V2HttpPolicy {
             headers: HashSet::new(),
             media_headers: BTreeMap::new(),
             ech_domains: HashSet::new(),
+            ech_fallback: true,
         }
     }
 
@@ -466,6 +470,7 @@ impl V2HttpPolicy {
             headers,
             body,
             ech,
+            ech_fallback: self.ech_fallback,
         })
     }
 }
@@ -557,6 +562,7 @@ struct RequestWire {
 }
 
 /// A request that passed the host's V2 policy. Only the adapter constructs it.
+#[derive(Clone)]
 pub struct V2HttpRequest {
     method: reqwest::Method,
     url: Url,
@@ -564,6 +570,7 @@ pub struct V2HttpRequest {
     headers: HeaderMap,
     body: Option<Vec<u8>>,
     ech: bool,
+    ech_fallback: bool,
 }
 
 impl V2HttpRequest {
@@ -581,6 +588,9 @@ impl V2HttpRequest {
     }
     pub fn uses_ech(&self) -> bool {
         self.ech
+    }
+    fn ech_fallback(&self) -> bool {
+        self.ech_fallback
     }
 }
 
@@ -648,6 +658,168 @@ impl V2ReqwestTransport {
     }
 }
 
+impl V2ReqwestTransport {
+    async fn send_direct_request(
+        &self,
+        request: &V2HttpRequest,
+        timeout: Duration,
+    ) -> Result<V2HttpResponse, V2Error> {
+        let mut method = request.method.clone();
+        let mut url = request.url.clone();
+        let mut headers = request.headers.clone();
+        let mut body = request.body.clone();
+        let mut redirects = 0u8;
+        loop {
+            let mut builder = self
+                .client
+                .request(method.clone(), url.clone())
+                .headers(headers.clone())
+                .timeout(timeout);
+            if let Some(bytes) = body.clone() {
+                builder = builder.body(bytes);
+            }
+            let mut response = builder.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    V2Error::host("V2 HTTP 请求超时")
+                } else {
+                    V2Error::host("V2 HTTP request failed")
+                }
+            })?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if redirects >= 5 {
+                    return Err(V2Error::host("V2 HTTP too many redirects"));
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if location.is_empty() {
+                    validate_status(status)?;
+                    return Err(V2Error::host("V2 HTTP redirect location is missing"));
+                }
+                let next = url
+                    .join(&location)
+                    .map_err(|_| V2Error::host("V2 HTTP redirect location is invalid"))?;
+                if next.scheme() != url.scheme()
+                    || next.host_str() != url.host_str()
+                    || next.port_or_known_default() != url.port_or_known_default()
+                {
+                    return Err(V2Error::host(
+                        "V2 HTTP cross-origin redirects are forbidden",
+                    ));
+                }
+                if status == 303
+                    || ((status == 301 || status == 302) && method == reqwest::Method::POST)
+                {
+                    method = reqwest::Method::GET;
+                    body = None;
+                    headers.remove(reqwest::header::CONTENT_TYPE);
+                    headers.remove(reqwest::header::CONTENT_LENGTH);
+                }
+                url = next;
+                redirects += 1;
+                continue;
+            }
+            validate_status(status)?;
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+            {
+                return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| V2Error::host("could not read V2 HTTP response"))?
+            {
+                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                    return Err(V2Error::host("V2 HTTP response exceeds size limit"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8(bytes)
+                .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
+            return Ok(V2HttpResponse { status, body });
+        }
+    }
+}
+
+fn ech_route_key(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn ech_routes() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static ROUTES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    ROUTES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn ech_prefers_direct(host: &str) -> bool {
+    let routes = ech_routes();
+    let key = ech_route_key(host);
+    if key.is_empty() {
+        return false;
+    }
+    if let Ok(mut map) = routes.lock() {
+        if let Some(until) = map.get(&key).copied() {
+            if until > std::time::Instant::now() {
+                return true;
+            }
+            map.remove(&key);
+        }
+    }
+    false
+}
+
+fn ech_mark_direct(host: &str) {
+    let routes = ech_routes();
+    let key = ech_route_key(host);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = routes.lock() {
+        map.insert(
+            key,
+            std::time::Instant::now() + Duration::from_secs(600),
+        );
+        if map.len() > 64 {
+            let now = std::time::Instant::now();
+            map.retain(|_, until| *until > now);
+        }
+    }
+}
+
+fn ech_mark_ech(host: &str) {
+    let routes = ech_routes();
+    let key = ech_route_key(host);
+    if let Ok(mut map) = routes.lock() {
+        map.remove(&key);
+    }
+}
+
+/// native-ech answers a failed local MITM fetch with a plain-text 502 whose
+/// body starts with its own error ("doh ...", "tcp connect: ...", "tls ...").
+fn ech_gateway_failure(status: u16, body: &str) -> bool {
+    if status != 502 || body.is_empty() || body.len() > 4096 {
+        return false;
+    }
+    let text = body.trim().to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "doh ", "doh_", "dns ", "tcp ", "ssl ", "tls ", "local tls", "upstream",
+        "connect ", "dial ", "handshake", "ech ", "http/2", "non-200 doh",
+        "no usable", "rcode",
+    ];
+    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+        || text.contains("dns_nxdomain")
+        || text.contains("ech_rejected")
+        || text.contains("retry_configs")
+}
+
 impl V2HttpTransport for V2ReqwestTransport {
     fn send<'a>(
         &'a self,
@@ -676,107 +848,55 @@ impl V2HttpTransport for V2ReqwestTransport {
                 request.url.authority(),
                 request.url.path()
             );
-            if request.uses_ech() {
-                let response = self.ech.as_ref().clone().send(request, timeout).await?;
+            let log = |mode: &str, response: &V2HttpResponse| {
                 if std::env::var_os("FP_V2_LOG").is_some() {
                     eprintln!(
-                        "v2 {} {} -> {} {} bytes (ech)",
+                        "v2 {} {} -> {} {} bytes ({mode})",
                         log_method,
                         log_url,
                         response.status,
                         response.body.len()
                     );
                 }
-                return Ok(response);
+            };
+            if request.uses_ech() {
+                let host = request.url.host_str().unwrap_or("").to_string();
+                if ech_prefers_direct(&host) {
+                    if let Ok(response) = self.send_direct_request(&request, timeout).await {
+                        log("direct", &response);
+                        return Ok(response);
+                    }
+                    ech_mark_ech(&host);
+                }
+                let ech_result = match self.ech.as_ref().clone().send(request.clone(), timeout).await {
+                    Ok(response) if ech_gateway_failure(response.status, &response.body) => {
+                        Err(V2Error::host("V2 ECH gateway upstream failed"))
+                    }
+                    Ok(response) => Ok(response),
+                    Err(error) => Err(error),
+                };
+                match ech_result {
+                    Ok(response) => {
+                        ech_mark_ech(&host);
+                        log("ech", &response);
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        let verification = matches!(&error, V2Error::Host(message) if message.contains("安全验证"));
+                        if request.ech_fallback() && !verification {
+                            if let Ok(response) = self.send_direct_request(&request, timeout).await {
+                                ech_mark_direct(&host);
+                                log("direct", &response);
+                                return Ok(response);
+                            }
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            let mut method = request.method;
-            let mut url = request.url;
-            let mut headers = request.headers;
-            let mut body = request.body;
-            let mut redirects = 0u8;
-            loop {
-                let mut builder = self
-                    .client
-                    .request(method.clone(), url.clone())
-                    .headers(headers.clone())
-                    .timeout(timeout);
-                if let Some(bytes) = body.clone() {
-                    builder = builder.body(bytes);
-                }
-                let mut response = builder
-                    .send()
-                    .await
-                    .map_err(|_| V2Error::host("V2 HTTP request failed"))?;
-                let status = response.status().as_u16();
-                if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    if redirects >= 5 {
-                        return Err(V2Error::host("V2 HTTP too many redirects"));
-                    }
-                    let location = response
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if location.is_empty() {
-                        validate_status(status)?;
-                        return Err(V2Error::host("V2 HTTP redirect location is missing"));
-                    }
-                    let next = url
-                        .join(&location)
-                        .map_err(|_| V2Error::host("V2 HTTP redirect location is invalid"))?;
-                    if next.scheme() != url.scheme()
-                        || next.host_str() != url.host_str()
-                        || next.port_or_known_default() != url.port_or_known_default()
-                    {
-                        return Err(V2Error::host(
-                            "V2 HTTP cross-origin redirects are forbidden",
-                        ));
-                    }
-                    if status == 303
-                        || ((status == 301 || status == 302) && method == reqwest::Method::POST)
-                    {
-                        method = reqwest::Method::GET;
-                        body = None;
-                        headers.remove(reqwest::header::CONTENT_TYPE);
-                        headers.remove(reqwest::header::CONTENT_LENGTH);
-                    }
-                    url = next;
-                    redirects += 1;
-                    continue;
-                }
-                validate_status(status)?;
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-                {
-                    return Err(V2Error::host("V2 HTTP response exceeds size limit"));
-                }
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|_| V2Error::host("could not read V2 HTTP response"))?
-                {
-                    if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-                        return Err(V2Error::host("V2 HTTP response exceeds size limit"));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                let body = String::from_utf8(bytes)
-                    .map_err(|_| V2Error::host("V2 HTTP response is not UTF-8"))?;
-                if std::env::var_os("FP_V2_LOG").is_some() {
-                    eprintln!(
-                        "v2 {} {} -> {} {} bytes",
-                        log_method,
-                        log_url,
-                        status,
-                        body.len()
-                    );
-                }
-                return Ok(V2HttpResponse { status, body });
-            }
+            let response = self.send_direct_request(&request, timeout).await?;
+            log("direct", &response);
+            Ok(response)
         })
     }
 
@@ -917,6 +1037,12 @@ struct EchDeclaration {
     enabled: bool,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default = "default_ech_fallback")]
+    fallback: bool,
+}
+
+fn default_ech_fallback() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -1092,7 +1218,7 @@ impl LocalV2Source {
                 "V2 play capability requires a host media allowlist",
             ));
         }
-        let ech_domains = validate_ech_declaration(m.ech.as_ref(), &policy)?;
+        let (ech_domains, ech_fallback) = validate_ech_declaration(m.ech.as_ref(), &policy)?;
         if !ech_domains.is_empty() && !transport.ech_supported() {
             return Err(V2Error::host(
                 "V2 ECH transport is not configured for this plugin",
@@ -1106,6 +1232,7 @@ impl LocalV2Source {
             limits.request = limits.request.max(std::time::Duration::from_secs(200));
         }
         policy.ech_domains = ech_domains;
+        policy.ech_fallback = ech_fallback;
         Ok(Self {
             worker,
             ui: m.ui.as_ref().map(UIManifest::from_json).unwrap_or_default(),
@@ -2224,12 +2351,12 @@ impl LocalV2Source {
 fn validate_ech_declaration(
     declaration: Option<&EchDeclaration>,
     policy: &V2HttpPolicy,
-) -> Result<HashSet<String>, V2Error> {
+) -> Result<(HashSet<String>, bool), V2Error> {
     let Some(declaration) = declaration else {
-        return Ok(HashSet::new());
+        return Ok((HashSet::new(), true));
     };
     if !declaration.enabled {
-        return Ok(HashSet::new());
+        return Ok((HashSet::new(), true));
     }
     if declaration.domains.is_empty() || declaration.domains.len() > 16 {
         return Err(V2Error::host("invalid V2 manifest ech domains"));
@@ -2244,7 +2371,7 @@ fn validate_ech_declaration(
         }
         domains.insert(domain);
     }
-    Ok(domains)
+    Ok((domains, declaration.fallback))
 }
 
 fn json_argument(raw: &str) -> String {

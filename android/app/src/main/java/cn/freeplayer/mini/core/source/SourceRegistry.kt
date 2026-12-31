@@ -522,11 +522,6 @@ class SourceRegistry(
             val bytes = download(trimmed)
             if (bytes.isEmpty()) throw SourceException("源脚本为空")
             if (bytes.size > 2 * 1024 * 1024) throw SourceException("源脚本超过 2 MB")
-            val announced = fetchSidecarSha(trimmed)
-                ?: throw SourceException("远程 JS 源需要提供 .sha256 校验文件")
-            if (!scriptSha256Matches(bytes, announced)) {
-                throw SourceException("源脚本 SHA-256 校验失败")
-            }
             val script = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
             installLocalScript(
                 sourceName = "",
@@ -614,17 +609,12 @@ class SourceRegistry(
                         if (source.packageUrl.isEmpty()) throw SourceException("推荐源没有下载地址")
                         val bytes = download(source.packageUrl)
                         if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) throw SourceException("JS 源过大")
-                        // Verify against the script's own .sha256 sidecar, not
-                        // the recommendation API's package_sha256 field (which
-                        // can lag behind an in-place script update).
-                        val sidecar = fetchSidecarSha(source.packageUrl)
-                        if (sidecar != null && !scriptSha256Matches(bytes, sidecar)) {
-                            throw SourceException("源包 SHA-256 与校验文件不匹配")
-                        }
+                        // Scripts are validated by parsing after download; cloud
+                        // sidecars/catalog hashes are not a hard gate.
                         val actual = sha256(bytes)
                         installLocalScript(
                             sourceName = source.name,
-                            script = String(bytes, Charsets.UTF_8).removePrefix("﻿"),
+                            script = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF"),
                             packageUrl = source.packageUrl,
                             packageSha256 = actual,
                             packageVersion = source.packageVersion,
@@ -862,24 +852,16 @@ class SourceRegistry(
 
     /**
      * Downloads, validates and atomically replaces one installed local JS source.
-     * The tiny `<script>.sha256` sidecar is checked first so an unchanged source
-     * costs one small request instead of re-downloading the whole script; old
-     * servers without a sidecar fall back to downloading and hashing the script.
+     * Script bytes are compared with the installed copy; no external SHA-256
+     * sidecar or catalog digest is required.
      */
     suspend fun updateLocalJsSource(record: SourceRecord): Boolean = withContext(Dispatchers.IO) {
         if (record.kind != SourceKind.LOCAL_JS) throw SourceException("只有本地 JS 源支持脚本更新")
         if (record.packageUrl.isBlank()) throw SourceException("此源没有脚本地址，无法在线更新")
         val currentBytes = currentScriptBytes(record)
-        val announcedSha = fetchSidecarSha(record.packageUrl)
-        if (announcedSha != null && currentBytes != null && scriptSha256Matches(currentBytes, announcedSha)) {
-            return@withContext false
-        }
         val bytes = download(record.packageUrl)
         if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) throw SourceException("JS 源过大")
         val sha = sha256(bytes)
-        if (announcedSha != null && !scriptSha256Matches(bytes, announcedSha)) {
-            throw SourceException("源脚本 SHA-256 与校验文件不一致")
-        }
         if (currentBytes != null && scriptBytesEquivalent(bytes, currentBytes)) return@withContext false
         val script = String(bytes, Charsets.UTF_8)
         val validated = validateLocalScript(record, script)
@@ -897,7 +879,7 @@ class SourceRegistry(
     /**
      * Background pass for installed local JS sources. Startup already uses the
      * cached local file; this silently compares the cloud copy and replaces the
-     * core only when its SHA-256 differs and the new script validates. The
+     * core only when its content differs and the new script validates. The
      * active source is re-selected only when playback is not running; otherwise
      * the new file takes effect on the next launch or manual reload.
      */
@@ -1073,43 +1055,10 @@ class SourceRegistry(
     suspend fun checkJsUpdate(record: SourceRecord): Boolean = withContext(Dispatchers.IO) {
         if (record.kind != SourceKind.LOCAL_JS || record.packageUrl.isEmpty()) return@withContext false
         val currentBytes = currentScriptBytes(record)
-        val announcedSha = fetchSidecarSha(record.packageUrl)
-        if (announcedSha != null) {
-            return@withContext currentBytes == null || !scriptSha256Matches(currentBytes, announcedSha)
-        }
         runCatching {
             val bytes = download(record.packageUrl)
             currentBytes == null || !scriptBytesEquivalent(bytes, currentBytes)
         }.getOrDefault(false)
-    }
-
-    /** `<script>.sha256` beside the script; query/fragment, if any, are preserved. */
-    private fun sidecarUrl(url: String): String? {
-        val trimmed = url.trim()
-        if (trimmed.isEmpty()) return null
-        val cut = trimmed.indexOfFirst { it == '?' || it == '#' }
-            .let { if (it < 0) trimmed.length else it }
-        if (cut == 0) return null
-        return trimmed.substring(0, cut) + ".sha256" + trimmed.substring(cut)
-    }
-
-    /** Reads a sha256sum-style or bare-hex sidecar. Returns null when absent/invalid. */
-    private fun fetchSidecarSha(url: String): String? {
-        val sidecar = sidecarUrl(url) ?: return null
-        val parsed = sidecar.toHttpUrlOrNull() ?: return null
-        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
-        if (!BuildConfig.DEBUG && (parsed.scheme != "https" || parsed.port != 443)) return null
-        return try {
-            val request = Request.Builder().url(parsed).header("Accept", "text/plain, */*").get().build()
-            packageClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body ?: return null
-                val bytes = body.readBytesBounded(8L * 1024)
-                parseSha256Sidecar(String(bytes, Charsets.UTF_8))
-            }
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private suspend fun loadScript(record: SourceRecord): String = withContext(Dispatchers.IO) {
@@ -1183,7 +1132,6 @@ class SourceRegistry(
 
     companion object {
         val KEY_CAPS = listOf(Cap.DANMAKU, Cap.COMMENTS, Cap.LIKE, Cap.FAVORITE, Cap.FOLLOW, Cap.RESERVE, Cap.AUTH)
-        private val SHA256_HEX = Regex("[0-9a-fA-F]{64}")
     }
 }
 
@@ -1195,39 +1143,9 @@ class SourceRegistry(
  * origin/header policy.
  */
 /** Accept a bare 64-hex digest or the first digest in `sha256sum` style output. */
-internal fun parseSha256Sidecar(text: String): String? =
-    SHA256_SIDECAR.find(text)?.value?.lowercase()
-
-private val SHA256_SIDECAR = Regex("(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
-private val SHA256_HEX_FULL = Regex("[0-9a-fA-F]{64}")
-
-/**
- * Sidecars are hashes of the Git blob (LF), while static hosts may serve the
- * same script with CRLF line endings. Accept either the deployed bytes or the
- * LF-normalized form so content verification cannot fail on line endings alone.
- */
-internal fun scriptSha256Matches(bytes: ByteArray, expected: String): Boolean {
-    val wanted = expected.trim()
-    if (!SHA256_HEX_FULL.matches(wanted)) return false
-    if (sha256HexBytes(bytes).equals(wanted, ignoreCase = true)) return true
-    if (sha256HexBytes(lfNormalizedBytes(bytes)).equals(wanted, ignoreCase = true)) return true
-    return sha256HexBytes(crlfNormalizedBytes(bytes)).equals(wanted, ignoreCase = true)
-}
-
 internal fun scriptBytesEquivalent(left: ByteArray, right: ByteArray): Boolean =
     left.contentEquals(right) ||
         sha256HexBytes(lfNormalizedBytes(left)) == sha256HexBytes(lfNormalizedBytes(right))
-
-private fun crlfNormalizedBytes(bytes: ByteArray): ByteArray {
-    val out = java.io.ByteArrayOutputStream(bytes.size + 16)
-    for (index in bytes.indices) {
-        if (bytes[index] == '\n'.code.toByte() && (index == 0 || bytes[index - 1] != '\r'.code.toByte())) {
-            out.write('\r'.code)
-        }
-        out.write(bytes[index].toInt() and 0xff)
-    }
-    return out.toByteArray()
-}
 
 private fun lfNormalizedBytes(bytes: ByteArray): ByteArray {
     if (bytes.none { it == '\r'.code.toByte() }) return bytes

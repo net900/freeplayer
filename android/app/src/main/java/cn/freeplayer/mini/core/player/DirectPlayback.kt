@@ -66,10 +66,35 @@ internal class DirectMedia(
 
     val item: MediaItem = MediaItem.Builder().setMediaId(mediaId).setUri(stream.url).setMimeType(stream.mimeType).build()
 
-    fun mediaSource(): MediaSource {
-        if (stream.container.equals("hls", true) ||
-            stream.mimeType.equals("application/vnd.apple.mpegurl", true)) {
-            val headers = HashMap(plan.mediaHeaders)
+    /**
+     * [containerOverride] is a one-shot retry after Media3 reported an
+     * unrecognized container: "hls" forces HLS, "mp4" forces progressive MP4.
+     * Without an override, a URL ending in .m3u8 is treated as HLS even if a
+     * source manifest mislabeled it mp4.
+     */
+    fun mediaSource(containerOverride: String? = null): MediaSource {
+        val declaredHls = stream.container.equals("hls", true) ||
+            stream.mimeType.equals("application/vnd.apple.mpegurl", true)
+        val urlLooksHls = stream.url.substringBefore('?').substringBefore('#')
+            .endsWith(".m3u8", ignoreCase = true)
+        val hls = when (containerOverride) {
+            "hls" -> true
+            "mp4" -> false
+            else -> declaredHls || urlLooksHls
+        }
+        val item = MediaItem.Builder()
+            .setMediaId(item.mediaId)
+            .setUri(stream.url)
+            .setMimeType(if (hls) "application/vnd.apple.mpegurl" else "video/mp4")
+            .build()
+        if (hls && (stream.decryption?.required != true && !plan.decryption.required)) {
+            val headers = HashMap<String, String>()
+            headers["Accept-Encoding"] = "identity"
+            for ((name, value) in plan.mediaHeaders) {
+                if (name.lowercase(Locale.ROOT) in FIXED_MEDIA_HEADERS) continue
+                if (value.length > 2048 || value.any { it < ' ' || it == '' }) continue
+                headers[name] = value
+            }
             val manifestUserAgent = plan.mediaHeaders.entries
                 .firstOrNull { it.key.equals("User-Agent", true) }?.value
             val factory = DefaultHttpDataSource.Factory()

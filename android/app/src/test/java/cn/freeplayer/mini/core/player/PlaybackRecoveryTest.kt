@@ -155,6 +155,19 @@ class PlaybackRecoveryTest {
         assertTrue(PlaybackRefreshBudget().tryAcquire())
     }
 
+    @Test fun ipBoundForbiddenAllowsOneExtraRefreshAndExplainsTheMismatch() {
+        val error = http(403, "the source ip is forbidden")
+        assertTrue(error.isIpBoundForbidden())
+        assertTrue(error.friendlyMessage().contains("不匹配"))
+        assertFalse(error.isRetryablePlaybackFailure())
+        val budget = PlaybackRefreshBudget()
+        assertTrue(budget.tryAcquire())
+        budget.allowExtraAttempt()
+        assertTrue(budget.tryAcquire())
+        assertFalse(budget.tryAcquire())
+        assertTrue(isIpBoundMediaUrl("https://cdn.test/a.m3u8?whip=1.2.3.4"))
+    }
+
     @Test fun networkHandoverAllowsOneForcedRefreshForAnIpBoundUrl() {
         val source = stream(480)
         val budget = PlaybackRefreshBudget()

@@ -1427,7 +1427,7 @@ function resumeInner(state, response) {
 
 return {
     manifest: {
-        id: SOURCE_ID, name: 'ThisAv2', protocol: '2', version: '1.0.1',
+        id: SOURCE_ID, name: 'ThisAv2', protocol: '2', version: '1.0.2',
         policy: {
             origins: ['https://thisav2.com'],
             headers: ['user-agent', 'accept', 'accept-language', 'referer', 'origin', 'content-type', 'accept-encoding'],
@@ -1439,7 +1439,9 @@ return {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
             }
         },
-        ech: { enabled: true, domains: ['thisav2.com'] },
+        // Prefer ECH, but let the host fall back to direct HTTPS if the ECH
+        // gateway/config is unavailable on the current network.
+        ech: { enabled: true, domains: ['thisav2.com'], fallback: true },
         ui: {
             default_page: 'home.feed',
             home_tabs: [

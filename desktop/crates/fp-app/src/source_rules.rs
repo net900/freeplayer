@@ -30,6 +30,10 @@ impl HiddenModeTaps {
         }
     }
 
+    pub fn count(&self) -> u32 {
+        self.taps
+    }
+
     pub fn tap(&mut self, now_ms: u128, already_enabled: bool) -> HiddenModeTap {
         if already_enabled {
             self.taps = 0;

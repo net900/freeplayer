@@ -9,6 +9,7 @@ struct V2HTTPRequest {
     var headers: [String: String]
     var body: Data?
     var ech: Bool = false
+    var echFallback: Bool = true
     var followRedirects: Bool = true
 }
 
@@ -399,7 +400,7 @@ final class V2HTTPTransport: @unchecked Sendable {
                 if (error as? URLError)?.code == .cancelled || error is CancellationError {
                     transfer.continuation.resume(throwing: CancellationError())
                 } else if (error as? URLError)?.code == .timedOut {
-                    transfer.continuation.resume(throwing: SourceError("V2 HTTP deadline exceeded", kind: .timeout))
+                    transfer.continuation.resume(throwing: SourceError("V2 HTTP 请求超时", kind: .timeout))
                 } else {
                     transfer.continuation.resume(throwing: SourceError("V2 network request failed", kind: .network))
                 }
@@ -476,6 +477,7 @@ final class V2HTTPTransport: @unchecked Sendable {
                 headers: nextHeaders,
                 body: switchToGet ? nil : current.body,
                 ech: current.ech,
+                echFallback: current.echFallback,
                 followRedirects: current.followRedirects
             )
             redirects += 1
@@ -499,13 +501,92 @@ final class V2HTTPTransport: @unchecked Sendable {
         return out
     }
 
+    // A host whose ECH path failed but whose direct HTTPS path works is
+    // remembered briefly so every page step does not pay the same ECH
+    // timeout again. The ECH path is retried after the TTL.
+    private static let routeLock = NSLock()
+    private static var directUntil: [String: Date] = [:]
+    private static let directRouteTTL: TimeInterval = 600
+
+    private static func routeKey(_ host: String?) -> String {
+        (host ?? "").trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+    }
+
+    private static func prefersDirect(_ host: String) -> Bool {
+        let key = routeKey(host)
+        guard !key.isEmpty else { return false }
+        routeLock.lock()
+        defer { routeLock.unlock() }
+        guard let until = directUntil[key] else { return false }
+        if until > Date() { return true }
+        directUntil.removeValue(forKey: key)
+        return false
+    }
+
+    private static func markDirect(_ host: String) {
+        let key = routeKey(host)
+        guard !key.isEmpty else { return }
+        routeLock.lock()
+        directUntil[key] = Date().addingTimeInterval(directRouteTTL)
+        if directUntil.count > 64 {
+            directUntil = directUntil.filter { $0.value > Date() }
+        }
+        routeLock.unlock()
+    }
+
+    private static func markEch(_ host: String) {
+        let key = routeKey(host)
+        guard !key.isEmpty else { return }
+        routeLock.lock()
+        directUntil.removeValue(forKey: key)
+        routeLock.unlock()
+    }
+
     private func executeOnce(_ request: V2HTTPRequest, timeout: TimeInterval,
                              maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
         if request.ech {
-            return try await V2EchClient.shared.execute(
-                request, timeout: timeout, maxResponseBytes: maxResponseBytes
-            )
+            let host = request.url.host ?? ""
+            if Self.prefersDirect(host) {
+                if let direct = try? await executeDirect(request, timeout: timeout, maxResponseBytes: maxResponseBytes) {
+                    return direct
+                }
+                Self.markEch(host)
+            }
+            do {
+                let result = try await V2EchClient.shared.execute(
+                    request, timeout: timeout, maxResponseBytes: maxResponseBytes
+                )
+                Self.markEch(host)
+                return result
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let echError = error
+                if let source = error as? SourceError,
+                   source.code == 428 || source.message.contains("安全验证") {
+                    throw echError
+                }
+                if request.echFallback {
+                    do {
+                        let direct = try await executeDirect(
+                            request, timeout: max(0.1, timeout), maxResponseBytes: maxResponseBytes
+                        )
+                        Self.markDirect(host)
+                        return direct
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Keep the ECH error as the primary failure.
+                    }
+                }
+                throw echError
+            }
         }
+        return try await executeDirect(request, timeout: timeout, maxResponseBytes: maxResponseBytes)
+    }
+
+    private func executeDirect(_ request: V2HTTPRequest, timeout: TimeInterval,
+                               maxResponseBytes: Int) async throws -> (Int, String, String?, [String: String]) {
         var outgoing = URLRequest(url: request.url, timeoutInterval: max(0.1, timeout))
         outgoing.httpMethod = request.method
         outgoing.httpShouldHandleCookies = false

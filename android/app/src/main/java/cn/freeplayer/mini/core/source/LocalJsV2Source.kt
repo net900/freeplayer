@@ -128,6 +128,8 @@ internal class LocalJsV2Source(
     @Volatile
     private var echDomains: Set<String> = emptySet()
     @Volatile
+    private var echFallback: Boolean = true
+    @Volatile
     private var uiJsonText: String = ""
     @Volatile
     private var cachedDevice: JSONObject? = null
@@ -1216,6 +1218,8 @@ internal class LocalJsV2Source(
     }
 
     private suspend fun <T : Any> bounded(block: suspend (LocalJsV2Runtime, Job, Long) -> T): T {
+        // ECH + manual Cloudflare verification can take minutes; keep the
+        // existing bounded budget while the declared host is on ECH.
         val totalMillis = if (echDomains.isNotEmpty()) maxOf(limits.totalMillis, 210_000L) else limits.totalMillis
         val deadline = System.nanoTime() + totalMillis * 1_000_000L
         return withTimeoutOrNull(totalMillis) {
@@ -1240,7 +1244,7 @@ internal class LocalJsV2Source(
         if (request.ech || echDomains.isEmpty()) return request
         val host = request.url.host.lowercase(Locale.ROOT).trimEnd('.')
         val enabled = echDomains.any { domain -> host == domain || host.endsWith(".$domain") }
-        return if (enabled) request.copy(ech = true) else request
+        return if (enabled) request.copy(ech = true, echFallback = echFallback) else request
     }
 
     private fun readManifest(json: JSONObject): SourceManifest {
@@ -1261,6 +1265,7 @@ internal class LocalJsV2Source(
         }
         val echJson = json.optJSONObject("ech")
         var declaredEch: Set<String> = emptySet()
+        var declaredFallback = true
         if (echJson != null && echJson.optBoolean("enabled", false)) {
             val domains = echJson.optJSONArray("domains")
             if (domains == null || domains.length() !in 1..16) invalidV2("Invalid V2 manifest ech domains")
@@ -1273,11 +1278,16 @@ internal class LocalJsV2Source(
                 parsed.add(domain)
             }
             declaredEch = parsed
+            if (echJson.has("fallback")) {
+                declaredFallback = echJson.opt("fallback") as? Boolean
+                    ?: invalidV2("Invalid V2 manifest ech fallback")
+            }
         }
         if (declaredEch.isNotEmpty() && !plugin.transport.supportsEch()) {
             invalidV2("V2 ECH transport is not configured for this plugin")
         }
         echDomains = declaredEch
+        echFallback = declaredFallback
         val uiRoot = json.optJSONObject("ui")
         uiJsonText = uiRoot?.toString().orEmpty()
         if (uiRoot != null) {

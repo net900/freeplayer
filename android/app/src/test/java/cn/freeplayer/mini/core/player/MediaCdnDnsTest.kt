@@ -98,6 +98,44 @@ class MediaCdnDnsTest {
     }
 
     @Test
+    fun slowSystemResolverDoesNotBlockPublicEdges() {
+        val started = System.nanoTime()
+        val dns = MediaCdnDns(
+            system = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    Thread.sleep(2_000)
+                    return emptyList()
+                }
+            },
+            extraLookup = { listOf(InetAddress.getByName("42.97.36.139")) },
+            nowMs = { 1L },
+        )
+        val addresses = dns.lookup("cdn.test").map { it.hostAddress }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(listOf("42.97.36.139"), addresses)
+        assertTrue("lookup took ${elapsedMs}ms", elapsedMs < 1_600)
+    }
+
+    @Test
+    fun blockedPublicResolverDoesNotAddSecondsToSystemAnswer() {
+        val started = System.nanoTime()
+        val dns = MediaCdnDns(
+            system = object : Dns {
+                override fun lookup(hostname: String) = listOf(InetAddress.getByName("183.60.255.94"))
+            },
+            extraLookup = {
+                Thread.sleep(2_000)
+                listOf(InetAddress.getByName("42.97.36.139"))
+            },
+            nowMs = { 1L },
+        )
+        val addresses = dns.lookup("cdn.test").map { it.hostAddress }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(listOf("183.60.255.94"), addresses)
+        assertTrue("lookup took ${elapsedMs}ms", elapsedMs < 1_200)
+    }
+
+    @Test
     fun clearDropsCachedLookup() {
         var lookups = 0
         val dns = MediaCdnDns(

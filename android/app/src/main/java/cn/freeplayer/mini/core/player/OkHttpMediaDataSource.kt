@@ -39,20 +39,22 @@ internal class OkHttpMediaDataSource(
         for (address in addresses) {
             try {
                 val openedResponse = execute(dataSpec, address)
-                if (openedResponse.code == 403 && address != addresses.last()) {
-                    openedResponse.close()
-                    continue
-                }
                 if (openedResponse.code !in 200..299) {
                     val code = openedResponse.code
                     val message = openedResponse.message
                     val headers = openedResponse.headers.toMultimap()
+                    val errorBody = if (code == 403) readErrorBody(openedResponse) else ByteArray(0)
                     openedResponse.close()
                     val error = HttpDataSource.InvalidResponseCodeException(
-                        code, message, null, headers, dataSpec, ByteArray(0),
+                        code, message, null, headers, dataSpec, errorBody,
                     )
                     if (code == 403) {
                         lastForbidden = error
+                        // "the source ip is forbidden" means the URL's whip
+                        // token is bound to a different egress IP; every edge
+                        // rejects it, so fail fast and let the player re-resolve
+                        // a fresh plan instead of waiting on every address.
+                        if (isIpBoundForbidden(errorBody)) throw error
                         continue
                     }
                     throw error
@@ -70,7 +72,7 @@ internal class OkHttpMediaDataSource(
                 opened = true
                 return bytesRemaining
             } catch (e: HttpDataSource.InvalidResponseCodeException) {
-                if (e.responseCode == 403) {
+                if (e.responseCode == 403 && !isIpBoundForbidden(e.responseBody)) {
                     lastForbidden = e
                     continue
                 }
@@ -124,6 +126,21 @@ internal class OkHttpMediaDataSource(
         return client.newCall(builder.build()).execute()
     }
 
+    private fun readErrorBody(response: Response): ByteArray {
+        val body = response.body ?: return ByteArray(0)
+        return runCatching {
+            val source = body.source()
+            val out = ByteArray(ERROR_BODY_LIMIT)
+            var total = 0
+            while (total < ERROR_BODY_LIMIT) {
+                val read = source.read(out, total, ERROR_BODY_LIMIT - total)
+                if (read <= 0) break
+                total += read
+            }
+            out.copyOf(total)
+        }.getOrDefault(ByteArray(0))
+    }
+
     private fun closeQuietly() {
         runCatching { input?.close() }
         runCatching { response?.close() }
@@ -140,8 +157,22 @@ internal class OkHttpMediaDataSource(
     }
 
     companion object {
-        private val clients = HashMap<String, OkHttpClient>()
+        private const val ERROR_BODY_LIMIT = 4096
+        private const val MAX_PINNED_CLIENTS = 32
+        private val clients = object : LinkedHashMap<String, OkHttpClient>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean =
+                size > MAX_PINNED_CLIENTS
+        }
         private val lastGood = ConcurrentHashMap<String, InetAddress>()
+        private val sharedPool = okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES)
+
+        internal fun isIpBoundForbidden(body: ByteArray): Boolean {
+            if (body.isEmpty()) return false
+            val text = String(body, Charsets.UTF_8).lowercase()
+            return text.contains("the source ip is forbidden") ||
+                text.contains("source ip is forbidden") ||
+                text.contains("ip is forbidden")
+        }
 
         internal fun orderedAddresses(host: String, addresses: List<InetAddress>): List<InetAddress> {
             val preferred = lastGood[host.lowercase()] ?: return addresses
@@ -152,6 +183,7 @@ internal class OkHttpMediaDataSource(
         fun clearSession() {
             lastGood.clear()
             synchronized(this) { clients.clear() }
+            sharedPool.evictAll()
         }
 
         @Synchronized
@@ -160,6 +192,7 @@ internal class OkHttpMediaDataSource(
             val key = pinnedHost + "|" + (address.hostAddress ?: address.toString())
             return clients.getOrPut(key) {
                 OkHttpClient.Builder()
+                    .connectionPool(sharedPool)
                     .dns(object : Dns {
                         override fun lookup(hostname: String): List<InetAddress> {
                             val name = hostname.trim().trimEnd('.').lowercase()
@@ -170,7 +203,7 @@ internal class OkHttpMediaDataSource(
                     })
                     .followRedirects(true)
                     .followSslRedirects(true)
-                    .connectTimeout(12, TimeUnit.SECONDS)
+                    .connectTimeout(6, TimeUnit.SECONDS)
                     .readTimeout(30, TimeUnit.SECONDS)
                     .build()
             }

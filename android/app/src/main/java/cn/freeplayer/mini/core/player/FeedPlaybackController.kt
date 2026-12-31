@@ -19,6 +19,10 @@ import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.PlayRequest
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.net.NetworkState
+import cn.freeplayer.mini.core.player.isContainerParseError
+import cn.freeplayer.mini.core.player.isIpBoundForbidden
+import cn.freeplayer.mini.core.player.isIpBoundMediaUrl
+import cn.freeplayer.mini.core.player.isHlsContainer
 import cn.freeplayer.mini.core.source.SourceAdapter
 import cn.freeplayer.mini.core.storage.SettingsStore
 import kotlinx.coroutines.CancellationException
@@ -59,6 +63,7 @@ class FeedPlaybackController(
         var error = ""
         var retryable = false
         var resumeMs = 0L
+        var containerOverride: String? = null
     }
 
     private class Slot(
@@ -581,6 +586,13 @@ class FeedPlaybackController(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (!live()) return
+                if (error.isContainerParseError() && attempt.containerOverride == null) {
+                    attempt.containerOverride = if (slot.cached.stream.isHlsContainer()) "mp4" else "hls"
+                    attempt.budget.allowExtraAttempt()
+                }
+                if (error.isIpBoundForbidden() || isIpBoundMediaUrl(slot.cached.stream.url)) {
+                    attempt.budget.allowExtraAttempt()
+                }
                 // Any playback error re-resolves a fresh plan once; never keep
                 // using the signed stream that just failed.
                 fail(position, attempt, error.friendlyMessage(), retryable = true, error.errorCode)
@@ -589,7 +601,10 @@ class FeedPlaybackController(
         views[position]?.takeIf { items.getOrNull(position)?.sameFeedCard(it.item) == true }?.let { attach(slot, it.view) }
         player.volume = if (slot.active) feedVolume() else 0f
         applyPlayIntent(slot)
-        environment.setOnlineMedia(player, cached.plan, cached.stream, mediaId, attempt.resumeMs.takeIf { it > 0L })
+        environment.setOnlineMedia(
+            player, cached.plan, cached.stream, mediaId, attempt.resumeMs.takeIf { it > 0L },
+            containerOverride = attempt.containerOverride,
+        )
         attempt.resumeMs = 0L
         player.prepare()
     }

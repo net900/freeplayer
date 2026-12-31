@@ -90,7 +90,6 @@ class LocalSourceLifecycleTest {
         val record = registry.addLocalJs(genericScript("1.0.0"), packageUrl = server.url("/generic-test.js").toString())
             .getOrThrow()
         val updatedScript = genericScript("1.0.1")
-        server.enqueue(MockResponse().setBody(share(updatedScript)))
         server.enqueue(MockResponse().setBody(updatedScript))
         assertTrue(registry.updateLocalJsSource(record))
         assertEquals("1.0.1", store.find(record.id)?.packageVersion)
@@ -163,7 +162,7 @@ class LocalSourceLifecycleTest {
         assertTrue(cached.isFile)
         first.select(record.id, chosen = true)
         assertEquals(SourceStatus.Ready, first.status.value)
-        assertEquals(2, server.requestCount)
+        assertEquals(1, server.requestCount)
 
         val offlineHttp = OkHttpClient.Builder().addInterceptor {
             throw IOException("startup must not hit the cloud")
@@ -173,7 +172,7 @@ class LocalSourceLifecycleTest {
         assertEquals(SourceStatus.Ready, second.status.value)
         assertEquals(record.id, second.active.value?.record?.id)
         assertNotNull(second.active.value?.manifest)
-        assertEquals(2, server.requestCount)
+        assertEquals(1, server.requestCount)
     }
 
     @Test
@@ -186,19 +185,17 @@ class LocalSourceLifecycleTest {
         registry.select(record.id, chosen = true)
         val path = File(record.jsPath)
         assertEquals("/hongguo-v2.js", server.takeRequest().path)
-        assertEquals("/hongguo-v2.js.sha256", server.takeRequest().path)
 
-        // Unchanged: only the small sidecar is requested, never the whole script.
-        server.enqueue(MockResponse().setBody(share(v1) + "  hongguo-v2.js\n"))
+        // Unchanged script is detected from the downloaded bytes; no sidecar.
+        server.enqueue(MockResponse().setBody(v1))
         val beforeUnchanged = server.requestCount
         assertEquals(emptyList<String>(), registry.syncInstalledLocalSources())
         assertEquals(v1, path.readText())
         assertEquals(share(v1), registry.active.value?.record?.packageSha256)
         assertEquals(beforeUnchanged + 1, server.requestCount)
-        assertEquals("/hongguo-v2.js.sha256", server.takeRequest().path)
+        assertEquals("/hongguo-v2.js", server.takeRequest().path)
 
         val v2 = v2Script("1.0.1")
-        server.enqueue(MockResponse().setBody(share(v2)))
         server.enqueue(MockResponse().setBody(v2))
         assertEquals(listOf(record.id), registry.syncInstalledLocalSources())
         val updated = checkNotNull(store.find(record.id))
@@ -209,7 +206,6 @@ class LocalSourceLifecycleTest {
         assertEquals("1.0.1", registry.active.value?.manifest?.version)
 
         val invalid = v2Script("2.0.0").replace("id:'hongguo-v2'", "id:'not-hongguo'")
-        server.enqueue(MockResponse().setBody(share(invalid)))
         server.enqueue(MockResponse().setBody(invalid))
         assertEquals(emptyList<String>(), registry.syncInstalledLocalSources())
         assertEquals(v2, File(updated.jsPath).readText())
@@ -217,26 +213,25 @@ class LocalSourceLifecycleTest {
     }
 
     @Test
-    fun sidecarChecksumMismatchKeepsInstalledScript() = runBlocking {
+    fun catalogShaMismatchDoesNotBlockInstallOrUpdate() = runBlocking {
         val v1 = v2Script("1.0.0")
         enqueueInstall(v1)
         val registry = registry(OkHttpClient())
         registry.init()
-        val record = registry.installRecommended(recommendation()).getOrThrow()
+        val staleCatalog = recommendation().copy(packageSha256 = "0".repeat(64), packageVersion = "1.0.0")
+        val record = registry.installRecommended(staleCatalog).getOrThrow()
         registry.select(record.id, chosen = true)
-        val path = File(record.jsPath)
+        assertEquals("/hongguo-v2.js", server.takeRequest().path)
 
-        val tampered = v2Script("9.9.9")
-        server.enqueue(MockResponse().setBody(share(tampered)))
-        server.enqueue(MockResponse().setBody(v1)) // hash does not match announced sidecar
-        assertEquals(emptyList<String>(), registry.syncInstalledLocalSources())
-        assertEquals(v1, path.readText())
-        assertEquals("1.0.0", store.find(record.id)?.packageVersion)
-        assertEquals(share(v1), store.find(record.id)?.packageSha256)
+        val v2 = v2Script("1.0.1")
+        server.enqueue(MockResponse().setBody(v2))
+        assertEquals(listOf(record.id), registry.syncInstalledLocalSources())
+        assertEquals("1.0.1", store.find(record.id)?.packageVersion)
+        assertEquals(v2, File(checkNotNull(store.find(record.id)).jsPath).readText())
     }
 
     @Test
-    fun missingSidecarFallsBackToFullScriptCheck() = runBlocking {
+    fun unchangedScriptIsSkippedAfterFullDownload() = runBlocking {
         val v1 = v2Script("1.0.0")
         enqueueInstall(v1)
         val registry = registry(OkHttpClient())
@@ -245,19 +240,9 @@ class LocalSourceLifecycleTest {
         registry.select(record.id, chosen = true)
         val path = File(record.jsPath)
 
-        server.enqueue(MockResponse().setResponseCode(404))
         server.enqueue(MockResponse().setBody(v1))
         assertEquals(emptyList<String>(), registry.syncInstalledLocalSources())
         assertEquals(v1, path.readText())
-    }
-
-    @Test
-    fun sidecarParserAcceptsBareAndSha256SumFormats() {
-        val digest = share("hello")
-        assertEquals(digest, parseSha256Sidecar(digest))
-        assertEquals(digest, parseSha256Sidecar(digest.uppercase() + "  hongguo-v2.js\n"))
-        assertEquals(null, parseSha256Sidecar("not a hash"))
-        assertEquals(null, parseSha256Sidecar(digest + "0"))
     }
 
     @Test
@@ -288,7 +273,6 @@ class LocalSourceLifecycleTest {
         assertTrue(path.delete())
         assertFalse(path.exists())
 
-        server.enqueue(MockResponse().setBody(share(script)))
         server.enqueue(MockResponse().setBody(script))
         assertEquals(listOf(record.id), registry.syncInstalledLocalSources())
         val restored = File(checkNotNull(store.find(record.id)).jsPath)
@@ -329,7 +313,7 @@ class LocalSourceLifecycleTest {
         second.init()
         val active = checkNotNull(second.active.value)
         assertEquals("cached-9.9", active.manifest?.version)
-        assertEquals(2, server.requestCount)
+        assertEquals(1, server.requestCount)
 
         // First real operation runs the deferred compile and reveals the script's
         // actual manifest version (the operation itself fails on the fixture data).
@@ -371,7 +355,7 @@ class LocalSourceLifecycleTest {
         assertTrue(second.status.value is SourceStatus.Error)
         assertNull(second.active.value)
         assertTrue((second.status.value as SourceStatus.Error).message.contains("重新下载"))
-        assertEquals(2, server.requestCount)
+        assertEquals(1, server.requestCount)
     }
 
     private fun registry(http: OkHttpClient): SourceRegistry {
@@ -397,9 +381,6 @@ class LocalSourceLifecycleTest {
 
     private fun enqueueInstall(script: String) {
         server.enqueue(MockResponse().setBody(script))
-        // The installer also tries the adjacent .sha256 sidecar; 404 means
-        // "no sidecar" and falls back to accepting the downloaded script.
-        server.enqueue(MockResponse().setResponseCode(404))
     }
 
     private fun v2Script(version: String): String {

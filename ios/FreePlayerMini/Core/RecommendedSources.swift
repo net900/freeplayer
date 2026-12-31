@@ -62,34 +62,7 @@ struct RecommendedSource: Identifiable, Hashable {
 }
 
 enum SourceHashes {
-    private static let sidecarPattern = try! NSRegularExpression(pattern: "(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
-    private static let fullPattern = try! NSRegularExpression(pattern: "^[0-9a-fA-F]{64}$")
-
-    /// Accepts a bare 64-char hex digest or sha256sum output (`<hex>  <file>`).
-    static func parseSidecar(_ text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.utf8.count <= 8192 else { return nil }
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        guard let match = sidecarPattern.firstMatch(in: trimmed, range: range),
-              let swiftRange = Range(match.range, in: trimmed) else { return nil }
-        return String(trimmed[swiftRange]).lowercased()
-    }
-
-    static func normalizedHex(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        guard fullPattern.firstMatch(in: trimmed, range: range) != nil else { return nil }
-        return trimmed.lowercased()
-    }
-
-    static func matches(_ data: Data, expected: String) -> Bool {
-        guard let wanted = normalizedHex(expected) else { return false }
-        if fpSHA256(data) == wanted { return true }
-        if fpSHA256(lfNormalized(data)) == wanted { return true }
-        if fpSHA256(crlfNormalized(data)) == wanted { return true }
-        return false
-    }
-
+    /// Compares script bytes while ignoring CRLF/LF line-ending differences.
     static func equivalent(_ left: Data, _ right: Data) -> Bool {
         left == right || lfNormalized(left) == lfNormalized(right)
     }
@@ -106,32 +79,6 @@ enum SourceHashes {
             previous = byte
         }
         return out
-    }
-
-    static func crlfNormalized(_ data: Data) -> Data {
-        var out = Data()
-        out.reserveCapacity(data.count)
-        var previous: UInt8 = 0
-        for byte in data {
-            if byte == 0x0A && previous != 0x0D {
-                out.append(0x0D)
-            }
-            out.append(byte)
-            previous = byte
-        }
-        return out
-    }
-
-    static func sidecarURL(for raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
-        let cut = trimmed.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
-        let base = String(trimmed[..<cut])
-        let suffix = String(trimmed[cut...])
-        guard !base.isEmpty, let next = URL(string: base + ".sha256" + suffix) else { return nil }
-        guard next.scheme?.lowercased() == "https", let host = next.host,
-              !host.isEmpty, !HostPolicy.isPrivate(host) else { return nil }
-        return next
     }
 }
 
@@ -166,9 +113,6 @@ extension RecommendedSource {
 
     func hasNewerBuildThan(_ record: SourceRecord) -> Bool {
         guard kind == "local-js" else { return false }
-        let wantedSha = SourceHashes.normalizedHex(packageSha256)
-        let installedSha = SourceHashes.normalizedHex(record.packageSha256)
-        if let wantedSha, let installedSha { return wantedSha != installedSha }
         let wantedVersion = packageVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let installedVersion = record.packageVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         return !wantedVersion.isEmpty && !installedVersion.isEmpty && wantedVersion != installedVersion

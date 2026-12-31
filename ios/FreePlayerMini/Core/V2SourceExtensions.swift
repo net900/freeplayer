@@ -165,9 +165,16 @@ final class SourceImageDecryptPolicy: @unchecked Sendable {
             rule.hosts.contains { value == $0 || value.hasSuffix("." + $0) }
         }
         lock.unlock()
-        guard let rule, let plain = Self.aesCBCOut(data, key: rule.key, iv: rule.iv) else { return data }
+        let key = rule?.key ?? Self.defaultKey
+        let iv = rule?.iv ?? Self.defaultIV
+        guard let plain = Self.aesCBCOut(data, key: key, iv: iv) else { return data }
         return Self.imageMime(plain) != nil ? plain : data
     }
+
+    // Hosts rotate (bnghgs.cn -> efzstic.cn / aluxvl.cn); try the public
+    // HuangguoAI key for any non-image payload and accept only valid image headers.
+    private static let defaultKey = Array("f5d965df75336270".utf8)
+    private static let defaultIV = Array("97b60394abc2fbe1".utf8)
 
     private static func aesCBCOut(_ data: Data, key: [UInt8], iv: [UInt8]) -> Data? {
         var output = Data(count: data.count + kCCBlockSizeAES128)

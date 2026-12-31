@@ -982,12 +982,26 @@ enum FpArtwork {
     }
 
     static func load(_ path: String, pixels: Int) async -> UIImage? {
-        guard pixels > 0, let url = validURL(path) else { return nil }
-        let key = "\(pixels):\(path)"
+        guard pixels > 0, let rawURL = validURL(path) else { return nil }
+        let url = normalizedArtworkURL(rawURL)
+        let key = "\(pixels):\(url.absoluteString)"
         if let image = cache.object(forKey: key as NSString) { return image }
         let image = await inflight.image(key: key, url: url, pixels: pixels)
         guard !Task.isCancelled else { return nil }
         return image
+    }
+
+    /// HuangguoAI artwork hosts rotate (efzstic.cn / bnghgs.cn / aluxvl.cn) and
+    /// embed an expiring auth_key query; the same object is served without it.
+    private static func normalizedArtworkURL(_ url: URL) -> URL {
+        guard let host = url.host?.lowercased(),
+              host == "bnghgs.cn" || host.hasSuffix(".bnghgs.cn")
+                || host == "efzstic.cn" || host.hasSuffix(".efzstic.cn")
+                || host == "aluxvl.cn" || host.hasSuffix(".aluxvl.cn"),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.query != nil else { return url }
+        components.query = nil
+        return components.url ?? url
     }
 
     fileprivate static func fetch(url: URL, key: String, pixels: Int) async -> UIImage? {

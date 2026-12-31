@@ -688,81 +688,102 @@ final class LocalJsSource: SourceAdapter {
             "preview": request.preview,
         ]
         if request.episodeId.isEmpty && episodeId.isEmpty { ctx["episode_id"] = "" }
-        let text = try await fetch("play", ctx: ctx)
-        let upstream = parseJSONObject(text)
-        try upstream?.checkPlaybackAccess()
-        let upstreamData = upstream?.obj("data")
-        try upstreamData?.checkPlaybackAccess()
-        let upstreamRows: [JSONObject]? = record.id == "jiguang" || record.packageUrl.contains("/jiguang.js")
-            ? upstreamData.map { Array($0.objects("list").prefix(128)) } : nil
-        var upstreamByURL: [String: JSONObject] = [:]
-        if let upstreamRows {
-            for row in upstreamRows {
-                guard let key = Self.mediaKey(row.str("url")), upstreamByURL[key] == nil else { continue }
-                upstreamByURL[key] = row
+        // Some CDNs bind a signed URL to the requesting IP (whip=). When the
+        // play API returns such a URL but the media edge sees another egress
+        // IP (Wi-Fi NAT / dual path), the CDN answers 403 "the source ip is
+        // forbidden". Probe once; if rejected, ask the play API again because
+        // it also returns non-IP-bound auth_key URLs.
+        let allowProbe = request.skipWarm
+        var playAttempts = 0
+        var selectedRaw: JSONObject?
+        var selectedStreams: [Stream] = []
+        while true {
+            let text = try await fetch("play", ctx: ctx)
+            let upstream = parseJSONObject(text)
+            try upstream?.checkPlaybackAccess()
+            let upstreamData = upstream?.obj("data")
+            try upstreamData?.checkPlaybackAccess()
+            let upstreamRows: [JSONObject]? = record.id == "jiguang" || record.packageUrl.contains("/jiguang.js")
+                ? upstreamData.map { Array($0.objects("list").prefix(128)) } : nil
+            var upstreamByURL: [String: JSONObject] = [:]
+            if let upstreamRows {
+                for row in upstreamRows {
+                    guard let key = Self.mediaKey(row.str("url")), upstreamByURL[key] == nil else { continue }
+                    upstreamByURL[key] = row
+                }
             }
+            guard let raw = try await parseObject("parsePlay", text: text, ctx: ctx) else {
+                throw SourceError("源没有返回播放地址", kind: .business)
+            }
+            try raw.checkPlaybackAccess()
+            let parsed = raw.objects("streams")
+            let entries = parsed.isEmpty ? [raw] : Array(parsed.prefix(64))
+            func mediaURL(_ entry: JSONObject) -> String {
+                let primary = entry.str("url")
+                return (primary.isEmpty ? entry.str("play_url") : primary).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var seen = Set<String>()
+            var parsedStreams: [Stream] = []
+            for (index, entry) in entries.enumerated() {
+                let url = mediaURL(entry)
+                guard !url.isEmpty, Self.isSafeMediaURL(url), let key = Self.mediaKey(url) else { continue }
+                let original = upstreamByURL[key]
+                var name = entry.str("quality", entry.str("name"))
+                if let originalName = original?.str("resolutionName"), !originalName.isEmpty {
+                    name = originalName
+                }
+                var height = entry.int("height")
+                if let originalHeight = original?.int("resolution"), originalHeight > 0 {
+                    height = originalHeight
+                } else if height <= 0, !name.isEmpty {
+                    let label = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if label.hasSuffix("p") {
+                        let digits = String(label.dropLast())
+                        if (3...4).contains(digits.count) { height = Int(digits) ?? 0 }
+                    } else if (3...4).contains(label.count), label.allSatisfy({ $0.isNumber }) {
+                        height = Int(label) ?? 0
+                    }
+                }
+                let width = entry.int("width") > 0 ? entry.int("width") : (original?.int("width") ?? 0)
+                let bandwidth = entry.int("bandwidth") > 0 ? entry.int("bandwidth") : (original?.int("bandwidth") ?? 0)
+                let codec = entry.str("codec").isEmpty ? (original?.str("codec") ?? "") : entry.str("codec")
+                var container = entry.str("container").isEmpty ? (original?.str("container") ?? "") : entry.str("container")
+                var mime = entry.str("mime_type").isEmpty ? (original?.str("mime_type") ?? "") : entry.str("mime_type")
+                if Self.looksLikeHLS(url: url, container: container, mime: mime) {
+                    container = container.isEmpty ? "hls" : container
+                    if mime.isEmpty || !mime.lowercased().contains("mpegurl") {
+                        mime = "application/vnd.apple.mpegurl"
+                    }
+                }
+                var extra = entry.obj("extra") ?? [:]
+                extra.removeValue(forKey: "need_login")
+                extra.removeValue(forKey: "needLogin")
+                if let original, original.bool("flag") { extra["flag"] = true }
+                guard seen.insert(key).inserted else { continue }
+                parsedStreams.append(Stream(
+                    id: index.description, quality: name, height: height,
+                    width: width, bandwidth: bandwidth,
+                    codec: codec, container: container,
+                    url: url, mimeType: mime, extra: extra.isEmpty ? nil : extra
+                ))
+            }
+            guard !parsedStreams.isEmpty else {
+                throw SourceError("源没有返回可用清晰度", kind: .business)
+            }
+            parsedStreams.sort { $0.effectiveHeight > $1.effectiveHeight }
+            let unbound = parsedStreams.filter { !Self.isIpBoundURL($0.url) }
+            let preferred = unbound.isEmpty ? parsedStreams : unbound
+            selectedRaw = raw
+            selectedStreams = preferred
+            if !allowProbe || !unbound.isEmpty || playAttempts >= 2 { break }
+            let probe = await probeIPBoundMedia(preferred[0].url)
+            if probe != false { break }
+            playAttempts += 1
         }
-        guard let raw = try await parseObject("parsePlay", text: text, ctx: ctx) else {
+        guard let raw = selectedRaw else {
             throw SourceError("源没有返回播放地址", kind: .business)
         }
-        try raw.checkPlaybackAccess()
-        let parsed = raw.objects("streams")
-        let entries = parsed.isEmpty ? [raw] : Array(parsed.prefix(64))
-        func mediaURL(_ entry: JSONObject) -> String {
-            let primary = entry.str("url")
-            return (primary.isEmpty ? entry.str("play_url") : primary).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        var seen = Set<String>()
-        var streams: [Stream] = []
-        for (index, entry) in entries.enumerated() {
-            let url = mediaURL(entry)
-            guard !url.isEmpty, Self.isSafeMediaURL(url), let key = Self.mediaKey(url) else { continue }
-            let original = upstreamByURL[key]
-            var name = entry.str("quality", entry.str("name"))
-            if let originalName = original?.str("resolutionName"), !originalName.isEmpty {
-                // Prefer the upstream row's real label over generic script
-                // fallbacks such as "高清" for an unlabeled URL.
-                name = originalName
-            }
-            var height = entry.int("height")
-            if let originalHeight = original?.int("resolution"), originalHeight > 0 {
-                height = originalHeight
-            } else if height <= 0, !name.isEmpty {
-                let label = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if label.hasSuffix("p") {
-                    let digits = String(label.dropLast())
-                    if (3...4).contains(digits.count) { height = Int(digits) ?? 0 }
-                } else if (3...4).contains(label.count), label.allSatisfy({ $0.isNumber }) {
-                    height = Int(label) ?? 0
-                }
-            }
-            let width = entry.int("width") > 0 ? entry.int("width") : (original?.int("width") ?? 0)
-            let bandwidth = entry.int("bandwidth") > 0 ? entry.int("bandwidth") : (original?.int("bandwidth") ?? 0)
-            let codec = entry.str("codec").isEmpty ? (original?.str("codec") ?? "") : entry.str("codec")
-            var container = entry.str("container").isEmpty ? (original?.str("container") ?? "") : entry.str("container")
-            var mime = entry.str("mime_type").isEmpty ? (original?.str("mime_type") ?? "") : entry.str("mime_type")
-            if Self.looksLikeHLS(url: url, container: container, mime: mime) {
-                container = container.isEmpty ? "hls" : container
-                if mime.isEmpty || !mime.lowercased().contains("mpegurl") {
-                    mime = "application/vnd.apple.mpegurl"
-                }
-            }
-            var extra = entry.obj("extra") ?? [:]
-            extra.removeValue(forKey: "need_login")
-            extra.removeValue(forKey: "needLogin")
-            if let original, original.bool("flag") { extra["flag"] = true }
-            guard seen.insert(key).inserted else { continue }
-            streams.append(Stream(
-                id: index.description, quality: name, height: height,
-                width: width, bandwidth: bandwidth,
-                codec: codec, container: container,
-                url: url, mimeType: mime, extra: extra.isEmpty ? nil : extra
-            ))
-        }
-        guard !streams.isEmpty else {
-            throw SourceError("源没有返回可用清晰度", kind: .business)
-        }
-        streams.sort { $0.effectiveHeight > $1.effectiveHeight }
+        let streams = selectedStreams
         var next = ""
         if let cached, let index = cached.episodes.firstIndex(where: { $0.id == episodeId }),
            index + 1 < cached.episodes.count {
@@ -771,7 +792,8 @@ final class LocalJsSource: SourceAdapter {
         // V1 direct-media CDNs commonly enforce the upstream mobile client's
         // User-Agent (the same host-owned media UA used by V2 direct playback).
         // AVPlayer's AppleCoreMedia UA is rejected with HTTP 403 otherwise.
-        let mediaHeaders: [String: String] = meta?.directMedia == true ? Self.directMediaHeaders : [:]
+        let mediaHeaders: [String: String] = meta?.directMedia == true
+            ? await mediaPlaybackHeaders(for: streams[0].url) : [:]
         return MediaPlan(
             itemId: request.itemId, episodeId: episodeId, streams: streams,
             decryption: .none, expiresAt: "", nextEpisodeId: next,
@@ -943,6 +965,63 @@ final class LocalJsSource: SourceAdapter {
             "cursor": cursor,
             "limit": max(1, limit),
         ]
+    }
+
+    private static func isIpBoundURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems else { return false }
+        return items.contains { item in
+            item.name.lowercased() == "whip" && !(item.value ?? "").isEmpty
+        }
+    }
+
+    /// true = edge accepts the URL, false = rejected (4xx), nil = inconclusive.
+    private func probeIPBoundMedia(_ raw: String) async -> Bool? {
+        guard Self.isIpBoundURL(raw), let url = URL(string: raw), Self.isSafeMediaURL(raw) else {
+            return true
+        }
+        var headers: [String: String] = [:]
+        for (key, value) in MediaRequestPolicy.shared.headers(for: url) { headers[key] = value }
+        let planHeaders = meta?.directMedia == true
+            ? await mediaPlaybackHeaders(for: raw) : Self.directMediaHeaders
+        for (key, value) in planHeaders { headers[key] = value }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 4
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 4
+        configuration.timeoutIntervalForResource = 4
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return nil }
+            if (200...399).contains(http.statusCode) { return true }
+            if (400...499).contains(http.statusCode) { return false }
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    /// Media headers from the script's `headers()` for the media URL (V1 direct media).
+    private func mediaPlaybackHeaders(for mediaURL: String) async -> [String: String] {
+        var out = Self.directMediaHeaders
+        guard let ctxJson = jsonStringify(["url": mediaURL]) else { return out }
+        let script = (try? await withRuntime({ try await $0.headers(ctxJson: ctxJson) })) ?? [:]
+        for (key, value) in script {
+            let lower = key.lowercased()
+            guard lower == "user-agent" || lower == "referer" || lower == "origin" else { continue }
+            guard HeaderPolicy.isValidName(key), HeaderPolicy.isValidValue(value), !value.isEmpty else { continue }
+            out[key] = value
+        }
+        return out
     }
 
     private func fetch(_ action: String, ctx: JSONObject) async throws -> String {

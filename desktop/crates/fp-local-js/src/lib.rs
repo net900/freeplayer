@@ -152,6 +152,11 @@ fn valid_request_headers(headers: &BTreeMap<String, String>) -> bool {
         })
 }
 
+fn is_ip_bound_url(url: &Url) -> bool {
+    url.query_pairs()
+        .any(|(key, value)| key.eq_ignore_ascii_case("whip") && !value.is_empty())
+}
+
 fn http_url(raw: &str) -> Option<Url> {
     let url = Url::parse(raw).ok()?;
     (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then_some(url)
@@ -786,6 +791,66 @@ impl LocalSource {
         }
     }
 
+    /// Browser-like media headers from the script's dynamic headers(), limited
+    /// to the safe fields media CDNs check (UA / Referer / Origin). The script
+    /// signature params are only for the source API and are not forwarded.
+    async fn media_headers_for(&self, url: &Url) -> BTreeMap<String, String> {
+        let mut out = self.media_headers();
+        if !self.dynamic_headers {
+            return out;
+        }
+        let Ok(map) = self.request_headers("play", url, "GET").await else {
+            return out;
+        };
+        for (key, value) in map {
+            let canonical = match key.to_ascii_lowercase().as_str() {
+                "user-agent" => "User-Agent",
+                "referer" => "Referer",
+                "origin" => "Origin",
+                _ => continue,
+            };
+            if value.is_empty() || value.len() > 2048 || value.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+                continue;
+            }
+            out.retain(|existing, _| !existing.eq_ignore_ascii_case(canonical));
+            out.insert(canonical.to_string(), value);
+        }
+        out
+    }
+
+    /// true = edge accepts the URL, false = rejected (4xx), None = inconclusive.
+    async fn probe_ip_bound_media(
+        &self,
+        url: &Url,
+        headers: &BTreeMap<String, String>,
+    ) -> Option<bool> {
+        let mut request = self
+            .http
+            .get(url.clone())
+            .header(RANGE, "bytes=0-1")
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(4));
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("accept-encoding") {
+                continue;
+            }
+            request = request.header(name, value);
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if (200..400).contains(&status) {
+                    Some(true)
+                } else if (400..500).contains(&status) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
     async fn valid_playlist(&self, url: &str, headers: &BTreeMap<String, String>) -> bool {
         let Some(parsed) = http_url(url) else {
             return false;
@@ -1256,23 +1321,57 @@ impl LocalSource {
                     })]
                 };
 
-                let media_headers = self.media_headers();
-                let mut streams = Vec::new();
+                let mut candidates: Vec<(usize, String, Url, Value)> = Vec::new();
                 for (index, variant) in variants.iter().enumerate() {
                     let upstream = str_or(variant.get("url"));
-                    if upstream.is_empty() || http_url(&upstream).is_none() {
+                    if upstream.is_empty() {
                         continue;
                     }
+                    let Some(parsed) = http_url(&upstream) else {
+                        continue;
+                    };
+                    candidates.push((index, upstream, parsed, variant.clone()));
+                }
+                if candidates.is_empty() {
+                    continue 'line;
+                }
+                // Some CDNs bind a signed URL to the requesting IP (whip=).
+                // When the play API returns only IP-bound URLs, probe one;
+                // if the edge rejects our egress, ask the play API again for a
+                // fresh (possibly non-IP-bound) URL instead of handing 403 to
+                // the player.
+                let unbound: Vec<(usize, String, Url, Value)> = candidates
+                    .iter()
+                    .filter(|(_, _, parsed, _)| !is_ip_bound_url(parsed))
+                    .cloned()
+                    .collect();
+                let chosen = if unbound.is_empty() { candidates } else { unbound };
+                if request.skip_warm
+                    && chosen.iter().all(|(_, _, parsed, _)| is_ip_bound_url(parsed))
+                {
+                    let headers = self.media_headers_for(&chosen[0].2).await;
+                    if self.probe_ip_bound_media(&chosen[0].2, &headers).await == Some(false)
+                        && attempt < 2
+                    {
+                        break 'line;
+                    }
+                }
+                let mut streams = Vec::new();
+                for (index, upstream, parsed, variant) in chosen.iter() {
+                    let media_headers = self.media_headers_for(parsed).await;
                     let is_hls = upstream.to_lowercase().contains(".m3u8");
-                    let direct =
-                        self.direct_media && (!is_hls || self.direct_playable(&upstream).await);
+                    let direct = if is_ip_bound_url(parsed) {
+                        self.direct_media
+                    } else {
+                        self.direct_media && (!is_hls || self.direct_playable(upstream).await)
+                    };
                     let play_url = if direct {
                         upstream.clone()
                     } else {
-                        if !self.valid_playlist(&upstream, &media_headers).await {
+                        if !self.valid_playlist(upstream, &media_headers).await {
                             continue;
                         }
-                        match self.hls.register(&upstream, &media_headers).await {
+                        match self.hls.register(upstream, &media_headers).await {
                             Ok(url) => url,
                             Err(_) => continue 'line,
                         }

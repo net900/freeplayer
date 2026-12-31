@@ -75,7 +75,7 @@ actor PlaybackResolver {
         tokens[key] = token
         let task = Task { try await self.fetch(itemId: itemId, episodeId: episodeId,
                                                 maxHeight: maxHeight, preview: preview,
-                                                contentType: contentType) }
+                                                contentType: contentType, skipWarm: refresh) }
         inflight[key] = task
         do {
             let value = try await task.value
@@ -95,7 +95,7 @@ actor PlaybackResolver {
     }
 
     private func fetch(itemId: String, episodeId: String, maxHeight: Int, preview: Bool,
-                       contentType: String = "") async throws -> Resolved {
+                       contentType: String = "", skipWarm: Bool = false) async throws -> Resolved {
         var targetEpisode = episodeId
         if targetEpisode.isEmpty, source.supports(Cap.episodes) {
             let page = try await source.episodes(id: itemId, cursor: "")
@@ -107,7 +107,7 @@ actor PlaybackResolver {
         let request = PlayRequest(
             itemId: itemId, episodeId: targetEpisode, quality: quality,
             maxHeight: maxHeight, prewarm: false, transcode: false,
-            skipWarm: false, preview: preview, contentType: contentType
+            skipWarm: skipWarm, preview: preview, contentType: contentType
         )
         var plan = try await source.play(request: request)
         var options = try Self.playableStreams(in: plan)

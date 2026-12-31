@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.util.Locale
@@ -40,6 +41,8 @@ data class LocalJsV2Request internal constructor(
     val body: ByteArray?,
     /** Set by the adapter only for hosts opted in by `manifest.ech`. */
     val ech: Boolean = false,
+    /** Manifest `ech.fallback` (default true): allow direct HTTPS if ECH fails. */
+    val echFallback: Boolean = true,
 )
 
 data class LocalJsV2Response(val status: Int, val body: String, val location: String? = null)
@@ -259,6 +262,9 @@ internal class OkHttpLocalJsV2Transport(
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .dns(FilteredDns { false })
         .addNetworkInterceptor { chain ->
             // OkHttp has status-based follow-ups independent of connection retry settings.
@@ -311,16 +317,66 @@ internal class OkHttpLocalJsV2Transport(
         request: LocalJsV2Request, timeoutNanos: Long, maxResponseBytes: Int,
     ): LocalJsV2Response {
         if (!request.ech) return executeOnce(client, request, timeoutNanos, maxResponseBytes)
+        val deadline = System.nanoTime() + timeoutNanos.coerceAtLeast(0L)
+        if (!request.echFallback) return executeEch(request, deadline, maxResponseBytes)
+        fun remaining(): Long = (deadline - System.nanoTime()).coerceAtLeast(1L)
+        val host = request.url.host
+        // If ECH failed on this host recently and direct HTTPS worked, use the
+        // working route first; retry ECH after the short TTL.
+        if (EchClient.shouldPreferDirect(host)) {
+            try {
+                return executeOnce(client, request, remaining(), maxResponseBytes)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                EchClient.preferEch(host)
+            }
+        }
+        val echError: Throwable? = try {
+            val response = executeEch(request, deadline, maxResponseBytes)
+            EchClient.preferEch(host)
+            return response
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            e
+        }
+        // A cancelled/timed-out human verification is not an ECH transport
+        // failure; surface it instead of silently downgrading to direct HTTPS.
+        if (echError is SourceException && echError.message?.contains("安全验证") == true) throw echError
+        // Manifest ECH is a preference, not a hard requirement: a blocked ECH
+        // config / gateway failure falls back to ordinary HTTPS once and
+        // remembers the working route for this host.
+        return try {
+            val response = executeOnce(client, request, remaining(), maxResponseBytes)
+            EchClient.preferDirect(host)
+            response
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (directError: Throwable) {
+            val primary = (echError as? SourceException) ?: (directError as? SourceException)
+            throw primary ?: SourceException(
+                "V2 ECH 与直连均不可用", kind = SourceException.Kind.NETWORK,
+                cause = directError.takeIf { it !== echError },
+            )
+        }
+    }
+
+    private suspend fun executeEch(
+        request: LocalJsV2Request, deadline: Long, maxResponseBytes: Int,
+    ): LocalJsV2Response {
         var last: SourceException? = null
         for (attempt in 0..1) {
+            val remaining = (deadline - System.nanoTime()).coerceAtLeast(1L)
             ech.ensure(request.url.host)
             try {
-                val response = executeOnce(ech.httpClient(), request, timeoutNanos, maxResponseBytes)
+                val response = executeOnce(ech.httpClient(), request, remaining, maxResponseBytes)
+                val bodyBytes = response.body.toByteArray(Charsets.UTF_8)
+                if (EchClient.isGatewayFailure(response.status, bodyBytes)) {
+                    throw SourceException("V2 ECH gateway upstream failed", kind = SourceException.Kind.NETWORK)
+                }
                 if (response.status in REDIRECT_CODES) return response
-                if (attempt == 0 && EchClient.isChallengeStatus(
-                        response.status, emptyList(), response.body.toByteArray(Charsets.UTF_8),
-                    )
-                ) {
+                if (attempt == 0 && EchClient.isChallengeStatus(response.status, emptyList(), bodyBytes)) {
                     ech.clearCloudflareCookies(request.url.host)
                     val verified = verifier?.verify(ech, request.url.host, request.url.encodedPath) ?: false
                     if (verified) continue
@@ -367,10 +423,17 @@ internal class OkHttpLocalJsV2Transport(
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                val error = if (e is InterruptedIOException) {
-                    SourceException("V2 HTTP deadline exceeded", kind = SourceException.Kind.TIMEOUT, cause = e)
-                } else {
-                    SourceException("V2 network request failed", kind = SourceException.Kind.NETWORK, cause = e)
+                if (!continuation.isActive) return
+                val error = when {
+                    // OkHttp's per-attempt read/connect timeout is a
+                    // SocketTimeoutException (an InterruptedIOException); it
+                    // must not be reported as the whole request deadline.
+                    e is SocketTimeoutException ->
+                        SourceException("V2 HTTP 请求超时", kind = SourceException.Kind.TIMEOUT, cause = e)
+                    e is InterruptedIOException ->
+                        SourceException("V2 HTTP deadline exceeded", kind = SourceException.Kind.TIMEOUT, cause = e)
+                    else ->
+                        SourceException("V2 network request failed", kind = SourceException.Kind.NETWORK, cause = e)
                 }
                 continuation.resumeWithException(error)
             }

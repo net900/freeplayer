@@ -11,15 +11,15 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * Decrypts the public HuangguoAI image protocol (AES-128-CBC / NoPadding).
- * Only encrypted image hosts are touched; normal images pass through unchanged.
+ * Encrypted image hosts move periodically (efzstic.cn / bnghgs.cn / aluxvl.cn),
+ * so decryption is attempted for any non-image response; plain images pass
+ * through unchanged unless the decrypted data has a valid image header.
  */
 internal class EncryptedImageInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
+        val request = normalizeRequest(chain.request())
         val response = chain.proceed(request)
         if (!response.isSuccessful) return response
-        val host = request.url.host.lowercase(Locale.ROOT)
-        if (!encryptedHost(host)) return response
         val body = response.body ?: return response
         val original = body.bytes()
         val plain = if (imageMime(original) != null) null else decrypt(original)
@@ -32,8 +32,18 @@ internal class EncryptedImageInterceptor : Interceptor {
             .build()
     }
 
-    private fun encryptedHost(host: String): Boolean =
+    /** Old signed image URLs expire; these hosts serve the same object without query. */
+    private fun normalizeRequest(request: okhttp3.Request): okhttp3.Request {
+        val host = request.url.host.lowercase(Locale.ROOT)
+        if (!queryStrippableHost(host) || request.url.query == null) return request
+        return request.newBuilder()
+            .url(request.url.newBuilder().query(null).build())
+            .build()
+    }
+
+    private fun queryStrippableHost(host: String): Boolean =
         host == "bnghgs.cn" || host.endsWith(".bnghgs.cn") ||
+            host == "efzstic.cn" || host.endsWith(".efzstic.cn") ||
             host == "aluxvl.cn" || host.endsWith(".aluxvl.cn")
 
     private fun decrypt(bytes: ByteArray): ByteArray? {

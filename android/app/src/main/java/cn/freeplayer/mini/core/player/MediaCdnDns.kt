@@ -11,7 +11,11 @@ import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.nio.ByteBuffer
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Some CDNs geo-steer by resolver. Wi-Fi stubs often return edges that see a
@@ -32,21 +36,31 @@ internal class MediaCdnDns(
     override fun lookup(hostname: String): List<InetAddress> {
         val host = hostname.trim().trimEnd('.').lowercase()
         cache[host]?.takeIf { nowMs() - it.at in 0 until CACHE_MS }?.addresses?.let { return it }
+        // System and public resolvers run concurrently. Blocked public DNS must
+        // not add seconds to every new media host, and a broken Wi-Fi resolver
+        // must not block the whole open before public edges are merged.
+        val systemFuture = CompletableFuture.supplyAsync({ system.lookup(hostname) }, LOOKUP_POOL)
+        val extraFuture = CompletableFuture.supplyAsync({ extraLookup(host) }, LOOKUP_POOL)
+        val systemAnswers = await(systemFuture, SYSTEM_BUDGET_MS)
+        val extraAnswers = await(extraFuture, if (systemAnswers.isNullOrEmpty()) EXTRA_EMPTY_BUDGET_MS else EXTRA_BUDGET_MS)
         val merged = LinkedHashMap<String, InetAddress>()
-        fun addAll(addresses: List<InetAddress>) {
-            for (address in addresses) {
+        fun addAll(addresses: List<InetAddress>?) {
+            for (address in addresses ?: return) {
                 if (PrivateNetworks.isPrivateAddress(address)) continue
                 val key = address.hostAddress ?: continue
                 merged.putIfAbsent(key, address)
             }
         }
-        runCatching { addAll(system.lookup(hostname)) }
-        runCatching { addAll(extraLookup(host)) }
+        addAll(systemAnswers)
+        addAll(extraAnswers)
         if (merged.isEmpty()) throw UnknownHostException(hostname)
         val addresses = merged.values.sortedBy { if (it.address.size == 4) 0 else 1 }
         cache[host] = Cached(nowMs(), addresses)
         return addresses
     }
+
+    private fun <T> await(future: CompletableFuture<List<T>>, timeoutMs: Long): List<T>? =
+        runCatching { future.get(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) }.getOrNull()
 
     fun clear() {
         cache.clear()
@@ -64,24 +78,40 @@ internal class MediaCdnDns(
             "https://doh.pub/dns-query?name=%s&type=A",
         )
 
+        private const val SYSTEM_BUDGET_MS = 500L
+        private const val EXTRA_BUDGET_MS = 350L
+        private const val EXTRA_EMPTY_BUDGET_MS = 900L
+        private const val UDP_TIMEOUT_MS = 450
+
+        private val LOOKUP_POOL: ExecutorService = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "fp-dns-lookup").apply { isDaemon = true }
+        }
+
         internal fun lookupPublicResolvers(hostname: String): List<InetAddress> {
             val out = LinkedHashMap<String, InetAddress>()
-            fun queryAll(resolvers: List<String>) {
-                for (resolver in resolvers) {
-                    runCatching {
-                        for (address in queryA(hostname, resolver)) {
-                            val key = address.hostAddress ?: continue
-                            out.putIfAbsent(key, address)
-                        }
+            fun queryAll(resolvers: List<String>, budgetMs: Long): Boolean {
+                val futures = resolvers.map { resolver ->
+                    CompletableFuture.supplyAsync({
+                        runCatching { queryA(hostname, resolver, UDP_TIMEOUT_MS) }.getOrDefault(emptyList())
+                    }, LOOKUP_POOL)
+                }
+                val deadline = System.nanoTime() + budgetMs * 1_000_000L
+                for (future in futures) {
+                    val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                    val answers = runCatching { future.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    for (address in answers) {
+                        val key = address.hostAddress ?: continue
+                        out.putIfAbsent(key, address)
                     }
                 }
+                return out.isNotEmpty()
             }
-            queryAll(CHINA_RESOLVERS)
-            if (out.isEmpty()) queryAll(FALLBACK_RESOLVERS)
-            if (out.isEmpty()) {
-                for (address in lookupDoh(hostname)) {
-                    val key = address.hostAddress ?: continue
-                    out.putIfAbsent(key, address)
+            if (!queryAll(CHINA_RESOLVERS, EXTRA_BUDGET_MS)) {
+                if (!queryAll(FALLBACK_RESOLVERS, EXTRA_BUDGET_MS)) {
+                    for (address in lookupDoh(hostname)) {
+                        val key = address.hostAddress ?: continue
+                        out.putIfAbsent(key, address)
+                    }
                 }
             }
             return out.values.toList()
@@ -89,14 +119,19 @@ internal class MediaCdnDns(
 
         internal fun lookupDoh(hostname: String): List<InetAddress> {
             val encoded = URLEncoder.encode(hostname, Charsets.UTF_8.name())
+            val futures = DOH_URLS.map { template ->
+                CompletableFuture.supplyAsync({
+                    runCatching { parseDohAddresses(httpGet(template.format(encoded))) }.getOrDefault(emptyList())
+                }, LOOKUP_POOL)
+            }
             val out = LinkedHashMap<String, InetAddress>()
-            for (template in DOH_URLS) {
-                runCatching {
-                    val body = httpGet(template.format(encoded))
-                    for (address in parseDohAddresses(body)) {
-                        val key = address.hostAddress ?: continue
-                        out.putIfAbsent(key, address)
-                    }
+            val deadline = System.nanoTime() + 1_200_000_000L
+            for (future in futures) {
+                val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                val answers = runCatching { future.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                for (address in answers) {
+                    val key = address.hostAddress ?: continue
+                    out.putIfAbsent(key, address)
                 }
                 if (out.isNotEmpty()) break
             }
@@ -120,8 +155,8 @@ internal class MediaCdnDns(
 
         private fun httpGet(url: String): String {
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 1_500
-                readTimeout = 1_500
+                connectTimeout = 800
+                readTimeout = 800
                 instanceFollowRedirects = true
                 setRequestProperty("Accept", "application/dns-json")
             }

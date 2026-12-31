@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSource
@@ -25,6 +26,7 @@ import cn.freeplayer.mini.core.model.MediaPlan
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.model.Stream
 import kotlinx.coroutines.CancellationException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * One shared Media3 player factory. Players are always created on the main
@@ -177,24 +179,36 @@ class PlaybackEnvironment(private val context: Context) {
         OkHttpMediaDataSource.clearSession()
     }
 
-    /** Keep every online bind (including standby and decoder replacement) on the plan's transport. */
-    internal fun setOnlineMedia(player: ExoPlayer, plan: MediaPlan, stream: Stream, tag: String, startMs: Long? = null) {
+    /**
+     * Keep every online bind (including standby and decoder replacement) on
+     * the plan's transport. [containerOverride] is the one-shot container
+     * fallback used when a source mislabels HLS as MP4 (or vice versa).
+     */
+    internal fun setOnlineMedia(
+        player: ExoPlayer, plan: MediaPlan, stream: Stream, tag: String, startMs: Long? = null,
+        containerOverride: String? = null,
+    ) {
         if (plan.directPlayback != null) {
-            val source = DirectMedia(plan, stream, tag, directMediaCalls).mediaSource()
+            val source = DirectMedia(plan, stream, tag, directMediaCalls).mediaSource(containerOverride)
             if (startMs == null) player.setMediaSource(source) else player.setMediaSource(source, startMs)
         } else {
-            val item = mediaItem(plan, stream, tag)
+            val item = mediaItem(plan, stream, tag, containerOverride)
             val factory = OkHttpMediaDataSource.Factory(mediaCdnDns, plan.mediaHeaders)
             val source = DefaultMediaSourceFactory(factory).createMediaSource(item)
             if (startMs == null) player.setMediaSource(source) else player.setMediaSource(source, startMs)
         }
     }
 
-    private fun mediaItem(plan: MediaPlan, stream: Stream, tag: String): MediaItem {
+    private fun mediaItem(plan: MediaPlan, stream: Stream, tag: String, containerOverride: String? = null): MediaItem {
+        val mime = when (containerOverride) {
+            "hls" -> MimeTypes.APPLICATION_M3U8
+            "mp4" -> MimeTypes.VIDEO_MP4
+            else -> stream.mimeType.takeIf { it.isNotEmpty() }
+        }
         val builder = MediaItem.Builder()
             .setUri(stream.url)
             .setMediaId(tag)
-            .setMimeType(stream.mimeType.takeIf { it.isNotEmpty() })
+            .setMimeType(mime)
         val subtitles = sidecarSubtitles(plan, stream)
         if (subtitles.isNotEmpty()) builder.setSubtitleConfigurations(subtitles)
         return builder.build()
@@ -254,11 +268,19 @@ class PlaybackEnvironment(private val context: Context) {
 
 /** One main-thread budget per playback intent, shared across re-resolution and player replacement. */
 internal class PlaybackRefreshBudget {
-    private var used = false
+    private var attempts = 0
+    private var limit = 1
+
+    /** IP-bound CDN URLs may need one more fresh plan if the first lands on the same bound vendor. */
+    fun allowExtraAttempt() {
+        if (limit < 2) limit = 2
+    }
+
+    fun remaining(): Int = (limit - attempts).coerceAtLeast(0)
 
     fun tryAcquire(): Boolean {
-        if (used) return false
-        used = true
+        if (attempts >= limit) return false
+        attempts++
         return true
     }
 
@@ -269,7 +291,7 @@ internal class PlaybackRefreshBudget {
     fun tryAcquireForMedia(stream: Stream?, error: PlaybackException? = null, force: Boolean = false): Boolean {
         if (stream == null && !force) return false
         if (!force && error != null && !error.isRetryablePlaybackFailure() &&
-            !error.hasExpiredMediaSignature()) return false
+            !error.hasExpiredMediaSignature() && !error.isIpBoundForbidden()) return false
         return tryAcquire()
     }
 }
@@ -301,6 +323,34 @@ private fun PlaybackException.hasExpiredMediaSignature(): Boolean {
         xmlMediaErrorCode.findAll(text).singleOrNull()?.groupValues?.get(1)
     } else null
     return code?.let { it in expiredMediaCodes } == true
+}
+
+/** The CDN rejected a `whip=`-bound URL because its egress IP differs from the play API's. */
+internal fun PlaybackException.isIpBoundForbidden(): Boolean {
+    if (errorCode != PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return false
+    val response = httpResponse() ?: return false
+    if (response.responseCode != 403) return false
+    val body = response.responseBody
+    if (body.isEmpty() || body.size > 8192) return false
+    val text = body.decodeToString().lowercase()
+    return text.contains("source ip is forbidden") || text.contains("ip is forbidden")
+}
+
+internal fun Stream.isHlsContainer(): Boolean =
+    container.equals("hls", true) ||
+        mimeType.equals("application/vnd.apple.mpegurl", true) ||
+        url.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+
+internal fun isIpBoundMediaUrl(url: String): Boolean =
+    runCatching { url.toHttpUrlOrNull()?.queryParameter("whip")?.isNotEmpty() == true }.getOrDefault(false)
+
+internal fun PlaybackException.isContainerParseError(): Boolean = when (errorCode) {
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+    -> true
+    else -> false
 }
 
 /** Source-level auth outcomes, distinct from a CDN URL failure. */
@@ -366,6 +416,7 @@ fun PlaybackException.friendlyMessage(): String = when (errorCode) {
         val status = httpStatus()
         when {
             hasExpiredMediaSignature() -> "视频地址签名已过期（HTTP $status）"
+            isIpBoundForbidden() -> "当前网络与视频地址不匹配，已重新获取"
             status == 401 || status == 403 -> "视频访问受限（HTTP $status）"
             status == 404 || status == 410 -> "视频地址已失效（HTTP $status）"
             status == null -> "视频地址返回异常"

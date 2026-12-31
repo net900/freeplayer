@@ -93,8 +93,8 @@ internal class EchClient(cookieFile: File? = null) {
             .retryOnConnectionFailure(false)
             .sslSocketFactory(context.socketFactory, trust)
             .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .build()
     }
 
@@ -285,6 +285,69 @@ internal class EchClient(cookieFile: File? = null) {
         @Volatile private var gatewayPort = 0
         @Volatile private var caPem: String? = null
         private val gatewayLock = Any()
+
+        // A host whose ECH path failed but whose direct HTTPS path works is
+        // remembered briefly so every page step does not pay the same ECH
+        // timeout again. The ECH path is retried after the TTL.
+        private const val DIRECT_ROUTE_TTL_MS = 10 * 60_000L
+        private val directRoutes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+        private fun routeKey(host: String): String = host.trim().trimEnd('.').lowercase()
+
+        fun preferDirect(host: String, now: Long = System.currentTimeMillis()) {
+            directRoutes[routeKey(host)] = now + DIRECT_ROUTE_TTL_MS
+            if (directRoutes.size > 64) {
+                directRoutes.entries.removeIf { it.value <= now }
+            }
+        }
+
+        fun preferEch(host: String) {
+            val key = routeKey(host)
+            if (key.isEmpty()) return
+            directRoutes.keys.removeIf { it == key || it.endsWith(".$key") }
+        }
+
+        fun shouldPreferDirect(host: String, now: Long = System.currentTimeMillis()): Boolean {
+            val key = routeKey(host)
+            if (key.isEmpty()) return false
+            var matched = false
+            val expired = ArrayList<String>()
+            for ((route, until) in directRoutes) {
+                if (key != route && !key.endsWith(".$route")) continue
+                if (until > now) {
+                    matched = true
+                } else {
+                    expired.add(route)
+                }
+            }
+            for (route in expired) directRoutes.remove(route)
+            return matched
+        }
+
+        fun clearRouteCache() {
+            directRoutes.clear()
+        }
+
+        /**
+         * native-ech answers a failed local MITM fetch with a plain-text 502
+         * ("doh ...", "tcp connect: ...", "tls ...", ...), unlike an origin
+         * 502. Matching the gateway's own error shape lets the host fall back
+         * to direct HTTPS instead of handing "502 <debug text>" to the script.
+         */
+        internal fun isGatewayFailure(status: Int, body: ByteArray): Boolean {
+            if (status != 502 || body.isEmpty() || body.size > 4096) return false
+            val text = String(body, Charsets.UTF_8).trim().lowercase()
+            if (text.isEmpty()) return false
+            return GATEWAY_FAILURE_PREFIXES.any { text.startsWith(it) } ||
+                text.contains("dns_nxdomain") || text.contains("ech_rejected") ||
+                text.contains("retry_configs")
+        }
+
+        private val GATEWAY_FAILURE_PREFIXES = listOf(
+            "doh ", "doh_", "dns ", "tcp ", "ssl ", "tls ", "local tls", "upstream",
+            "connect ", "dial ", "handshake", "ech ", "http/2", "non-200 doh",
+            "no usable", "rcode",
+        )
 
         fun isChallengeStatus(status: Int, headers: List<Pair<String, String>>, body: ByteArray): Boolean {
             if (headers.any { (name, value) ->

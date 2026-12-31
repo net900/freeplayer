@@ -2359,66 +2359,6 @@ async fn load_known_v2_script(script: &str) -> Result<Catalog, String> {
     load_live_v2_script(script).await
 }
 
-/// Sidecar checksum URL: `script.js` -> `script.js.sha256`, preserving query/fragment.
-fn sha256_sidecar_url(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let cut = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
-    if cut == 0 {
-        return None;
-    }
-    Some(format!("{}.sha256{}", &trimmed[..cut], &trimmed[cut..]))
-}
-
-/// Accepts a bare 64-hex digest or the first digest in `sha256sum` style text.
-fn parse_sha256_sidecar(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut run = 0usize;
-    for (index, byte) in bytes.iter().enumerate() {
-        if byte.is_ascii_hexdigit() {
-            run += 1;
-            if run == 64 {
-                let start = index + 1 - 64;
-                let left_ok = start == 0 || !bytes[start - 1].is_ascii_hexdigit();
-                let right_ok = index + 1 == bytes.len() || !bytes[index + 1].is_ascii_hexdigit();
-                if left_ok && right_ok {
-                    return std::str::from_utf8(&bytes[start..=index])
-                        .ok()
-                        .map(str::to_ascii_lowercase);
-                }
-            }
-        } else {
-            run = 0;
-        }
-    }
-    None
-}
-
-async fn fetch_source_sha256(
-    client: &reqwest::Client,
-    script_url: &str,
-    timeout: Duration,
-) -> Option<String> {
-    let sidecar = sha256_sidecar_url(script_url)?;
-    if !sidecar.starts_with("https://") && !sidecar.starts_with("http://") {
-        return None;
-    }
-    let response = client
-        .get(sidecar)
-        .header(reqwest::header::ACCEPT, "text/plain, */*")
-        .timeout(timeout)
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let bytes = read_limited_response(response, 8 * 1024).await.ok()?;
-    parse_sha256_sidecar(&String::from_utf8_lossy(&bytes))
-}
-
 async fn fetch_source_script(client: &reqwest::Client, script_url: &str) -> Option<Vec<u8>> {
     if !script_url.starts_with("https://") && !script_url.starts_with("http://") {
         return None;
@@ -2442,30 +2382,6 @@ async fn fetch_source_script(client: &reqwest::Client, script_url: &str) -> Opti
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// SHA-256 must accept the deployed bytes and the same script normalized to
-/// LF line endings. The sidecar is generated from the Git blob (LF), while
-/// static hosts often upload a checkout that still has CRLF endings.
-fn source_sha256_matches(bytes: &[u8], expected: &str) -> bool {
-    let expected = expected.trim();
-    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return false;
-    }
-    hash_util::sha256_hex(bytes).eq_ignore_ascii_case(expected)
-        || hash_util::sha256_hex(&lf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
-        || hash_util::sha256_hex(&crlf_normalized_bytes(bytes)).eq_ignore_ascii_case(expected)
-}
-
-fn crlf_normalized_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        if byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
-            out.push(b'\r');
-        }
-        out.push(byte);
-    }
-    out
-}
-
 fn lf_normalized_bytes(bytes: &[u8]) -> Vec<u8> {
     if !bytes.contains(&b'\r') {
         return bytes.to_vec();
@@ -2484,12 +2400,6 @@ fn lf_normalized_bytes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn source_size_matches(bytes: &[u8], expected: u64) -> bool {
-    expected == 0
-        || bytes.len() as u64 == expected
-        || lf_normalized_bytes(bytes).len() as u64 == expected
-}
-
 fn script_content_equal(left: &[u8], right: &[u8]) -> bool {
     left == right
         || hash_util::sha256_hex(&lf_normalized_bytes(left))
@@ -2504,7 +2414,6 @@ async fn fetch_cloud_v2_network() -> Result<String, String> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
-    let announced = fetch_source_sha256(&client, CLOUD_V2_URL, Duration::from_secs(10)).await;
     let response = client
         .get(CLOUD_V2_URL)
         .header("Accept", "application/javascript, text/javascript, */*")
@@ -2517,11 +2426,6 @@ async fn fetch_cloud_v2_network() -> Result<String, String> {
     let bytes = read_limited_response(response, 2 * 1024 * 1024)
         .await
         .map_err(|_| "云端 V2 源过大".to_string())?;
-    if let Some(expected) = &announced {
-        if !source_sha256_matches(&bytes, expected) {
-            return Err("云端 V2 源 SHA-256 与校验文件不一致".to_string());
-        }
-    }
     let script = String::from_utf8(bytes).map_err(|_| "云端 V2 源不是 UTF-8".to_string())?;
     if !v2_script_usable(&script) {
         return Err("云端 V2 源内容无效".to_string());
@@ -3911,8 +3815,8 @@ struct App {
     launch_v2: Option<Catalog>,
     catalog_epoch: u64,
     switching: Option<(SwitchOrigin, source_job::Job<SourceHome>)>,
-    package_job: Option<(RecommendedSource, source_job::Job<(Vec<u8>, Option<String>)>)>,
-    source_js_job: Option<source_job::Job<(String, Vec<u8>, Option<String>)>>,
+    package_job: Option<(RecommendedSource, source_job::Job<Vec<u8>>)>,
+    source_js_job: Option<source_job::Job<(String, Vec<u8>)>>,
     screen: Screen,
     back_stack: Vec<Screen>,
     last_screen: Screen,
@@ -4176,6 +4080,7 @@ struct App {
     onboarding: bool,
     hidden_mode_taps: source_rules::HiddenModeTaps,
     hidden_mode_hint: Option<String>,
+    hidden_mode_hint_at: Option<std::time::Instant>,
     gl: Option<Arc<glow::Context>>,
     preview: feed_preview::Slot,
     preview_next: feed_preview::Slot,
@@ -4842,6 +4747,7 @@ impl App {
             onboarding,
             hidden_mode_taps: source_rules::HiddenModeTaps::new(),
             hidden_mode_hint: None,
+            hidden_mode_hint_at: None,
             gl,
             preview: feed_preview::Slot::default(),
             preview_next: feed_preview::Slot::default(),
@@ -5260,24 +5166,9 @@ impl App {
             let mut found: Vec<PendingSourceUpdate> = Vec::new();
             for install in installs {
                 let current_bytes = std::fs::read(&install.path).unwrap_or_default();
-                // Light check: fetch only `<script>.sha256`; download the full
-                // script only when the announced digest differs. Old servers
-                // without a sidecar fall back to the full-script comparison.
-                let announced =
-                    fetch_source_sha256(&http, &install.origin, Duration::from_secs(10)).await;
-                if let Some(expected) = &announced {
-                    if source_sha256_matches(&current_bytes, expected) {
-                        continue;
-                    }
-                }
                 let Some(bytes) = fetch_source_script(&http, &install.origin).await else {
                     continue;
                 };
-                if let Some(expected) = &announced {
-                    if !source_sha256_matches(&bytes, expected) {
-                        continue;
-                    }
-                }
                 if script_content_equal(&bytes, &current_bytes) {
                     continue;
                 }
@@ -5328,7 +5219,7 @@ impl App {
     }
 
     /// Manual "check for updates" for one source: compares the local script
-    /// with the sidecar (or full script fallback) and prompts before replacing.
+    /// with the remote script and prompts before replacing.
     fn check_source_update(&mut self, source_url: String, display_name: String) {
         if self.source_checking.is_some() {
             return;
@@ -5348,21 +5239,10 @@ impl App {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let current_bytes = std::fs::read(&path).unwrap_or_default();
-            let announced = fetch_source_sha256(&http, &origin, Duration::from_secs(10)).await;
             let result: Result<Option<PendingSourceUpdate>, String> = async {
-                if let Some(expected) = &announced {
-                    if source_sha256_matches(&current_bytes, expected) {
-                        return Ok(None);
-                    }
-                }
                 let bytes = fetch_source_script(&http, &origin)
                     .await
                     .ok_or_else(|| "无法下载源脚本".to_string())?;
-                if let Some(expected) = &announced {
-                    if !source_sha256_matches(&bytes, expected) {
-                        return Err("更新脚本 SHA-256 校验失败".to_string());
-                    }
-                }
                 if script_content_equal(&bytes, &current_bytes) {
                     return Ok(None);
                 }
@@ -8433,6 +8313,10 @@ impl App {
 
     fn set_hidden_advanced_mode(&mut self, enabled: bool) {
         self.settings.hidden_advanced_mode = enabled;
+        if !enabled {
+            self.hidden_mode_hint = None;
+            self.hidden_mode_hint_at = None;
+        }
         self.save_settings();
         self.sync_adult_visibility();
     }
@@ -12224,14 +12108,18 @@ impl App {
                                                     .duration_since(SystemTime::UNIX_EPOCH)
                                                     .map(|value| value.as_millis())
                                                     .unwrap_or(0);
-                                                match self.hidden_mode_taps.tap(
+                                                let event = self.hidden_mode_taps.tap(
                                                     now_ms,
                                                     self.settings.hidden_advanced_mode,
-                                                ) {
+                                                );
+                                                let count = self.hidden_mode_taps.count();
+                                                match event {
                                                     source_rules::HiddenModeTap::Hint => {
                                                         self.hidden_mode_hint = Some(
                                                             "再点 3 次进入高级模式".to_string(),
                                                         );
+                                                        self.hidden_mode_hint_at =
+                                                            Some(std::time::Instant::now());
                                                         self.push_toast(
                                                             ToastKind::Info,
                                                             "再点 3 次进入高级模式".to_string(),
@@ -12243,18 +12131,43 @@ impl App {
                                                         self.hidden_mode_hint = Some(
                                                             "已开启高级模式".to_string(),
                                                         );
+                                                        self.hidden_mode_hint_at = None;
                                                         self.push_toast(
                                                             ToastKind::Success,
                                                             "已开启高级模式".to_string(),
                                                             None,
                                                         );
                                                     }
-                                                    source_rules::HiddenModeTap::None => {}
+                                                    source_rules::HiddenModeTap::None => {
+                                                        if (2..5).contains(&count) {
+                                                            self.hidden_mode_hint = Some(format!(
+                                                                "高级模式 {count}/5"
+                                                            ));
+                                                            self.hidden_mode_hint_at =
+                                                                Some(std::time::Instant::now());
+                                                        } else {
+                                                            self.hidden_mode_hint = None;
+                                                            self.hidden_mode_hint_at = None;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         },
                                     );
                                 });
+                                if !self.settings.hidden_advanced_mode {
+                                    let expired = self.hidden_mode_hint_at.is_some_and(|at| {
+                                        at.elapsed() >= std::time::Duration::from_millis(2_500)
+                                    });
+                                    if expired {
+                                        self.hidden_mode_hint = None;
+                                        self.hidden_mode_hint_at = None;
+                                    } else if self.hidden_mode_hint.is_some() {
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(100),
+                                        );
+                                    }
+                                }
                                 if let Some(hint) = self.hidden_mode_hint.clone() {
                                     ui.label(
                                         egui::RichText::new(hint).size(10.5).color(palette.accent),
@@ -12747,7 +12660,7 @@ impl App {
         if let Some(result) = self.source_js_job.as_mut().and_then(|job| job.poll()) {
             self.source_js_job = None;
             match result {
-                Ok((url, bytes, sidecar)) => self.finish_remote_js_source(url, bytes, sidecar),
+                Ok((url, bytes)) => self.finish_remote_js_source(url, bytes),
                 Err(error) => {
                     self.error = Some(error.clone());
                     self.push_toast(ToastKind::Error, error, None);
@@ -12757,7 +12670,7 @@ impl App {
         if let Some(result) = self.package_job.as_mut().and_then(|(_, job)| job.poll()) {
             if let Some((entry, _)) = self.package_job.take() {
                 match result {
-                    Ok((bytes, sidecar)) => self.finish_local_package(entry, bytes, sidecar),
+                    Ok(bytes) => self.finish_local_package(entry, bytes),
                     Err(error) => {
                         self.error = Some(error.clone());
                         self.push_toast(ToastKind::Error, error, None);
@@ -13046,9 +12959,7 @@ impl App {
                     let bytes = fetch_source_script(&http, &target)
                         .await
                         .ok_or_else(|| "下载源脚本失败，请检查地址或网络".to_string())?;
-                    let sidecar =
-                        fetch_source_sha256(&http, &target, Duration::from_secs(12)).await;
-                    Ok((target, bytes, sidecar))
+                    Ok((target, bytes))
                 },
             );
             self.source_js_job = Some(job);
@@ -18104,11 +18015,7 @@ impl App {
                     .error_for_status()
                     .map_err(|error| error.to_string())?;
                 let bytes = read_limited_response(response, 2 * 1024 * 1024).await?;
-                // Verify against the script's own .sha256 sidecar, not the
-                // recommendation API's package_sha256 field (which can lag
-                // behind an in-place script update).
-                let sidecar = fetch_source_sha256(&http, &url, Duration::from_secs(8)).await;
-                Ok((bytes, sidecar))
+                Ok(bytes)
             },
         );
         self.package_job = Some((entry, job));
@@ -18118,18 +18025,11 @@ impl App {
     /// Saves a directly downloaded remote `.js` source into the managed
     /// sources directory, registers its origin for background updates, and
     /// switches to it through the normal local-script path.
-    fn finish_remote_js_source(&mut self, url: String, bytes: Vec<u8>, sidecar: Option<String>) {
+    fn finish_remote_js_source(&mut self, url: String, bytes: Vec<u8>) {
         if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
             self.error = Some("源脚本为空或超过 2 MB".to_string());
             self.push_toast(ToastKind::Error, "源脚本无效".to_string(), None);
             return;
-        }
-        if let Some(expected) = sidecar.as_deref() {
-            if !expected.trim().is_empty() && !source_sha256_matches(&bytes, expected) {
-                self.error = Some("源脚本 SHA-256 校验失败".to_string());
-                self.push_toast(ToastKind::Error, "源脚本校验失败".to_string(), None);
-                return;
-            }
         }
         let text = String::from_utf8_lossy(&bytes);
         if !text.contains("__FP_SOURCE_V2") && !text.contains("__FP_SOURCE") {
@@ -18232,12 +18132,7 @@ impl App {
         );
     }
 
-    fn finish_local_package(
-        &mut self,
-        entry: RecommendedSource,
-        bytes: Vec<u8>,
-        sidecar_sha: Option<String>,
-    ) {
+    fn finish_local_package(&mut self, entry: RecommendedSource, bytes: Vec<u8>) {
         let dir = data_dir().join("sources");
         if let Err(error) = std::fs::create_dir_all(&dir) {
             self.error = Some(format!("无法创建本地源目录：{error}"));
@@ -18263,19 +18158,6 @@ impl App {
         let adult = entry.adult || source_rules::script_marks_adult(&script);
         if adult && !self.settings.hidden_advanced_mode {
             self.error = Some("该源标记为 18+，需先开启高级模式".to_string());
-            return;
-        }
-        if !recommended_source_sidecar_ok(&bytes, sidecar_sha.as_deref()) {
-            self.error = Some(format!("「{}」校验失败：SHA-256 校验文件不匹配", entry.name));
-            return;
-        }
-        if entry.package_size > 0 && !source_size_matches(&bytes, entry.package_size as u64) {
-            self.error = Some(format!(
-                "「{}」下载不完整：{} / {} 字节",
-                entry.name,
-                bytes.len(),
-                entry.package_size
-            ));
             return;
         }
         let part = path.with_extension("js.part");
@@ -27191,6 +27073,7 @@ impl App {
         let Some(http) = self.http.clone() else {
             return;
         };
+        let full = strip_huangguo_image_query(&full);
         let media_headers = self.catalog.media_headers_for_url(&full);
         let slots = self.cover_slots.clone();
         let tx = self.tx.clone();
@@ -31645,19 +31528,6 @@ fn media_url_is_loopback(raw: &str) -> bool {
     })
 }
 
-/// Recommended packages are verified against their adjacent `.sha256` sidecar
-/// when one is available. The recommendation API's package_sha256 is ignored
-/// because it can remain stale after a script is updated in place.
-fn recommended_source_sidecar_ok(bytes: &[u8], sidecar: Option<&str>) -> bool {
-    let Some(expected) = sidecar.map(str::trim).filter(|value| !value.is_empty()) else {
-        return true;
-    };
-    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return true;
-    }
-    source_sha256_matches(bytes, expected)
-}
-
 fn stream_is_hls(stream: &Stream, source_url: &str) -> bool {
     let mime = stream.mime_type.to_ascii_lowercase();
     let container = stream.container.to_ascii_lowercase();
@@ -35329,6 +35199,21 @@ async fn send_decoded_image(
 /// are rewritten to the public p3-novel host because changing the template of
 /// a signed fqnovelpic URL invalidates its signature (403). Other signed URLs
 /// keep their original form instead of being rewritten into a broken one.
+/// HuangguoAI artwork hosts rotate (efzstic.cn / bnghgs.cn / aluxvl.cn) and
+/// embed an expiring auth_key query; the same object is served without it.
+fn strip_huangguo_image_query(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else { return raw.to_string() };
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let matches = host == "bnghgs.cn" || host.ends_with(".bnghgs.cn")
+        || host == "efzstic.cn" || host.ends_with(".efzstic.cn")
+        || host == "aluxvl.cn" || host.ends_with(".aluxvl.cn");
+    if !matches || url.query().is_none() {
+        return raw.to_string();
+    }
+    url.set_query(None);
+    url.to_string()
+}
+
 fn jpeg_image_url(raw: &str, width: u32) -> String {
     let lower = raw.to_ascii_lowercase();
     let path = lower.split('?').next().unwrap_or(&lower);
@@ -37577,26 +37462,6 @@ mod stream_quality_tests {
     }
 
     #[test]
-    fn sha256_sidecar_accepts_bare_and_sha256sum_forms() {
-        let digest = "388ee80729214a993a923918e821055c2d8342ca3de141b745498038310111ed";
-        assert_eq!(parse_sha256_sidecar(digest), Some(digest.to_string()));
-        assert_eq!(
-            parse_sha256_sidecar(&format!("{}\n", digest.to_uppercase())),
-            Some(digest.to_string())
-        );
-        assert_eq!(
-            parse_sha256_sidecar(&format!("{}  hongguo-v2.js\n", digest)),
-            Some(digest.to_string())
-        );
-        assert_eq!(parse_sha256_sidecar(&format!("{digest}0")), None);
-        assert_eq!(parse_sha256_sidecar("not a checksum"), None);
-        assert_eq!(
-            sha256_sidecar_url("https://example.test/sources/hongguo-v2.js?x=1").as_deref(),
-            Some("https://example.test/sources/hongguo-v2.js.sha256?x=1")
-        );
-    }
-
-    #[test]
     fn quality_choices_do_not_render_duplicate_values_for_codec_variants() {
         let h264 = Stream::from_json(&serde_json::json!({
             "quality": "1080P", "height": 1080, "codec": "h264", "url": "https://cdn.test/h264.mp4"
@@ -38000,17 +37865,6 @@ mod download_lifecycle_tests {
     }
 
     #[test]
-    fn recommended_source_uses_sidecar_only() {
-        let bytes = b"var __FP_SOURCE_V2 = {};";
-        let actual = hash_util::sha256_hex(bytes);
-        assert!(recommended_source_sidecar_ok(bytes, Some(&actual)));
-        assert!(!recommended_source_sidecar_ok(bytes, Some(&"1".repeat(64))));
-        assert!(recommended_source_sidecar_ok(bytes, None));
-        assert!(recommended_source_sidecar_ok(bytes, Some("")));
-        assert!(recommended_source_sidecar_ok(bytes, Some("not-a-sha")));
-    }
-
-    #[test]
     fn media_url_loopback_detection() {
         assert!(media_url_is_loopback("http://127.0.0.1:64517/p/h14/key.m3u8"));
         assert!(media_url_is_loopback("http://127.0.0.1:64517/r/h14/token"));
@@ -38288,23 +38142,11 @@ mod round11_settings_tests {
     }
 
     #[test]
-    fn script_sidecar_hash_accepts_crlf_and_lf_content() {
+    fn script_content_comparison_ignores_line_endings() {
         let lf = b"var a = 1;\nvar b = 2;\n";
         let crlf = b"var a = 1;\r\nvar b = 2;\r\n";
-        let lf_sha = hash_util::sha256_hex(lf);
-        let crlf_sha = hash_util::sha256_hex(crlf);
-        assert!(source_sha256_matches(lf, &lf_sha));
-        assert!(source_sha256_matches(crlf, &crlf_sha));
-        assert!(source_sha256_matches(crlf, &lf_sha));
-        assert!(source_sha256_matches(lf, &crlf_sha));
-        assert!(source_sha256_matches(crlf, &lf_sha.to_uppercase()));
-        assert!(!source_sha256_matches(crlf, "not-a-sha"));
-        assert!(!source_sha256_matches(b"var a = 1;\r\n", &lf_sha));
-        assert!(!source_sha256_matches(b"var a = 1;\nvar b = 3;\n", &lf_sha));
-        assert!(source_size_matches(crlf, lf.len() as u64));
-        assert!(source_size_matches(crlf, crlf.len() as u64));
-        assert!(!source_size_matches(crlf, 3));
         assert!(script_content_equal(lf, crlf));
+        assert!(script_content_equal(lf, lf));
         assert!(!script_content_equal(lf, b"var a = 1;\n"));
     }
 }

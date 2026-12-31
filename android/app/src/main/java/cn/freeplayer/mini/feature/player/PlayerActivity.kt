@@ -74,6 +74,10 @@ import cn.freeplayer.mini.core.player.PlaybackDiagnostics
 import cn.freeplayer.mini.core.player.PlaybackHealth
 import cn.freeplayer.mini.core.player.PlaybackSurface
 import cn.freeplayer.mini.core.player.PlaybackRefreshBudget
+import cn.freeplayer.mini.core.player.isContainerParseError
+import cn.freeplayer.mini.core.player.isIpBoundForbidden
+import cn.freeplayer.mini.core.player.isIpBoundMediaUrl
+import cn.freeplayer.mini.core.player.isHlsContainer
 import cn.freeplayer.mini.core.player.isRetryablePlaybackFailure
 import cn.freeplayer.mini.core.player.playAccessStatus
 import cn.freeplayer.mini.core.player.TogetherSession
@@ -279,6 +283,8 @@ class PlayerActivity : BaseActivity() {
     private var standbyExpiryMs = 0L
     private var retryTarget: EpisodeHandoff.Target? = null
     private var refreshBudget = PlaybackRefreshBudget()
+    /** One-shot HLS<->MP4 retry after Media3 reports an unknown container. */
+    private var containerFallbackTried = false
     private var standbyPrepared = false
     private var standbyEpisodeId = ""
     private var standbyIsPreload = false
@@ -1473,7 +1479,12 @@ class PlayerActivity : BaseActivity() {
                         showPlaybackError(error)
                         return
                     }
+                    if (!errorShown && !containerFallbackTried && error.isContainerParseError() &&
+                        applyContainerFallback(player)) return
                     val networkMoved = planNetworkKey.isNotEmpty() && planNetworkKey != NetworkState.key(this@PlayerActivity)
+                    if (error.isIpBoundForbidden() || isIpBoundMediaUrl(stream?.url.orEmpty())) {
+                        refreshBudget.allowExtraAttempt()
+                    }
                     // Every other playback error re-resolves a fresh plan; never reuse the old URL.
                     if (!errorShown && refreshActivePlan(player, error, networkChanged = networkMoved, force = true)) return
                     showPlaybackError(error)
@@ -1486,7 +1497,12 @@ class PlayerActivity : BaseActivity() {
                     if (target.quality && canKeepActive()) {
                         hideLoading()
                         FpToast.show(this@PlayerActivity, getString(R.string.player_switch_quality_failed))
-                    } else if (refreshBudget.tryAcquireForMedia(failedStream, error, force = true)) {
+                    } else if (run {
+                            if (error.isIpBoundForbidden() || isIpBoundMediaUrl(failedStream?.url.orEmpty())) {
+                                refreshBudget.allowExtraAttempt()
+                            }
+                            refreshBudget.tryAcquireForMedia(failedStream, error, force = true)
+                        }) {
                         startEpisode(target.id, target.index, target.position, startPaused = target.paused,
                             refresh = true)
                     } else {
@@ -1659,6 +1675,7 @@ class PlayerActivity : BaseActivity() {
         cancelPreload()
         cancelHandoff()
         if (!refresh) refreshBudget = PlaybackRefreshBudget()
+        if (!refresh || episodeChanged) containerFallbackTried = false
         retryTarget = null
         errorShown = false
         errorOverlay.visibility = View.GONE
@@ -2077,6 +2094,24 @@ class PlayerActivity : BaseActivity() {
         playbackDiagnostics.onRetry()
         startEpisode(episodeId, episodeIndex, player.currentPosition.coerceAtLeast(0),
             initial = true, startPaused = userPaused, refresh = true)
+        return true
+    }
+
+    /** Retries the same validated stream with the opposite container parser. */
+    private fun applyContainerFallback(player: ExoPlayer): Boolean {
+        val currentPlan = plan ?: return false
+        val currentStream = stream ?: return false
+        val currentIsHls = currentStream.isHlsContainer()
+        containerFallbackTried = true
+        val position = player.currentPosition.coerceAtLeast(0L)
+        val resumePlay = !userPaused && !playbackSuspended && !PlaybackBridge.pausedByUser
+        player.stop()
+        container.playback.setOnlineMedia(
+            player, currentPlan, currentStream, mediaTag(episodeId), position,
+            containerOverride = if (currentIsHls) "mp4" else "hls",
+        )
+        player.prepare()
+        player.playWhenReady = resumePlay
         return true
     }
 
@@ -2674,6 +2709,7 @@ class PlayerActivity : BaseActivity() {
         }
         val position = active?.currentPosition?.coerceAtLeast(0) ?: 0
         val currentPlan = plan ?: return
+        containerFallbackTried = false
         val player = standby ?: return
         playJob?.cancel()
         cancelPreload()
@@ -5566,6 +5602,7 @@ class PlayerActivity : BaseActivity() {
         failedStreamUrls.clear()
         streamFallbackAttempts = 0
         refreshBudget = PlaybackRefreshBudget()
+        containerFallbackTried = false
         cancelPreload()
         container.playback.onNetworkChanged()
         planNetworkKey = NetworkState.key(this)
