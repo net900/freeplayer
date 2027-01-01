@@ -20,6 +20,7 @@ import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.ItemPage
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.source.SourceAdapter
+import cn.freeplayer.mini.core.source.isHongguoV2Package
 import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.Router
@@ -598,7 +599,8 @@ class ListActivity : BaseActivity() {
 
     private fun renderGenderFilters() {
         val source = boundAdapter ?: return
-        if (!source.supports(Cap.NEW) || !source.uiManifest.newGenderTabs) return
+        val supportsGender = source.record.isHongguoV2Package() || source.manifest?.id == "hongguo-v2"
+        if (!source.supports(Cap.NEW) || !source.uiManifest.newGenderTabs || !supportsGender) return
         val labels = listOf(
             getString(R.string.new_male),
             getString(R.string.new_female),

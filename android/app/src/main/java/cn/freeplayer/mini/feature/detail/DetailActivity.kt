@@ -36,6 +36,7 @@ import cn.freeplayer.mini.core.model.EpisodePage
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.model.ItemPage
 import cn.freeplayer.mini.core.model.ItemStats
+import cn.freeplayer.mini.core.model.RelatedWorks
 import cn.freeplayer.mini.core.model.SourceException
 import cn.freeplayer.mini.core.model.normalizeEpochMs
 import cn.freeplayer.mini.core.source.SourceAdapter
@@ -54,6 +55,7 @@ import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FpButton
 import cn.freeplayer.mini.core.ui.widget.FpChip
+import cn.freeplayer.mini.core.ui.widget.FpChipRow
 import cn.freeplayer.mini.core.ui.widget.FpDialog
 import cn.freeplayer.mini.core.ui.widget.FpIconButton
 import cn.freeplayer.mini.core.ui.widget.FpIconView
@@ -87,6 +89,15 @@ internal fun advanceEpisodeCursor(current: String, next: String, visited: Mutabl
     return if (visited.add(cursor)) cursor else ""
 }
 
+private data class DetailSeasonTab(
+    val id: String,
+    val label: String,
+    val current: Boolean,
+    val upcoming: Boolean,
+    val statusText: String,
+    val episodeCount: Int,
+)
+
 /**
  * Series detail with capability-gated actions. Social writes are optimistic,
  * persisted locally and rolled back on failure; login is requested only when
@@ -96,7 +107,9 @@ class DetailActivity : BaseActivity() {
 
     private val ink by lazy { DetailInk(this) }
     private val sourceId: String get() = intent.getStringExtra(Router.EXTRA_SOURCE_ID).orEmpty()
-    private val itemId: String get() = intent.getStringExtra(Router.EXTRA_ITEM_ID).orEmpty()
+    private var activeItemId: String? = null
+    private val itemId: String
+        get() = activeItemId ?: intent.getStringExtra(Router.EXTRA_ITEM_ID).orEmpty()
     private var item: Item? = null
     private var source: SourceAdapter? = null
     private var stats: ItemStats? = null
@@ -156,6 +169,8 @@ class DetailActivity : BaseActivity() {
     private lateinit var episodeMore: FpButton
     private lateinit var episodeError: TextView
     private lateinit var extraSections: LinearLayout
+    private var seasonSlot: LinearLayout? = null
+    private var detailSeasons: List<DetailSeasonTab> = emptyList()
     private var novelSection: View? = null
     private var metaSection: View? = null
     private var extraRelatedSection: View? = null
@@ -270,6 +285,8 @@ class DetailActivity : BaseActivity() {
         root.findViewById<FrameLayout>(R.id.detail_actions_slot).addView(buildSocialPanel(), Ui.frameLp(ViewGroup.LayoutParams.MATCH_PARENT))
         episodeSlot = root.findViewById(R.id.detail_episode_slot)
         episodeSlot.visibility = View.GONE
+        seasonSlot = Ui.column(this).apply { visibility = View.GONE }
+        episodeSlot.addView(seasonSlot, 0)
         // Wide windows can keep the side-by-side title/programme opening; all
         // other sizes use reading order: hero -> actions -> episodes -> synopsis.
         val splitOpening = resources.configuration.screenWidthDp >=
@@ -559,6 +576,8 @@ class DetailActivity : BaseActivity() {
         relatedErrorView?.let { if (it.parent === extraSections) extraSections.removeView(it) }
         relatedErrorView = null
         if (!isCurrentDetail(adapter)) return
+        detailSeasons = buildDetailSeasons(works, itemId)
+        renderSeasonTabs()
         val shown = hashSetOf(itemId)
         val seasons = works.adaptations
             .filter { it.kind == "season" && !it.current && it.item.id.isNotBlank() && shown.add(it.item.id) }
@@ -590,6 +609,108 @@ class DetailActivity : BaseActivity() {
             val slot = shelfSlot()
             showShelf(slot, R.string.detail_related, recommends, shelfCardWidth(adapter), adapter)
         }
+    }
+
+    private fun buildDetailSeasons(works: RelatedWorks, currentId: String): List<DetailSeasonTab> {
+        val rows = works.adaptations
+            .filter { it.kind == "season" && it.item.id.isNotBlank() }
+            .distinctBy { it.item.id }
+            .sortedBy { ad ->
+                val idx = ad.item.extraInt("season_index")
+                if (idx > 0) idx else Int.MAX_VALUE
+            }
+        val out = ArrayList<DetailSeasonTab>(rows.size)
+        rows.forEachIndexed { index, ad ->
+            val item = ad.item
+            val label = ad.label.trim().ifBlank {
+                val idx = item.extraInt("season_index")
+                if (idx > 0) "第${idx}季" else item.title.ifBlank { "第${index + 1}季" }
+            }
+            val status = item.extraString("status_text").trim().ifEmpty {
+                item.badges.firstOrNull {
+                    it.contains("上线") || it.contains("完结") || it.contains("更新")
+                }.orEmpty()
+            }
+            val release = item.extraString("release_status").lowercase()
+            val upcoming = item.extraBool("upcoming") || release == "upcoming" ||
+                status.contains("未上线") || status.contains("待上线")
+            out.add(
+                DetailSeasonTab(
+                    id = item.id,
+                    label = label,
+                    current = ad.current || item.id == currentId,
+                    upcoming = upcoming,
+                    statusText = status,
+                    episodeCount = item.episodeCount,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun renderSeasonTabs() {
+        val slot = seasonSlot ?: return
+        val tabs = detailSeasons
+        if (tabs.size <= 1) {
+            slot.visibility = View.GONE
+            slot.removeAllViews()
+            return
+        }
+        val focused = slot.findFocus()?.let { it as? TextView }?.text?.toString()
+        slot.removeAllViews()
+        slot.visibility = View.VISIBLE
+        episodeSlot.visibility = View.VISIBLE
+        val heading = Ui.row(this)
+        heading.addView(sectionHeader(getString(R.string.detail_series_seasons)), Ui.lp(0, weight = 1f))
+        slot.addView(heading, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            topMargin = dp(if (isTv) 12 else 10)
+            bottomMargin = dp(4)
+        })
+        val chips = FpChipRow(this)
+        val labels = tabs.map { tab ->
+            buildString {
+                append(tab.label)
+                if (tab.upcoming) {
+                    append(" · ")
+                    append(tab.statusText.trim().ifEmpty { "待上线" })
+                } else if (tab.episodeCount > 0) {
+                    append(" · ")
+                    append(tab.episodeCount)
+                    append("集")
+                }
+            }
+        }
+        val selected = tabs.indexOfFirst { it.id == itemId }.let { hit ->
+            if (hit >= 0) hit else tabs.indexOfFirst { it.current }.coerceAtLeast(0)
+        }
+        chips.setChips(labels, selected) { index ->
+            val tab = detailSeasons.getOrNull(index) ?: return@setChips
+            switchSeason(tab)
+        }
+        slot.addView(chips, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            bottomMargin = dp(8)
+        })
+        if (!focused.isNullOrEmpty()) {
+            chips.post {
+                val match = chips.descendants.filterIsInstance<TextView>()
+                    .firstOrNull { it.text?.toString() == focused }
+                if (match != null && !match.isFocused) {
+                    if (!match.requestFocus()) chips.post { match.requestFocus() }
+                }
+            }
+        }
+    }
+
+    private fun switchSeason(tab: DetailSeasonTab) {
+        if (tab.id == itemId) return
+        activeItemId = tab.id
+        detailSeasons = detailSeasons.map {
+            it.copy(current = it.id == tab.id)
+        }
+        renderSeasonTabs()
+        moreEpisodesJob?.cancel()
+        cloudHistoryJob?.cancel()
+        load()
     }
 
     private suspend fun loadShelf(
@@ -1036,7 +1157,8 @@ class DetailActivity : BaseActivity() {
             val localReserve = async { container.library.isReserved(adapter.record.id, itemId) }
 
             val response = detailDeferred.await()
-            val detail = response.getOrNull() ?: initialItem?.takeIf { it.title.isNotBlank() }
+            val detail = response.getOrNull()
+                ?: initialItem?.takeIf { it.id == itemId && it.title.isNotBlank() }
             if (detail == null) {
                 stateView.showError(messageText = response.exceptionOrNull()?.message ?: getString(R.string.detail_not_available)) { load() }
                 return@launch
@@ -1295,7 +1417,7 @@ class DetailActivity : BaseActivity() {
         (socialRow.parent as View).visibility = if (socialRow.actionCount == 0) View.GONE else View.VISIBLE
         val canBrowseEpisodes = Cap.EPISODES in caps && (canPlay || Cap.DOWNLOAD in caps)
         val showEpisodes = showGrid || canBrowseEpisodes && (retry || loadingEpisodes || nextCursor.isNotBlank())
-        episodeSlot.visibility = if (showEpisodes) View.VISIBLE else View.GONE
+        episodeSlot.visibility = if (showEpisodes || detailSeasons.size > 1) View.VISIBLE else View.GONE
         if (!showEpisodes) {
             if (::episodeSection.isInitialized) episodeSection.visibility = View.GONE
             return

@@ -303,7 +303,10 @@ fn hls_plan(
             return Err(V2Error::host("V2 HLS media plan expired or invalid"));
         }
         let ranked_quality = requested_quality && stream.quality.trim().eq_ignore_ascii_case(requested);
-        let rank = (0u8, ranked_quality, stream.height);
+        // Prefer H.264 when the same source also offers HEVC: it decodes on
+        // every Windows install without an extra codec extension.
+        let codec_rank = u8::from(stream.codec == "h264");
+        let rank = (codec_rank, ranked_quality, stream.height);
         let mut extra = stream.extra;
         if !wire.rebuild.trim().is_empty() && !extra.contains_key("rebuild") {
             extra.insert(
@@ -345,7 +348,7 @@ fn hls_plan(
     eligible.sort_by(|left, right| {
         let l = &entries[*left];
         let r = &entries[*right];
-        (r.1, r.2).cmp(&(l.1, l.2))
+        (r.0, r.1, r.2).cmp(&(l.0, l.1, l.2))
     });
     let selected = eligible[0];
     let downgraded = requested_quality

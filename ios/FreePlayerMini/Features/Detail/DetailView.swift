@@ -1,6 +1,15 @@
 import SwiftUI
 import Combine
 
+struct DetailSeasonTab: Identifiable, Equatable {
+    let id: String
+    let label: String
+    var current: Bool
+    let upcoming: Bool
+    let statusText: String
+    let episodeCount: Int
+}
+
 @MainActor
 final class DetailViewModel: ObservableObject {
     @Published private(set) var item: Item?
@@ -33,6 +42,7 @@ final class DetailViewModel: ObservableObject {
     @Published private(set) var series: [Item] = []
     @Published private(set) var relatedItems: [Item] = []
     @Published private(set) var relatedWorks: RelatedWorks?
+    @Published private(set) var detailSeasons: [DetailSeasonTab] = []
     @Published private(set) var relatedWorksError: String?
     @Published private(set) var seriesError: String?
     @Published private(set) var relatedError: String?
@@ -44,7 +54,8 @@ final class DetailViewModel: ObservableObject {
     @Published private(set) var acting = false
 
     let source: any SourceAdapter
-    let itemId: String
+    private(set) var itemId: String
+    private let initialItemId: String
     let initialTitle: String
     let initialCover: String
     let itemType: String
@@ -57,6 +68,7 @@ final class DetailViewModel: ObservableObject {
         self.source = source
         self.library = library
         self.itemId = itemId
+        self.initialItemId = itemId
         self.initialTitle = initialTitle
         self.initialCover = initialCover
         self.itemType = itemType
@@ -236,8 +248,10 @@ final class DetailViewModel: ObservableObject {
 
         do {
             var detail = try await source.detail(id: itemId)
-            if detail.cover.isEmpty { detail.cover = initialCover }
-            if detail.title.isEmpty { detail.title = initialTitle }
+            if itemId == initialItemId {
+                if detail.cover.isEmpty { detail.cover = initialCover }
+                if detail.title.isEmpty { detail.title = initialTitle }
+            }
             try Task.checkCancellation()
             item = detail
         } catch {
@@ -383,11 +397,78 @@ final class DetailViewModel: ObservableObject {
             try Task.checkCancellation()
             guard registry?.active === source else { return }
             relatedWorks = works
+            detailSeasons = makeDetailSeasons(works, currentId: itemId)
         } catch {
             guard !Task.isCancelled, registry?.active === source,
                   (error as? SourceError)?.isUnsupported != true else { return }
             relatedWorksError = (error as? SourceError)?.message ?? "相关作品加载失败"
         }
+    }
+
+    private func makeDetailSeasons(_ works: RelatedWorks, currentId: String) -> [DetailSeasonTab] {
+        var seen = Set<String>()
+        let rows = works.adaptations.filter { row in
+            row.kind == "season" && !row.item.id.isEmpty && seen.insert(row.item.id).inserted
+        }
+        let sorted = rows.sorted { left, right in
+            let l = left.item.extraInt("season_index")
+            let r = right.item.extraInt("season_index")
+            let lo = l > 0 ? l : Int.max
+            let ro = r > 0 ? r : Int.max
+            return lo < ro
+        }
+        return sorted.enumerated().map { index, row in
+            let item = row.item
+            var label = row.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if label.isEmpty {
+                let seasonIndex = item.extraInt("season_index")
+                label = seasonIndex > 0 ? "第\(seasonIndex)季" : (item.title.isEmpty ? "第\(index + 1)季" : item.title)
+            }
+            let status = item.extraString("status_text").trimmingCharacters(in: .whitespacesAndNewlines)
+            let badgeStatus = item.badges.first {
+                $0.contains("上线") || $0.contains("完结") || $0.contains("更新")
+            } ?? ""
+            let statusText = status.isEmpty ? badgeStatus : status
+            let release = item.extraString("release_status").lowercased()
+            let upcoming = item.extraBool("upcoming") || release == "upcoming"
+                || statusText.contains("未上线") || statusText.contains("待上线")
+            return DetailSeasonTab(
+                id: item.id,
+                label: label,
+                current: row.current || item.id == currentId,
+                upcoming: upcoming,
+                statusText: statusText,
+                episodeCount: item.episodeCount
+            )
+        }
+    }
+
+    func switchSeason(_ tab: DetailSeasonTab, toast: ToastCenter, registry: SourceRegistry) async {
+        guard tab.id != itemId else { return }
+        itemId = tab.id
+        detailSeasons = detailSeasons.map { season in
+            var copy = season
+            copy.current = season.id == tab.id
+            return copy
+        }
+        item = nil
+        episodes = []
+        episodeCursor = ""
+        visitedEpisodeCursors.removeAll()
+        episodesError = nil
+        episodeProgress = [:]
+        historyEntry = nil
+        stats = nil
+        series = []
+        relatedItems = []
+        relatedWorks = nil
+        relatedWorksError = nil
+        seriesError = nil
+        relatedError = nil
+        reviewError = nil
+        previewComments = []
+        previewCommentTotal = nil
+        await load(toast: toast, registry: registry)
     }
 
     func shareLink() async -> String? {
@@ -655,8 +736,13 @@ struct DetailView: View {
             _ = await (stats, album, related, works)
         }
         .task(id: vm.reviewEpisodeId) { await vm.reloadCommentsPreview() }
-        .task(id: vm.allowsLike ? EpisodeReference(itemId: itemId, episodeId: vm.reviewEpisodeId) : nil) {
+        .task(id: vm.allowsLike ? EpisodeReference(itemId: vm.itemId, episodeId: vm.reviewEpisodeId) : nil) {
             await vm.loadEpisodeInteractions(episodeId: vm.reviewEpisodeId)
+        }
+        .onChange(of: vm.item?.id) { _ in
+            episodeGroup = 0
+            episodeDescending = false
+            episodeUserBrowsing = false
         }
         .onChange(of: player.request?.id) { id in
             if id == nil {
@@ -738,6 +824,9 @@ struct DetailView: View {
                             .padding(.top, FpSpacing.x2)
                     }
                     actionRow
+                    if vm.detailSeasons.count > 1 {
+                        seasonTabsSection
+                    }
                     if source.supports(Cap.episodes) && source.supports(Cap.play)
                         && (vm.episodes.count != 1 || !vm.episodeCursor.isEmpty
                             || vm.displayItem.episodeCount > 1) {
@@ -1307,7 +1396,9 @@ struct DetailView: View {
                 let adaptations = works.adaptations.filter {
                     $0.kind != "season" && !$0.current && !$0.item.id.isEmpty
                 }.map(\.item)
-                if !seasons.isEmpty && !albumSeriesAvailable { groupShelf("作品系列", items: seasons) }
+                if !seasons.isEmpty && !albumSeriesAvailable && vm.detailSeasons.count <= 1 {
+                    groupShelf("作品系列", items: seasons)
+                }
                 if !adaptations.isEmpty { groupShelf("相关作品", items: adaptations) }
                 if !works.comics.isEmpty { groupShelf("漫剧推荐", items: works.comics) }
                 if !works.recommends.isEmpty { groupShelf("相关推荐", items: works.recommends) }
@@ -1448,6 +1539,54 @@ struct DetailView: View {
         } else {
             episodeGroup = min(max(episodeGroup, 0), count)
         }
+    }
+
+    private var seasonTabsSection: some View {
+        VStack(alignment: .leading, spacing: FpSpacing.x2) {
+            Text("系列季数")
+                .fpFont(.section)
+                .foregroundStyle(FpColor.text)
+                .accessibilityAddTraits(.isHeader)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: FpSpacing.x2) {
+                    ForEach(vm.detailSeasons) { tab in
+                        let active = tab.id == vm.itemId || (tab.current && tab.id == vm.itemId)
+                        Button {
+                            Task { await vm.switchSeason(tab, toast: toast, registry: registry) }
+                        } label: {
+                            Text(seasonTabLabel(tab))
+                                .fpFont(.micro)
+                                .fontWeight(active ? .semibold : .regular)
+                                .foregroundStyle(active ? FpColor.accent : FpColor.text2)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 36)
+                                .background(FpColor.surfaceRaised, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        active ? FpColor.accent.opacity(0.65) : FpColor.divider,
+                                        lineWidth: 1
+                                    )
+                                )
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .accessibilityLabel(seasonTabLabel(tab))
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, FpSpacing.x4)
+    }
+
+    private func seasonTabLabel(_ tab: DetailSeasonTab) -> String {
+        var text = tab.label
+        if tab.upcoming {
+            let status = tab.statusText.trimmingCharacters(in: .whitespacesAndNewlines)
+            text += " · " + (status.isEmpty ? "待上线" : status)
+        } else if tab.episodeCount > 0 {
+            text += " · \(tab.episodeCount)集"
+        }
+        return text
     }
 
     private var episodeSection: some View {

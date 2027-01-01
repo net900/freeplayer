@@ -17,7 +17,11 @@ struct NewView: View {
     private var showNew: Bool { source?.supports(Cap.new) == true }
     private var showCalendar: Bool { source?.supports(Cap.calendar) == true }
     private var showGenderTabs: Bool {
-        source?.uiManifest.newGenderTabs != false
+        guard let source, source.uiManifest.newGenderTabs else { return false }
+        let url = source.record.packageUrl.lowercased()
+        return source.record.id == "hongguo-v2"
+            || source.record.id.hasPrefix("hongguo-v2_")
+            || url.contains("/hongguo-v2.js")
     }
 
     var body: some View {

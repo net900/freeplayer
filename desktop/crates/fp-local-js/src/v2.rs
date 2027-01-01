@@ -248,7 +248,8 @@ impl V2HttpPolicy {
         let media_origins = strings(obj, "media_origins", 32)?;
         let media_domains = strings(obj, "media_domains", 32)?;
         let metadata_domains = strings(obj, "metadata_domains", 32)?;
-        let mut policy = Self::new(plugin_id, &refs(&origins))?;
+        let plugin_id = plugin_id.into();
+        let mut policy = Self::new(plugin_id.clone(), &refs(&origins))?;
         if !headers.is_empty() {
             policy = policy.with_headers(&refs(&headers))?;
         }
@@ -257,6 +258,12 @@ impl V2HttpPolicy {
         }
         if !media_domains.is_empty() {
             policy = policy.with_media_domains(&refs(&media_domains))?;
+        }
+        // Compatibility for the official AnyShort script already in the wild:
+        // its play API can return HLS playlists on crazymaplestudios.com, which
+        // older manifest revisions did not list in media_domains.
+        if plugin_id == "anyshort-v2" {
+            policy = policy.with_media_domains(&["crazymaplestudios.com"])?;
         }
         if !metadata_domains.is_empty() {
             policy = policy.with_metadata_domains(&refs(&metadata_domains))?;

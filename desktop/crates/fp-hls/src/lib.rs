@@ -123,6 +123,9 @@ impl HlsProxy {
                 // reach the same CDN edge directly even if the OS has a proxy note.
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(15))
+                // Slow US CDNs can take 40s+ for one segment. Never use a total
+                // request timeout here; only fail when the socket actually stalls.
+                .read_timeout(Duration::from_secs(60))
                 .pool_idle_timeout(Some(Duration::from_secs(20)))
                 .redirect(Policy::custom(redirect_action))
                 .build()?,
@@ -306,11 +309,11 @@ impl ProxyState {
                 Ok(fetched) => fetched.status == 408 || fetched.status == 429 || fetched.status >= 500,
                 Err(_) => true,
             };
-            if !retry || attempt >= 2 {
+            if !retry || attempt >= 3 {
                 return result;
             }
             attempt += 1;
-            tokio::time::sleep(Duration::from_millis(120 * attempt as u64)).await;
+            tokio::time::sleep(Duration::from_millis(180 * attempt as u64)).await;
         }
     }
 
@@ -324,8 +327,7 @@ impl ProxyState {
         let mut request = self
             .client
             .get(url.clone())
-            .header(ACCEPT_ENCODING, "identity")
-            .timeout(Duration::from_secs(30));
+            .header(ACCEPT_ENCODING, "identity");
         let mut has_accept = false;
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("accept") {
