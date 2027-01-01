@@ -44,7 +44,7 @@ Windows · Android · Android TV · iOS
 
 Free Player 是一个开源的多端播放器客户端，只提供播放器、协议宿主和通用界面，不内置、不托管、不分发任何影视内容。内容和页面由用户自行添加的 SourceProtocol V2 脚本提供。
 
-Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kotlin + Media3，手机、平板和 Android TV 共用一个安装包；iOS 版使用 SwiftUI + AVPlayer，Release 提供未签名 IPA，需自行签名后安装。
+Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kotlin + Media3，手机/平板与 Android TV 分别提供 `FreePlayer-Android.apk` 与 `FreePlayer-Android-TV.apk`（TV 版为独立包名 `cn.freeplayer.mini.tv`，可同时安装）；iOS 版使用 SwiftUI + AVPlayer，Release 提供未签名 IPA，需自行签名后安装。
 
 旧的 Flutter 版本已归档，不再维护：<https://github.com/net900/freeplayer_old_flutter>
 
@@ -102,7 +102,8 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 
 ## 核心特性
 
-- **体积小、原生实现**：Windows 安装包约 11 MB，Android APK 约 9 MB（同时包含 arm64-v8a 与 armeabi-v7a）。Windows 使用 Rust + egui 和 Media Foundation，Android 使用 Kotlin + Media3，iOS 使用 SwiftUI + AVPlayer，不打包 Chromium、WebView、Flutter 或 Electron 运行时。同一个安装包支持手机、平板和 Android TV，并支持遥控器操作。
+- **体积小、原生实现**：Windows 安装包约 11 MB，Android APK 约 9 MB（同时包含 arm64-v8a 与 armeabi-v7a）。Windows 使用 Rust + egui 和 Media Foundation，Android 使用 Kotlin + Media3，iOS 使用 SwiftUI + AVPlayer，不打包 Chromium、WebView、Flutter 或 Electron 运行时。
+- **Android TV 独立版**：`FreePlayer-Android-TV.apk` 强制启用 10-foot 界面（深色影院配色、悬浮胶囊顶栏、白色焦点选中态、海报白色焦点环）与完整遥控器焦点路径；所有输入框按确认键即可打开「手机扫码输入」（同 Wi-Fi 局域网网页回传）或「遥控器键盘」，搜索、源地址/脚本、登录验证码等常用输入框旁常驻扫码按钮；TV 包单独更新，不会误装手机版。
 - **解码器按需下载**：不预置 FFmpeg。Android 遇到硬解不支持的编码时按需下载约 2.5 MB 软解组件；Windows 只在播放 VVC/H.266 时按需下载约 119 MB 的 FFmpeg 转码组件，转码结果会缓存在本地。
 - **一起看和投屏（Android）**：同一 Wi-Fi 下自动直连，不同网络通过公共 MQTT 中继同步。房主控制剧集和进度，其他人自动跟随；只同步片名、集数、进度、倍速和播放状态，不传输视频。支持 DLNA 投屏到同一 Wi-Fi 下的电视。
 - **Android 播放细节**：支持跳过片头片尾（全局或按剧自定义）、移动网络自动省流、音量增强（+4 / +8 dB）、长按 2 倍速并锁定、播放器手势与屏幕锁定，以及画中画、自动小窗和后台播放。
@@ -136,6 +137,9 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
   <a href="https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk">
     <img src="https://img.shields.io/badge/Android-Download%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android">
   </a>
+  <a href="https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android-TV.apk">
+    <img src="https://img.shields.io/badge/Android%20TV-Download%20APK-0D0F14?style=for-the-badge&logo=androidtv&logoColor=white" alt="Download for Android TV">
+  </a>
   <a href="https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-iOS-unsigned.ipa">
     <img src="https://img.shields.io/badge/iOS-Download%20IPA-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download for iOS">
   </a>
@@ -144,7 +148,8 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 | 平台 | 文件 | 安装说明 |
 | --- | --- | --- |
 | Windows | `FreePlayer-Setup.exe` | Windows 10 / 11 x64；安装到 `%LOCALAPPDATA%\Programs\FreePlayer`，不需要管理员权限 |
-| Android | `FreePlayer-Android.apk` | Android 7.0+（minSdk 24）；包名 `cn.freeplayer.mini`；手机、平板和 Android TV 通用 |
+| Android | `FreePlayer-Android.apk` | Android 7.0+（minSdk 24）；包名 `cn.freeplayer.mini`；手机和平板 |
+| Android TV | `FreePlayer-Android-TV.apk` | Android TV 专用版；包名 `cn.freeplayer.mini.tv`；10-foot 深色界面、遥控器焦点导航、扫码/遥控器输入，可与手机版同时安装 |
 | iOS | `FreePlayer-iOS-unsigned.ipa` | iOS 17.0+；包名 `cn.freeplayer.mini`；未签名 IPA，需用全能签等工具自行签名后安装 |
 
 下载安装后：
@@ -153,7 +158,7 @@ Windows 版使用 Rust + egui 和系统 Media Foundation；Android 版使用 Kot
 2. 添加你自己的 SourceProtocol V2 脚本或网关地址；
 3. 返回首页即可开始使用。播放、搜索、评论、下载等功能取决于添加的协议脚本。
 
-Release 同时提供 `version.txt`、`sha256.txt`、`apk-sha256.txt` 和 `ios-sha256.txt`。Windows 和 Android 客户端更新前会对多个下载线路测速，下载完成后校验 SHA-256。
+Release 同时提供 `version.txt`、`sha256.txt`、`apk-sha256.txt` 和 `ios-sha256.txt`；TV 版校验文件为 `tv-apk-sha256.txt`。Windows 和 Android 客户端更新前会对多个下载线路测速，下载完成后校验 SHA-256。
 
 <details>
 <summary>镜像下载地址（GitHub 直连不可用时）</summary>
@@ -161,6 +166,7 @@ Release 同时提供 `version.txt`、`sha256.txt`、`apk-sha256.txt` 和 `ios-sh
 
 - Windows：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Setup.exe>
 - Android：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk>
+- Android TV：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android-TV.apk>
 - iOS：<https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-iOS-unsigned.ipa>
 
 </details>
@@ -190,7 +196,12 @@ cargo build --release -p fp-app
 ```bash
 cd android
 ./gradlew :app:testDebugUnitTest :app:assembleRelease
-# 产物：app/build/outputs/apk/release/app-release.apk
+# 手机/平板产物：app/build/outputs/apk/release/app-release.apk
+
+# Android TV 独立版（buildType tv，包名 cn.freeplayer.mini.tv）
+./gradlew :app:testTvUnitTest :app:assembleTv
+# 产物：app/build/outputs/apk/tv/app-tv.apk
+# 或一键打包并校验：./tools/build_android_tv.sh
 ```
 
 发布签名读取 `android/keystore/keystore.properties`，仓库不包含私钥和密码。

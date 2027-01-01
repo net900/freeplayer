@@ -22,6 +22,7 @@ import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.FpType
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvQrInput
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import cn.freeplayer.mini.core.ui.widget.FpIconButton
@@ -121,7 +122,14 @@ internal class SearchBar(
                 when (key) {
                     KeyEvent.KEYCODE_DPAD_DOWN -> start && focusContent()
                     // Remote OK edits; the explicit search action and keyboard Enter submit.
-                    KeyEvent.KEYCODE_DPAD_CENTER -> { if (start) edit(showKeyboard = true); true }
+                    KeyEvent.KEYCODE_DPAD_CENTER -> {
+                        if (start) {
+                            if (TvQrInput.isTvInput(context)) {
+                                TvQrInput.show(context, editor, context.getString(R.string.nav_search), 128) { submitQuery() }
+                            } else edit(showKeyboard = true)
+                        }
+                        true
+                    }
                     KeyEvent.KEYCODE_SEARCH, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                         if (start) submitQuery()
                         true
@@ -131,6 +139,16 @@ internal class SearchBar(
             }
         }
         field.addView(editor, Ui.lp(0, weight = 1f))
+        if (tv) {
+            TvQrInput.adapt(
+                context, editor, context.getString(R.string.nav_search), maxLength = 128,
+                onReceived = { submitQuery() }, handleKeys = false,
+            )
+            field.addView(
+                TvQrInput.button(context, editor, context.getString(R.string.nav_search), maxLength = 128) { submitQuery() },
+                Ui.lp(dp(48), dp(48)).apply { marginStart = dp(4) },
+            )
+        }
         field.addView(clear.apply {
             setTint(palette.textDim)
             applySearchFocus(10f)

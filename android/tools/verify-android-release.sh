@@ -72,7 +72,7 @@ echo "16KB-alignment: OK"
 
 BADGING="$(run_bt aapt2 dump badging "$APK" 2>/dev/null)"
 echo "$BADGING" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^launchable-activity:|^leanback-launchable-activity:" || true
-if ! echo "$BADGING" | grep -q "package: name='cn.freeplayer.mini'"; then
+if ! echo "$BADGING" | grep -Eq "package: name='cn\.freeplayer\.mini(\.tv)?' "; then
   echo "ERROR: unexpected package name" >&2
   exit 1
 fi

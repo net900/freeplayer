@@ -35,6 +35,7 @@ import cn.freeplayer.mini.core.ui.ShellLayout
 import cn.freeplayer.mini.core.ui.ShellLayout.Navigation
 import cn.freeplayer.mini.core.ui.Tokens
 import cn.freeplayer.mini.core.ui.TvFocus
+import cn.freeplayer.mini.core.ui.TvUi
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.CinemaTabs
 import cn.freeplayer.mini.core.ui.widget.FocusHelper
@@ -121,7 +122,9 @@ class MainActivity : BaseActivity() {
                 }
             }
         }
-        if (isTv) root.post { destinations.getOrNull(currentTab)?.requestFocus() }
+        if (isTv) root.post {
+            (destinations.getOrNull(currentTab) ?: destinations.firstOrNull())?.requestFocus()
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (currentTab != 0) selectTab(0) else if (!leaveCatalog()) {
@@ -229,16 +232,28 @@ class MainActivity : BaseActivity() {
                 applyBrowseDockInset()
             }
             Navigation.TOP -> {
-                val height = dp(72)
+                val tvEdition = BuildConfig.TV_EDITION
+                val height = dp(if (tvEdition) 96 else 72)
                 val scroll = HorizontalScrollView(this).apply {
                     isFillViewport = true
                     isHorizontalScrollBarEnabled = false
                     isFocusable = false
                     clipToPadding = false
-                    setPadding(dp(48), dp(20), dp(48), dp(2))
+                    clipChildren = false
+                    setPadding(dp(48), dp(if (tvEdition) 18 else 20), dp(48), dp(if (tvEdition) 10 else 2))
                 }
-                menu = Ui.row(this).apply { clipChildren = false }
-                scroll.addView(menu, Ui.frameLp(WRAP_CONTENT, MATCH_PARENT))
+                menu = Ui.row(this).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                    if (tvEdition) {
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                        background = Ui.rounded(this@MainActivity, 0xE6161C26.toInt(), 30f).apply {
+                            setStroke(dp(1), 0x2EFFFFFF)
+                        }
+                    }
+                }
+                scroll.addView(menu, Ui.frameLp(WRAP_CONTENT, if (tvEdition) dp(64) else MATCH_PARENT, Gravity.CENTER_VERTICAL))
                 navView = scroll
                 root.addView(scroll, Ui.frameLp(MATCH_PARENT, height, Gravity.TOP))
                 applyTopNavInset()
@@ -283,7 +298,9 @@ class MainActivity : BaseActivity() {
         destinations.clear()
         val palette = navPalette()
         if (!isTv || (resources.configuration.screenWidthDp >= 840 && !overCatalogHero())) {
-            menu.addView(Ui.display(this, getString(R.string.app_name).substringBefore(' '), if (isTv) 22f else 20f,
+            val brand = if (BuildConfig.TV_EDITION && isTv) getString(R.string.app_name)
+                else getString(R.string.app_name).substringBefore(' ')
+            menu.addView(Ui.display(this, brand, if (isTv) 22f else 20f,
                 palette.text, maxLines = 1), Ui.lp().apply {
                 if (isTv) marginEnd = dp(28) else bottomMargin = dp(28)
             })
@@ -305,6 +322,7 @@ class MainActivity : BaseActivity() {
                     val label = item.title.ifBlank { item.page }
                     if (label.isBlank()) continue
                     val entry = menuText(label) { openNavItem(item) }
+                    destinations += entry
                     if (navItemActive(item)) {
                         entry.isSelected = true
                         entry.setTextColor(palette.accent)
@@ -316,6 +334,12 @@ class MainActivity : BaseActivity() {
             labels.forEachIndexed { index, label ->
                 destinations += menuText(getString(label)) { selectTab(index) }
                 updateDestination(index)
+            }
+        }
+        if (BuildConfig.TV_EDITION && isTv) {
+            if (active?.uiManifest?.navigation?.isEmpty() != false) {
+                // Keep the built-in primary destinations in the floating dock.
+                updateDestination(currentTab)
             }
         }
         if (isTv && active?.isShortDramaHome() == true) {
@@ -337,37 +361,56 @@ class MainActivity : BaseActivity() {
                 menu.addView(button, Ui.lp(dp(52), dp(48)))
             } else menuText(getString(label), click)
         }
+        if (BuildConfig.TV_EDITION) action(R.string.nav_sources, FpIcons.tv) { Router.openSources(this, pick = true) }
         if (active?.supports(Cap.SEARCH) == true) action(R.string.nav_search, FpIcons.search) { Router.openSearch(this) }
         if (active?.supports(Cap.DOWNLOAD) == true) action(R.string.nav_downloads, FpIcons.download) { Router.openDownloads(this) }
         action(R.string.nav_settings, FpIcons.settings) { Router.openSettings(this) }
         if (isTv) {
-            // A listener on actual menu targets avoids intercepting remote events in the player or lists.
-            val enterContent = View.OnKeyListener { _, key, event ->
-                key == KeyEvent.KEYCODE_DPAD_DOWN && event.action == KeyEvent.ACTION_DOWN &&
-                    TvFocus.findFirst(content)?.requestFocus() == true
-            }
-            for (i in 0 until menu.childCount) {
-                val child = menu.getChildAt(i)
-                if (child.isFocusable) child.setOnKeyListener(enterContent)
+            val targets = (0 until menu.childCount).map { menu.getChildAt(it) }.filter { it.isFocusable }
+            targets.forEachIndexed { index, child ->
+                child.setOnKeyListener { _, key, event ->
+                    if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                    when (key) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> TvFocus.findFirst(content)?.requestFocus() == true
+                        KeyEvent.KEYCODE_DPAD_LEFT -> if (targets.size > 1) {
+                            targets[(index - 1 + targets.size) % targets.size].requestFocus()
+                            true
+                        } else false
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> if (targets.size > 1) {
+                            targets[(index + 1) % targets.size].requestFocus()
+                            true
+                        } else false
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            child.performClick()
+                            true
+                        }
+                        else -> false
+                    }
+                }
             }
             if (focusMenu && (restore || currentFocus == null)) menu.post {
                 destinations.getOrNull(currentTab)?.requestFocus()
-                    ?: menu.getChildAt(0)?.takeIf { it.isFocusable }?.requestFocus()
+                    ?: targets.firstOrNull()?.requestFocus()
             }
         }
     }
 
     private fun menuText(label: String, click: () -> Unit): TextView {
-        val item = Ui.text(this, label, if (isTv) 17f else 16f, navPalette().textDim, maxLines = 1).apply {
+        val tvEdition = BuildConfig.TV_EDITION && isTv
+        val item = Ui.text(this, label, if (isTv) 16f else 16f, navPalette().textDim, maxLines = 1).apply {
             isFocusable = true
             if (isTv) {
                 gravity = Gravity.CENTER
-                setPadding(dp(14), 0, dp(14), 0)
+                setPadding(dp(if (tvEdition) 18 else 14), 0, dp(if (tvEdition) 18 else 14), 0)
+                if (tvEdition) {
+                    background = TvUi.pillBackground(this@MainActivity)
+                    setTextColor(TvUi.pillTextColors(this@MainActivity))
+                }
             }
             setOnClickListener { click() }
-            FocusHelper.attach(this, 1.09f)
+            if (tvEdition) FocusHelper.attach(this, 1.04f) else FocusHelper.attach(this, 1.09f)
         }
-        menu.addView(item, Ui.lp(if (isTv) WRAP_CONTENT else MATCH_PARENT, dp(48)))
+        menu.addView(item, Ui.lp(if (isTv) WRAP_CONTENT else MATCH_PARENT, dp(if (tvEdition) 44 else 48)))
         return item
     }
 
@@ -406,6 +449,10 @@ class MainActivity : BaseActivity() {
             isSelected = selected
             tag = if (selected && isTv) "fp_tv_current_tab" else null
             typeface = if (selected) FpType.display(context) else FpType.body(context)
+            if (BuildConfig.TV_EDITION && isTv) {
+                if (overCatalogHero()) setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
+                return@apply
+            }
             setTextColor(if (selected) colors.accent else colors.textDim)
             background = if (selected) Ui.selectionMark(context, colors.accent) else null
             if (overCatalogHero()) setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
@@ -454,7 +501,7 @@ class MainActivity : BaseActivity() {
                 updateDestination(previous)
                 updateDestination(index)
             }
-            if (isTv) destinations.getOrNull(index)?.requestFocus()
+            if (isTv) (destinations.getOrNull(index) ?: destinations.firstOrNull())?.requestFocus()
         }
         applyBars()
     }
@@ -476,7 +523,7 @@ class MainActivity : BaseActivity() {
 
     private fun applyTopNavInset() {
         if (navigation != Navigation.TOP) return
-        val inset = if (overCatalogHero()) 0 else dp(72)
+        val inset = if (overCatalogHero()) 0 else dp(if (BuildConfig.TV_EDITION) 96 else 72)
         if (content.paddingTop != inset) content.setPadding(0, inset, 0, 0)
     }
 

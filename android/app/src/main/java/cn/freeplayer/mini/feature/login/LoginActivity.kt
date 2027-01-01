@@ -46,6 +46,7 @@ import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.FpType
 import cn.freeplayer.mini.core.ui.Router
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvQrInput
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.feature.settings.styleBrowseInput
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
@@ -597,7 +598,10 @@ class LoginActivity : BaseActivity() {
             topMargin = Ui.dp(this@LoginActivity, 14)
         })
         val phone = loginInput(getString(R.string.lg_sms_phone_hint), InputType.TYPE_CLASS_PHONE)
-        body.addView(phone, fieldInputParams())
+        body.addView(
+            TvQrInput.wrap(this, phone, getString(R.string.lg_sms_phone_label), maxLength = 20),
+            fieldInputParams(),
+        )
         body.addView(fieldLabel(getString(R.string.lg_sms_code_label)), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = Ui.dp(this@LoginActivity, 12)
         })
@@ -606,7 +610,15 @@ class LoginActivity : BaseActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val code = loginInput(getString(R.string.lg_sms_code_hint), InputType.TYPE_CLASS_NUMBER)
-        codeRow.addView(code, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (TvQrInput.adapt(this, code, getString(R.string.lg_sms_code_label), maxLength = 8)) {
+            codeRow.addView(code, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            codeRow.addView(
+                TvQrInput.button(this, code, getString(R.string.lg_sms_code_label), maxLength = 8),
+                LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(6) },
+            )
+        } else {
+            codeRow.addView(code, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
         val send = FpButton(this, getString(R.string.lg_sms_send), ButtonStyle.SECONDARY).apply {
             minimumHeight = Ui.dp(this@LoginActivity, 46)
         }
@@ -915,7 +927,10 @@ class LoginActivity : BaseActivity() {
                 inputTypeFor(field),
                 multiline = multiline,
             )
-            body.addView(input, fieldInputParams())
+            body.addView(
+                TvQrInput.wrap(this, input, labelText, maxLength = 2048),
+                fieldInputParams(),
+            )
             inputs.add(field to input)
         }
         val option = methods[selectedMethod]
@@ -1005,7 +1020,7 @@ class LoginActivity : BaseActivity() {
             minHeight = Ui.dp(this@LoginActivity, if (multiline) 110 else 52)
             styleBrowseInput()
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = !cn.freeplayer.mini.core.ui.Tokens.isTv(context)
         }
     }
 

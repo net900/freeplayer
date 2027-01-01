@@ -133,15 +133,24 @@ class AppUpdater(
         var sha = ""
         val assets = root.optJSONArray("assets")
         var chosen: JSONObject? = null
+        val tvEdition = BuildConfig.TV_EDITION
+        val expectedName = apkAssetName()
         for (i in 0 until (assets?.length() ?: 0)) {
             val asset = assets?.optJSONObject(i) ?: continue
             val name = asset.optString("name")
-            if (name.equals(APK_NAME, ignoreCase = true)) {
+            if (name.equals(expectedName, ignoreCase = true)) {
                 chosen = asset
                 break
             }
-            if (chosen == null && name.endsWith(".apk", ignoreCase = true)) chosen = asset
+            // Never fall back to the other edition's package: the TV and phone
+            // APKs have different applicationIds and cannot update each other.
+            if (!tvEdition && chosen == null && name.endsWith(".apk", ignoreCase = true) &&
+                !name.equals(TV_APK_NAME, ignoreCase = true)
+            ) {
+                chosen = asset
+            }
         }
+        if (tvEdition && chosen == null) throw IOException("更新清单缺少 TV 安装包")
         if (chosen != null) {
             size = chosen.optLong("size", 0L)
             sha = chosen.optString("digest").lowercase()
@@ -157,12 +166,12 @@ class AppUpdater(
             UpdateInfo(
                 version = version,
                 versionCode = 0,
-                url = APK_MIRROR,
+                url = apkMirrorUrl(),
                 sha256 = sha,
                 size = size,
                 changelog = changelog,
                 force = false,
-                mirrorUrl = APK_DIRECT,
+                mirrorUrl = apkDirectUrl(),
             )
         )
     }
@@ -184,24 +193,30 @@ class AppUpdater(
             UpdateInfo(
                 version = version,
                 versionCode = 0,
-                url = APK_MIRROR,
+                url = apkMirrorUrl(),
                 sha256 = sha,
                 size = 0,
                 changelog = "",
                 force = false,
-                mirrorUrl = APK_DIRECT,
+                mirrorUrl = apkDirectUrl(),
             )
         )
     }
 
-    private fun fetchShaFile(): String? =
-        fetchAny(
+    private fun fetchShaFile(): String? {
+        val name = if (BuildConfig.TV_EDITION) TV_SHA_NAME else APK_SHA_NAME
+        return fetchAny(
             listOf(
-                BuildConfig.RELEASE_MIRROR_BASE + "apk-sha256.txt",
-                BuildConfig.RELEASE_DIRECT_BASE + "apk-sha256.txt",
+                BuildConfig.RELEASE_MIRROR_BASE + name,
+                BuildConfig.RELEASE_DIRECT_BASE + name,
             ),
             "text/plain, */*",
         )?.let(::extractSha)?.takeIf { it.length == 64 }
+    }
+
+    private fun apkAssetName(): String = if (BuildConfig.TV_EDITION) TV_APK_NAME else APK_NAME
+    private fun apkMirrorUrl(): String = BuildConfig.RELEASE_MIRROR_BASE + apkAssetName()
+    private fun apkDirectUrl(): String = BuildConfig.RELEASE_DIRECT_BASE + apkAssetName()
 
     private fun fetchAny(urls: List<String>, accept: String): String? {
         for (url in urls) {
@@ -485,10 +500,9 @@ class AppUpdater(
     companion object {
         const val DEFAULT_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val APK_NAME = "FreePlayer-Android.apk"
-        private const val APK_MIRROR =
-            "https://v4.gh-proxy.org/https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk"
-        private const val APK_DIRECT =
-            "https://github.com/net900/freeplayer/releases/latest/download/FreePlayer-Android.apk"
+        internal const val TV_APK_NAME = "FreePlayer-Android-TV.apk"
+        private const val APK_SHA_NAME = "apk-sha256.txt"
+        private const val TV_SHA_NAME = "tv-apk-sha256.txt"
     }
 }
 

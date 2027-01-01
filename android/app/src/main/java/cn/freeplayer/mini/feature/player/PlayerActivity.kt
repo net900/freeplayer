@@ -3596,7 +3596,7 @@ class PlayerActivity : BaseActivity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                isFocusable = true
+                isFocusable = false
                 setPadding(0, Ui.dp(this@PlayerActivity, 10), 0, Ui.dp(this@PlayerActivity, 10))
             }
             val avatar = Ui.text(

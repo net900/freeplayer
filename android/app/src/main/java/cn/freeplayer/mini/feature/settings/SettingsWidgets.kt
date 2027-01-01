@@ -22,6 +22,7 @@ import android.widget.TextView
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.ui.FpIcons
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvQrInput
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FocusHelper
@@ -82,6 +83,17 @@ internal fun EditText.styleBrowseInput() {
         addState(intArrayOf(), field(palette.line, 1))
     }
     highlightColor = palette.accentSoft
+    // TV remotes cannot type into EditText directly: OK opens QR + remote keyboard.
+    if (TvQrInput.isTvInput(context)) {
+        val multilineText = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        val label = hint?.toString().orEmpty().ifBlank { contentDescription?.toString().orEmpty() }
+        TvQrInput.adapt(
+            context,
+            this,
+            label,
+            maxLength = if (multilineText) 262144 else 8192,
+        )
+    }
     if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false)
     if (Build.VERSION.SDK_INT >= 29) {
         textCursorDrawable = GradientDrawable().apply {
@@ -180,7 +192,7 @@ object SettingsWidgets {
             minHeight = Ui.dp(context, if (multiline) 140 else 50)
             styleBrowseInput()
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = !cn.freeplayer.mini.core.ui.Tokens.isTv(context)
         }
     }
 

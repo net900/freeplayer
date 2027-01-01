@@ -54,7 +54,30 @@ object Tokens {
     const val motionQuickMs = 180L
     const val motionSheetMs = 240L
 
-    val dark = Palette(
+    /** TV edition palette: charcoal cinema surfaces with crisp white focus/selection. */
+    val tvDark = Palette(
+        bg = 0xFF0D0F14.toInt(),
+        surface = 0xFF161C26.toInt(),
+        surface2 = 0xFF1B222E.toInt(),
+        surface3 = 0xFF242D3B.toInt(),
+        line = 0xFF2C3748.toInt(),
+        text = 0xFFF5F5F7.toInt(),
+        textDim = 0xFFA9B2BE.toInt(),
+        textFaint = 0xFF8E99AB.toInt(),
+        accent = 0xFFF5F5F7.toInt(),
+        accentPressed = 0xFFDDE2EA.toInt(),
+        accentSoft = 0x26F5F5F7,
+        onAccent = 0xFF0D0F14.toInt(),
+        gold = 0xFFF5F5F7.toInt(),
+        green = 0xFF7AD6A2.toInt(),
+        danger = 0xFFCC3F3F.toInt(),
+        dangerText = 0xFFFF7D7D.toInt(),
+        black = 0xFF000000.toInt(),
+        white = 0xFFFFFFFF.toInt(),
+        isLight = false,
+    )
+
+    val dark: Palette = if (cn.freeplayer.mini.BuildConfig.TV_EDITION) tvDark else Palette(
         bg = 0xFF0B0F17.toInt(),
         surface = 0xFF171D28.toInt(),
         surface2 = 0xFF202734.toInt(),
@@ -100,6 +123,7 @@ object Tokens {
     )
 
     fun palette(context: Context): Palette {
+        if (cn.freeplayer.mini.BuildConfig.TV_EDITION) return tvDark
         val mode = runCatching {
             context.getSharedPreferences("fp_settings", Context.MODE_PRIVATE)
                 .getString("theme_mode", "dark")

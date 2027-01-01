@@ -123,7 +123,7 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
         )
     }
 
-    val isTv: Boolean = detectTv(app)
+    val isTv: Boolean = BuildConfig.TV_EDITION || detectTv(app)
     /** Touch-first large screen: tablet, foldable unfolded, Chromebook. */
     val isTablet: Boolean = !isTv && app.resources.configuration.smallestScreenWidthDp >= 600
 

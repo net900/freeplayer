@@ -814,6 +814,9 @@ private class CommentsAdapter(
         column.addView(metaRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         row.addView(column, Ui.lp(weight = 1f))
         row.isFocusable = true
+        if (Tokens.isTv(context)) {
+            row.foreground = cn.freeplayer.mini.core.ui.TvUi.ringForeground(context, radiusDp = 8f, strokeDp = 2f)
+        }
         FocusHelper.attach(row, 1.01f)
         return Holder(row, name, score, text, time, likeIcon, likeCount, replies, reply, report, delete, like, imageScroll, imageRow)
     }
@@ -920,9 +923,16 @@ private class CommentsAdapter(
         holder.reply.setOnClickListener { if (canReply) onReply(comment) }
         holder.report.setOnClickListener { if (canReport) onReport(comment) }
         holder.delete.setOnClickListener { if (canDeleteMine) onDelete(comment) }
-        holder.itemView.isFocusable = false
-        holder.itemView.isClickable = false
-        holder.itemView.setOnClickListener(null)
+        val hasAction = canLike || canReply || canReport || canDeleteMine ||
+            (canReply && comment.replyCount > 0)
+        val rowFocus = Tokens.isTv(holder.itemView.context) && !hasAction
+        holder.itemView.isFocusable = rowFocus
+        holder.itemView.isClickable = rowFocus
+        if (rowFocus) {
+            holder.itemView.setOnClickListener { }
+        } else {
+            holder.itemView.setOnClickListener(null)
+        }
         holder.itemView.setOnLongClickListener {
             if (canDeleteMine) {
                 onDelete(comment)

@@ -26,6 +26,7 @@ import cn.freeplayer.mini.core.source.installedRecord
 import cn.freeplayer.mini.core.source.SourceStatus
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvQrInput
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
 import cn.freeplayer.mini.core.ui.widget.FpButton
@@ -186,9 +187,12 @@ class AddSourceActivity : BaseActivity() {
             getString(R.string.src_url_hint),
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
-        pane.addView(urlInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = Ui.dp(this@AddSourceActivity, 8)
-        })
+        pane.addView(
+            TvQrInput.wrap(this, urlInput, getString(R.string.src_url_label), maxLength = 8192),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = Ui.dp(this@AddSourceActivity, 8)
+            },
+        )
         urlButton = FpButton(this, getString(R.string.src_url_verify), ButtonStyle.PRIMARY).apply {
             minimumHeight = Ui.dp(this@AddSourceActivity, 48)
             setOnClickListener { addUrl() }
@@ -206,9 +210,15 @@ class AddSourceActivity : BaseActivity() {
         pane.addView(Ui.text(this, getString(R.string.src_js_label), if (isTv) 17f else 14f, palette.text))
         jsInput = SourceUi.input(this, getString(R.string.src_js_hint), multiline = true)
         jsInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        pane.addView(jsInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@AddSourceActivity, 190)).apply {
-            topMargin = Ui.dp(this@AddSourceActivity, 8)
-        })
+        pane.addView(
+            TvQrInput.wrap(
+                this, jsInput, getString(R.string.src_js_label),
+                maxLength = 262144, rowHeight = Ui.dp(this@AddSourceActivity, 190),
+            ),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@AddSourceActivity, 190)).apply {
+                topMargin = Ui.dp(this@AddSourceActivity, 8)
+            },
+        )
         fileNameView = Ui.text(this, "", if (isTv) 14f else 12f, palette.textFaint, maxLines = 2)
         fileNameView.visibility = View.GONE
         pane.addView(fileNameView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {

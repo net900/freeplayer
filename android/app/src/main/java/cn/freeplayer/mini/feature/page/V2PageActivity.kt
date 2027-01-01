@@ -32,6 +32,7 @@ import cn.freeplayer.mini.core.model.UiDisplay
 import cn.freeplayer.mini.core.ui.BaseActivity
 import cn.freeplayer.mini.core.ui.Router
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvQrInput
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.ui.widget.AspectRatioLayout
 import cn.freeplayer.mini.core.ui.widget.FocusHelper
@@ -135,6 +136,7 @@ class V2PageActivity : BaseActivity() {
                 } else false
             }
         }
+        TvQrInput.adapt(this, searchInput, "搜索", maxLength = 128, onReceived = { submitSearch() })
         searchBar.addView(searchInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val searchButton = Ui.text(this, "搜索", 14f, palette.white, bold = true, maxLines = 1).apply {
             isFocusable = true
@@ -751,6 +753,7 @@ class V2PageActivity : BaseActivity() {
                 true
             } else false
         }
+        TvQrInput.adapt(this, jumpEdit, "跳转页码", maxLength = 6, onReceived = { doJump() })
         pagerBar.addView(jumpEdit, LinearLayout.LayoutParams(Ui.dp(this@V2PageActivity, 56), Ui.dp(this@V2PageActivity, 32)))
         pagerBar.addView(Ui.text(this, "页", 11.5f, palette.textDim, maxLines = 1).apply {
             gravity = Gravity.CENTER

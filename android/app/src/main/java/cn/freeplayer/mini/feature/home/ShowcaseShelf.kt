@@ -12,11 +12,13 @@ import android.widget.TextView
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import cn.freeplayer.mini.BuildConfig
 import cn.freeplayer.mini.R
 import cn.freeplayer.mini.core.model.Item
 import cn.freeplayer.mini.core.storage.LibraryEntry
 import cn.freeplayer.mini.core.ui.FpType
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvUi
 import cn.freeplayer.mini.core.ui.Ui
 import kotlin.math.roundToInt
 
@@ -61,6 +63,10 @@ internal class ShowcaseShelf(
             if (open != null) {
                 isFocusable = true
                 homeFocus()
+                if (tv && BuildConfig.TV_EDITION) {
+                    clipChildren = false
+                    foreground = TvUi.ringForeground(context, radiusDp = 10f, strokeDp = 3f)
+                }
             }
         }
         val row = Ui.row(context, Gravity.BOTTOM)
@@ -72,7 +78,7 @@ internal class ShowcaseShelf(
         val art = FrameLayout(context).apply {
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, Ui.dp(context, 7).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, Ui.dp(context, if (tv && BuildConfig.TV_EDITION) 10 else 7).toFloat())
                 }
             }
             clipToOutline = true

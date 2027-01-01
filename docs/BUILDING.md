@@ -64,7 +64,20 @@ cd android
 ./gradlew :app:assembleRelease --offline
 ```
 
-产物：`android/app/build/outputs/apk/release/app-release.apk`。
+手机/平板产物：`android/app/build/outputs/apk/release/app-release.apk`（包名 `cn.freeplayer.mini`）。
+
+Android TV 独立版使用 `tv` buildType（`TV_EDITION=true`、包名 `cn.freeplayer.mini.tv`、版本名带 `-tv`、应用名 `Free Player TV`）：
+
+```bash
+cd android
+./gradlew :app:testTvUnitTest --offline
+./gradlew :app:assembleTv --offline
+# 产物：android/app/build/outputs/apk/tv/app-tv.apk
+# 或一键构建 + 复制到 dist/FreePlayer-Android-TV.apk + 校验：
+./tools/build_android_tv.sh --offline
+```
+
+TV 版与手机版可同时安装；TV 版强制走 10-foot 界面与遥控器焦点路径，不依赖设备是否正确上报 `UI_MODE_TYPE_TELEVISION`。输入框支持手机扫码（局域网一次性 HTTP 表单）与遥控器虚拟键盘。
 
 ### 签名
 
@@ -82,7 +95,9 @@ keyPassword=...
 ### 更新行为
 
 - `AppUpdater` 检查 `version.txt`（镜像优先）和 GitHub Release API；
-- 下载 APK 时显示进度并校验 `apk-sha256.txt` / release digest；
+- 下载 APK 时显示进度并校验 SHA-256 / release digest；
+- 手机版选择 `FreePlayer-Android.apk`（校验文件 `apk-sha256.txt`）；TV 版只选择 `FreePlayer-Android-TV.apk`（校验文件 `tv-apk-sha256.txt`），不会回退去下载手机版；
+- 发布新版本时需同时上传两个 APK 与对应校验文件，否则 TV 版检查更新会明确报错而不是安装错误包；
 - 下载完成后调用系统安装器并退出界面；
 - 新包替换后由 `PackageReplacedReceiver` 自动拉起主界面。
 

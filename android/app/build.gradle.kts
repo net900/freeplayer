@@ -41,6 +41,7 @@ android {
         // see tools/together-server/README.md.
         buildConfigField("String", "TOGETHER_RELAY_URL", "\"wss://broker.emqx.io:8084/mqtt\"")
         buildConfigField("String", "PROJECT_URL", "\"https://github.com/net900/freeplayer\"")
+        buildConfigField("boolean", "TV_EDITION", "false")
     }
 
     signingConfigs {
@@ -66,6 +67,16 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (keystoreProps.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
         }
+        // Separate Android TV edition: its own package/label, always 10-foot TV UI,
+        // installable alongside the phone APK (`cn.freeplayer.mini.tv`).
+        create("tv") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".tv"
+            versionNameSuffix = "-tv"
+            buildConfigField("boolean", "TV_EDITION", "true")
+            matchingFallbacks += listOf("release")
+            if (keystoreProps.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
+        }
     }
 
     compileOptions {
@@ -88,6 +99,15 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+    }
+
+    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+        if (name == "testTvUnitTest") {
+            filter {
+                includeTestsMatching("cn.freeplayer.mini.TvEditionTest")
+                includeTestsMatching("cn.freeplayer.mini.TvShellSmokeTest")
+            }
+        }
     }
 
     lint {

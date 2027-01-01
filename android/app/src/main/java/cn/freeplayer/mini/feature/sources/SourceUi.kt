@@ -124,7 +124,7 @@ object SourceUi {
             }
             styleBrowseInput()
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = !cn.freeplayer.mini.core.ui.Tokens.isTv(context)
         }
     }
 }

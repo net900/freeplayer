@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import cn.freeplayer.mini.BuildConfig
 import cn.freeplayer.mini.MainActivity
 import cn.freeplayer.mini.MiniApp
 import cn.freeplayer.mini.R
@@ -36,6 +37,7 @@ import cn.freeplayer.mini.core.ui.Router
 import cn.freeplayer.mini.core.ui.awaitingSourceChoice
 import cn.freeplayer.mini.core.ui.showNeedSource
 import cn.freeplayer.mini.core.ui.Tokens
+import cn.freeplayer.mini.core.ui.TvUi
 import cn.freeplayer.mini.core.ui.Ui
 import cn.freeplayer.mini.core.storage.LibraryEntry
 import cn.freeplayer.mini.core.ui.widget.ButtonStyle
@@ -44,6 +46,7 @@ import cn.freeplayer.mini.core.ui.widget.FpIconButton
 import cn.freeplayer.mini.core.ui.widget.FpIconView
 import cn.freeplayer.mini.core.ui.widget.FpStateView
 import cn.freeplayer.mini.core.ui.widget.FpToast
+import cn.freeplayer.mini.core.ui.widget.FocusHelper
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -702,6 +705,10 @@ open class ShowcaseHomeFragment : Fragment() {
             layoutManager = LinearLayoutManager(context, RecyclerView.HORIZONTAL, false)
             isFocusable = false
             isHorizontalScrollBarEnabled = false
+            if (BuildConfig.TV_EDITION) {
+                clipChildren = false
+                clipToPadding = false
+            }
             val gap = Ui.dp(context, if (tv) 10 else 6)
             setPadding(edge, gap, edge, gap)
             clipToPadding = false
@@ -732,14 +739,21 @@ open class ShowcaseHomeFragment : Fragment() {
         }
         fun channel(label: String, onClick: () -> Unit) {
             if (label.isBlank()) return
+            val tvEdition = BuildConfig.TV_EDITION && tv
             row.addView(Ui.text(context, label, if (tv) 18f else 15f, Tokens.dark.text, bold = true, maxLines = 1).apply {
                 gravity = Gravity.CENTER
                 minimumWidth = Ui.dp(context, 48)
                 minimumHeight = Ui.dp(context, if (tv) 56 else 48)
-                setPadding(inset, 0, inset, 0)
+                if (tvEdition) {
+                    setPadding(Ui.dp(context, 18), 0, Ui.dp(context, 18), 0)
+                    background = TvUi.pillBackground(context)
+                    setTextColor(TvUi.pillTextColors(context))
+                } else {
+                    setPadding(inset, 0, inset, 0)
+                    homeShadow()
+                }
                 isFocusable = true
-                homeShadow()
-                homeFocus(1.1f)
+                if (tvEdition) FocusHelper.attach(this, 1.05f) else homeFocus(1.1f)
                 setOnClickListener { onClick() }
             }, Ui.lp())
         }

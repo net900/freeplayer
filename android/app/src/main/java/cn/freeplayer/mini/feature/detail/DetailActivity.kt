@@ -644,6 +644,7 @@ class DetailActivity : BaseActivity() {
             val values = row.optJSONArray("values") ?: continue
             if (label.isEmpty()) continue
             val builder = SpannableStringBuilder()
+            val tvValues = ArrayList<Pair<String, JSONObject?>>()
             var added = false
             for (vi in 0 until values.length()) {
                 val value = values.optJSONObject(vi) ?: continue
@@ -653,6 +654,7 @@ class DetailActivity : BaseActivity() {
                 val start = builder.length
                 builder.append(text)
                 val target = value.optJSONObject("target")
+                tvValues.add(text to target)
                 if (target != null) {
                     builder.setSpan(
                         object : ClickableSpan() {
@@ -692,15 +694,41 @@ class DetailActivity : BaseActivity() {
                     marginEnd = dp(if (isTv) 16 else 10)
                 },
             )
-            metaRow.addView(
-                Ui.text(this, "", if (isTv) 17f else 14f, ink.text).apply {
-                    text = builder
-                    movementMethod = LinkMovementMethod.getInstance()
-                    highlightColor = Color.TRANSPARENT
-                    setLineSpacing(dp(2).toFloat(), 1.18f)
-                },
-                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-            )
+            if (isTv && tvValues.any { it.second != null }) {
+                val valueColumn = Ui.column(this)
+                for ((text, target) in tvValues) {
+                    val item = if (target != null) {
+                        Ui.text(this, text, 17f, ink.text, bold = true).apply {
+                            isFocusable = true
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = dp(44)
+                            setPaddingRelative(dp(12), 0, dp(12), 0)
+                            ink.focus(this, surfaceAtRest = true, radiusDp = 10)
+                            setOnClickListener { Router.openTarget(this@DetailActivity, target) }
+                        }
+                    } else {
+                        Ui.text(this, text, 17f, ink.text).apply {
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = dp(44)
+                            setPaddingRelative(dp(4), 0, dp(4), 0)
+                        }
+                    }
+                    valueColumn.addView(item, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(2)
+                    })
+                }
+                metaRow.addView(valueColumn, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            } else {
+                metaRow.addView(
+                    Ui.text(this, "", if (isTv) 17f else 14f, ink.text).apply {
+                        text = builder
+                        movementMethod = LinkMovementMethod.getInstance()
+                        highlightColor = Color.TRANSPARENT
+                        setLineSpacing(dp(2).toFloat(), 1.18f)
+                    },
+                    Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+            }
             panel.addView(metaRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addedRows++
         }
