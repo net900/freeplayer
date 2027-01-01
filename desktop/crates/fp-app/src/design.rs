@@ -2333,7 +2333,7 @@ fn title_back_mouse_target_is_stable_at_every_window_size() {
                     let button = back_button(ui, bar, p);
                     assert_eq!(
                         button.rect,
-                        Rect::from_min_size(pos2(0., 0.), vec2(86., 36.))
+                        Rect::from_min_size(pos2(0., 0.), vec2(86., TITLE_BAR))
                     );
                     hits += usize::from(button.clicked());
                 },
