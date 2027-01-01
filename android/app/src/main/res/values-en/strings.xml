@@ -563,4 +563,5 @@
     <string name="st_paging_pages">Page numbers</string>
     <string name="st_paging_lazy">Lazy load</string>
     <string name="st_paging_summary">ThisAv2 defaults to page numbers; switch to lazy loading to append more on scroll</string>
+    <string name="detail_series_seasons">Seasons</string>
 </resources>

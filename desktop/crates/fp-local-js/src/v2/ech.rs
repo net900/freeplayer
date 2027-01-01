@@ -55,8 +55,11 @@ fn gateway_client() -> Result<&'static GatewayClient, V2Error> {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
             .map_err(|e| format!("configure gateway proxy: {e}"))?;
         let client = reqwest::Client::builder()
-            .proxy(proxy)
+            // Clear ambient/system proxies BEFORE adding the local ECH gateway
+            // proxy: `no_proxy()` clears every configured proxy, so calling it
+            // after `.proxy(...)` would silently bypass the gateway.
             .no_proxy()
+            .proxy(proxy)
             .add_root_certificate(root)
             .redirect(reqwest::redirect::Policy::none())
             .build()

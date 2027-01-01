@@ -3355,7 +3355,7 @@ impl Startup {
             self.job = Some(source_job::Job::start(
                 rt,
                 ctx.clone(),
-                Duration::from_secs(55),
+                Duration::from_secs(230),
                 async move {
                     // Resolve ffmpeg alongside catalogue/feed loading so the
                     // PATH probe (a child process) never delays the first frame.
@@ -3480,6 +3480,16 @@ impl eframe::App for Startup {
 
 type EmojiMap = Arc<HashMap<String, String>>;
 type RelatedGroups = Vec<(String, Vec<Item>)>;
+
+#[derive(Clone, Default)]
+struct DetailSeason {
+    item: Item,
+    label: String,
+    current: bool,
+    upcoming: bool,
+    status_text: String,
+    episode_count: i64,
+}
 
 #[derive(Clone, Default)]
 struct HomeChannel {
@@ -3909,6 +3919,7 @@ struct App {
     /// Parsed `related_works` groups, cached when the reply arrives instead of
     /// rebuilding Items from JSON on every frame of the detail page.
     related_groups: Option<Arc<RelatedGroups>>,
+    detail_seasons: Vec<DetailSeason>,
     detail_reviews: Vec<fp_protocol::Comment>,
     detail_review_score: String,
     detail_review_score_count: i64,
@@ -4579,6 +4590,7 @@ impl App {
             album_items: Vec::new(),
             related_items: Vec::new(),
             related_groups: None,
+            detail_seasons: Vec::new(),
             detail_reviews: Vec::new(),
             detail_review_score: String::new(),
             detail_review_score_count: 0,
@@ -6915,6 +6927,7 @@ impl App {
                             .map(|detail| detail.item.id.as_str())
                             .unwrap_or("");
                         self.related_groups = Some(Arc::new(related_work_groups(&works, item_id)));
+                        self.detail_seasons = related_work_seasons(&works, item_id);
                     }
                 }
                 Msg::Reviews(result) => {
@@ -8262,18 +8275,25 @@ impl App {
             let local = self.launch_local_path.clone().filter(|path| !path.is_empty());
             let key = local.clone().unwrap_or_else(|| source.source_id());
             entries.retain(|entry| !same_source_url(&entry.url, &key));
-            entries.insert(
-                0,
-                SavedSource {
-                    name: source.manifest().name.clone(),
-                    url: key,
-                    kind: if local.is_some() {
-                        "local".to_string()
-                    } else {
-                        "v2".to_string()
+            let already_listed = entries.iter().any(|entry| {
+                same_source_url(&entry.url, &key)
+                    || entry.name == source.manifest().name
+                    || same_source_url(&entry.url, &source.manifest().id)
+            });
+            if !already_listed {
+                entries.insert(
+                    0,
+                    SavedSource {
+                        name: source.manifest().name.clone(),
+                        url: key,
+                        kind: if local.is_some() {
+                            "local".to_string()
+                        } else {
+                            "v2".to_string()
+                        },
                     },
-                },
-            );
+                );
+            }
         }
         for install in &self.source_installs {
             if install.path.is_empty()
@@ -8466,6 +8486,17 @@ impl App {
         if self.screen != Screen::Detail {
             self.detail_return = self.screen;
         }
+        let same_series = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.item.id == item_id)
+            || self
+                .detail_seasons
+                .iter()
+                .any(|season| season.item.id == item_id);
+        if !same_series {
+            self.detail_seasons.clear();
+        }
         self.drop_preview();
         self.detail_loading = true;
         self.detail_notice = Some((item_id.clone(), self.autoplay_on_detail));
@@ -8492,7 +8523,7 @@ impl App {
         self.detail_job = Some(source_job::Job::start(
             &self.rt,
             self.egui_ctx.clone(),
-            Duration::from_secs(50),
+            Duration::from_secs(230),
             async move {
                 if catalog.is_live_v2() && catalog.manifest().supports("episodes") {
                     let item = catalog.detail(&item_id).await?;
@@ -9210,6 +9241,17 @@ impl App {
 
     fn channel_needs_login(&self, channel: &str) -> bool {
         self.channel_requires_auth(channel) && self.account.is_none()
+    }
+
+    fn activate_home_channel(&mut self, channel: &str) {
+        if self.channel_requires_auth(channel) && self.account.is_none() {
+            self.open_login();
+            return;
+        }
+        self.load_feed(channel.to_string());
+        if self.screen != Screen::Home {
+            self.go(Screen::Home);
+        }
     }
 
     fn load_feed(&mut self, channel: String) {
@@ -12632,11 +12674,18 @@ impl App {
         self.error = None;
         self.cancel_source();
         self.cancel_detail();
+        if !matches!(origin, SwitchOrigin::Refresh) {
+            self.push_toast(
+                ToastKind::Info,
+                "正在连接内容源，请稍候…".to_string(),
+                None,
+            );
+        }
         let allow_adult = self.settings.hidden_advanced_mode;
         let job = source_job::Job::start(
             &self.rt,
             self.egui_ctx.clone(),
-            Duration::from_secs(20),
+            Duration::from_secs(230),
             async move {
                 let next = load.await.map_err(|e| format!("接入失败：{e}"))?;
                 if next.manifest().adult && !allow_adult {
@@ -12835,6 +12884,7 @@ impl App {
         self.card_preview.clear();
         self.card_preview_item.clear();
         self.v2_page = UiPageState::default();
+        self.detail_seasons.clear();
         self.v2_page_history.clear();
         self.v2_page_cache.clear();
         self.v2_search_input.clear();
@@ -14128,7 +14178,7 @@ impl App {
                 self.load_category_meta();
             }
             ListKind::New => {
-                if !self.catalog.ui().new_gender_tabs {
+                if !self.gender_tabs_available() {
                     self.list.new.gender.clear();
                 }
             }
@@ -14662,6 +14712,20 @@ impl App {
             design::nav_tile(ui, glyph, label, active, compact, palette)
         };
         let nav_groups = self.catalog.ui().navigation.clone();
+        let channel_items: Vec<(String, String)> = if self.is_short_home() {
+            Vec::new()
+        } else {
+            home_channels(self.catalog.ui())
+                .into_iter()
+                .filter(|entry| {
+                    let channel = entry.channel.trim();
+                    !channel.is_empty()
+                        && channel != "home"
+                        && entry.title.trim() != "推荐"
+                })
+                .map(|entry| (entry.channel, entry.title))
+                .collect()
+        };
         design::navigation(ui, rect, compact, |child| {
             if !nav_groups.is_empty() {
                 for (group_index, group) in nav_groups.iter().enumerate() {
@@ -14681,6 +14745,16 @@ impl App {
                         let active = self.nav_item_active(item);
                         if nav(child, glyph, &item.title, active).clicked() {
                             self.activate_nav_item(item);
+                        }
+                    }
+                }
+                if !channel_items.is_empty() {
+                    section(child, "频道");
+                    for (channel, title) in &channel_items {
+                        let active = matches!(self.screen, Screen::Home | Screen::Detail)
+                            && self.channel == *channel;
+                        if nav(child, design::icon::CATEGORY, title, active).clicked() {
+                            self.activate_home_channel(channel);
                         }
                     }
                 }
@@ -14737,6 +14811,16 @@ impl App {
             .clicked()
             {
                 self.start_list(ListKind::Category);
+            }
+            if !channel_items.is_empty() {
+                section(child, "频道");
+                for (channel, title) in &channel_items {
+                    let active = matches!(self.screen, Screen::Home | Screen::Detail)
+                        && self.channel == *channel;
+                    if nav(child, design::icon::CATEGORY, title, active).clicked() {
+                        self.activate_home_channel(channel);
+                    }
+                }
             }
             section(child, "我的");
             let history_active = self.screen == Screen::Library && self.library_tab == 0;
@@ -15689,6 +15773,19 @@ impl App {
         manifest.auth.is_some()
             || manifest.id == CLOUD_V2_PLUGIN
             || manifest.id == "hongguo"
+            || manifest.name.contains("红果")
+    }
+
+    /// Only the Hongguo V2 source actually uses the gender selector on the
+    /// "new" list; other sources ignore `gender` entirely.
+    fn gender_tabs_available(&self) -> bool {
+        if !self.catalog.ui().new_gender_tabs {
+            return false;
+        }
+        let manifest = self.catalog.manifest();
+        manifest.id == "hongguo"
+            || manifest.id == "hongguo-v2"
+            || manifest.id.starts_with("hongguo-v2_")
             || manifest.name.contains("红果")
     }
 
@@ -17257,71 +17354,15 @@ impl App {
     }
 
     fn sources_ui(&mut self, ui: &mut egui::Ui) {
-        use design::console as c;
+        let palette = self.palette();
         let body = Self::body_rect(ui);
-        let painter = ui.painter().clone();
-        painter.rect_filled(body, 0.0, c::INK);
-        let step = if body.width() < 700.0 { 64.0 } else { 80.0 };
-        let grid = egui::Stroke::new(
-            1.0,
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-        );
-        let mut x = body.left() + step;
-        while x < body.right() {
-            painter.line_segment(
-                [egui::pos2(x, body.top()), egui::pos2(x, body.bottom())],
-                grid,
-            );
-            x += step;
-        }
-        let mut y = body.top() + step;
-        while y < body.bottom() {
-            painter.line_segment(
-                [egui::pos2(body.left(), y), egui::pos2(body.right(), y)],
-                grid,
-            );
-            y += step;
-        }
-        design::paint_lamp(
-            &painter,
-            egui::pos2(
-                body.right() - body.width() * 0.16,
-                body.top() - body.height() * 0.08,
-            ),
-            body.width() * 0.58,
-        );
-        let mark = egui::Stroke::new(
-            1.0,
-            egui::Color32::from_rgba_unmultiplied(0xE9, 0xE4, 0xD7, 0x22),
-        );
-        for (origin, dx, dy) in [
-            (egui::pos2(body.left() + 18.0, body.top() + 18.0), 1.0, 1.0),
-            (
-                egui::pos2(body.right() - 18.0, body.top() + 18.0),
-                -1.0,
-                1.0,
-            ),
-            (
-                egui::pos2(body.left() + 18.0, body.bottom() - 18.0),
-                1.0,
-                -1.0,
-            ),
-            (
-                egui::pos2(body.right() - 18.0, body.bottom() - 18.0),
-                -1.0,
-                -1.0,
-            ),
-        ] {
-            painter.line_segment([origin, origin + egui::vec2(12.0 * dx, 0.0)], mark);
-            painter.line_segment([origin, origin + egui::vec2(0.0, 12.0 * dy)], mark);
-        }
-
+        ui.painter().rect_filled(body, 0.0, palette.bg);
         let wide = body.width() >= 900.0;
-        let pad = if wide { 48.0 } else { 18.0 };
-        let width = (body.width() - pad * 2.0).min(1360.0);
+        let pad = if wide { 48.0 } else { 16.0 };
+        let width = (body.width() - pad * 2.0).clamp(320.0, 1040.0);
         let content = egui::Rect::from_min_size(
-            egui::pos2(body.center().x - width * 0.5, body.top() + 12.0),
-            egui::vec2(width, (body.height() - 12.0).max(1.0)),
+            egui::pos2(body.center().x - width * 0.5, body.top() + 16.0),
+            egui::vec2(width, (body.height() - 32.0).max(1.0)),
         );
         let mut area = ui.new_child(
             egui::UiBuilder::new()
@@ -17342,106 +17383,552 @@ impl App {
         }
     }
 
-    fn source_page_body(&mut self, ui: &mut egui::Ui, wide: bool) {
+    fn source_page_body(&mut self, ui: &mut egui::Ui, _wide: bool) {
+        let palette = self.palette();
+        if !self.recommended_loaded && !self.recommended_loading {
+            self.load_recommended();
+        }
         let current_key = self.source_key.clone();
         let manifest = self.catalog.manifest().clone();
         let sources = self.source_entries();
-        let inner_sources = self.catalog.gateway_sources();
-        let active_id = self.catalog.source_id().to_string();
+        let active_empty = self.catalog.is_empty();
+        let busy = self.source_busy();
+        let pending_updates: Vec<String> = self
+            .pending_source_updates
+            .iter()
+            .map(|update| update.name.clone())
+            .collect();
         let mut switch_outer: Option<String> = None;
+        let mut open_local = false;
+        let mut open_add = false;
+        let mut refresh_recommended = false;
+        let mut cancel_busy = false;
+        let mut apply_updates = false;
+        let mut menu_toggle: Option<usize> = None;
+        let mut menu_close = false;
+        let mut edit_source: Option<SavedSource> = None;
+        let mut update_source: Option<(String, String)> = None;
+        let mut delete_source: Option<SavedSource> = None;
 
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(design::page_title("内容源", palette.text));
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("切换内容源、管理已安装脚本，或从官方推荐安装新的源")
+                        .size(12.0)
+                        .color(palette.text3),
+                );
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if console_key(ui, "添加源", 96.0, 40.0, false).clicked() {
-                    self.source_editing = None;
-                    self.source_url_input.clear();
-                    self.error = None;
-                    self.cancel_source();
-                    self.source_add_open = true;
-                    self.source_local_open = false;
+                if design::action_button(ui, "添加源", palette, true).clicked() {
+                    open_add = true;
                 }
-                if self.source_busy() {
-                    if console_key(ui, "取消", 66., 36., false).clicked() {
-                        self.cancel_source();
-                    }
-                    console_status(ui, "正在连接", true, wide);
-                    ui.add(egui::Spinner::new().size(14.));
-                } else {
-                    console_status(ui, "正在放映", true, wide);
+                ui.add_space(8.0);
+                if design::action_button(ui, "刷新推荐", palette, false).clicked() {
+                    refresh_recommended = true;
                 }
             });
         });
-        if !self.pending_source_updates.is_empty() {
-            let names: Vec<String> = self
-                .pending_source_updates
-                .iter()
-                .map(|update| update.name.clone())
-                .collect();
-            let mut apply_now = false;
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("网关更新可用：{}", names.join("、")))
-                        .font(design::console::mono(9.0))
-                        .color(design::console::SIGNAL),
-                );
-                if console_text_key(ui, "更新并重载", design::console::SIGNAL).clicked() {
-                    apply_now = true;
-                }
+        ui.add_space(18.0);
+
+        if busy {
+            let frame = egui::Frame::new()
+                .fill(palette.surface2)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(16, 10));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0).color(palette.accent));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("正在连接内容源，请稍候…")
+                            .size(12.5)
+                            .color(palette.text2),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if design::action_button(ui, "取消连接", palette, false).clicked() {
+                            cancel_busy = true;
+                        }
+                    });
+                });
             });
-            if apply_now {
-                self.apply_source_updates();
+            ui.add_space(12.0);
+        }
+
+        if !pending_updates.is_empty() {
+            let frame = egui::Frame::new()
+                .fill(palette.surface2)
+                .stroke(egui::Stroke::new(1.0, palette.accent))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(16, 12));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "有可用的源脚本更新：{}",
+                            pending_updates.join("、")
+                        ))
+                        .size(12.5)
+                        .color(palette.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if design::action_button(ui, "更新并重载", palette, true).clicked() {
+                            apply_updates = true;
+                        }
+                    });
+                });
+            });
+            ui.add_space(12.0);
+        }
+
+        // ------------------------------------------------ current source card
+        let current_card = egui::Frame::new()
+            .fill(palette.surface)
+            .stroke(egui::Stroke::new(1.0, palette.border))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(20, 16));
+        current_card.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let avatar = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(46.0, 46.0));
+                ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    avatar,
+                    egui::CornerRadius::same(12),
+                    design::with_alpha(palette.accent, 0.14),
+                );
+                let initial = if active_empty {
+                    "源".to_string()
+                } else {
+                    manifest
+                        .name
+                        .chars()
+                        .next()
+                        .map(|ch| ch.to_string())
+                        .unwrap_or_else(|| "源".to_string())
+                };
+                ui.painter().text(
+                    avatar.center(),
+                    egui::Align2::CENTER_CENTER,
+                    initial,
+                    egui::FontId::proportional(19.0),
+                    palette.accent,
+                );
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(if active_empty {
+                            "当前内容源"
+                        } else {
+                            "当前正在使用"
+                        })
+                        .size(11.0)
+                        .color(palette.text3),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(if active_empty {
+                            "尚未选择内容源"
+                        } else if manifest.name.trim().is_empty() {
+                            current_key.as_str()
+                        } else {
+                            manifest.name.as_str()
+                        })
+                        .size(17.0)
+                        .color(palette.text),
+                    );
+                    let detail = if active_empty {
+                        "从下方官方推荐选择要安装的源，或点击右上角添加源。".to_string()
+                    } else {
+                        let mut parts = Vec::new();
+                        if !manifest.version.trim().is_empty() {
+                            parts.push(format!("v{}", manifest.version.trim()));
+                        }
+                        if !manifest.description.trim().is_empty() {
+                            parts.push(manifest.description.trim().to_string());
+                        } else {
+                            parts.extend(source_tags(&manifest).into_iter().take(3));
+                        }
+                        parts.join(" · ")
+                    };
+                    if !detail.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            egui::RichText::new(detail)
+                                .size(12.0)
+                                .color(palette.text2),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !active_empty {
+                        let text = "使用中";
+                        let galley = ui.painter().layout_no_wrap(
+                            text.to_string(),
+                            egui::FontId::proportional(11.5),
+                            palette.accent,
+                        );
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(galley.size().x + 20.0, 26.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(13),
+                            design::with_alpha(palette.accent, 0.12),
+                        );
+                        ui.painter().galley(
+                            rect.center() - galley.size() * 0.5,
+                            galley,
+                            palette.accent,
+                        );
+                    }
+                });
+            });
+        });
+        ui.add_space(22.0);
+
+        // ------------------------------------------------------ installed list
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("已安装源")
+                    .size(16.0)
+                    .color(palette.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("{} 个", sources.len()))
+                    .size(11.5)
+                    .color(palette.text3),
+            );
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("点击任意一行切换到该源；右侧菜单可检查更新、编辑或删除。")
+                .size(11.5)
+                .color(palette.text3),
+        );
+        ui.add_space(10.0);
+        if sources.is_empty() {
+            let frame = egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(18, 18));
+            frame.show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("还没有安装内容源")
+                        .size(13.5)
+                        .color(palette.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "在下方「官方推荐」里选择要安装的源，或点击右上角「添加源」。",
+                    )
+                    .size(11.5)
+                    .color(palette.text3),
+                );
+            });
+            ui.add_space(10.0);
+        }
+        for (index, source) in sources.iter().enumerate() {
+            let active = same_source_url(&source.url, &current_key);
+            let install = self
+                .source_installs
+                .iter()
+                .find(|install| same_source_url(&install.path, &source.url))
+                .cloned();
+            let name = if source.name.trim().is_empty() {
+                source.url.clone()
+            } else {
+                source.name.clone()
+            };
+            let kind_label = match source.kind.as_str() {
+                "local" => "本地脚本",
+                "v2" => "V2 脚本",
+                "gateway" => "网络源",
+                "core" => "旧版核心",
+                "demo" => "演示源",
+                _ => "内容源",
+            };
+            let mut meta_parts = vec![kind_label.to_string()];
+            if let Some(install) = &install {
+                if !install.version.trim().is_empty() {
+                    meta_parts.push(format!("v{}", install.version.trim()));
+                }
+            }
+            if active && !manifest.description.trim().is_empty() {
+                meta_parts.push(manifest.description.trim().to_string());
+            } else if source.kind != "local" && !active {
+                meta_parts.push("点击切换到该源".to_string());
+            } else if !active {
+                meta_parts.push("本机 .js 源脚本".to_string());
+            }
+            let meta = meta_parts.join(" · ");
+            let has_update = install
+                .as_ref()
+                .is_some_and(|install| !install.origin.is_empty());
+            let menu_open = self.source_menu == Some(index);
+            let action = (!active).then_some(("切换", false));
+            let (row_clicked, action_clicked, menu_clicked) = source_row_card(
+                ui,
+                palette,
+                egui::Id::new(("source-row", index, source.url.as_str())),
+                &name,
+                &meta,
+                active.then_some("使用中"),
+                active,
+                action,
+                !active,
+                true,
+            );
+            if row_clicked || action_clicked {
+                switch_outer = Some(source.url.clone());
+            }
+            if menu_clicked {
+                menu_toggle = Some(index);
+            }
+            if menu_open {
+                ui.horizontal(|ui| {
+                    ui.add_space(58.0);
+                    if has_update
+                        && design::action_button(ui, "检查更新", palette, false).clicked()
+                    {
+                        update_source = Some((source.url.clone(), name.clone()));
+                        menu_close = true;
+                    }
+                    if design::action_button(ui, "编辑地址", palette, false).clicked() {
+                        edit_source = Some(source.clone());
+                        menu_close = true;
+                    }
+                    if design::action_button(ui, "删除源", palette, false).clicked() {
+                        delete_source = Some(source.clone());
+                        menu_close = true;
+                    }
+                    if design::action_button(ui, "收起", palette, false).clicked() {
+                        menu_close = true;
+                    }
+                });
+                ui.add_space(8.0);
+            }
+            ui.add_space(10.0);
+        }
+
+        let (local_row, local_action, _) = source_row_card(
+            ui,
+            palette,
+            egui::Id::new("source-row-local-video"),
+            "本机视频",
+            "播放电脑上的文件，不经过内容源",
+            None,
+            self.screen == Screen::Local,
+            Some(("打开", false)),
+            true,
+            false,
+        );
+        if local_row || local_action {
+            open_local = true;
+        }
+        ui.add_space(24.0);
+
+        // --------------------------------------------------- official sources
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("官方推荐")
+                    .size(16.0)
+                    .color(palette.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("选择后安装，不会自动安装任何源")
+                    .size(11.5)
+                    .color(palette.text3),
+            );
+        });
+        ui.add_space(10.0);
+        if self.recommended_loading && self.recommended_sources.is_empty() {
+            let frame = egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(18, 18));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(15.0).color(palette.accent));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("正在获取官方推荐…")
+                            .size(12.5)
+                            .color(palette.text2),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+        } else if self.recommended_sources.is_empty() {
+            let error = self.recommended_error.clone();
+            let frame = egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(18, 16));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let text = error.clone().unwrap_or_else(|| "暂无推荐源".to_string());
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(12.0)
+                            .color(if error.is_some() {
+                                palette.accent
+                            } else {
+                                palette.text3
+                            }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if design::action_button(ui, "重新拉取", palette, false).clicked() {
+                            refresh_recommended = true;
+                        }
+                    });
+                });
+            });
+            ui.add_space(10.0);
+        } else {
+            let entries: Vec<RecommendedSource> = self
+                .recommended_sources
+                .iter()
+                .filter(|entry| {
+                    source_rules::visible_when(entry.adult, self.settings.hidden_advanced_mode)
+                })
+                .cloned()
+                .collect();
+            let saved = self.saved_sources.clone();
+            let installs = self.source_installs.clone();
+            let mut add: Option<usize> = None;
+            let mut remove: Option<usize> = None;
+            for (index, entry) in entries.iter().enumerate() {
+                let added = saved.iter().any(|source| {
+                    same_source_url(&source.url, &entry.url)
+                        || (!entry.name.is_empty() && source.name == entry.name)
+                }) || installs.iter().any(|install| {
+                    (!entry.url.is_empty() && install.origin == entry.url)
+                        || (!entry.name.is_empty() && install.name == entry.name)
+                });
+                let is_local = entry.kind == "local-js" || entry.url.ends_with(".js");
+                let mut meta_parts = Vec::new();
+                if !entry.version.trim().is_empty() {
+                    meta_parts.push(format!("v{}", entry.version.trim()));
+                }
+                if !entry.summary.trim().is_empty() {
+                    meta_parts.push(entry.summary.trim().to_string());
+                }
+                meta_parts.push(if is_local {
+                    "本地脚本".to_string()
+                } else {
+                    "网络源".to_string()
+                });
+                let meta = meta_parts.join(" · ");
+                let action = if added {
+                    Some(("卸载", false))
+                } else {
+                    Some((if is_local { "下载" } else { "添加" }, true))
+                };
+                let (row_clicked, action_clicked, _) = source_row_card(
+                    ui,
+                    palette,
+                    egui::Id::new(("recommended-row", index, entry.url.as_str())),
+                    &entry.name,
+                    &meta,
+                    added.then_some("已安装"),
+                    false,
+                    action,
+                    !added,
+                    false,
+                );
+                if !added && (row_clicked || action_clicked) {
+                    add = Some(index);
+                } else if added && action_clicked {
+                    remove = Some(index);
+                }
+                ui.add_space(10.0);
+            }
+            if let Some(error) = self.recommended_error.clone() {
+                ui.label(egui::RichText::new(error).size(11.5).color(palette.accent));
+            }
+            if let Some(index) = remove {
+                if let Some(entry) = entries.get(index).cloned() {
+                    self.remove_recommended_source(&entry);
+                }
+            }
+            if let Some(index) = add {
+                if let Some(entry) = entries.get(index).cloned() {
+                    self.add_recommended_source(entry);
+                }
             }
         }
-        ui.add_space(if wide { 22.0 } else { 16.0 });
-        let gap = 24.0;
-        if wide {
-            let total = ui.available_width();
-            let rack_w = ((total - gap) * 0.58).max(360.0);
-            let monitor_w = (total - rack_w - gap).max(280.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(rack_w, 10.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        switch_outer =
-                            self.source_rack(ui, wide, &sources, &current_key, &manifest);
-                    },
-                );
-                ui.add_space(gap);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(monitor_w, 10.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.source_monitor(
-                            ui,
-                            wide,
-                            &sources,
-                            &current_key,
-                            &manifest,
-                            &inner_sources,
-                            &active_id,
-                        );
-                    },
-                );
-            });
-        } else {
-            self.source_monitor(
-                ui,
-                wide,
-                &sources,
-                &current_key,
-                &manifest,
-                &inner_sources,
-                &active_id,
-            );
-            ui.add_space(16.0);
-            switch_outer = self.source_rack(ui, wide, &sources, &current_key, &manifest);
+        ui.add_space(24.0);
+
+        // ------------------------------------------------ apply deferred actions
+        if refresh_recommended {
+            self.load_recommended();
+        }
+        if cancel_busy {
+            self.cancel_source();
+        }
+        if apply_updates {
+            self.apply_source_updates();
         }
         if let Some(url) = switch_outer {
             self.source_url_input = url;
             self.switch_source();
         }
-        self.source_recommended_rail(ui, wide);
+        if open_local {
+            self.go(Screen::Local);
+        }
+        if open_add {
+            self.source_editing = None;
+            self.source_url_input.clear();
+            self.error = None;
+            self.cancel_source();
+            self.source_add_open = true;
+            self.source_local_open = false;
+        }
+        if let Some(source) = edit_source {
+            self.source_editing = Some(source.url.clone());
+            self.source_url_input = source.url.clone();
+            self.cancel_source();
+            self.source_add_open = true;
+            self.source_local_open = false;
+            self.source_menu = None;
+        }
+        if let Some((url, name)) = update_source {
+            self.source_menu = None;
+            self.check_source_update(url, name);
+        }
+        if let Some(source) = delete_source {
+            self.cancel_source();
+            self.source_hover = None;
+            self.source_hover_local = false;
+            self.saved_sources
+                .retain(|entry| !same_source_url(&entry.url, &source.url));
+            self.source_installs.retain(|install| {
+                !same_source_url(&install.path, &source.url)
+                    && !same_source_url(&install.origin, &source.url)
+            });
+            self.save_saved_sources();
+            self.save_source_installs();
+            clear_active_source_pref(&source.url, &source.name);
+            self.source_menu = None;
+        } else if let Some(index) = menu_toggle {
+            self.source_menu = if self.source_menu == Some(index) {
+                None
+            } else {
+                Some(index)
+            };
+        } else if menu_close {
+            self.source_menu = None;
+        }
     }
 
     fn source_rack(
@@ -17797,168 +18284,6 @@ impl App {
         if let Some(url) = action_url {
             self.source_url_input = url;
             self.switch_source();
-        }
-    }
-
-    fn source_recommended_rail(&mut self, ui: &mut egui::Ui, wide: bool) {
-        use design::console as c;
-        ui.add_space(if wide { 26.0 } else { 20.0 });
-        if !self.recommended_loaded && !self.recommended_loading {
-            // First install fetches official recommendations once; later visits
-            // can refresh from this page. Nothing is installed automatically.
-            ui.horizontal(|ui| {
-                let (line, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
-                ui.painter().line_segment(
-                    [line.left_center(), line.right_center()],
-                    egui::Stroke::new(1.0, c::SIGNAL),
-                );
-                ui.label(
-                    egui::RichText::new("官方推荐")
-                        .font(c::mono(8.5))
-                        .color(c::FOG),
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("从官方推荐中选择要安装的内容源，不会自动安装任何源。")
-                        .font(c::mono(9.0))
-                        .color(c::FAINT),
-                );
-            });
-            ui.add_space(6.0);
-            if console_key(ui, "查看官方推荐源", 132.0, 38.0, false).clicked() {
-                self.load_recommended();
-            }
-            return;
-        }
-        if self.recommended_collapsed {
-            ui.horizontal(|ui| {
-                let (line, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
-                ui.painter().line_segment(
-                    [line.left_center(), line.right_center()],
-                    egui::Stroke::new(1.0, c::SIGNAL),
-                );
-                ui.label(
-                    egui::RichText::new("推荐源已收起")
-                        .font(c::mono(8.5))
-                        .color(c::FAINT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if console_text_key(ui, "展开", c::FOG).clicked() {
-                        self.recommended_collapsed = false;
-                    }
-                });
-            });
-            return;
-        }
-        ui.horizontal(|ui| {
-            let (line, _) = ui.allocate_exact_size(egui::vec2(18.0, 1.0), egui::Sense::hover());
-            ui.painter().line_segment(
-                [line.left_center(), line.right_center()],
-                egui::Stroke::new(1.0, c::SIGNAL),
-            );
-            ui.label(
-                egui::RichText::new("推荐源")
-                    .font(c::mono(8.5))
-                    .color(c::FOG),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if console_text_key(ui, "收起", c::FOG).clicked() {
-                    self.recommended_collapsed = true;
-                }
-            });
-        });
-        ui.add_space(9.0);
-        if self.recommended_loading {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.0).color(c::SIGNAL));
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("正在扫描推荐频段…")
-                        .font(c::mono(9.0))
-                        .color(c::FAINT),
-                );
-            });
-            return;
-        }
-        if self.recommended_sources.is_empty() {
-            let error = self.recommended_error.clone();
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(error.clone().unwrap_or_else(|| "暂无推荐源".to_string()))
-                        .font(c::mono(9.5))
-                        .color(if error.is_some() { c::SIGNAL } else { c::FAINT }),
-                );
-                if console_text_key(ui, "重新拉取", c::SIGNAL).clicked() {
-                    self.load_recommended();
-                }
-            });
-            return;
-        }
-        let entries: Vec<RecommendedSource> = self
-            .recommended_sources
-            .iter()
-            .filter(|entry| {
-                source_rules::visible_when(entry.adult, self.settings.hidden_advanced_mode)
-            })
-            .cloned()
-            .collect();
-        let saved = self.saved_sources.clone();
-        let installs = self.source_installs.clone();
-        let mut add: Option<usize> = None;
-        let mut remove: Option<usize> = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-            let available = ui.available_width();
-            let preferred: f32 = if wide { 292.0 } else { 262.0 };
-            let tile_width = preferred.min(available.max(220.0));
-            ui.horizontal_wrapped(|ui| {
-                for (index, entry) in entries.iter().enumerate() {
-                    let added = saved.iter().any(|source| {
-                        same_source_url(&source.url, &entry.url)
-                            || (!entry.name.is_empty() && source.name == entry.name)
-                    }) || installs.iter().any(|install| {
-                        (!entry.url.is_empty() && install.origin == entry.url)
-                            || (!entry.name.is_empty() && install.name == entry.name)
-                    });
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let response = console_incoming_tile(
-                            ui,
-                            &entry.name,
-                            &entry.summary,
-                            &entry.kind,
-                            added,
-                            tile_width,
-                        );
-                        if response.clicked() && !added {
-                            add = Some(index);
-                        }
-                        if added && console_text_key(ui, "卸载", c::FAINT).clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                }
-            });
-        });
-        if let Some(error) = self.recommended_error.clone() {
-            ui.label(
-                egui::RichText::new(error)
-                    .font(c::mono(9.0))
-                    .color(c::SIGNAL),
-            );
-        }
-        if let Some(index) = remove {
-            if let Some(entry) = entries.get(index).cloned() {
-                self.remove_recommended_source(&entry);
-            }
-        }
-        if let Some(index) = add {
-            if let Some(entry) = entries.get(index).cloned() {
-                self.add_recommended_source(entry);
-            }
         }
     }
 
@@ -20079,7 +20404,7 @@ impl App {
             self.calendar_ui(area, palette);
             return;
         }
-        if self.catalog.ui().new_gender_tabs {
+        if self.gender_tabs_available() {
             area.horizontal(|ui| {
                 for (id, label) in [("2", "全部"), ("1", "男频"), ("0", "女频")] {
                     if design::feed_tab_p(ui, label, self.list.new.gender == id, palette).clicked()
@@ -20670,6 +20995,7 @@ impl App {
         } = detail;
         let album = std::mem::take(&mut self.album_items);
         let related = std::mem::take(&mut self.related_items);
+        let seasons = self.detail_seasons.clone();
         let extra_related: Vec<Item> = item
             .extra
             .get("related")
@@ -21551,6 +21877,41 @@ impl App {
             }
             ui.add_space(30.0);
 
+            // ---------------------------------------------------- 系列季数 tabs
+            if seasons.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0);
+                    ui.label(
+                        egui::RichText::new("系列季数")
+                            .size(13.5)
+                            .color(palette.text2),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(48.0);
+                    for season in &seasons {
+                        let active = season.item.id == item.id || season.current && item.id == season.item.id;
+                        let mut label = season.label.clone();
+                        if season.upcoming {
+                            let status = if season.status_text.trim().is_empty() {
+                                "待上线".to_string()
+                            } else {
+                                season.status_text.trim().to_string()
+                            };
+                            label.push_str(" · ");
+                            label.push_str(&status);
+                        } else if season.episode_count > 0 {
+                            label.push_str(&format!(" · {}集", season.episode_count));
+                        }
+                        if design::feed_tab_p(ui, &label, active, palette).clicked() && !active {
+                            open_item = Some(season.item.id.clone());
+                        }
+                    }
+                });
+                ui.add_space(22.0);
+            }
+
             // ---------------------------------------------------- 选集
             let total = episodes.len();
             let pages = total.div_ceil(30).max(1);
@@ -21709,7 +22070,7 @@ impl App {
             ui.add_space(34.0);
 
             // ---------------------------------------------------- 系列
-            if !album.is_empty() {
+            if !album.is_empty() && seasons.len() <= 1 {
                 if detail_header(
                     ui,
                     "系列",
@@ -21974,6 +22335,9 @@ impl App {
                     }
                 };
             for (title, entries) in groups.iter() {
+                if seasons.len() > 1 && title == "作品系列" {
+                    continue;
+                }
                 detail_header(
                     ui,
                     title,
@@ -28203,37 +28567,43 @@ impl App {
                                 })
                                 .cloned()
                                 .collect();
-                            for entry in picks {
-                                let frame = egui::Frame::new()
-                                    .fill(palette.surface2)
-                                    .corner_radius(egui::CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::symmetric(14, 10))
-                                    .stroke(egui::Stroke::new(1.0, palette.border));
-                                let response = frame
-                                    .show(ui, |ui| {
-                                        ui.set_width(396.0);
-                                        ui.label(
-                                            egui::RichText::new(&entry.name)
-                                                .size(13.0)
-                                                .color(palette.text),
-                                        );
-                                        if !entry.summary.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(&entry.summary)
-                                                    .size(10.5)
-                                                    .color(palette.text3),
-                                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("onboarding-recommended")
+                                .max_height(320.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for entry in picks {
+                                        let frame = egui::Frame::new()
+                                            .fill(palette.surface2)
+                                            .corner_radius(egui::CornerRadius::same(10))
+                                            .inner_margin(egui::Margin::symmetric(14, 10))
+                                            .stroke(egui::Stroke::new(1.0, palette.border));
+                                        let response = frame
+                                            .show(ui, |ui| {
+                                                ui.set_width(396.0);
+                                                ui.label(
+                                                    egui::RichText::new(&entry.name)
+                                                        .size(13.0)
+                                                        .color(palette.text),
+                                                );
+                                                if !entry.summary.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(&entry.summary)
+                                                            .size(10.5)
+                                                            .color(palette.text3),
+                                                    );
+                                                }
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if response.clicked() {
+                                            self.add_recommended_source(entry);
+                                            self.finish_onboarding();
                                         }
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click())
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if response.clicked() {
-                                    self.add_recommended_source(entry);
-                                    self.finish_onboarding();
-                                }
-                                ui.add_space(6.0);
-                            }
+                                        ui.add_space(6.0);
+                                    }
+                                });
                         }
                         ui.add_space(8.0);
                         let options = [
@@ -30961,7 +31331,7 @@ impl App {
         let elapsed = stage_started.elapsed().as_secs_f64();
         let (wait, name) = match stage {
             0 => (5.0, "ui-home"),
-            1 => (2.0, "ui-detail"),
+            1 => (6.0, "ui-detail"),
             2 => (1.6, "ui-search"),
             3 => (1.2, "ui-library"),
             4 => (1.8, "ui-rank"),
@@ -31792,7 +32162,9 @@ async fn download_episode(
     // up as "error sending request for url (http://127.0.0.1:.../r/...)".
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30));
+        // Large slow segments can exceed 30s between bytes on distant CDNs;
+        // the loopback proxy and upstream both need room to finish.
+        .read_timeout(Duration::from_secs(120));
     if media_url_is_loopback(&url) {
         client_builder = client_builder.no_proxy();
     }
@@ -32273,7 +32645,7 @@ async fn fetch_hls_key(
     .await
     {
         Some(Ok(response)) => response,
-        Some(Err(error)) => return Err(format!("密钥请求失败：{error}")),
+        Some(Err(error)) => return Err(format!("密钥请求失败：{}", friendly_download_error(&error.to_string()))),
         None => return Err("已取消".to_string()),
     };
     if !response.status().is_success() {
@@ -32312,7 +32684,7 @@ async fn download_hls(
     let mut base = url::Url::parse(url).map_err(|error| error.to_string())?;
     let playlist_response = match await_or_cancel(http.get(url).send(), cancel).await {
         Some(Ok(response)) => response,
-        Some(Err(error)) => return Err(error.to_string()),
+        Some(Err(error)) => return Err(friendly_download_error(&error.to_string())),
         None => return Err("已取消".to_string()),
     };
     if !playlist_response.status().is_success() {
@@ -32325,7 +32697,7 @@ async fn download_hls(
     .await
     {
         Some(Ok(bytes)) => bytes,
-        Some(Err(error)) => return Err(error),
+        Some(Err(error)) => return Err(friendly_download_error(&error)),
         None => return Err("已取消".to_string()),
     };
     let mut playlist = String::from_utf8_lossy(&playlist_bytes).into_owned();
@@ -32336,7 +32708,7 @@ async fn download_hls(
         let variant_response =
             match await_or_cancel(http.get(variant_url.clone()).send(), cancel).await {
                 Some(Ok(response)) => response,
-                Some(Err(error)) => return Err(error.to_string()),
+                Some(Err(error)) => return Err(friendly_download_error(&error.to_string())),
                 None => return Err("已取消".to_string()),
             };
         if !variant_response.status().is_success() {
@@ -32349,7 +32721,7 @@ async fn download_hls(
         .await
         {
             Some(Ok(bytes)) => bytes,
-            Some(Err(error)) => return Err(error),
+            Some(Err(error)) => return Err(friendly_download_error(&error)),
             None => return Err("已取消".to_string()),
         };
         playlist = String::from_utf8_lossy(&variant_bytes).into_owned();
@@ -32411,26 +32783,57 @@ async fn download_hls(
             let segment = segment.clone();
             let keys = keys.clone();
             tasks.spawn(async move {
-                let response = http
-                    .get(segment.url.clone())
-                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if !response.status().is_success() {
-                    return Err(format!("分片返回 {}", response.status()));
-                }
-                let bytes = read_limited_response(response, MAX_DOWNLOAD_SEGMENT_BYTES).await?;
-                let bytes = match &segment.key {
-                    Some(key_use) => {
-                        let key = keys
-                            .get(&key_use.uri)
-                            .ok_or_else(|| "缺少 HLS 解密密钥".to_string())?;
-                        decrypt_hls_aes128(&bytes, key, &key_use.iv)?
+                let mut last_error = String::new();
+                for attempt in 0..3u8 {
+                    let fetched: Result<Vec<u8>, String> = async {
+                        let response = http
+                            .get(segment.url.clone())
+                            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                            .send()
+                            .await
+                            .map_err(|error| {
+                                friendly_download_error(&error.to_string())
+                            })?;
+                        if !response.status().is_success() {
+                            return Err(format!("分片返回 {}", response.status()));
+                        }
+                        read_limited_response(response, MAX_DOWNLOAD_SEGMENT_BYTES)
+                            .await
+                            .map_err(|error| friendly_download_error(&error))
                     }
-                    None => bytes,
-                };
-                Ok::<(usize, Vec<u8>), String>((index, bytes))
+                    .await;
+                    match fetched {
+                        Ok(bytes) => {
+                            let decrypted = match &segment.key {
+                                Some(key_use) => {
+                                    let key = keys
+                                        .get(&key_use.uri)
+                                        .ok_or_else(|| "缺少 HLS 解密密钥".to_string())?;
+                                    decrypt_hls_aes128(&bytes, key, &key_use.iv)
+                                }
+                                None => Ok(bytes),
+                            };
+                            match decrypted {
+                                Ok(bytes) => {
+                                    return Ok::<(usize, Vec<u8>), String>((index, bytes));
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        Err(error) => last_error = error,
+                    }
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(
+                            700 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                    }
+                }
+                Err(if last_error.is_empty() {
+                    "分片下载失败".to_string()
+                } else {
+                    last_error
+                })
             });
         }
         let batch = collect_segment_batch(&mut tasks, cancel, end - next).await?;
@@ -33621,6 +34024,249 @@ fn console_monitor(
     response.clicked()
 }
 
+
+/// One clean card row used by both the installed-source list and the official
+/// recommendation list. Returns (row clicked, action button clicked, menu clicked).
+#[allow(clippy::too_many_arguments)]
+fn source_row_card(
+    ui: &mut egui::Ui,
+    palette: design::Palette,
+    id: egui::Id,
+    title: &str,
+    meta: &str,
+    badge: Option<&str>,
+    active: bool,
+    action: Option<(&str, bool)>,
+    clickable: bool,
+    menu: bool,
+) -> (bool, bool, bool) {
+    let width = ui.available_width();
+    let height = 76.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let action_width = action
+        .map(|(label, _)| {
+            (ui.painter()
+                .layout_no_wrap(label.to_string(), egui::FontId::proportional(12.5), palette.text)
+                .size()
+                .x
+                + 28.0)
+                .max(64.0)
+        })
+        .unwrap_or(0.0);
+    let menu_width = if menu { 34.0 } else { 0.0 };
+    let badge_width = badge
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), palette.accent)
+                .size()
+                .x
+                + 20.0
+        })
+        .unwrap_or(0.0);
+    let gap = 8.0;
+    let mut action_rect = None;
+    let mut menu_rect = None;
+    let mut badge_rect = None;
+    let mut right = rect.right() - 14.0;
+    if menu {
+        right -= menu_width;
+        menu_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(right, rect.center().y - 17.0),
+            egui::vec2(menu_width, 34.0),
+        ));
+        right -= gap;
+    }
+    if action.is_some() {
+        right -= action_width;
+        action_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(right, rect.center().y - 17.0),
+            egui::vec2(action_width, 34.0),
+        ));
+        right -= gap;
+    }
+    if badge.is_some() {
+        right -= badge_width;
+        badge_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(right, rect.center().y - 13.0),
+            egui::vec2(badge_width, 26.0),
+        ));
+        right -= gap;
+    }
+    let text_right = (right - 6.0).max(rect.left() + 120.0);
+    let hit_rect = egui::Rect::from_min_max(rect.min, egui::pos2(text_right, rect.max.y));
+    let row_resp = ui.interact(
+        hit_rect,
+        id.with("row"),
+        if clickable {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let row_resp = if clickable {
+        row_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        row_resp
+    };
+    if clickable {
+        row_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    }
+    let action_resp = action_rect.map(|rect| {
+        ui.interact(rect, id.with("action"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    });
+    let menu_resp = menu_rect.map(|rect| {
+        ui.interact(rect, id.with("menu"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    });
+    if let Some(resp) = &menu_resp {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "更多操作"));
+    }
+    if let (Some(resp), Some((label, _))) = (&action_resp, action) {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    }
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter();
+    let fill = if active {
+        design::mix(palette.surface, palette.accent, 0.06)
+    } else if hovered && clickable {
+        design::mix(palette.surface, palette.surface2, 0.85)
+    } else {
+        palette.surface
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(12), fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(12),
+        egui::Stroke::new(
+            1.0,
+            if active {
+                design::with_alpha(palette.accent, 0.65)
+            } else if hovered && clickable {
+                design::with_alpha(palette.accent, 0.35)
+            } else {
+                palette.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let avatar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 14.0, rect.top() + 16.0),
+        egui::vec2(44.0, 44.0),
+    );
+    painter.rect_filled(
+        avatar,
+        egui::CornerRadius::same(11),
+        design::with_alpha(palette.accent, if active { 0.18 } else { 0.10 }),
+    );
+    let initial = title
+        .chars()
+        .find(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_string())
+        .unwrap_or_else(|| "源".to_string());
+    painter.text(
+        avatar.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(18.0),
+        palette.accent,
+    );
+    let text_left = avatar.right() + 14.0;
+    let text_width = (text_right - text_left).max(80.0);
+    painter.text(
+        egui::pos2(text_left, rect.top() + 15.0),
+        egui::Align2::LEFT_TOP,
+        design::ellipsize(ui, title, 15.5, text_width),
+        egui::FontId::proportional(15.5),
+        palette.text,
+    );
+    painter.text(
+        egui::pos2(text_left, rect.top() + 41.0),
+        egui::Align2::LEFT_TOP,
+        design::ellipsize(ui, meta, 11.5, text_width),
+        egui::FontId::proportional(11.5),
+        palette.text3,
+    );
+    if clickable && row_resp.has_focus() {
+        design::paint_focus_ring(painter, hit_rect, 12.0);
+    }
+    if let (Some(rect), Some(label)) = (badge_rect, badge) {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(13),
+            design::with_alpha(palette.accent, 0.12),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            palette.accent,
+        );
+    }
+    if let (Some(rect), Some(resp), Some((label, primary))) = (action_rect, &action_resp, action) {
+        let base = if primary {
+            palette.accent_fill
+        } else {
+            palette.surface2
+        };
+        let fill = if resp.is_pointer_button_down_on() {
+            design::mix(base, egui::Color32::BLACK, 0.12)
+        } else if resp.hovered() {
+            design::mix(base, egui::Color32::WHITE, 0.08)
+        } else {
+            base
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(8), fill);
+        if !primary {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(8),
+                egui::Stroke::new(1.0, palette.border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(12.5),
+            if primary {
+                egui::Color32::WHITE
+            } else {
+                palette.text
+            },
+        );
+        if resp.has_focus() {
+            design::paint_focus_ring(painter, rect, 8.0);
+        }
+    }
+    if let (Some(rect), Some(resp)) = (menu_rect, &menu_resp) {
+        if resp.hovered() || resp.has_focus() {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(8),
+                design::with_alpha(palette.text, 0.07),
+            );
+        }
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "•••",
+            egui::FontId::proportional(13.0),
+            palette.text2,
+        );
+        if resp.has_focus() {
+            design::paint_focus_ring(painter, rect, 8.0);
+        }
+    }
+    (
+        clickable && row_resp.clicked(),
+        action_resp.as_ref().is_some_and(|resp| resp.clicked()),
+        menu_resp.as_ref().is_some_and(|resp| resp.clicked()),
+    )
+}
+
 fn console_incoming_tile(
     ui: &mut egui::Ui,
     name: &str,
@@ -33732,10 +34378,12 @@ fn console_incoming_tile(
         egui::pos2(text_left, rect.top()),
         egui::pos2(text_right.max(text_left + 10.0), rect.bottom()),
     ));
+    let name_limit = (((width - 96.0) / 14.0) as usize).max(16);
+    let summary_limit = (((width - 96.0) / 13.0) as usize).max(22);
     clip.text(
         egui::pos2(text_left, rect.top() + 9.0),
         egui::Align2::LEFT_TOP,
-        clip_text(name, if width > 280.0 { 16 } else { 13 }),
+        clip_text(name, name_limit),
         egui::FontId::proportional(13.5),
         c::BONE,
     );
@@ -33743,7 +34391,7 @@ fn console_incoming_tile(
         clip.text(
             egui::pos2(text_left, rect.top() + 29.0),
             egui::Align2::LEFT_TOP,
-            clip_text(summary, if width > 280.0 { 22 } else { 18 }),
+            clip_text(summary, summary_limit),
             egui::FontId::proportional(10.0),
             c::FOG,
         );
@@ -34188,6 +34836,25 @@ fn classify_toast(message: &str) -> ToastKind {
     }
 }
 
+/// Download errors must not leak the loopback proxy URL; map stalled or
+/// rejected local proxy requests to an actionable message instead.
+fn friendly_download_error(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("127.0.0.1") || lower.contains("localhost") {
+        if lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("连接")
+            || lower.contains("error sending")
+            || lower.contains("error decoding")
+            || lower.contains("reset")
+        {
+            return "上游媒体响应过慢或连接中断，请重试".to_string();
+        }
+        return "本地媒体代理连接失败，请重试".to_string();
+    }
+    text.to_string()
+}
+
 fn friendly_message(text: &str) -> String {
     if text.contains("登录后可查看") {
         return "登录后可查看评论和弹幕".to_string();
@@ -34524,6 +35191,79 @@ impl PrefetchWindow {
         self.preload = 0;
         self.upcoming.clear();
     }
+}
+
+/// Extracts the season list (including the current season) from a V2
+/// `related_works` reply so the detail page can offer in-place season tabs.
+fn related_work_seasons(works: &Value, item_id: &str) -> Vec<DetailSeason> {
+    let Some(rows) = works.get("adaptations").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seasons: Vec<(i64, DetailSeason)> = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        if row.get("kind").and_then(Value::as_str) != Some("season") {
+            continue;
+        }
+        let Some(item) = row.get("item").map(Item::from_json) else {
+            continue;
+        };
+        if item.id.is_empty() || !seen.insert(item.id.clone()) {
+            continue;
+        }
+        let current = row.get("current").and_then(Value::as_bool) == Some(true)
+            || item.id == item_id;
+        let mut label = row
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let season_index = extra_int(&item, "season_index");
+        if label.is_empty() {
+            if season_index > 0 {
+                label = format!("第{season_index}季");
+            } else if !item.title.trim().is_empty() {
+                label = item.title.clone();
+            }
+        }
+        if label.is_empty() {
+            label = format!("第{}季", seasons.len() + 1);
+        }
+        let release = extra_str(&item, "release_status").to_ascii_lowercase();
+        let status_text = {
+            let direct = extra_str(&item, "status_text");
+            if direct.is_empty() {
+                item.badges
+                    .iter()
+                    .find(|badge| {
+                        badge.contains("上线") || badge.contains("完结") || badge.contains("更新")
+                    })
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                direct
+            }
+        };
+        let upcoming = extra_bool(&item, "upcoming")
+            || release == "upcoming"
+            || status_text.contains("未上线")
+            || status_text.contains("待上线");
+        let episode_count = item.episode_count.max(extra_int(&item, "episode_count"));
+        seasons.push((
+            if season_index > 0 { season_index } else { i64::MAX },
+            DetailSeason {
+                item,
+                label,
+                current,
+                upcoming,
+                status_text,
+                episode_count,
+            },
+        ));
+    }
+    seasons.sort_by_key(|(order, _)| *order);
+    seasons.into_iter().map(|(_, season)| season).collect()
 }
 
 /// Builds the "相关作品 / 相关推荐" groups once when the source reply arrives.

@@ -588,4 +588,5 @@
     <string name="st_paging_pages">分页（页码）</string>
     <string name="st_paging_lazy">懒加载（加载更多）</string>
     <string name="st_paging_summary">ThisAv2 默认分页；可改为懒加载，滚动到底自动加载更多</string>
+    <string name="detail_series_seasons">系列季数</string>
 </resources>
