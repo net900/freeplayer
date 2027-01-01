@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,10 +22,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
@@ -71,7 +74,7 @@ class AppUpdater(
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.MINUTES)
+            .callTimeout(6, TimeUnit.MINUTES)
             .build()
     }
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
@@ -322,70 +325,35 @@ class AppUpdater(
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             val safeName = "fp-${info.version.replace(Regex("[^A-Za-z0-9._-]"), "_")}.apk"
             val target = File(dir, safeName)
-            // A unique part name per attempt means a cancelled stale coroutine
-            // can never delete or append to a newer download's file.
+            // One part file per download invocation. It is kept across mirror
+            // retries so switching mirrors resumes from the downloaded prefix
+            // instead of restarting from 0% forever.
             val part = File(dir, "$safeName.${UUID.randomUUID().toString().take(8)}.part")
             if (info.size > MAX_APK_BYTES) throw IOException("安装包过大")
+            // A verified APK left by a previous install attempt is reused
+            // instead of downloading the same package again.
+            if (target.isFile && target.length() > 0 &&
+                (info.size <= 0 || target.length() == info.size)
+            ) {
+                val reuse = runCatching { verifyDownloaded(target, info) }.isSuccess
+                if (reuse) {
+                    val ready = UpdateState.Ready(target, info)
+                    _state.value = ready
+                    return@withLock ready
+                }
+            }
             _state.value = UpdateState.Downloading(0, info.size)
             try {
                 val urls = rankDownloadUrls(listOf(info.url, info.mirrorUrl))
                 var lastError: Exception? = null
                 for (url in urls) {
                     ensureActive()
-                    part.delete()
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    var received = 0L
-                    _state.value = UpdateState.Downloading(0, info.size)
-                    try {
-                        val request = Request.Builder()
-                            .url(url)
-                            .header("Accept", "application/octet-stream")
-                            .header("Accept-Encoding", "identity")
-                            .header("User-Agent", "FreePlayer/${BuildConfig.VERSION_NAME}")
-                            .get()
-                            .build()
-                        val call = downloadClient.newCall(request)
-                        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                            if (cause is CancellationException) runCatching { call.cancel() }
-                        }
-                        try {
-                            call.execute().use { response ->
-                                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                                val body = response.body ?: throw IOException("下载为空")
-                                val expected = if (info.size > 0) info.size else body.contentLength()
-                                if (expected > MAX_APK_BYTES) throw IOException("安装包过大")
-                                if (expected > 0) _state.value = UpdateState.Downloading(0, expected)
-                                FileOutputStream(part).use { output ->
-                                    body.byteStream().use { input ->
-                                        val buffer = ByteArray(64 * 1024)
-                                        var last = 0L
-                                        while (true) {
-                                            ensureActive()
-                                            val read = input.read(buffer)
-                                            if (read <= 0) break
-                                            output.write(buffer, 0, read)
-                                            digest.update(buffer, 0, read)
-                                            received += read
-                                            if (received > MAX_APK_BYTES) throw IOException("安装包过大")
-                                            val now = System.currentTimeMillis()
-                                            if (now - last > 200) {
-                                                last = now
-                                                _state.value = UpdateState.Downloading(received, expected.coerceAtLeast(0))
-                                            }
-                                        }
-                                    }
-                                }
-                                if (expected > 0 && received != expected) throw IOException("安装包长度不一致")
-                            }
-                        } finally {
-                            runCatching { cancelHandle?.dispose() }
-                        }
+                    val result = runCatching {
+                        withTimeout(ATTEMPT_TIMEOUT_MS) { downloadAttempt(url, part, info) }
+                    }
+                    if (result.isSuccess) {
                         ensureActive()
-                        val actual = digest.digest().joinToString("") {
-                            (it.toInt() and 0xff).toString(16).padStart(2, '0')
-                        }
-                        if (!actual.equals(info.sha256, ignoreCase = true)) throw IOException("安装包校验失败")
-                        if (!verifyApkSignature(part)) throw IOException("安装包签名或包名不匹配")
+                        verifyDownloaded(part, info)
                         if (target.exists()) target.delete()
                         if (!part.renameTo(target)) {
                             part.copyTo(target, overwrite = true)
@@ -394,12 +362,26 @@ class AppUpdater(
                         val ready = UpdateState.Ready(target, info)
                         _state.value = ready
                         return@withLock ready
-                    } catch (e: CancellationException) {
-                        part.delete()
-                        throw e
-                    } catch (e: Exception) {
-                        lastError = e
-                        part.delete()
+                    }
+                    val err = result.exceptionOrNull()
+                    when (err) {
+                        is TimeoutCancellationException -> {
+                            lastError = IOException("下载超时，切换镜像继续")
+                        }
+                        is CancellationException -> {
+                            part.delete()
+                            throw err
+                        }
+                        else -> {
+                            lastError = err as? Exception ?: IOException(err?.message ?: "下载失败")
+                            val message = lastError?.message.orEmpty()
+                            if (message.contains("校验") || message.contains("签名") ||
+                                message.contains("超出") || message.contains("长度") ||
+                                message.contains("续传文件无效")
+                            ) {
+                                part.delete()
+                            }
+                        }
                     }
                 }
                 throw lastError ?: IOException("下载失败")
@@ -413,6 +395,116 @@ class AppUpdater(
                 _state.value = failed
                 failed
             }
+        }
+    }
+
+    /** Downloads one mirror into `part`, appending from its current length. */
+    private suspend fun downloadAttempt(url: String, part: File, info: UpdateInfo) {
+        var existing = if (part.isFile) part.length().coerceAtLeast(0L) else 0L
+        val expectedTotal = if (info.size > 0) info.size else 0L
+        if (expectedTotal > 0 && existing >= expectedTotal) return
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/octet-stream")
+            .header("Accept-Encoding", "identity")
+            .header("User-Agent", "FreePlayer/${BuildConfig.VERSION_NAME}")
+            .apply { if (existing > 0) header("Range", "bytes=$existing-") }
+            .get()
+            .build()
+        val call = downloadClient.newCall(request)
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) runCatching { call.cancel() }
+        }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+                val body = response.body ?: throw IOException("下载为空")
+                val append = existing > 0 && response.code == 206
+                if (!append) existing = 0L
+                val bodyLength = body.contentLength()
+                val total = when {
+                    expectedTotal > 0 -> expectedTotal
+                    append && bodyLength >= 0 -> existing + bodyLength
+                    bodyLength >= 0 -> bodyLength
+                    else -> 0L
+                }
+                if (total > MAX_APK_BYTES) throw IOException("安装包过大")
+                if (total > 0) _state.value = UpdateState.Downloading(existing, total)
+                val digest = MessageDigest.getInstance("SHA-256")
+                if (append && existing > 0) {
+                    FileInputStream(part).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        var left = existing
+                        while (left > 0) {
+                            val read = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                            if (read <= 0) break
+                            digest.update(buf, 0, read)
+                            left -= read
+                        }
+                        if (left != 0L) {
+                            existing = 0L
+                            throw IOException("续传文件无效")
+                        }
+                    }
+                }
+                var received = existing
+                FileOutputStream(part, append).use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var last = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            if (total > 0 && received + read > total) {
+                                throw IOException("安装包长度超出预期")
+                            }
+                            output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            received += read
+                            if (received > MAX_APK_BYTES) throw IOException("安装包过大")
+                            val now = System.currentTimeMillis()
+                            if (now - last > 200) {
+                                last = now
+                                _state.value = UpdateState.Downloading(received, total)
+                            }
+                        }
+                    }
+                }
+                if (total > 0 && received != total) {
+                    throw IOException("下载不完整 $received/$total")
+                }
+                val actual = digest.digest().joinToString("") {
+                    (it.toInt() and 0xff).toString(16).padStart(2, '0')
+                }
+                if (!actual.equals(info.sha256, ignoreCase = true)) {
+                    throw IOException("安装包校验失败")
+                }
+            }
+        } finally {
+            runCatching { cancelHandle?.dispose() }
+        }
+    }
+
+    private fun verifyDownloaded(file: File, info: UpdateInfo) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        val actual = digest.digest().joinToString("") {
+            (it.toInt() and 0xff).toString(16).padStart(2, '0')
+        }
+        if (!actual.equals(info.sha256, ignoreCase = true)) {
+            file.delete()
+            throw IOException("安装包校验失败")
+        }
+        if (!verifyApkSignature(file)) {
+            file.delete()
+            throw IOException("安装包签名或包名不匹配")
         }
     }
 
@@ -502,6 +594,7 @@ class AppUpdater(
         private const val APK_NAME = "FreePlayer-Android.apk"
         internal const val TV_APK_NAME = "FreePlayer-Android-TV.apk"
         private const val APK_SHA_NAME = "apk-sha256.txt"
+        private const val ATTEMPT_TIMEOUT_MS = 5L * 60L * 1000L
         private const val TV_SHA_NAME = "tv-apk-sha256.txt"
     }
 }
