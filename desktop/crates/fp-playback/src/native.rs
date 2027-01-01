@@ -303,8 +303,21 @@ impl NativePlayer {
     /// Opens `url` on a worker thread; the previous stream is dropped on
     /// another thread so the UI never waits for a stalled demuxer.
     pub fn load(&self, url: &str) -> Result<(), NativeError> {
+        self.load_with_headers(url, Vec::new())
+    }
+
+    /// Opens `url` with source media headers (Referer/Origin/User-Agent) sent
+    /// directly on playlist, key and segment requests.
+    pub fn load_with_headers(
+        &self,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), NativeError> {
         let url = url.to_owned();
-        self.load_with(move |config| open_player(&url, config))
+        self.load_with(move |mut config| {
+            config.http_headers = headers;
+            open_player(&url, config)
+        })
     }
 
     pub fn load_direct(&self, input: DirectPlayback) -> Result<(), NativeError> {
@@ -358,6 +371,14 @@ impl NativePlayer {
     /// (flushed) when the stream layout/codec/setup data match. Falls back to a
     /// full reopen if the switch cannot be prepared.
     pub fn switch_source(&self, url: &str) -> Result<(), NativeError> {
+        self.switch_source_with_headers(url, Vec::new())
+    }
+
+    pub fn switch_source_with_headers(
+        &self,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), NativeError> {
         let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.shared.applied_generation.store(0, Ordering::SeqCst);
         *self.shared.error.lock().unwrap() = None;
@@ -449,6 +470,7 @@ impl NativePlayer {
                 };
                 let shared = shared.clone();
                 let url = url.clone();
+                let headers = headers.clone();
                 std::thread::spawn(move || {
                     drop(old);
                     // Media Foundation releases hardware decoders async; HEVC
@@ -458,11 +480,11 @@ impl NativePlayer {
                     if shared.generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
-                    open_and_install(&shared, &url, generation, preview);
+                    open_and_install(&shared, &url, generation, preview, headers);
                 });
                 return;
             }
-            open_and_install(&shared, &url, generation, preview);
+            open_and_install(&shared, &url, generation, preview, headers);
         });
         Ok(())
     }
@@ -1469,9 +1491,17 @@ fn stream_generation_ready(
 }
 
 /// Opens `url` on the current generation and installs it as the active player.
-fn open_and_install(shared: &Arc<Shared>, url: &str, generation: u64, preview: bool) {
+fn open_and_install(
+    shared: &Arc<Shared>,
+    url: &str,
+    generation: u64,
+    preview: bool,
+    headers: Vec<(String, String)>,
+) {
     open_and_install_with(shared, generation, || {
-        open_player(url, player_config(preview))
+        let mut config = player_config(preview);
+        config.http_headers = headers;
+        open_player(url, config)
     });
 }
 

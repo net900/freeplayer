@@ -106,6 +106,8 @@ pub struct PlayerConfig {
     /// Frame formats the renderer can draw, most preferred first. `Bgra` is always the fallback,
     /// listed or not. Default: `[Bgra]`.
     pub frame_formats: Vec<FrameFormat>,
+    /// Extra HTTP headers for HLS/HTTP media requests (Referer/Origin/User-Agent).
+    pub http_headers: Vec<(String, String)>,
 }
 
 impl Default for PlayerConfig {
@@ -126,6 +128,7 @@ impl Default for PlayerConfig {
             max_output_size: None,
             prefer_hardware: true,
             frame_formats: vec![FrameFormat::Bgra],
+            http_headers: Vec::new(),
         }
     }
 }
@@ -450,7 +453,8 @@ impl Player {
         }
         #[cfg(feature = "hls")]
         {
-            let demuxer = crate::hls::HlsDemuxer::open(url, &registry)?;
+            let headers = config.http_headers.clone();
+            let demuxer = crate::hls::HlsDemuxer::open_with_headers(url, &registry, headers)?;
             let control = demuxer.control();
             let seekable = !demuxer.is_live();
             let mut player = Self::open_demuxer_inner(Box::new(demuxer), seekable, registry, config)?;

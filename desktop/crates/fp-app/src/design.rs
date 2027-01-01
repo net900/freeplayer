@@ -1,6 +1,7 @@
-//! Visual language ported from FreePlayer 0.1.6 (`core/theme/tokens.dart`,
-//! `app_theme.dart`). Dark cinema palette, adaptive sidebar, Material
-//! icon font, red brand accent. Used by both home presentations.
+//! Visual language: original layout ported from FreePlayer 0.1.6, then
+//! restyled as a minimal WAVE-inspired test skin (near-black canvas, hollow
+//! glass panels, pill tabs/buttons and a single ice-blue accent). Used by
+//! both home presentations.
 
 use std::sync::Arc;
 
@@ -12,22 +13,133 @@ use egui::{
 
 // ------------------------------------------------------------------ palette
 
-pub const BG: Color32 = Color32::from_rgb(0x0C, 0x0D, 0x0F);
-pub const SURFACE: Color32 = Color32::from_rgb(0x13, 0x15, 0x19);
-pub const SURFACE2: Color32 = Color32::from_rgb(0x17, 0x1A, 0x1F);
-pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x36);
-pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF7);
-pub const TEXT2: Color32 = Color32::from_rgb(0xB3, 0xB8, 0xC1);
-pub const TEXT3: Color32 = Color32::from_rgb(0x94, 0x9B, 0xA6);
-pub const ACCENT: Color32 = Color32::from_rgb(0xE2, 0x54, 0x3C);
-/// Filled accent surfaces (primary buttons, active chips) carry white text; this
-/// shade keeps the text at WCAG AA (4.5:1) in the dark palette while staying
-/// within the brand red. `ACCENT` itself stays for strokes, icons and links.
-pub const ACCENT_FILL: Color32 = Color32::from_rgb(0xCB, 0x4C, 0x36);
-pub const LIKE: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x7A);
+// WAVE-inspired test skin: near-black canvas, hollow glass surfaces, mist
+// text and a single ice-blue accent. Primary actions are white pills with
+// dark ink (see `ink_on`), matching the KUGOU WAVE desktop client.
+pub const BG: Color32 = Color32::from_rgb(0x05, 0x05, 0x06);
+// Translucent "liquid glass" surfaces: cards/drawers let the blurred cover
+// backdrop show through instead of painting an opaque panel.
+pub const SURFACE: Color32 = Color32::from_rgba_premultiplied(17, 19, 24, 200);
+pub const SURFACE2: Color32 = Color32::from_rgba_premultiplied(28, 31, 39, 190);
+pub const BORDER: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
+pub const TEXT: Color32 = Color32::from_rgb(0xF1, 0xF2, 0xF3);
+pub const TEXT2: Color32 = Color32::from_rgb(0xAD, 0xB0, 0xB7);
+pub const TEXT3: Color32 = Color32::from_rgb(0x6C, 0x70, 0x7A);
+pub const ACCENT: Color32 = Color32::from_rgb(0x9E, 0xB6, 0xED);
+/// Primary filled surfaces use the mist-white pill; `ink_on` picks the dark
+/// ink so contrast stays above 12:1.
+pub const ACCENT_FILL: Color32 = Color32::from_rgb(0xF1, 0xF2, 0xF3);
+pub const LIKE: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x81);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x6F, 0xCF, 0x97);
 pub const WARNING: Color32 = Color32::from_rgb(0xE5, 0xB5, 0x67);
-pub const TOAST_BG: Color32 = Color32::from_rgb(0x1B, 0x1D, 0x22);
+pub const TOAST_BG: Color32 = Color32::from_rgba_premultiplied(19, 21, 25, 232);
+
+/// Stacked uppercase wordmark used in the top-left corner (WAVE logo style).
+pub fn paint_wordmark(painter: &Painter, left: f32, center_y: f32, color: Color32) {
+    let font = display_font(15.0);
+    painter.text(
+        pos2(left, center_y - 8.0),
+        Align2::LEFT_CENTER,
+        "FREE",
+        font.clone(),
+        color,
+    );
+    painter.text(
+        pos2(left, center_y + 8.0),
+        Align2::LEFT_CENTER,
+        "PLAYER",
+        font,
+        color,
+    );
+}
+
+/// Pick legible ink for a filled surface (white pills get near-black text).
+pub fn ink_on(fill: Color32) -> Color32 {
+    let luminance = (0.2126 * fill.r() as f32
+        + 0.7152 * fill.g() as f32
+        + 0.0722 * fill.b() as f32)
+        / 255.0;
+    if luminance > 0.58 {
+        BG
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Translucent glass panel used by the floating rail, search sheet and cards.
+/// egui has no backdrop blur, so a dark translucent fill + hairline border
+/// carries the same layered look over artwork.
+/// Liquid-glass specular layer used by every control and panel: a soft top
+/// band, a bright top rim and a 1px hairline stroke. egui has no backdrop
+/// blur, so the sheen + translucent fill carries the glass read over artwork.
+pub fn paint_glass_sheen(painter: &Painter, rect: Rect, radius: f32, p: Palette) {
+    let light = p.bg.r() > 128;
+    let inner = rect.shrink(1.0);
+    if inner.width() <= 2.0 || inner.height() <= 2.0 {
+        return;
+    }
+    let r = radius.round().clamp(0.0, 255.0) as u8;
+    let band_h = (inner.height() * 0.46).clamp(1.0, 18.0);
+    let band = Rect::from_min_size(inner.min, vec2(inner.width(), band_h));
+    let top = if light {
+        Color32::from_white_alpha(96)
+    } else {
+        Color32::from_white_alpha(30)
+    };
+    painter.rect_filled(
+        band,
+        CornerRadius {
+            nw: r.saturating_sub(1),
+            ne: r.saturating_sub(1),
+            sw: 0,
+            se: 0,
+        },
+        top,
+    );
+    let rim_color = if light {
+        Color32::from_white_alpha(215)
+    } else {
+        Color32::from_white_alpha(56)
+    };
+    let inset = (radius * 0.55)
+        .min((inner.width() * 0.5 - 1.0).max(0.0));
+    if inset > 0.0 {
+        painter.line_segment(
+            [
+                pos2(inner.left() + inset, inner.top() + 0.5),
+                pos2(inner.right() - inset, inner.top() + 0.5),
+            ],
+            Stroke::new(1.0, rim_color),
+        );
+    }
+}
+
+pub fn paint_glass_panel(painter: &Painter, rect: Rect, radius: f32, p: Palette) {
+    let light = p.bg.r() > 128;
+    let radius_u8 = radius.round().clamp(0.0, 255.0) as u8;
+    let cr = CornerRadius::same(radius_u8);
+    let fill = if light {
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 224)
+    } else {
+        Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x14, 176)
+    };
+    painter.add(Shape::Rect(
+        RectShape::filled(
+            rect.translate(vec2(0.0, 10.0)),
+            cr,
+            Color32::from_black_alpha(if light { 18 } else { 56 }),
+        )
+        .with_blur_width(26.0),
+    ));
+    painter.add(Shape::rect_filled(rect, cr, fill));
+    paint_glass_sheen(painter, rect, radius, p);
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub bg: Color32,
@@ -54,21 +166,21 @@ pub const DARK: Palette = Palette {
 };
 
 pub const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(0xF5, 0xF6, 0xF8),
-    surface: Color32::WHITE,
-    surface2: Color32::from_rgb(0xEB, 0xEE, 0xF2),
-    border: Color32::from_rgb(0xDB, 0xDF, 0xE5),
-    text: Color32::from_rgb(0x15, 0x16, 0x1A),
-    text2: Color32::from_rgb(0x54, 0x56, 0x5C),
-    text3: Color32::from_rgb(0x66, 0x68, 0x6E),
-    accent: Color32::from_rgb(0xC3, 0x3A, 0x26),
-    accent_fill: Color32::from_rgb(0xC3, 0x3A, 0x26),
+    bg: Color32::from_rgb(0xEE, 0xEF, 0xED),
+    surface: Color32::from_rgba_premultiplied(236, 236, 236, 236),
+    surface2: Color32::from_rgba_premultiplied(205, 205, 203, 214),
+    border: Color32::from_rgba_premultiplied(0, 0, 0, 22),
+    text: Color32::from_rgb(0x14, 0x15, 0x1A),
+    text2: Color32::from_rgb(0x54, 0x57, 0x5F),
+    text3: Color32::from_rgb(0x75, 0x7B, 0x85),
+    accent: Color32::from_rgb(0x33, 0x50, 0xC4),
+    accent_fill: Color32::from_rgb(0x14, 0x15, 0x1A),
 };
 
 pub const SIDEBAR: f32 = 208.0;
 pub const SIDEBAR_COMPACT: f32 = 68.0;
 pub const COMPACT_WIDTH: f32 = 1100.0;
-pub const TITLE_BAR: f32 = 36.0;
+pub const TITLE_BAR: f32 = 52.0;
 
 // ------------------------------------------------------------------- layout
 // One documented scale for every browsing page, so headers, controls and
@@ -80,17 +192,17 @@ pub const PAGE_TOP: f32 = 24.0;
 pub const PAGE_SIDE: f32 = 32.0;
 pub const PAGE_BOTTOM: f32 = 20.0;
 /// Title above the first control: more air above the heading than below it.
-pub const PAGE_TITLE: f32 = 24.0;
+pub const PAGE_TITLE: f32 = 26.0;
 pub const PAGE_HEADER_GAP: f32 = 20.0;
 /// Dense collection pages put their filter tabs closer to the title.
 pub const COLLECTION_GAP: f32 = 12.0;
-pub const SECTION_TITLE: f32 = 18.0;
+pub const SECTION_TITLE: f32 = 19.0;
 
 /// Control scale: primary and secondary buttons share one height; compact
 /// choice chips are one step smaller.
 pub const CONTROL_H: f32 = 36.0;
 pub const CHOICE_H: f32 = 30.0;
-pub const CARD_RADIUS: u8 = 12;
+pub const CARD_RADIUS: u8 = 18;
 
 /// Page heading with one measure everywhere (search, library, lists,
 /// settings, feedback, and the media/info headings on dark video).
@@ -500,14 +612,14 @@ pub fn apply_style_with_motion(ctx: &egui::Context, font_scale: f32, light: bool
     visuals.selection.bg_fill = with_alpha(p.accent, 0.35);
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
     visuals.window_stroke = Stroke::new(1.0, p.border);
-    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.window_corner_radius = CornerRadius::same(18);
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = CornerRadius::same(8);
+        widget.corner_radius = CornerRadius::same(14);
     }
     visuals.widgets.noninteractive.bg_fill = p.surface;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
@@ -605,7 +717,7 @@ pub fn showcase_solid(ui: &mut Ui, label: &str) -> Response {
     let ink = Color32::from_rgb(0x0B, 0x0B, 0x0B);
     ui.painter().rect_filled(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(19),
         mix(Color32::WHITE, Color32::from_rgb(0xE4, 0xE4, 0xE4), hover),
     );
     let icon_center = egui::pos2(rect.left() + 20.0, rect.center().y);
@@ -640,13 +752,13 @@ pub fn showcase_ghost(ui: &mut Ui, label: &str) -> Response {
     if hover > 0.01 {
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(2),
+            CornerRadius::same(19),
             Color32::from_white_alpha((22.0 * hover) as u8),
         );
     }
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(2),
+        CornerRadius::same(19),
         egui::Stroke::new(1.0, Color32::from_white_alpha((150.0 + 80.0 * hover) as u8)),
         egui::StrokeKind::Inside,
     );
@@ -910,29 +1022,42 @@ pub fn modal_scrim(ctx: &egui::Context, screen: Rect, color: Color32, salt: &'st
 // ------------------------------------------------------------------ widgets
 
 /// Top tab with the reference underline.
+/// WAVE-style pill tab: active is a mist-white pill with dark ink; inactive
+/// is a translucent glass chip so it stays readable over any artwork.
 pub fn feed_tab(ui: &mut Ui, label: &str, active: bool) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(14.0), TEXT);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), TEXT);
     let (rect, response) =
-        ui.allocate_exact_size(vec2(galley.size().x + 26.0, 38.0), Sense::click());
+        ui.allocate_exact_size(vec2(galley.size().x + 30.0, 34.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
+    });
     let hover = hover_amount(ui, &response);
     let painter = ui.painter();
-    let color = if active {
-        TEXT
+    let fill = if active {
+        Color32::from_rgb(0xF1, 0xF2, 0xF3)
     } else {
-        mix(with_alpha(Color32::WHITE, 0.78), Color32::WHITE, hover)
+        Color32::from_rgba_unmultiplied(0x0A, 0x0A, 0x0C, (120.0 + 40.0 * hover) as u8)
+    };
+    painter.add(Shape::rect_filled(rect, CornerRadius::same(17), fill));
+    paint_glass_sheen(painter, rect, 17.0, DARK);
+    if !active {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(17),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            StrokeKind::Inside,
+        );
+    }
+    let color = if active {
+        BG
+    } else {
+        mix(Color32::from_white_alpha(205), Color32::WHITE, hover)
     };
     painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
-    if active {
-        painter.add(Shape::rect_filled(
-            Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 3.0), vec2(18.0, 2.0)),
-            CornerRadius::same(1),
-            ACCENT,
-        ));
-    }
     if response.has_focus() {
-        paint_focus_ring(painter, rect, 6.0);
+        paint_focus_ring(painter, rect, 17.0);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -941,8 +1066,8 @@ pub fn primary_pill(ui: &mut Ui, label: &str) -> Response {
     let enabled = ui.is_enabled();
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), display_font(14.0), Color32::WHITE);
-    let size = vec2(galley.size().x + 42.0, CONTROL_H);
+        .layout_no_wrap(label.to_owned(), display_font(13.5), Color32::WHITE);
+    let size = vec2(galley.size().x + 46.0, CONTROL_H);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     let hover = if enabled {
@@ -955,16 +1080,15 @@ pub fn primary_pill(ui: &mut Ui, label: &str) -> Response {
     let fill = if !enabled {
         mix(ACCENT_FILL, Color32::from_rgb(0x3A, 0x3D, 0x44), 0.72)
     } else {
-        let fill = mix(ACCENT_FILL, Color32::WHITE, 0.08 * hover);
+        let fill = mix(ACCENT_FILL, ACCENT, 0.25 * hover);
         if pressed {
             mix(fill, Color32::BLACK, 0.12)
         } else {
             fill
         }
     };
-    painter.add(Shape::rect_filled(rect, CornerRadius::same(9), fill));
-    // Press ripple: a short expanding circle from the pointer, clipped to the
-    // pill. Only drawn while held, so it never reverses into a "shrink".
+    painter.add(Shape::rect_filled(rect, CornerRadius::same(18), fill));
+    paint_glass_sheen(painter, rect, 18.0, DARK);
     let ripple = animate_bool(ui.ctx(), response.id.with("ripple"), pressed, 0.32);
     if pressed && ripple > 0.01 {
         let pos = ui
@@ -977,22 +1101,20 @@ pub fn primary_pill(ui: &mut Ui, label: &str) -> Response {
         painter.with_clip_rect(rect).circle_filled(
             center,
             rect.size().max_elem() * 0.85 * ripple,
-            Color32::from_white_alpha(((1.0 - ripple) * 40.0) as u8),
+            Color32::from_black_alpha(((1.0 - ripple) * 26.0) as u8),
         );
     }
     painter.galley_with_override_text_color(
         rect.center() - galley.size() / 2.0,
         galley,
-        // The accent fill is dark enough that black text disappears; keep it
-        // white for AA contrast, dimmed when the action is disabled.
         if enabled {
-            Color32::WHITE
+            ink_on(fill)
         } else {
             Color32::from_white_alpha(150)
         },
     );
     if response.has_focus() {
-        paint_focus_ring(painter, rect, 9.0);
+        paint_focus_ring(painter, rect, 18.0);
     }
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1035,13 +1157,13 @@ fn content_rect(body: Rect, max_width: f32, rail: f32) -> Rect {
 }
 
 pub fn nav_bounds(rect: Rect, compact: bool) -> Rect {
-    let gap = if compact { 8.0 } else { 12.0 };
+    let gap = if compact { 14.0 } else { 16.0 };
     let footer = if compact { 142.0 } else { 106.0 };
     Rect::from_min_max(
-        pos2(rect.left() + gap, rect.top() + 8.0),
+        pos2(rect.left() + gap, rect.top() + 16.0),
         pos2(
             rect.right() - gap,
-            (rect.bottom() - footer).max(rect.top() + 8.0),
+            (rect.bottom() - footer).max(rect.top() + 16.0),
         ),
     )
 }
@@ -1088,20 +1210,17 @@ pub fn nav_tile(
     let down = response.is_pointer_button_down_on();
     let painter = ui.painter();
     let rect = row.shrink2(vec2(2.0, 1.0));
-    // Leave the artwork exposed, including behind the selected label.
-    if down || hover > 0.001 {
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(8),
-            with_alpha(p.text, if down { 0.10 } else { 0.055 * hover }),
-        );
-    }
-    if active {
-        painter.rect_filled(
-            Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 16.0)),
-            2.0,
-            p.accent,
-        );
+    // WAVE rail: a soft glass pill marks the active row, never a hard bar.
+    if active || down || hover > 0.001 {
+        let alpha = if down {
+            0.14
+        } else if active {
+            0.11
+        } else {
+            0.06 * hover
+        };
+        painter.rect_filled(rect, CornerRadius::same(12), with_alpha(p.text, alpha));
+        paint_glass_sheen(painter, rect, 12.0, p);
     }
     let color = if active {
         p.text
@@ -1112,28 +1231,33 @@ pub fn nav_tile(
         let x = if compact {
             rect.center().x
         } else {
-            rect.left() + 19.0
+            rect.left() + 20.0
         };
         painter.text(
             pos2(x, rect.center().y),
             Align2::CENTER_CENTER,
             glyph,
             icon_font(18.0),
-            if active { p.accent } else { color },
+            color,
         );
     }
     if !compact {
-        let offset = if glyph.is_empty() { 14.0 } else { 38.0 };
+        let offset = if glyph.is_empty() { 14.0 } else { 40.0 };
+        let font = if active {
+            display_font(12.5)
+        } else {
+            FontId::proportional(12.5)
+        };
         painter.text(
             pos2(rect.left() + offset, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.5),
+            font,
             color,
         );
     }
     if response.has_focus() {
-        paint_focus_ring(painter, rect.shrink(3.0), 5.0);
+        paint_focus_ring(painter, rect.shrink(3.0), 9.0);
         if response.gained_focus() {
             response.scroll_to_me(None);
         }
@@ -1146,42 +1270,41 @@ pub fn nav_tile(
     }
 }
 
-/// Palette-aware underline tab.
+/// Palette-aware pill tab (WAVE segmented look).
 pub fn feed_tab_p(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), p.text);
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), p.text);
     let (rect, response) =
-        ui.allocate_exact_size(vec2(galley.size().x + 24.0, 36.0), Sense::click());
+        ui.allocate_exact_size(vec2(galley.size().x + 28.0, 32.0), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
     });
     let hover = hover_amount(ui, &response);
     let painter = ui.painter();
-    let color = if active {
-        p.text
+    let fill = if active {
+        p.accent_fill
+    } else {
+        mix(with_alpha(p.text, 0.055), with_alpha(p.text, 0.10), hover)
+    };
+    painter.rect_filled(rect, CornerRadius::same(16), fill);
+    paint_glass_sheen(painter, rect, 16.0, p);
+    if !active {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0, p.border),
+            StrokeKind::Inside,
+        );
+    }
+    let ink = if active {
+        ink_on(p.accent_fill)
     } else {
         mix(p.text2, p.text, hover)
     };
-    painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
-    let on = ui.ctx().animate_bool_with_time_and_easing(
-        response.id.with("selected"),
-        active,
-        0.15_f32.min(ui.style().animation_time),
-        egui::emath::easing::cubic_out,
-    );
-    if on > 0.01 {
-        painter.add(Shape::rect_filled(
-            Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 3.0),
-                vec2(16.0 * on, 2.0),
-            ),
-            CornerRadius::same(1),
-            p.accent,
-        ));
-    }
+    painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
     if response.has_focus() {
-        paint_focus_ring(painter, rect, 5.0);
+        paint_focus_ring(painter, rect, 16.0);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1236,7 +1359,7 @@ pub fn choice_pill(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Respon
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), p.text);
     let (rect, response) =
-        ui.allocate_exact_size(vec2(galley.size().x + 24.0, CHOICE_H), Sense::click());
+        ui.allocate_exact_size(vec2(galley.size().x + 28.0, CHOICE_H), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, label));
     let hover = if enabled {
         hover_amount(ui, &response)
@@ -1246,26 +1369,36 @@ pub fn choice_pill(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Respon
     let painter = ui.painter();
     let pressed = enabled && response.is_pointer_button_down_on();
     let fill = if active {
-        let base = if enabled {
-            p.accent_fill
-        } else {
-            mix(p.accent_fill, p.surface2, 0.6)
-        };
+        let base = p.accent_fill;
         if pressed {
-            mix(base, Color32::BLACK, 0.12)
+            mix(base, Color32::BLACK, 0.10)
         } else {
             base
         }
     } else {
         mix(
-            with_alpha(p.text, 0.06),
-            with_alpha(p.text, if pressed { 0.18 } else { 0.14 }),
+            with_alpha(p.text, 0.055),
+            with_alpha(p.text, 0.11),
             hover.max(if pressed { 0.5 } else { 0.0 }),
         )
     };
-    painter.add(Shape::rect_filled(rect, CornerRadius::same(7), fill));
+    let radius = CornerRadius::same(15);
+    painter.rect_filled(rect, radius, fill);
+    paint_glass_sheen(painter, rect, 15.0, p);
+    if !active {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, mix(p.border, p.text, hover * 0.16)),
+            StrokeKind::Inside,
+        );
+    }
     let ink = if active {
-        with_alpha(Color32::WHITE, if enabled { 1.0 } else { 0.55 })
+        if enabled {
+            ink_on(p.accent_fill)
+        } else {
+            with_alpha(ink_on(p.accent_fill), 0.5)
+        }
     } else if enabled {
         mix(p.text2, p.text, hover)
     } else {
@@ -1273,7 +1406,7 @@ pub fn choice_pill(ui: &mut Ui, label: &str, active: bool, p: Palette) -> Respon
     };
     painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
     if enabled && response.has_focus() {
-        paint_focus_ring(painter, rect, 7.0);
+        paint_focus_ring(painter, rect, 15.0);
     }
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1321,7 +1454,7 @@ pub fn action_button(ui: &mut Ui, label: &str, p: Palette, primary: bool) -> Res
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), p.text);
     let size = vec2(
-        (galley.size().x + 28.0).max(if primary { PRIMARY_WIDTH } else { 0.0 }),
+        (galley.size().x + 32.0).max(if primary { PRIMARY_WIDTH } else { 0.0 }),
         CONTROL_H,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -1333,42 +1466,41 @@ pub fn action_button(ui: &mut Ui, label: &str, p: Palette, primary: bool) -> Res
     let painter = ui.painter();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     let pressed = enabled && response.is_pointer_button_down_on();
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(18);
     let base = if !enabled {
         mix(p.surface, p.surface2, 0.6)
     } else if primary {
         p.accent_fill
     } else {
-        p.surface
+        with_alpha(p.text, 0.055)
     };
     let fill = if pressed {
-        mix(base, Color32::BLACK, 0.12)
+        mix(base, p.bg, 0.14)
+    } else if primary {
+        mix(base, Color32::WHITE, hover * 0.05)
     } else {
-        mix(
-            base,
-            if primary { Color32::WHITE } else { p.text },
-            hover * 0.065,
-        )
+        mix(base, with_alpha(p.text, 0.11), hover)
     };
     painter.rect_filled(rect, radius, fill);
+    paint_glass_sheen(painter, rect, 18.0, p);
     if !primary {
         painter.rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0, mix(p.border, p.text, hover * 0.18)),
+            Stroke::new(1.0, mix(p.border, p.text, hover * 0.16)),
             StrokeKind::Inside,
         );
     }
     let ink = if !enabled {
-        with_alpha(if primary { Color32::WHITE } else { p.text }, 0.45)
+        with_alpha(if primary { ink_on(p.accent_fill) } else { p.text }, 0.45)
     } else if primary {
-        Color32::WHITE
+        ink_on(fill)
     } else {
         p.text
     };
     painter.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
     if enabled && response.has_focus() {
-        paint_focus_ring(painter, rect, 8.0);
+        paint_focus_ring(painter, rect, 18.0);
     }
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1430,7 +1562,16 @@ pub fn search_field(
 ) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width.max(96.0), CONTROL_H), Sense::hover());
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, CornerRadius::same(8), p.surface);
+    let pill = CornerRadius::same((CONTROL_H * 0.5) as u8);
+    let glass = crate::liquid_glass::paint(
+        &painter,
+        rect,
+        crate::liquid_glass::GlassSpec::input(),
+    );
+    if !glass {
+        painter.rect_filled(rect, pill, with_alpha(p.text, 0.055));
+        paint_glass_sheen(&painter, rect, CONTROL_H * 0.5, p);
+    }
     painter.text(
         pos2(rect.left() + 18.0, rect.center().y),
         Align2::CENTER_CENTER,
@@ -1479,19 +1620,21 @@ pub fn search_field(
         }
     }
     let focused = response.has_focus();
-    let edge = if focused {
-        p.accent
-    } else if ui.rect_contains_pointer(rect) {
-        mix(p.border, p.text, 0.25)
-    } else {
-        p.border
-    };
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(if focused { 1.5 } else { 1.0 }, edge),
-        StrokeKind::Inside,
-    );
+    if !glass || focused {
+        let edge = if focused {
+            p.accent
+        } else if ui.rect_contains_pointer(rect) {
+            mix(p.border, p.text, 0.25)
+        } else {
+            p.border
+        };
+        painter.rect_stroke(
+            rect,
+            pill,
+            Stroke::new(if focused { 1.5 } else { 1.0 }, edge),
+            StrokeKind::Inside,
+        );
+    }
     response
 }
 
@@ -2136,7 +2279,18 @@ fn history_batch_cover_text_and_indicator_toggle_the_same_record() {
 pub fn back_button(ui: &Ui, bar: Rect, palette: Palette) -> Response {
     let hit = Rect::from_min_size(bar.min, vec2(86., TITLE_BAR));
     let response = title_action(ui, hit, "title-back", "返回", palette);
-    let center = pos2(hit.left() + 18., hit.center().y);
+    let center = pos2(hit.left() + 24., bar.center().y);
+    let hover = hover_amount(ui, &response);
+    ui.painter().circle_filled(
+        center,
+        18.0,
+        with_alpha(palette.text, 0.06 + 0.05 * hover),
+    );
+    ui.painter().circle_stroke(
+        center,
+        18.0,
+        Stroke::new(1.0, palette.border),
+    );
     ui.painter().add(Shape::line(
         vec![
             center + vec2(3., -5.),
@@ -2145,13 +2299,6 @@ pub fn back_button(ui: &Ui, bar: Rect, palette: Palette) -> Response {
         ],
         Stroke::new(1.7, palette.text),
     ));
-    ui.painter().text(
-        pos2(hit.left() + 30., center.y),
-        Align2::LEFT_CENTER,
-        "返回",
-        FontId::proportional(12.),
-        palette.text,
-    );
     response
 }
 #[test]
@@ -2221,7 +2368,7 @@ mod design_token_tests {
     #[test]
     fn filled_accent_buttons_keep_white_text_above_aa() {
         for palette in [DARK, LIGHT] {
-            let ratio = contrast(palette.accent_fill, Color32::WHITE);
+            let ratio = contrast(palette.accent_fill, ink_on(palette.accent_fill));
             assert!(ratio >= 4.5, "accent_fill contrast {ratio:.2}");
             for literal in [palette.text, palette.text2] {
                 let surface_ratio = contrast(literal, palette.surface);

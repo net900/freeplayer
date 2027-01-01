@@ -35,10 +35,11 @@ enum Retry {
 pub(crate) struct Fetcher {
     agent: ureq::Agent,
     cancel: Arc<AtomicBool>,
+    headers: Vec<(String, String)>,
 }
 
 impl Fetcher {
-    pub fn new(cancel: Arc<AtomicBool>) -> Self {
+    pub fn new(cancel: Arc<AtomicBool>, headers: Vec<(String, String)>) -> Self {
         let agent = ureq::Agent::config_builder()
             // HLS URLs, including the loopback proxy, must never be routed
             // through an ambient HTTP proxy configured by the OS/environment.
@@ -48,7 +49,7 @@ impl Fetcher {
             .timeout_recv_body(Some(Duration::from_secs(60)))
             .build()
             .new_agent();
-        Self { agent, cancel }
+        Self { agent, cancel, headers }
     }
 
     fn cancelled(&self) -> bool {
@@ -86,6 +87,13 @@ impl Fetcher {
     fn once(&self, url: &Url, range: Option<(u64, u64)>) -> std::result::Result<Fetched, (Error, Retry)> {
         let started = Instant::now();
         let mut req = self.agent.get(url.as_str());
+        for (name, value) in &self.headers {
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "host" | "connection" | "content-length" | "transfer-encoding") {
+                continue;
+            }
+            req = req.header(name.as_str(), value.as_str());
+        }
         if let Some((offset, len)) = range {
             req = req.header("Range", format!("bytes={offset}-{}", offset + len.max(1) - 1));
         }

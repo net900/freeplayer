@@ -1,7 +1,10 @@
 //! Network policy for the explicitly configured live V2 transport.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::dns::{Name, Resolve, Resolving};
 use url::{Host, Origin, Url};
@@ -77,6 +80,11 @@ fn is_public_host(host: &str) -> bool {
         })
 }
 
+const DNS_TTL: Duration = Duration::from_secs(300);
+type DnsEntry = (Instant, Vec<SocketAddr>);
+static DNS_CACHE: LazyLock<Mutex<HashMap<String, DnsEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub(super) struct PublicResolver;
 
 impl Resolve for PublicResolver {
@@ -86,12 +94,42 @@ impl Resolve for PublicResolver {
             if !is_public_host(&host) {
                 return Err(io::Error::other("V2 DNS requires a public hostname").into());
             }
+            if let Some(addresses) = {
+                let cache = DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(&host).and_then(|(at, addresses)| {
+                    (at.elapsed() < DNS_TTL).then(|| addresses.clone())
+                })
+            } {
+                if !addresses.is_empty() {
+                    return Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs);
+                }
+            }
             // Look up an absolute name (no OS search suffix). Give reqwest
             // only the filtered socket addresses; it does not resolve again.
             // The connection still uses the original hostname for TLS/SNI.
-            let host = format!("{host}.");
-            let addresses = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            Ok(Box::new(public_addresses(addresses)?) as reqwest::dns::Addrs)
+            let absolute = format!("{host}.");
+            let addresses = tokio::net::lookup_host((absolute.as_str(), 0)).await;
+            let filtered = match addresses {
+                Ok(addresses) => public_addresses(addresses),
+                Err(error) => {
+                    // Fall back to a stale cached answer while DNS is flaky.
+                    let cache = DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, stale)) = cache.get(&host) {
+                        return Ok(Box::new(stale.clone().into_iter())
+                            as reqwest::dns::Addrs);
+                    }
+                    return Err(error.into());
+                }
+            }?;
+            let stored: Vec<SocketAddr> = filtered.clone().collect();
+            {
+                let mut cache = DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(host, (Instant::now(), stored));
+            }
+            Ok(Box::new(filtered) as reqwest::dns::Addrs)
         })
     }
 }

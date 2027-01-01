@@ -34,6 +34,7 @@ pub(crate) struct TrackConfig {
     pub variant: usize,
     pub start: Start,
     pub cancel: Arc<AtomicBool>,
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -94,7 +95,7 @@ impl Track {
     /// Loads the starting variant's playlist (errors are reported here), then fetches in the
     /// background.
     pub fn start(cfg: TrackConfig) -> Result<Track> {
-        let fetch = Fetcher::new(cfg.cancel.clone());
+        let fetch = Fetcher::new(cfg.cancel.clone(), cfg.headers.clone());
         let variant = cfg.variant.min(cfg.playlists.len().saturating_sub(1));
         let first = load(&fetch, &cfg.playlists[variant])?;
         let live = !first.1.ended;
@@ -568,6 +569,7 @@ mod tests {
             variant: 0,
             start,
             cancel: Arc::new(AtomicBool::new(false)),
+            headers: Vec::new(),
         })
     }
 
@@ -651,6 +653,7 @@ mod tests {
             variant: 0,
             start: Start::LiveEdge,
             cancel: Arc::new(AtomicBool::new(false)),
+            headers: Vec::new(),
         })
         .unwrap();
         assert!(track.is_live());
@@ -674,6 +677,7 @@ mod tests {
             variant: 0,
             start: Start::At(Duration::ZERO),
             cancel: cancel.clone(),
+            headers: Vec::new(),
         })
         .unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -693,6 +697,7 @@ mod tests {
             variant: 0,
             start: Start::At(Duration::ZERO),
             cancel: Arc::new(AtomicBool::new(false)),
+            headers: Vec::new(),
         })
         .unwrap();
         let first = match track.recv(Duration::from_secs(5)) {

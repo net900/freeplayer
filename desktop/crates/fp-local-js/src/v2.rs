@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use url::{Origin, Url};
 
 use super::{
-    category_scene, normalize_category_filters, LocalJsWorker, WorkerSource, DEFAULT_TIMEOUT,
+    category_scene, normalize_category_filters, LocalJsWorker, WorkerSource,
 };
 
 const GLOBAL: &str = "__FP_SOURCE_V2";
@@ -115,8 +115,11 @@ const OPERATIONS: &[&str] = &[
     "download",
     "account",
 ];
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(70);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pure-JS crypto in older sources (e.g. FKTV's AES response decrypt) can take
+/// several seconds in QuickJS under load; keep it bounded but not flaky.
+const JS_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REQUESTS: usize = 24;
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -608,6 +611,41 @@ pub struct V2HttpResponse {
     /// Base64 of raw bytes when the response is binary (octet-stream or non-UTF-8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
+    /// Lower-cased response headers exposed to source scripts (needed for
+    /// cookie/verification handshakes such as Pianku's proof-of-work gate).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Normalises response headers the same way the iOS/Android hosts do: lower
+/// case names, combine repeated values (newline for Set-Cookie), cap size.
+pub(super) fn response_headers_map<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        let mut value = value.to_owned();
+        if value.len() > 32_768 {
+            continue;
+        }
+        match out.get_mut(&key) {
+            Some(existing) => {
+                let sep = if key == "set-cookie" { "\n" } else { ", " };
+                if existing.len() + sep.len() + value.len() <= 32_768 {
+                    existing.push_str(sep);
+                    existing.push_str(&value);
+                }
+            }
+            None => {
+                out.insert(key, value);
+            }
+        }
+    }
+    out
 }
 
 impl V2HttpResponse {
@@ -705,6 +743,14 @@ impl V2ReqwestTransport {
                 }
             })?;
             let status = response.status().as_u16();
+            let response_headers = response_headers_map(
+                response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value.to_str().ok().map(|value| (name.as_str(), value))
+                    }),
+            );
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects >= 5 {
                     return Err(V2Error::host("V2 HTTP too many redirects"));
@@ -768,27 +814,16 @@ impl V2ReqwestTransport {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let binary = content_type.starts_with("application/octet-stream");
-            let (body, body_base64) = if binary {
-                (
-                    String::new(),
-                    Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
-                )
-            } else {
-                match String::from_utf8(bytes) {
-                    Ok(text) => (text, None),
-                    Err(error) => (
-                        String::new(),
-                        Some(
-                            base64::engine::general_purpose::STANDARD
-                                .encode(error.as_bytes()),
-                        ),
-                    ),
-                }
-            };
+            let needs_base64 = binary || std::str::from_utf8(&bytes).is_err();
+            let body_base64 = needs_base64.then(|| {
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            });
+            let body = String::from_utf8(bytes).unwrap_or_default();
             return Ok(V2HttpResponse {
                 status,
                 body,
                 body_base64,
+                headers: response_headers,
             });
         }
     }
@@ -1143,11 +1178,20 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            js: DEFAULT_TIMEOUT,
+            js: JS_STEP_TIMEOUT,
             request: REQUEST_TIMEOUT,
             total: TOTAL_TIMEOUT,
         }
     }
+}
+
+/// Unproxied playback plan returned to the host for direct playback.
+pub enum V2PlayPlan {
+    Direct(V2DirectPlan),
+    Hls {
+        plan: fp_protocol::MediaPlan,
+        headers: BTreeMap<String, String>,
+    },
 }
 
 /// V2 is deliberately separate from LocalSource: it starts no HLS proxy and
@@ -2154,6 +2198,109 @@ impl LocalV2Source {
         self.register_hls_plan(plan, headers).await
     }
 
+    /// Returns an unproxied playback plan: HLS plans keep their upstream CDN URLs
+    /// (and media headers) so the desktop player can fetch them directly, just
+    /// like Android ExoPlayer and iOS AVPlayer already do.
+    pub async fn play_plan(&self, request: &PlayRequest) -> Result<V2PlayPlan, V2Error> {
+        let mut args = json!({
+            "item_id": request.item_id,
+            "episode_id": request.episode_id,
+            "quality": request.quality,
+            "max_height": request.max_height,
+            "prewarm": request.prewarm,
+            "skip_warm": request.skip_warm,
+            "preview": request.preview,
+            "transcode": request.transcode,
+        });
+        if !request.content_type.is_empty() {
+            if let Some(map) = args.as_object_mut() {
+                map.insert(
+                    "content_type".into(),
+                    Value::String(request.content_type.clone()),
+                );
+            }
+        }
+        let captured = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let data = PLAY_MEDIA_HEADERS
+            .scope(captured.clone(), async { self.run("play", args).await })
+            .await?;
+        let plan = play::direct_plan(data, request, &self.policy)?;
+        let headers = {
+            let declared = self.policy.media_headers();
+            if declared.is_empty() {
+                captured
+                    .lock()
+                    .map(|captured| captured.clone())
+                    .unwrap_or_default()
+            } else {
+                declared
+            }
+        };
+        if plan.is_hls() {
+            let hls = plan
+                .hls_plan()
+                .ok_or_else(|| V2Error::host("V2 HLS plan is missing"))?;
+            Ok(V2PlayPlan::Hls {
+                plan: hls,
+                headers,
+            })
+        } else {
+            Ok(V2PlayPlan::Direct(plan))
+        }
+    }
+
+    /// Returns the upstream media plan for direct host-side downloading.
+    /// Unlike `play`, HLS plan URLs are NOT replaced with loopback proxy URLs,
+    /// so downloads can fetch the source CDN directly with the manifest media
+    /// headers and handle HLS keys/segments themselves.
+    pub async fn download_plan(
+        &self,
+        request: &PlayRequest,
+    ) -> Result<(fp_protocol::MediaPlan, BTreeMap<String, String>), V2Error> {
+        let mut args = json!({
+            "item_id": request.item_id,
+            "episode_id": request.episode_id,
+            "quality": request.quality,
+            "max_height": request.max_height,
+            "prewarm": false,
+            "skip_warm": true,
+            "preview": false,
+            "transcode": false,
+        });
+        if !request.content_type.is_empty() {
+            if let Some(map) = args.as_object_mut() {
+                map.insert(
+                    "content_type".into(),
+                    Value::String(request.content_type.clone()),
+                );
+            }
+        }
+        let captured = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let data = PLAY_MEDIA_HEADERS
+            .scope(captured.clone(), async { self.run("play", args).await })
+            .await?;
+        let plan = play::direct_plan(data, request, &self.policy)?;
+        let headers = {
+            let declared = self.policy.media_headers();
+            if declared.is_empty() {
+                captured
+                    .lock()
+                    .map(|captured| captured.clone())
+                    .unwrap_or_default()
+            } else {
+                declared
+            }
+        };
+        if plan.is_hls() {
+            let hls = plan
+                .hls_plan()
+                .ok_or_else(|| V2Error::host("V2 HLS plan is missing"))?;
+            Ok((hls, headers))
+        } else {
+            Ok((plan.legacy_plan(), headers))
+        }
+    }
+
     async fn register_hls_plan(
         &self,
         plan: V2DirectPlan,
@@ -2389,6 +2536,10 @@ impl LocalV2Source {
                                             json!({"status": response.status, "body": response.body});
                                         if let Some(encoded) = response.body_base64 {
                                             row["body_base64"] = Value::String(encoded);
+                                        }
+                                        if !response.headers.is_empty() {
+                                            row["headers"] = serde_json::to_value(&response.headers)
+                                                .unwrap_or(Value::Null);
                                         }
                                         Ok(row)
                                     }

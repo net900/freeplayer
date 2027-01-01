@@ -410,15 +410,32 @@ async fn playlist(
     if !constant_time_eq(&key, supplied) {
         return plain(StatusCode::NOT_FOUND);
     }
+    let log_errors = std::env::var_os("FP_HLS_LOG").is_some();
+    let redacted = format!("{}://{}{}", url.scheme(), url.authority(), url.path());
     let fetched = match state.fetch(&url, &headers, None, MAX_PLAYLIST_BYTES).await {
         Ok(fetched) => fetched,
-        Err(_) => return plain(StatusCode::BAD_GATEWAY),
+        Err(error) => {
+            if log_errors {
+                eprintln!("hls playlist fetch failed upstream={redacted} err={error}");
+            }
+            return plain(StatusCode::BAD_GATEWAY);
+        }
     };
     if !(200..300).contains(&fetched.status) {
+        if log_errors {
+            eprintln!("hls playlist upstream={redacted} status={}", fetched.status);
+        }
         return plain(StatusCode::BAD_GATEWAY);
     }
     let text = String::from_utf8_lossy(&fetched.body);
     if !text.trim_start().starts_with("#EXTM3U") {
+        if log_errors {
+            eprintln!(
+                "hls playlist upstream={redacted} not-m3u8 content_type={:?} head={:?}",
+                fetched.content_type,
+                text.chars().take(120).collect::<String>()
+            );
+        }
         return plain(StatusCode::BAD_GATEWAY);
     }
     let body = rewrite(&id, &stream, &text, &url);

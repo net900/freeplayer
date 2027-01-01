@@ -198,6 +198,7 @@ impl Selection {
 }
 
 pub struct HlsDemuxer {
+    headers: Vec<(String, String)>,
     control: Arc<HlsControl>,
     main: Lane,
     audio: Option<Lane>,
@@ -219,9 +220,17 @@ impl HlsDemuxer {
     /// Opens the playlist at `url` (master or media) and the first segments. `registry` decides
     /// which variants are playable.
     pub fn open(url: &Url, registry: &Registry) -> Result<HlsDemuxer> {
+        Self::open_with_headers(url, registry, Vec::new())
+    }
+
+    pub fn open_with_headers(
+        url: &Url,
+        registry: &Registry,
+        headers: Vec<(String, String)>,
+    ) -> Result<HlsDemuxer> {
         // Each track has its own cancel flag: dropping one (a replaced audio rendition) must not
         // stop the others.
-        let fetch = Fetcher::new(Arc::new(AtomicBool::new(false)));
+        let fetch = Fetcher::new(Arc::new(AtomicBool::new(false)), headers.clone());
         let first = fetch.get(url, None)?;
         let text = String::from_utf8_lossy(&first.data);
         let (variants, renditions) = match playlist::parse(&text, &first.url)? {
@@ -251,7 +260,7 @@ impl HlsDemuxer {
         // The first variant whose playlist is playable (DRM-protected ones are left out).
         let (main, chosen) = loop {
             let chosen = Abr::initial(&bitrates, first.data.len() as u64, first.elapsed, &blacklist);
-            let cfg = TrackConfig { playlists: playlists.clone(), variant: chosen, start: Start::LiveEdge, cancel: Arc::new(AtomicBool::new(false)) };
+            let cfg = TrackConfig { playlists: playlists.clone(), variant: chosen, start: Start::LiveEdge, cancel: Arc::new(AtomicBool::new(false)), headers: headers.clone() };
             match Track::start(cfg) {
                 Ok(t) => break (t, chosen),
                 Err(e @ Error::Unsupported(_)) => {
@@ -271,7 +280,7 @@ impl HlsDemuxer {
         let rendition = group.iter().position(|r| r.default).or((!group.is_empty()).then_some(0));
         let audio = match rendition.and_then(|i| group[i].uri.clone()) {
             Some(uri) => {
-                let cfg = TrackConfig { playlists: vec![uri], variant: 0, start: Start::LiveEdge, cancel: Arc::new(AtomicBool::new(false)) };
+                let cfg = TrackConfig { playlists: vec![uri], variant: 0, start: Start::LiveEdge, cancel: Arc::new(AtomicBool::new(false)), headers: headers.clone() };
                 Some(Lane::new(Role::Audio, Track::start(cfg)?, true))
             }
             None => None,
@@ -293,6 +302,7 @@ impl HlsDemuxer {
         });
         let rendition_uris = group.iter().map(|r| r.uri.clone()).collect();
         let mut d = HlsDemuxer {
+            headers,
             control,
             main: Lane::new(Role::Main, main, audio.is_none()),
             audio,
@@ -387,7 +397,7 @@ impl HlsDemuxer {
         };
         let now = self.audio.as_ref().and_then(|a| a.pending.as_ref()).map_or(self.selection.returned, |p| p.pts);
         let start = if self.live { Start::LiveEdge } else { Start::At(now) };
-        let cfg = TrackConfig { playlists: vec![uri], variant: 0, start, cancel: Arc::new(AtomicBool::new(false)) };
+        let cfg = TrackConfig { playlists: vec![uri], variant: 0, start, cancel: Arc::new(AtomicBool::new(false)), headers: self.headers.clone() };
         let track = Track::start(cfg)?;
         self.timeline.forget(Role::Audio);
         let mut lane = Lane::new(Role::Audio, track, true);

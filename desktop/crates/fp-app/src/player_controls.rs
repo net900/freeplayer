@@ -148,6 +148,108 @@ pub fn speed_popup(ui: &mut Ui, body: Rect, button: Rect, speed: f64) -> (Option
     (chosen, outside)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepChoice {
+    Cancel,
+    AfterMinutes(u64),
+}
+
+const SLEEP_OPTIONS: [Option<u64>; 7] = [None, Some(15), Some(30), Some(45), Some(60), Some(90), Some(120)];
+
+fn sleep_rect(body: Rect, button: Rect) -> Rect {
+    let w = 176.;
+    let h = ROW * SLEEP_OPTIONS.len() as f32 + 12.;
+    let x = (button.center().x - w * 0.5).clamp(
+        body.left() + 8.,
+        (body.right() - w - 8.).max(body.left() + 8.),
+    );
+    let y = (design::seek_target(body, true).top() - h - 8.).max(body.top() + 4.);
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+
+/// Bottom-bar popup for the sleep timer. `remaining` is the current countdown
+/// in seconds (if any) and `active_minutes` highlights the running preset.
+pub fn sleep_popup(
+    ui: &mut Ui,
+    body: Rect,
+    button: Rect,
+    remaining: Option<u64>,
+    active_minutes: Option<u64>,
+) -> (Option<SleepChoice>, bool) {
+    let rect = sleep_rect(body, button);
+    let paint = ui.painter().with_clip_rect(rect);
+    paint.rect(
+        rect,
+        10.,
+        Color32::from_rgb(26, 29, 34),
+        (1., design::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let mut chosen = None;
+    for (i, minutes) in SLEEP_OPTIONS.into_iter().enumerate() {
+        let row = Rect::from_min_size(
+            rect.min + vec2(6., 6. + i as f32 * ROW),
+            vec2(rect.width() - 12., ROW),
+        );
+        let response = ui
+            .interact(
+                row,
+                egui::Id::unique(("sleep-row", i)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = match minutes {
+            Some(value) => active_minutes == Some(value),
+            None => remaining.is_none(),
+        };
+        let label = match minutes {
+            None => "关闭定时".to_string(),
+            Some(15) => "15 分钟后关闭".to_string(),
+            Some(30) => "30 分钟后关闭".to_string(),
+            Some(45) => "45 分钟后关闭".to_string(),
+            Some(60) => "1 小时后关闭".to_string(),
+            Some(90) => "1.5 小时后关闭".to_string(),
+            Some(120) => "2 小时后关闭".to_string(),
+            Some(value) => format!("{value} 分钟后关闭"),
+        };
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &label));
+        if response.hovered() || response.has_focus() || active {
+            paint.rect_filled(
+                row.shrink(1.),
+                6.,
+                Color32::from_white_alpha(if response.hovered() { 30 } else { 16 }),
+            );
+        }
+        if response.has_focus() {
+            design::paint_focus_ring(&paint, row.shrink(1.), 6.);
+        }
+        paint.text(
+            row.left_center() + vec2(10., 0.),
+            Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.),
+            if active { design::ACCENT } else { design::TEXT },
+        );
+        if active {
+            paint.circle_filled(row.right_center() - vec2(13., 0.), 3., design::ACCENT);
+        }
+        if response.clicked() {
+            chosen = Some(match minutes {
+                Some(value) => SleepChoice::AfterMinutes(value),
+                None => SleepChoice::Cancel,
+            });
+        }
+    }
+    let outside = ui.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !rect.contains(p) && !button.contains(p))
+    });
+    (chosen, outside)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

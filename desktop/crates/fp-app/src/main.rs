@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use clap::Parser;
 use eframe::egui;
 use fp_local_js::{
-    LocalSource, LocalV2Source, V2DirectPlan, V2FixtureTransport, V2ReqwestTransport,
+    LocalSource, LocalV2Source, V2DirectPlan, V2FixtureTransport, V2PlayPlan, V2ReqwestTransport,
 };
 use fp_media::DecryptServer;
 use fp_playback::{DirectPlayback, NativePlayer as RenderPlayer};
@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use v2_auth::{V2Auth, V2AuthCandidate, V2AuthSession};
 
 mod hash_util;
+mod liquid_glass;
 mod danmaku;
 mod design;
 mod feed_preview;
@@ -313,6 +314,19 @@ fn show_already_running() {
 fn show_already_running() {}
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().skip(1).any(|arg| arg == "--source-probe") {
+        let scripts: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|arg| arg != "--source-probe")
+            .collect();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("probe runtime");
+        let failures = runtime.block_on(run_source_probes(&scripts));
+        std::process::exit(if failures == 0 { 0 } else { 1 });
+    }
     let mut args = Args::parse();
     if args.install_hevc {
         let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -1727,6 +1741,34 @@ impl Catalog {
         Ok(episodes)
     }
 
+    /// Download plans keep upstream CDN URLs (no local HLS proxy) and carry
+    /// the source's declared media headers so the downloader can fetch the
+    /// playlist, HLS keys and segments directly.
+    async fn download_plan(
+        &self,
+        request: &PlayRequest,
+    ) -> Result<(MediaPlan, BTreeMap<String, String>), String> {
+        match self {
+            Self::LocalV2(source, _, _) => source
+                .download_plan(request)
+                .await
+                .map_err(|error| error.to_string()),
+            _ => {
+                let plan = self.play(request).await?;
+                match plan {
+                    PlaybackPlan::Legacy(plan) => Ok((plan, BTreeMap::new())),
+                    PlaybackPlan::Direct { plan, input } => {
+                        let mut media = plan.metadata().clone();
+                        if let Some(stream) = media.streams.first_mut() {
+                            stream.url = input.media_url();
+                        }
+                        Ok((media, BTreeMap::new()))
+                    }
+                }
+            }
+        }
+    }
+
     async fn play(&self, request: &PlayRequest) -> Result<PlaybackPlan, String> {
         match self {
             Self::Gateway(source) => source
@@ -1742,29 +1784,60 @@ impl Catalog {
                 .map(PlaybackPlan::Legacy)
                 .map_err(|error| error.message),
             Self::LocalV2(source, mode, _) => {
-                let plan = source.play(request).await.map_err(|e| e.to_string())?;
-                if plan.is_hls() {
-                    return Ok(PlaybackPlan::Legacy(plan.legacy_plan()));
-                }
-                if plan.metadata().decryption.required
-                    && !plan.metadata().decryption.key_hex.is_empty()
-                {
-                    // Client CENC: reuse the app's existing keyed decrypt proxy
-                    // instead of handing encrypted samples to the native player.
-                    return Ok(PlaybackPlan::Legacy(plan.legacy_plan()));
-                }
-                let media = plan.media().clone();
-                let input = match mode {
-                    // Unmapped fixture URLs fail; there is no HTTPS fallback.
-                    V2Mode::Fixture => {
-                        DirectPlayback::offline_fixture(media).map_err(|e| e.to_string())?
+                let plan = source.play_plan(request).await.map_err(|e| e.to_string())?;
+                match plan {
+                    V2PlayPlan::Hls { mut plan, headers } => {
+                        if !headers.is_empty() {
+                            let mut map = serde_json::Map::new();
+                            for (name, value) in headers {
+                                map.insert(name, Value::String(value));
+                            }
+                            plan.extra
+                                .insert("__media_headers".into(), Value::Object(map));
+                        }
+                        // Direct playback of the upstream HLS URL; only encrypted
+                        // HLS/CENC falls back to a local decrypt proxy.
+                        Ok(PlaybackPlan::Legacy(plan))
                     }
-                    V2Mode::Live => DirectPlayback::https(media),
-                };
-                Ok(PlaybackPlan::Direct { plan, input })
+                    V2PlayPlan::Direct(plan) => {
+                        if plan.metadata().decryption.required
+                            && !plan.metadata().decryption.key_hex.is_empty()
+                        {
+                            // Client CENC: reuse the app's existing keyed decrypt proxy
+                            // instead of handing encrypted samples to the native player.
+                            return Ok(PlaybackPlan::Legacy(plan.legacy_plan()));
+                        }
+                        let media = plan.media().clone();
+                        let input = match mode {
+                            // Unmapped fixture URLs fail; there is no HTTPS fallback.
+                            V2Mode::Fixture => {
+                                DirectPlayback::offline_fixture(media).map_err(|e| e.to_string())?
+                            }
+                            V2Mode::Live => DirectPlayback::https(media),
+                        };
+                        Ok(PlaybackPlan::Direct { plan, input })
+                    }
+                }
             }
         }
     }
+}
+
+/// Extracts the V2 manifest media headers stored on a direct playback plan.
+fn plan_media_headers(plan: &MediaPlan) -> Vec<(String, String)> {
+    plan.extra
+        .get("__media_headers")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (name.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn v2_session_auth(session: &V2AuthSession) -> Value {
@@ -1977,7 +2050,7 @@ async fn build_catalog(args: &Args) -> Result<Catalog, String> {
             if meta.len() > 0 && meta.len() <= 2 * 1024 * 1024 {
                 if let Ok(text) = std::fs::read_to_string(path) {
                     if text.contains("__FP_SOURCE_V2") {
-                        return load_known_v2_script(&text).await;
+                        return load_local_v2_cached(path, &text).await;
                     }
                 }
             }
@@ -2357,6 +2430,60 @@ async fn load_live_v2_script(script: &str) -> Result<Catalog, String> {
 /// manifest without one gets the permissive public-HTTPS policy.
 async fn load_known_v2_script(script: &str) -> Result<Catalog, String> {
     load_live_v2_script(script).await
+}
+
+/// Keeps recently loaded local V2 runtimes alive so switching back to a source
+/// reuses its QuickJS state (device/session/crypto handshakes) instead of
+/// recompiling the script and redoing source setup every time.
+struct CachedLocalV2 {
+    path: String,
+    stamp: (u64, u64),
+    catalog: Catalog,
+}
+
+static LOCAL_V2_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedLocalV2>>> =
+    std::sync::OnceLock::new();
+
+fn local_v2_stamp(path: &Path) -> (u64, u64) {
+    std::fs::metadata(path)
+        .map(|meta| {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|value| value.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|value| value.as_nanos() as u64)
+                .unwrap_or(0);
+            (modified, meta.len())
+        })
+        .unwrap_or((0, 0))
+}
+
+async fn load_local_v2_cached(path: &Path, text: &str) -> Result<Catalog, String> {
+    let key = path.display().to_string();
+    let stamp = local_v2_stamp(path);
+    let cache = LOCAL_V2_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut entries) = cache.lock() {
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.path == key && entry.stamp == stamp)
+        {
+            let entry = entries.remove(index);
+            let catalog = entry.catalog.clone();
+            entries.insert(0, entry);
+            return Ok(catalog);
+        }
+    }
+    let catalog = load_known_v2_script(text).await?;
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|entry| entry.path != key);
+        entries.insert(0, CachedLocalV2 {
+            path: key,
+            stamp,
+            catalog: catalog.clone(),
+        });
+        entries.truncate(4);
+    }
+    Ok(catalog)
 }
 
 async fn fetch_source_script(client: &reqwest::Client, script_url: &str) -> Option<Vec<u8>> {
@@ -3281,6 +3408,545 @@ enum Msg {
     DeviceModel(String),
 }
 
+fn probe_episode(item: &Item, episodes: &[Episode]) -> Option<Episode> {
+    if let Some(episode) = episodes.first() {
+        return Some(episode.clone());
+    }
+    let eid = extra_str(item, "episode_id");
+    let vid = extra_str(item, "vid");
+    let id = if !eid.is_empty() {
+        eid
+    } else if !vid.is_empty() {
+        vid
+    } else {
+        String::new()
+    };
+    (!id.is_empty()).then(|| Episode {
+        id,
+        index: 1,
+        title: "第1集".to_string(),
+        duration_sec: 0,
+        extra: Default::default(),
+    })
+}
+
+async fn probe_playback_media(
+    play_url: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    if !(play_url.starts_with("http://") || play_url.starts_with("https://")) {
+        return Ok(());
+    }
+    if media_url_is_loopback(play_url) {
+        return Err(format!("playback URL is loopback proxy: {play_url}"));
+    }
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            header_map.insert(name, value);
+        }
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(40))
+        .default_headers(header_map)
+        .build()
+        .map_err(|error| format!("probe client: {error}"))?;
+    let response = client
+        .get(play_url)
+        .send()
+        .await
+        .map_err(|error| format!("media playlist request: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("media playlist HTTP {status}"));
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("media playlist read: {error}"))?;
+    if !body.trim_start().starts_with("#EXTM3U") {
+        return Ok(());
+    }
+    let base = url::Url::parse(play_url).map_err(|error| error.to_string())?;
+    let mut child_playlist = String::new();
+    if body.contains("#EXT-X-STREAM-INF") {
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            child_playlist = base
+                .join(line)
+                .map_err(|error| format!("variant URL: {error}"))?
+                .to_string();
+            break;
+        }
+    }
+    let (media_body, media_base) = if !child_playlist.is_empty() {
+        let response = client
+            .get(&child_playlist)
+            .send()
+            .await
+            .map_err(|error| format!("variant playlist request: {error}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("variant playlist HTTP {status}"));
+        }
+        let media_body = response
+            .text()
+            .await
+            .map_err(|error| format!("variant playlist read: {error}"))?;
+        let base = url::Url::parse(&child_playlist).map_err(|error| error.to_string())?;
+        (media_body, base)
+    } else {
+        (body, base)
+    };
+    for line in media_body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let segment = media_base
+            .join(line)
+            .map_err(|error| format!("segment URL: {error}"))?;
+        let mut response = client
+            .get(segment.as_str())
+            .header(reqwest::header::RANGE, "bytes=0-2047")
+            .send()
+            .await
+            .map_err(|error| format!("segment request: {error}"))?;
+        let status = response.status();
+        if !(status.is_success() || status.as_u16() == 206) {
+            return Err(format!("segment HTTP {status}"));
+        }
+        // Some CDNs ignore Range and stream the whole segment; stop after the
+        // first chunk instead of downloading tens of megabytes just to probe.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| format!("segment read: {error}"))?
+        {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() >= 2048 {
+                break;
+            }
+        }
+        if bytes.is_empty() {
+            return Err("segment response is empty".to_string());
+        }
+        break;
+    }
+    Ok(())
+}
+
+async fn probe_one_source(path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("读取脚本失败：{error}"))?;
+    let catalog = load_local_v2_cached(path, &text).await?;
+    let manifest = catalog.manifest().clone();
+    let channels = home_channels(catalog.ui());
+    if channels.is_empty() {
+        return Err("首页没有可用频道".to_string());
+    }
+    let channel = channels[0].channel.clone();
+    let feed = tokio::time::timeout(Duration::from_secs(60), catalog.feed(&channel, "", 20))
+        .await
+        .map_err(|_| "feed timeout".to_string())??;
+    if feed.items.is_empty() {
+        return Err(format!("feed ({channel}) returned no items"));
+    }
+    let mut summary = format!("id={} feed={}", manifest.id, feed.items.len());
+
+    let mut chosen: Option<(Item, Episode)> = None;
+    let mut last_error = String::new();
+    for candidate in feed.items.iter().take(4) {
+        let detail = match tokio::time::timeout(
+            Duration::from_secs(60),
+            catalog.detail(&candidate.id),
+        )
+        .await
+        {
+            Ok(Ok(detail)) => detail,
+            Ok(Err(error)) => {
+                last_error = format!("detail: {error}");
+                continue;
+            }
+            Err(_) => {
+                last_error = "detail timeout".to_string();
+                continue;
+            }
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            catalog.episodes(&detail.id),
+        )
+        .await
+        {
+            Ok(Ok(episodes)) => {
+                if let Some(episode) = probe_episode(&detail, &episodes) {
+                    summary.push_str(&format!(
+                        " detail={} episodes={}",
+                        detail.id,
+                        episodes.len()
+                    ));
+                    chosen = Some((detail, episode));
+                    break;
+                }
+                last_error = "episodes empty and no fallback episode id".to_string();
+            }
+            Ok(Err(error)) => {
+                last_error = format!("episodes: {error}");
+                if let Some(episode) = probe_episode(&detail, &[]) {
+                    chosen = Some((detail, episode));
+                    summary.push_str(" episodes=fallback");
+                    break;
+                }
+            }
+            Err(_) => {
+                last_error = "episodes timeout".to_string();
+            }
+        }
+    }
+    let (item, episode) = chosen.ok_or_else(|| {
+        format!("no playable item after detail/episodes: {last_error}")
+    })?;
+
+    if manifest.supports("hero") {
+        let hero = tokio::time::timeout(Duration::from_secs(60), catalog.hero())
+            .await
+            .map_err(|_| "hero timeout".to_string())?
+            .map_err(|error| format!("hero: {error}"))?;
+        summary.push_str(&format!(" hero={}", hero.len()));
+    }
+    if manifest.supports("rank_meta") {
+        let meta = tokio::time::timeout(
+            Duration::from_secs(60),
+            catalog.rank_meta("", ""),
+        )
+        .await
+        .map_err(|_| "rank_meta timeout".to_string())?
+        .map_err(|error| format!("rank_meta: {error}"))?;
+        summary.push_str(&format!(" rank_meta={}", meta.groups.len()));
+        if manifest.supports("rank") {
+            let pick = |key: &str| -> String {
+                meta.defaults
+                    .get(key)
+                    .filter(|value| !value.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        meta.groups
+                            .iter()
+                            .find(|group| group.key == key)
+                            .and_then(|group| group.options.first())
+                            .map(|option| option.id.clone())
+                    })
+                    .or_else(|| {
+                        meta.groups
+                            .iter()
+                            .flat_map(|group| group.options.iter())
+                            .find(|option| !option.parent.is_empty())
+                            .map(|option| option.id.clone())
+                    })
+                    .unwrap_or_default()
+            };
+            let kind = pick("outer");
+            let sub = pick("sub");
+            let panel = meta
+                .groups
+                .iter()
+                .find(|group| group.key.starts_with("panel_"))
+                .and_then(|group| group.options.first())
+                .map(|option| option.id.clone())
+                .unwrap_or_default();
+            let page = tokio::time::timeout(
+                Duration::from_secs(60),
+                catalog.rank(&kind, &sub, &panel, ""),
+            )
+            .await
+            .map_err(|_| "rank timeout".to_string())?
+            .map_err(|error| format!("rank({kind},{sub}): {error}"))?;
+            summary.push_str(&format!(" rank={}", page.items.len()));
+        }
+    }
+    if manifest.supports("search") {
+        let query: String = item.title.chars().take(2).collect();
+        let query = if query.trim().is_empty() {
+            "电影".to_string()
+        } else {
+            query
+        };
+        let page = tokio::time::timeout(Duration::from_secs(60), catalog.search(&query, ""))
+            .await
+            .map_err(|_| "search timeout".to_string())?
+            .map_err(|error| format!("search({query}): {error}"))?;
+        summary.push_str(&format!(" search={}", page.items.len()));
+    }
+    if manifest.supports("new") {
+        let mut last = String::new();
+        let mut ok = false;
+        for gender in ["", "male", "female"] {
+            match tokio::time::timeout(
+                Duration::from_secs(60),
+                catalog.new_items(gender, ""),
+            )
+            .await
+            {
+                Ok(Ok(page)) => {
+                    summary.push_str(&format!(" new={}", page.items.len()));
+                    ok = true;
+                    break;
+                }
+                Ok(Err(error)) => last = error,
+                Err(_) => last = "timeout".to_string(),
+            }
+        }
+        if !ok {
+            return Err(format!("new: {last}"));
+        }
+    }
+    let mut category_tag = String::new();
+    if manifest.supports("category") {
+        let selected = BTreeMap::new();
+        let mut candidates: Vec<String> = Vec::new();
+        for tab in &catalog.ui().home_tabs {
+            if !tab.category_tag.is_empty() {
+                candidates.push(tab.category_tag.clone());
+            }
+            if !tab.title.is_empty() {
+                candidates.push(tab.title.clone());
+            }
+        }
+        for group in &catalog.ui().navigation {
+            for item in &group.items {
+                if item.page.contains("category") || item.params.contains_key("tag") {
+                    if let Some(tag) = item.params.get("tag") {
+                        if !tag.is_empty() {
+                            candidates.push(tag.clone());
+                        }
+                    }
+                    if !item.title.is_empty() {
+                        candidates.push(item.title.clone());
+                    }
+                }
+            }
+        }
+        for fallback in ["movie", "电影", "中文字幕", "电视剧", "tv"] {
+            candidates.push(fallback.to_string());
+        }
+        candidates.sort();
+        candidates.dedup();
+        let mut last = String::new();
+        let mut ok = false;
+        for tag in candidates {
+            match tokio::time::timeout(
+                Duration::from_secs(60),
+                catalog.category(&tag, &selected, ""),
+            )
+            .await
+            {
+                Ok(Ok(page)) => {
+                    summary.push_str(&format!(" category({tag})={}", page.items.len()));
+                    category_tag = tag;
+                    ok = true;
+                    break;
+                }
+                Ok(Err(error)) => last = error,
+                Err(_) => last = "timeout".to_string(),
+            }
+        }
+        if !ok {
+            return Err(format!("category: {last}"));
+        }
+    }
+    if manifest.supports("category_meta") {
+        let selected = BTreeMap::new();
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            catalog.category_meta(&category_tag, &selected),
+        )
+        .await
+        {
+            Ok(Ok(groups)) => summary.push_str(&format!(" category_meta={}", groups.len())),
+            Ok(Err(error)) => return Err(format!("category_meta: {error}")),
+            Err(_) => return Err("category_meta timeout".to_string()),
+        }
+    }
+
+    let mut request = PlayRequest::new(item.id.clone(), episode.id.clone());
+    request.content_type = extra_str(&item, "content_type");
+    let played = tokio::time::timeout(Duration::from_secs(90), catalog.play(&request))
+        .await
+        .map_err(|_| "play timeout".to_string())?
+        .map_err(|error| format!("play: {error}"))?;
+    let stream = playback_stream(&played, "auto")
+        .ok_or_else(|| "play plan has no playable stream".to_string())?;
+    let play_url = played
+        .direct_input()
+        .map(|input| input.media_url())
+        .unwrap_or_else(|| stream.url.clone());
+    if media_url_is_loopback(&play_url) {
+        return Err(format!("play plan still uses loopback proxy: {play_url}"));
+    }
+    let played_headers = if played.direct_input().is_none() {
+        plan_media_headers(&played)
+    } else {
+        Vec::new()
+    };
+    probe_playback_media(&play_url, &played_headers).await?;
+    summary.push_str(&format!(" play={} headers={}", stream.quality, played_headers.len()));
+
+    let (download_media, download_headers) = tokio::time::timeout(
+        Duration::from_secs(90),
+        catalog.download_plan(&request),
+    )
+    .await
+    .map_err(|_| "download_plan timeout".to_string())?
+    .map_err(|error| format!("download_plan: {error}"))?;
+    if download_media.streams.is_empty() {
+        return Err("download_plan has no streams".to_string());
+    }
+    if download_media
+        .streams
+        .iter()
+        .any(|stream| media_url_is_loopback(&stream.url))
+    {
+        return Err("download_plan still uses loopback proxy".to_string());
+    }
+    summary.push_str(&format!(" download_headers={}", download_headers.len()));
+
+    let root = std::env::temp_dir().join(format!(
+        "fp-source-probe-{}-{}",
+        std::process::id(),
+        manifest
+            .id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicU8::new(0));
+    let mut task = tokio::spawn(download_episode(
+        catalog.clone(),
+        tx,
+        item.clone(),
+        episode.clone(),
+        "auto".to_string(),
+        root.clone(),
+        format!("probe-{}", item.id),
+        cancel.clone(),
+        8,
+        false,
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let mut max_percent = 0.0f32;
+    let mut reached = false;
+    let mut done = false;
+    let mut failure = None;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            cancel.store(1, Ordering::Relaxed);
+            failure.get_or_insert_with(|| "download timeout".to_string());
+            break;
+        }
+        let received = tokio::task::block_in_place(|| {
+            rx.recv_timeout(Duration::from_millis(500))
+        });
+        match received {
+            Ok(Msg::DownloadProgress { percent, done, total, .. }) => {
+                let p = percent.unwrap_or_else(|| {
+                    if total > 0 {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                });
+                if p > max_percent {
+                    max_percent = p;
+                }
+                if p >= 0.03 {
+                    reached = true;
+                    cancel.store(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+            Ok(Msg::DownloadDone(_)) => {
+                done = true;
+                max_percent = 1.0;
+                reached = true;
+                break;
+            }
+            Ok(Msg::DownloadFailed { error, .. }) => {
+                failure = Some(error);
+                break;
+            }
+            Ok(Msg::DownloadCancelled(_)) | Ok(Msg::DownloadPaused { .. }) => break,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if task.is_finished() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !reached && failure.is_none() && !done {
+        cancel.store(1, Ordering::Relaxed);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(20), &mut task).await;
+    if !task.is_finished() {
+        task.abort();
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    if let Some(error) = failure {
+        if !reached {
+            return Err(format!(
+                "download failed: {error} (max {:.1}%; {summary})",
+                max_percent * 100.0
+            ));
+        }
+    }
+    if !reached {
+        return Err(format!(
+            "download did not reach 3% (max {:.1}%; {summary})",
+            max_percent * 100.0
+        ));
+    }
+    summary.push_str(&format!(
+        " download={:.1}%{}",
+        max_percent * 100.0,
+        if done { " complete" } else { " (>=3%)" }
+    ));
+    Ok(summary)
+}
+
+async fn run_source_probes(scripts: &[String]) -> usize {
+    let mut failures = 0usize;
+    for script in scripts {
+        let path = Path::new(script);
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or(script.as_str())
+            .to_string();
+        println!("=== SOURCE {name} ===");
+        match probe_one_source(path).await {
+            Ok(summary) => println!("PASS {name}: {summary}"),
+            Err(error) => {
+                println!("FAIL {name}: {error}");
+                failures += 1;
+            }
+        }
+    }
+    println!("=== PROBE DONE failures={failures} ===");
+    failures
+}
+
 async fn prepare_home(next: Catalog) -> Result<SourceHome, String> {
     let channels = home_channels(next.ui());
     let channel = channels[0].channel.clone();
@@ -3931,6 +4597,8 @@ struct App {
     player: Option<PlayerView>,
     player_menu: Option<String>,
     player_sheet_at: std::time::Instant,
+    sleep_deadline: Option<std::time::Instant>,
+    sleep_minutes: Option<u64>,
     episodes_auto_scrolled: bool,
     player_controls_hidden: bool,
     player_controls_at: std::time::Instant,
@@ -4602,6 +5270,12 @@ impl App {
             player: None,
             player_menu: None,
             player_sheet_at: std::time::Instant::now(),
+            sleep_deadline: std::env::var("FP_SLEEP_TEST_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds)),
+            sleep_minutes: None,
             episodes_auto_scrolled: false,
             player_controls_hidden: false,
             player_controls_at: std::time::Instant::now(),
@@ -7209,6 +7883,7 @@ impl App {
             None
         };
         let direct = plan.direct_input();
+        let media_headers = plan_media_headers(&plan);
         let Some(stream) = playback_stream(&plan, &self.quality) else {
             self.auto_advancing_episode = false;
             self.seamless_pending = false;
@@ -7396,9 +8071,15 @@ impl App {
             let loaded = if let Some(input) = &direct_cached {
                 player.load_direct(input.clone())
             } else if reuse {
-                player.switch_source(&url)
-            } else {
+                if media_headers.is_empty() {
+                    player.switch_source(&url)
+                } else {
+                    player.switch_source_with_headers(&url, media_headers.clone())
+                }
+            } else if media_headers.is_empty() {
                 player.load(&url)
+            } else {
+                player.load_with_headers(&url, media_headers.clone())
             };
             if let Err(error) = loaded {
                 self.auto_advancing_episode = false;
@@ -8226,6 +8907,61 @@ impl App {
             },
             false,
         );
+    }
+
+    fn sleep_remaining_seconds(&self) -> Option<u64> {
+        self.sleep_deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+        })
+    }
+
+    fn set_sleep_timer(&mut self, minutes: Option<u64>) {
+        match minutes {
+            Some(minutes) if minutes > 0 => {
+                let seconds = minutes.saturating_mul(60);
+                self.sleep_deadline =
+                    Some(std::time::Instant::now() + Duration::from_secs(seconds));
+                self.sleep_minutes = Some(minutes);
+                self.notify(
+                    ToastKind::Info,
+                    format!("将在 {minutes} 分钟后保存进度并关闭程序"),
+                );
+            }
+            _ => {
+                let was_active = self.sleep_deadline.take().is_some();
+                self.sleep_minutes = None;
+                if was_active {
+                    self.notify(ToastKind::Info, "已取消定时关闭");
+                }
+            }
+        }
+        self.player_menu = None;
+    }
+
+    /// Closes the app when the sleep timer expires. Called once per frame and
+    /// also schedules the next repaint so an idle/minimized window still fires.
+    fn sleep_tick(&mut self, ctx: &egui::Context) {
+        let Some(deadline) = self.sleep_deadline else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            self.sleep_deadline = None;
+            self.sleep_minutes = None;
+            if self.player.is_some() {
+                self.leave_player();
+            }
+            self.checkpoint_local();
+            self.persist_downloads_for_exit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(500));
+            ctx.request_repaint_after(wait);
+        }
     }
 
     fn save_settings(&mut self) {
@@ -11272,6 +12008,7 @@ impl App {
         let backdrop = cover.as_deref().and_then(|url| self.ensure_backdrop(url));
         let painter = ui.painter();
         painter.rect_filled(full, 0.0, palette.bg);
+        let search_open = self.screen == Screen::Search;
         if let Some((texture, size)) = backdrop {
             design::paint_cover(
                 painter,
@@ -11281,25 +12018,54 @@ impl App {
                 0.0,
                 if self.light {
                     egui::Color32::from_white_alpha(34)
+                } else if search_open {
+                    egui::Color32::from_white_alpha(150)
                 } else {
                     egui::Color32::from_white_alpha(86)
                 },
             );
         }
+        // Keep more colour behind the search sheet so the liquid-glass blur
+        // and refraction have something to bend, as on WAVE's cover wall.
         design::paint_vertical_scrim(
             painter,
             full,
             if self.light {
                 egui::Color32::from_white_alpha(170)
+            } else if search_open {
+                egui::Color32::from_black_alpha(96)
             } else {
                 egui::Color32::from_black_alpha(150)
             },
             if self.light {
                 egui::Color32::from_white_alpha(230)
+            } else if search_open {
+                egui::Color32::from_black_alpha(168)
             } else {
                 egui::Color32::from_black_alpha(220)
             },
         );
+        // Glass regular redesign: browsing pages float on one large frosted
+        // sheet instead of sitting flat on the window background.
+        if matches!(
+            self.screen,
+            Screen::Settings
+                | Screen::Sources
+                | Screen::Library
+                | Screen::List
+                | Screen::Feedback
+                | Screen::V2Page
+                | Screen::Person
+        ) {
+            let rail = design::sidebar_width(body.width());
+            let sheet = egui::Rect::from_min_max(
+                egui::pos2(full.left() + rail + 2.0, body.top() + 8.0),
+                egui::pos2(full.right() - 14.0, body.bottom() - 10.0),
+            );
+            if !liquid_glass::paint(painter, sheet, liquid_glass::GlassSpec::panel(26.0)) {
+                design::paint_glass_panel(painter, sheet, 26.0, palette);
+            }
+        }
     }
 
     fn open_feedback(&mut self) {
@@ -11842,6 +12608,57 @@ impl App {
                                         }
                                     }
                                 });
+                                ui.add_space(10.0);
+                                row(ui, "定时关闭程序", "到点后保存进度并自动退出程序，适合睡前使用");
+                                ui.horizontal_wrapped(|ui| {
+                                    let remaining = self.sleep_remaining_seconds();
+                                    if let Some(seconds) = remaining {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "剩余 {:02}:{:02}",
+                                                seconds / 60,
+                                                seconds % 60
+                                            ))
+                                            .size(11.5)
+                                            .color(self.accent),
+                                        );
+                                    }
+                                    if design::choice_pill(
+                                        ui,
+                                        "关闭定时",
+                                        remaining.is_none(),
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_sleep_timer(None);
+                                    }
+                                    for minutes in [15u64, 30, 45, 60, 90, 120] {
+                                        let label = if minutes >= 60 && minutes % 60 == 0 {
+                                            format!("{} 小时", minutes / 60)
+                                        } else if minutes > 60 {
+                                            format!("{} 分钟", minutes)
+                                        } else {
+                                            format!("{minutes} 分钟")
+                                        };
+                                        if design::choice_pill(
+                                            ui,
+                                            &label,
+                                            self.sleep_minutes == Some(minutes)
+                                                && remaining.is_some(),
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.set_sleep_timer(Some(minutes));
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new("定时仅本次运行有效；到点关闭前会保存播放进度")
+                                        .size(10.5)
+                                        .color(palette.text3),
+                                );
                                 ui.add_space(6.0);
                                 row(
                                     ui,
@@ -14113,6 +14930,7 @@ impl App {
             return;
         };
         let direct = plan.direct_input().cloned();
+        let media_headers = plan_media_headers(&plan);
         let fallback_url = plan
             .streams
             .first()
@@ -14126,7 +14944,13 @@ impl App {
                 if let Some(input) = direct {
                     player.load_direct(input).is_ok()
                 } else if !fallback_url.is_empty() {
-                    player.load(&fallback_url).is_ok()
+                    if media_headers.is_empty() {
+                        player.load(&fallback_url).is_ok()
+                    } else {
+                        player
+                            .load_with_headers(&fallback_url, media_headers.clone())
+                            .is_ok()
+                    }
                 } else {
                     false
                 }
@@ -14688,7 +15512,50 @@ impl App {
             egui::pos2(full.left(), full.top() + design::TITLE_BAR),
             egui::pos2(full.left() + sidebar_w, full.bottom()),
         );
+        // WAVE-style floating glass rail: icon-only pill that expands to the
+        // full labelled rail while the pointer/touch is inside the left strip.
+        let interactive = !self.login_open
+            && !self.download_open
+            && !self.comments_open
+            && !self.onboarding
+            && !self.source_add_open
+            && !self.source_local_open;
+        let hover_zone = egui::Rect::from_min_max(
+            egui::pos2(full.left(), rect.top()),
+            egui::pos2(
+                full.left() + 224.0_f32.min(full.width() * 0.5),
+                rect.bottom(),
+            ),
+        );
+        let rail_hover = interactive && ui.rect_contains_pointer(hover_zone);
+        let expand = design::animate_bool(
+            ui.ctx(),
+            egui::Id::unique("wave-rail-expand"),
+            rail_hover,
+            0.18,
+        );
+        let icon_only = expand < 0.55;
+        let panel_w = 56.0 + (192.0 - 56.0) * expand;
+        let rail_panel = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
+            egui::pos2(rect.left() + 8.0 + panel_w, rect.bottom() - 8.0),
+        );
+        let rail_radius = if icon_only { 26.0 } else { 22.0 };
+        if !liquid_glass::paint(
+            ui.painter(),
+            rail_panel,
+            liquid_glass::GlassSpec::rail(rail_radius),
+        ) {
+            design::paint_glass_panel(ui.painter(), rail_panel, rail_radius, palette);
+        }
         let section = |ui: &mut egui::Ui, label: &str| {
+            if icon_only {
+                let _ = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 8.0),
+                    egui::Sense::hover(),
+                );
+                return;
+            }
             let h = if compact { 14.0 } else { 30.0 };
             let (row, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
@@ -14709,7 +15576,7 @@ impl App {
             }
         };
         let nav = |ui: &mut egui::Ui, glyph: &str, label: &str, active: bool| {
-            design::nav_tile(ui, glyph, label, active, compact, palette)
+            design::nav_tile(ui, glyph, label, active, icon_only, palette)
         };
         let nav_groups = self.catalog.ui().navigation.clone();
         let channel_items: Vec<(String, String)> = if self.is_short_home() {
@@ -14726,7 +15593,26 @@ impl App {
                 .map(|entry| (entry.channel, entry.title))
                 .collect()
         };
-        design::navigation(ui, rect, compact, |child| {
+        let nav_rect = egui::Rect::from_min_max(
+            egui::pos2(rail_panel.left() + 8.0, rail_panel.top() + 10.0),
+            egui::pos2(
+                rail_panel.right() - 8.0,
+                (rail_panel.bottom() - if compact { 142.0 } else { 110.0 })
+                    .max(rail_panel.top() + 80.0),
+            ),
+        );
+        let mut pane = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("browse-navigation")
+                .max_rect(nav_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        pane.set_clip_rect(ui.clip_rect().intersect(nav_rect));
+        pane.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        egui::ScrollArea::vertical()
+            .id_salt("navigation-list")
+            .auto_shrink([false, false])
+            .show(&mut pane, |child| {
             if !nav_groups.is_empty() {
                 for (group_index, group) in nav_groups.iter().enumerate() {
                     let items: Vec<&NavItem> = group
@@ -14881,10 +15767,10 @@ impl App {
 
         // Feedback sits in the footer, between the nav and the account card.
         let feedback_active = self.screen == Screen::Feedback;
-        if compact {
+        if icon_only {
             let feedback = egui::Rect::from_center_size(
-                egui::pos2(rect.center().x, rect.bottom() - 116.0),
-                egui::vec2(34.0, 30.0),
+                egui::pos2(rail_panel.center().x, rect.bottom() - 116.0),
+                egui::vec2(40.0, 34.0),
             );
             if sidebar_action(
                 ui,
@@ -14902,8 +15788,8 @@ impl App {
             }
         } else {
             let feedback = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 14.0, rect.bottom() - 94.0),
-                egui::vec2(sidebar_w - 28.0, 32.0),
+                egui::pos2(rail_panel.left() + 8.0, rect.bottom() - 94.0),
+                egui::vec2((rail_panel.width() - 16.0).max(40.0), 32.0),
             );
             if sidebar_action(
                 ui,
@@ -14922,8 +15808,8 @@ impl App {
         }
 
         // Account card + settings, pinned to the bottom like the reference.
-        if compact {
-            let avatar_center = egui::pos2(rect.center().x, rect.bottom() - 72.0);
+        if icon_only {
+            let avatar_center = egui::pos2(rail_panel.center().x, rect.bottom() - 72.0);
             let painter = ui.painter();
             painter.circle_filled(avatar_center, 17.0, design::with_alpha(palette.text, 0.08));
             painter.text(
@@ -14966,8 +15852,8 @@ impl App {
                 self.open_login();
             }
             let gear = egui::Rect::from_center_size(
-                egui::pos2(rect.center().x, rect.bottom() - 28.0),
-                egui::vec2(34.0, 30.0),
+                egui::pos2(rail_panel.center().x, rect.bottom() - 28.0),
+                egui::vec2(40.0, 34.0),
             );
             if sidebar_action(
                 ui,
@@ -14986,8 +15872,8 @@ impl App {
             return;
         }
         let card = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 14.0, rect.bottom() - 58.0),
-            egui::vec2(sidebar_w - 28.0, 44.0),
+            egui::pos2(rail_panel.left() + 8.0, rect.bottom() - 58.0),
+            egui::vec2((rail_panel.width() - 16.0).max(40.0), 44.0),
         );
         let painter = ui.painter();
         painter.circle_filled(
@@ -15521,6 +16407,7 @@ impl App {
             return;
         };
         let direct = plan.direct_input();
+        let media_headers = plan_media_headers(&plan);
         let Some(stream) = playback_stream(&plan, &key.quality) else {
             if self.ffmpeg_path.is_some() && retries < 2 && !plan.episode_id.is_empty() {
                 self.request_preview(key, plan.episode_id.clone(), standby, retries + 1);
@@ -15558,8 +16445,10 @@ impl App {
                 let _ = player.pause(!standby && self.preview_paused);
                 if let Some(input) = &direct {
                     player.load_direct((*input).clone()).is_ok()
-                } else {
+                } else if media_headers.is_empty() {
                     player.load(&url).is_ok()
+                } else {
+                    player.load_with_headers(&url, media_headers.clone()).is_ok()
                 }
             })
         });
@@ -16225,7 +17114,7 @@ impl App {
         let tab_widths: Vec<f32> = self
             .channels
             .iter()
-            .map(|entry| design::text_width(ui, &entry.title, 14.0) + 26.0)
+            .map(|entry| design::text_width(ui, &entry.title, 13.0) + 34.0)
             .collect();
         let tab_width: f32 = tab_widths.iter().sum();
         let mut tab_rect = egui::Rect::from_min_size(
@@ -21569,9 +22458,9 @@ impl App {
                         };
                         ui.painter().rect_filled(button, 25.0, fill);
                         let ink = if enabled {
-                            egui::Color32::WHITE
+                            design::ink_on(fill)
                         } else {
-                            design::with_alpha(egui::Color32::WHITE, 0.5)
+                            design::with_alpha(design::ink_on(fill), 0.5)
                         };
                         let galley = ui.painter().layout_no_wrap(
                             play_label.clone(),
@@ -23905,6 +24794,12 @@ impl App {
             _ => format!("{speed}×"),
         };
         let mut speed_hit = egui::Rect::NOTHING;
+        let mut sleep_hit = egui::Rect::NOTHING;
+        let sleep_remaining_secs = self.sleep_remaining_seconds();
+        let sleep_label = match sleep_remaining_secs {
+            Some(seconds) => format!("{:02}:{:02}", seconds / 60, seconds % 60),
+            None => "定时".to_string(),
+        };
         let mut volume_hit: Option<egui::Rect> = None;
         let mut volume_hovered = false;
         let can_download = !local_playback && self.catalog.manifest().supports("download");
@@ -23920,6 +24815,7 @@ impl App {
             ("quality", &quality_label, false),
             ("speed", &speed_label, false),
         ];
+        controls.push(("sleep", &sleep_label, false));
         if can_subtitles {
             controls.push(("subtitles", "字幕", false));
         }
@@ -23958,6 +24854,15 @@ impl App {
                     "download" => "下载",
                     _ => "弹幕设置",
                 })
+            } else if id == "sleep" {
+                response.on_hover_text(match sleep_remaining_secs {
+                    Some(seconds) => format!(
+                        "定时关闭程序：剩余 {:02}:{:02}",
+                        seconds / 60,
+                        seconds % 60
+                    ),
+                    None => "定时关闭程序".to_string(),
+                })
             } else {
                 response
             }
@@ -23977,6 +24882,7 @@ impl App {
             }
             let color = if (id == "danmaku_settings" && self.danmaku_on)
                 || (id == "subtitles" && subtitles)
+                || (id == "sleep" && self.sleep_deadline.is_some())
             {
                 design::ACCENT
             } else {
@@ -23996,6 +24902,9 @@ impl App {
             }
             if id == "speed" {
                 speed_hit = hit;
+            }
+            if id == "sleep" {
+                sleep_hit = hit;
             }
             if id == "volume" {
                 volume_hit = Some(hit);
@@ -24323,6 +25232,14 @@ impl App {
                     self.player_sheet_at = std::time::Instant::now();
                 }
             }
+            Some("sleep") => {
+                if self.player_menu.as_deref() == Some("sleep") {
+                    self.player_menu = None;
+                } else {
+                    self.player_menu = Some("sleep".to_string());
+                    self.player_sheet_at = std::time::Instant::now();
+                }
+            }
             Some("quality") => {
                 if quality == "local" {
                     self.notify(ToastKind::Info, "本地视频无需选择清晰度");
@@ -24363,6 +25280,23 @@ impl App {
                         let _ = store.set_series_playback_rate(&series_key, rate);
                     }
                     self.player_menu = None;
+                }
+            } else if menu == "sleep" {
+                let remaining = self.sleep_remaining_seconds();
+                let (chosen, outside) =
+                    player_controls::sleep_popup(ui, body, sleep_hit, remaining, self.sleep_minutes);
+                if outside {
+                    self.player_menu = None;
+                }
+                if let Some(choice) = chosen {
+                    match choice {
+                        player_controls::SleepChoice::AfterMinutes(minutes) => {
+                            self.set_sleep_timer(Some(minutes));
+                        }
+                        player_controls::SleepChoice::Cancel => {
+                            self.set_sleep_timer(None);
+                        }
+                    }
                 }
             } else if menu == "quality" {
                 let height = (body.height() * 0.62).max(360.0);
@@ -25225,7 +26159,21 @@ impl App {
         let palette = self.palette();
         let body = Self::body_rect(ui);
         self.paint_page_backdrop(ui, body, palette);
-        let content = design::page_rect(body, 1280.0);
+        // WAVE search sheet: a large rounded translucent panel floating over
+        // the blurred backdrop.
+        let outer = design::page_rect(body, 1040.0);
+        let sheet = egui::Rect::from_min_max(
+            outer.min - egui::vec2(0.0, 8.0),
+            outer.max + egui::vec2(0.0, 8.0),
+        );
+        if !liquid_glass::paint(
+            ui.painter(),
+            sheet,
+            liquid_glass::GlassSpec::panel(24.0),
+        ) {
+            design::paint_glass_panel(ui.painter(), sheet, 24.0, palette);
+        }
+        let content = outer.shrink2(egui::vec2(28.0, 20.0));
         let mut area = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(content)
@@ -27754,18 +28702,7 @@ impl App {
         };
         let painter = ui.painter();
         if self.screen == Screen::Home {
-            painter.circle_filled(
-                egui::pos2(rect.left() + 14.0, rect.center().y),
-                2.5,
-                self.accent,
-            );
-            painter.text(
-                egui::pos2(rect.left() + 24.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "Free Player",
-                egui::FontId::proportional(11.5),
-                palette.text2,
-            );
+            design::paint_wordmark(painter, rect.left() + 18.0, rect.center().y, palette.text);
         } else if design::back_button(ui, rect, palette).clicked() {
             if !self.dismiss_global_overlay() {
                 self.go_back();
@@ -27774,6 +28711,65 @@ impl App {
         }
         if self.screen == Screen::Player && self.player_fullscreen {
             return;
+        }
+        // Global rounded search pill beside the wordmark, like the WAVE top bar.
+        if self.screen != Screen::Player && self.screen != Screen::Local {
+            let pill = egui::Rect::from_min_size(
+                egui::pos2(
+                    rect.left() + if self.screen == Screen::Home { 106.0 } else { 92.0 },
+                    rect.center().y - 16.0,
+                ),
+                egui::vec2(214.0, 32.0),
+            );
+            let search = ui
+                .interact(
+                    pill,
+                    egui::Id::unique("title-search"),
+                    egui::Sense::click(),
+                )
+                .on_hover_text("搜索")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            search.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "搜索")
+            });
+            let hover = design::hover_amount(ui, &search);
+            let painter = ui.painter();
+            let radius = egui::CornerRadius::same(16);
+            if !liquid_glass::paint(painter, pill, liquid_glass::GlassSpec::pill(16.0)) {
+                painter.rect_filled(
+                    pill,
+                    radius,
+                    design::with_alpha(palette.text, 0.055 + 0.04 * hover),
+                );
+                painter.rect_stroke(
+                    pill,
+                    radius,
+                    egui::Stroke::new(1.0, palette.border),
+                    egui::StrokeKind::Inside,
+                );
+                design::paint_glass_sheen(painter, pill, 16.0, palette);
+            }
+            painter.text(
+                egui::pos2(pill.left() + 18.0, pill.center().y),
+                egui::Align2::CENTER_CENTER,
+                design::icon::SEARCH,
+                design::icon_font(15.0),
+                palette.text2,
+            );
+            painter.text(
+                egui::pos2(pill.left() + 36.0, pill.center().y),
+                egui::Align2::LEFT_CENTER,
+                "搜索",
+                egui::FontId::proportional(12.5),
+                palette.text2,
+            );
+            if search.has_focus() {
+                design::paint_focus_ring(painter, pill, 16.0);
+            }
+            if search.clicked() {
+                self.go(Screen::Search);
+                self.focus_search = true;
+            }
         }
         let mut drag_end = rect.right() - 3. * design::WIN_W;
         if self.screen != Screen::Player {
@@ -27799,6 +28795,29 @@ impl App {
             );
             drag_end = tools.source.left();
             let y = rect.center().y;
+            // Source and account sit in small liquid-glass pills like WAVE's
+            // top-right utilities.
+            for chip in [Some(tools.source), tools.account].into_iter().flatten() {
+                let chip_rect = chip.shrink2(egui::vec2(1.0, 9.0));
+                let chip_radius = (chip_rect.height() * 0.5).round() as u8;
+                painter.rect_filled(
+                    chip_rect,
+                    egui::CornerRadius::same(chip_radius),
+                    design::with_alpha(palette.text, 0.05),
+                );
+                design::paint_glass_sheen(
+                    painter,
+                    chip_rect,
+                    chip_rect.height() * 0.5,
+                    palette,
+                );
+                painter.rect_stroke(
+                    chip_rect,
+                    egui::CornerRadius::same(chip_radius),
+                    egui::Stroke::new(1.0, palette.border),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let source = design::title_action(
                 ui,
                 tools.source,
@@ -27814,7 +28833,7 @@ impl App {
             painter.circle_filled(
                 egui::pos2(tools.source.left() + 12., y),
                 3.,
-                if local { palette.text2 } else { self.accent },
+                if local { palette.text2 } else { palette.accent },
             );
             painter.text(
                 egui::pos2(tools.source.left() + 22., y),
@@ -27904,7 +28923,7 @@ impl App {
             }
         }
         let drag_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 110., rect.top()),
+            egui::pos2(rect.left() + 330., rect.top()),
             egui::pos2(drag_end, rect.bottom()),
         );
         let drag = ui.interact(
@@ -31509,6 +32528,7 @@ impl eframe::App for App {
         }
         self.login_tick();
         self.app_update_tick(&ctx);
+        self.sleep_tick(&ctx);
         if self.login_open {
             let skeleton = self.login_qr_texture.is_none()
                 && self.login_tab == 0
@@ -32063,8 +33083,8 @@ async fn download_episode(
     }
     request.content_type = extra_str(&item, "content_type");
     request.transcode = transcode;
-    let plan = match catalog.play(&request).await {
-        Ok(plan) => plan,
+    let (plan, source_headers) = match catalog.download_plan(&request).await {
+        Ok((media, headers)) => (PlaybackPlan::Legacy(media), headers),
         Err(error) => {
             let _ = tx.send(Msg::DownloadFailed {
                 asset_id,
@@ -32167,6 +33187,17 @@ async fn download_episode(
         .read_timeout(Duration::from_secs(120));
     if media_url_is_loopback(&url) {
         client_builder = client_builder.no_proxy();
+    } else if !source_headers.is_empty() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in &source_headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+        client_builder = client_builder.default_headers(headers);
     }
     let http = match client_builder.build()
     {
@@ -32751,7 +33782,7 @@ async fn download_hls(
     let existing = std::fs::metadata(partial)
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let (mut next, mut done) = if existing > 0 {
+    let (next, mut done) = if existing > 0 {
         std::fs::read_to_string(&count_path)
             .ok()
             .map(|text| parse_hls_progress(&text, existing, segments.len()))
@@ -32771,29 +33802,42 @@ async fn download_hls(
         .map_err(|error| format!("准备续传文件失败：{error}"))?;
     file.seek(SeekFrom::Start(done))
         .map_err(|error| format!("准备续传文件失败：{error}"))?;
+    // Sliding-window downloader: each segment has a bounded attempt timeout and
+    // a single stalled CDN response can no longer block a whole batch. Out-of-
+    // order results are buffered and committed in contiguous order, updating
+    // the progress/resume sidecar as the prefix grows.
+    const SEGMENT_ATTEMPTS: u8 = 3;
+    let total_segments = segments.len();
+    // Respect the configured segment concurrency: splitting a slow CDN across
+    // too many sockets delays every segment and can stall the contiguous prefix.
+    let window = concurrency.clamp(1, 12);
+    let mut next_write = next;
+    let mut spawn_next = next;
+    let mut completed: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut tasks: tokio::task::JoinSet<SegmentFetch> = tokio::task::JoinSet::new();
     let mut last_report: Option<std::time::Instant> = None;
-    while next < segments.len() {
+    let mut last_progress_write: Option<std::time::Instant> = None;
+    while next_write < total_segments {
         if cancel.load(Ordering::Relaxed) != 0 {
+            tasks.abort_all();
             return Err("已取消".to_string());
         }
-        let end = (next + concurrency).min(segments.len());
-        let mut tasks = tokio::task::JoinSet::new();
-        for (index, segment) in segments.iter().enumerate().take(end).skip(next) {
+        while tasks.len() < window && spawn_next < total_segments {
+            let index = spawn_next;
+            let segment = segments[index].clone();
+            spawn_next += 1;
             let http = http.clone();
-            let segment = segment.clone();
             let keys = keys.clone();
             tasks.spawn(async move {
                 let mut last_error = String::new();
-                for attempt in 0..3u8 {
+                for attempt in 0..SEGMENT_ATTEMPTS {
                     let fetched: Result<Vec<u8>, String> = async {
                         let response = http
                             .get(segment.url.clone())
                             .header(reqwest::header::ACCEPT_ENCODING, "identity")
                             .send()
                             .await
-                            .map_err(|error| {
-                                friendly_download_error(&error.to_string())
-                            })?;
+                            .map_err(|error| friendly_download_error(&error.to_string()))?;
                         if !response.status().is_success() {
                             return Err(format!("分片返回 {}", response.status()));
                         }
@@ -32822,9 +33866,9 @@ async fn download_hls(
                         }
                         Err(error) => last_error = error,
                     }
-                    if attempt < 2 {
+                    if attempt + 1 < SEGMENT_ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(
-                            700 * (attempt as u64 + 1),
+                            350 * (attempt as u64 + 1),
                         ))
                         .await;
                     }
@@ -32836,39 +33880,69 @@ async fn download_hls(
                 })
             });
         }
-        let batch = collect_segment_batch(&mut tasks, cancel, end - next).await?;
-        let committed = done;
-        let mut write_error = None;
-        for (_, bytes) in batch {
-            if done.saturating_add(bytes.len() as u64) > MAX_DOWNLOAD_FILE_BYTES {
-                write_error = Some("下载文件过大".to_string());
-                break;
+        let joined = tokio::select! {
+            joined = tasks.join_next() => joined,
+            _ = wait_cancelled(cancel) => {
+                tasks.abort_all();
+                return Err("已取消".to_string());
             }
-            if let Err(error) = file.write_all(&bytes) {
-                write_error = Some(format!("写入失败：{error}"));
-                break;
+        };
+        let Some(joined) = joined else {
+            break;
+        };
+        match joined {
+            Ok(Ok((index, bytes))) => {
+                completed.insert(index, bytes);
+                let mut wrote_any = false;
+                while let Some(bytes) = completed.remove(&next_write) {
+                    if done.saturating_add(bytes.len() as u64) > MAX_DOWNLOAD_FILE_BYTES {
+                        tasks.abort_all();
+                        let _ = file.set_len(done);
+                        return Err("下载文件过大".to_string());
+                    }
+                    if let Err(error) = file.write_all(&bytes) {
+                        tasks.abort_all();
+                        let _ = file.set_len(done);
+                        return Err(format!("写入失败：{error}"));
+                    }
+                    done = done.saturating_add(bytes.len() as u64);
+                    next_write += 1;
+                    wrote_any = true;
+                }
+                if wrote_any {
+                    let now = std::time::Instant::now();
+                    if last_progress_write.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+                        || next_write >= total_segments
+                    {
+                        write_hls_progress(&count_path, next_write, done);
+                        last_progress_write = Some(now);
+                    }
+                    if last_report.is_none_or(|at| at.elapsed() >= Duration::from_millis(400)) {
+                        let _ = tx.send(Msg::DownloadProgress {
+                            asset_id: asset_id.to_string(),
+                            done,
+                            total: 0,
+                            percent: Some((next_write as f32 / total_segments as f32).clamp(0.0, 1.0)),
+                        });
+                        last_report = Some(std::time::Instant::now());
+                    }
+                }
             }
-            done = done.saturating_add(bytes.len() as u64);
-        }
-        if let Some(error) = write_error {
-            // Keep the partial consistent with the last committed offset.
-            let _ = file.set_len(committed);
-            return Err(error);
-        }
-        next = end;
-        // Persist the completed segment count and byte offset so a pause can
-        // resume exactly here.
-        write_hls_progress(&count_path, next, done);
-        if last_report.is_none_or(|at| at.elapsed() >= Duration::from_millis(400)) {
-            let _ = tx.send(Msg::DownloadProgress {
-                asset_id: asset_id.to_string(),
-                done,
-                total: 0,
-                percent: Some((next as f32 / segments.len() as f32).clamp(0.0, 1.0)),
-            });
-            last_report = Some(std::time::Instant::now());
+            Ok(Err(error)) => {
+                tasks.abort_all();
+                let _ = file.set_len(done);
+                return Err(error);
+            }
+            Err(error) => {
+                tasks.abort_all();
+                let _ = file.set_len(done);
+                return Err(error.to_string());
+            }
         }
     }
+    tasks.abort_all();
+    // Any buffered gaps should be gone once next_write passed the last segment.
+    let _ = next;
     drop(file);
     let _ = std::fs::remove_file(&count_path);
     Ok(done)
@@ -34217,11 +35291,12 @@ fn source_row_card(
         } else {
             base
         };
-        painter.rect_filled(rect, egui::CornerRadius::same(8), fill);
+        let pill = egui::CornerRadius::same((rect.height() * 0.5).round().min(20.0) as u8);
+        painter.rect_filled(rect, pill, fill);
         if !primary {
             painter.rect_stroke(
                 rect,
-                egui::CornerRadius::same(8),
+                pill,
                 egui::Stroke::new(1.0, palette.border),
                 egui::StrokeKind::Inside,
             );
@@ -34232,7 +35307,7 @@ fn source_row_card(
             label,
             egui::FontId::proportional(12.5),
             if primary {
-                egui::Color32::WHITE
+                design::ink_on(fill)
             } else {
                 palette.text
             },
@@ -34584,16 +35659,16 @@ fn empty_state(
         palette.accent_fill
     };
     ui.painter()
-        .rect_filled(button, egui::CornerRadius::same(9), fill);
+        .rect_filled(button, egui::CornerRadius::same(17), fill);
     if response.has_focus() {
-        design::paint_focus_ring(ui.painter(), button, 9.0);
+        design::paint_focus_ring(ui.painter(), button, 17.0);
     }
     ui.painter().text(
         button.center(),
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(13.0),
-        egui::Color32::WHITE,
+        design::ink_on(fill),
     );
     response.clicked()
 }
@@ -36987,7 +38062,7 @@ fn setting_toggle(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut bool) 
         egui::pos2(rect.right() - 30.0, rect.center().y),
         egui::vec2(34.0, 20.0),
     );
-    let fill = design::mix(palette.border, palette.accent_fill, on);
+    let fill = design::mix(palette.border, palette.accent, on);
     painter.rect_filled(switch, 10.0, fill);
     let knob_x = switch.left() + 10.0 + (switch.width() - 20.0) * on;
     painter.circle_filled(

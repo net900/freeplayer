@@ -15,12 +15,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "net900"
       VALUE "FileDescription", "Free Player"
-      VALUE "FileVersion", "0.3.4.0"
+      VALUE "FileVersion", "0.3.5.0"
       VALUE "InternalName", "free_player"
       VALUE "LegalCopyright", "Copyright (c) 2026 net900"
       VALUE "OriginalFilename", "free_player.exe"
       VALUE "ProductName", "Free Player"
-      VALUE "ProductVersion", "0.3.4"
+      VALUE "ProductVersion", "0.3.5"
     END
   END
   BLOCK "VarFileInfo"

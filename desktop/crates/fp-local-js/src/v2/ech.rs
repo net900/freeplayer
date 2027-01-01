@@ -18,7 +18,10 @@ use lindo_ech::proxy::GatewayRouteMode;
 use rustls::StreamOwned;
 use url::Url;
 
-use super::{validate_status, V2Error, V2HttpRequest, V2HttpResponse, MAX_RESPONSE_BYTES};
+use super::{
+    response_headers_map, validate_status, V2Error, V2HttpRequest, V2HttpResponse,
+    MAX_RESPONSE_BYTES,
+};
 
 type HttpResponseParts = (u16, Vec<(String, String)>, Vec<u8>);
 
@@ -234,20 +237,28 @@ impl EchClient {
                     .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                     .map(|(_, value)| value.to_ascii_lowercase())
                     .unwrap_or_default();
-                if !content_type.starts_with("application/octet-stream") {
-                    if let Ok(text) = String::from_utf8(raw_body.clone()) {
-                        return Ok(V2HttpResponse {
-                            status,
-                            body: text,
-                            body_base64: None,
-                        });
-                    }
+                let binary = content_type.starts_with("application/octet-stream");
+                let headers = response_headers_map(
+                    response_headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                );
+                if let Ok(text) = String::from_utf8(raw_body.clone()) {
+                    return Ok(V2HttpResponse {
+                        status,
+                        body: text,
+                        body_base64: binary.then(|| {
+                            base64::engine::general_purpose::STANDARD.encode(&raw_body)
+                        }),
+                        headers,
+                    });
                 }
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&raw_body);
                 return Ok(V2HttpResponse {
                     status,
                     body: String::new(),
                     body_base64: Some(encoded),
+                    headers,
                 });
             }
             if !followed {
