@@ -397,7 +397,7 @@ final class DetailViewModel: ObservableObject {
             try Task.checkCancellation()
             guard registry?.active === source else { return }
             relatedWorks = works
-            detailSeasons = makeDetailSeasons(works, currentId: itemId)
+            detailSeasons = works.map { makeDetailSeasons($0, currentId: itemId) } ?? []
         } catch {
             guard !Task.isCancelled, registry?.active === source,
                   (error as? SourceError)?.isUnsupported != true else { return }
