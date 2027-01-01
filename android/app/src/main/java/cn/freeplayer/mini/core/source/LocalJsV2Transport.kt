@@ -52,7 +52,31 @@ data class LocalJsV2Response(
     val location: String? = null,
     /** Base64 of the raw response bytes when the payload is binary (e.g. application/octet-stream). */
     val bodyBase64: String? = null,
+    /** Lower-cased response headers exposed to source scripts (cookie/PoW gates). */
+    val headers: Map<String, String> = emptyMap(),
 )
+
+/** Mirrors the iOS host: lower-case names, combine repeats (newline for Set-Cookie), cap size. */
+private fun responseHeaders(response: Response): Map<String, String> {
+    val out = linkedMapOf<String, String>()
+    for (name in response.headers.names()) {
+        val key = name.lowercase(Locale.ROOT)
+        if (key.isEmpty()) continue
+        for (value in response.headers.values(name)) {
+            if (value.isEmpty() || value.length > 32_768) continue
+            val existing = out[key]
+            if (existing != null) {
+                val sep = if (key == "set-cookie") "\n" else ", "
+                if (existing.length + sep.length + value.length <= 32_768) {
+                    out[key] = existing + sep + value
+                }
+            } else {
+                out[key] = value
+            }
+        }
+    }
+    return out
+}
 
 internal fun LocalJsV2Response.responseBytes(): Int {
     val encoded = bodyBase64
@@ -487,14 +511,15 @@ internal class OkHttpLocalJsV2Transport(
                 try {
                     val result = response.use {
                         if (request.ech) ech.captureResponseCookies(request.url.host, it.headers)
+                        val responseHeaders = responseHeaders(it)
                         if (it.code in REDIRECT_CODES) {
-                            continuation.resume(LocalJsV2Response(it.code, "", it.header("Location")))
+                            continuation.resume(LocalJsV2Response(it.code, "", it.header("Location"), headers = responseHeaders))
                             return
                         }
                         requireV2ResponseStatus(it.code)
                         val body = it.body
                         if (body == null) {
-                            LocalJsV2Response(it.code, "")
+                            LocalJsV2Response(it.code, "", headers = responseHeaders)
                         } else {
                             val source = body.source()
                             if (body.contentLength() > maxResponseBytes || source.request(maxResponseBytes.toLong() + 1)) {
@@ -503,15 +528,20 @@ internal class OkHttpLocalJsV2Transport(
                             val bytes = source.readByteArray()
                             val contentType = body.contentType()?.toString()?.lowercase(Locale.ROOT).orEmpty()
                             val binary = contentType.startsWith("application/octet-stream")
-                            val text = if (binary) null else try {
+                            val text = try {
                                 Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
                             } catch (_: CharacterCodingException) {
                                 null
                             }
                             if (text == null) {
-                                LocalJsV2Response(it.code, "", bodyBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP))
+                                LocalJsV2Response(it.code, "", bodyBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP), headers = responseHeaders)
                             } else {
-                                LocalJsV2Response(it.code, text)
+                                LocalJsV2Response(
+                                    it.code,
+                                    text,
+                                    bodyBase64 = if (binary) Base64.encodeToString(bytes, Base64.NO_WRAP) else null,
+                                    headers = responseHeaders,
+                                )
                             }
                         }
                     }

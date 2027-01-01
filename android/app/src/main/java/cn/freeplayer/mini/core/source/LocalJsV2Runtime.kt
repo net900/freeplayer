@@ -116,6 +116,13 @@ internal class LocalJsV2Runtime(
             if (response.bodyBase64 != null) {
                 ScriptableObject.putProperty(scriptResponse, "body_base64", response.bodyBase64)
             }
+            if (response.headers.isNotEmpty()) {
+                ScriptableObject.putProperty(
+                    scriptResponse,
+                    "headers",
+                    parser.parseValue(JSONObject(response.headers).toString()),
+                )
+            }
             project(activeResume.call(cx, activeScope, activeSource, arrayOf(scriptState, scriptResponse)))
         }
 
@@ -130,6 +137,13 @@ internal class LocalJsV2Runtime(
                 ScriptableObject.putProperty(item, "body", response.body)
                 if (response.bodyBase64 != null) {
                     ScriptableObject.putProperty(item, "body_base64", response.bodyBase64)
+                }
+                if (response.headers.isNotEmpty()) {
+                    ScriptableObject.putProperty(
+                        item,
+                        "headers",
+                        parser.parseValue(JSONObject(response.headers).toString()),
+                    )
                 }
                 ScriptableObject.putProperty(array, index, item)
             }

@@ -20,6 +20,7 @@ struct FreePlayerMiniApp: App {
                 .environmentObject(container.navigation)
                 .environmentObject(container.navigation.tabSelection)
                 .environmentObject(container.together)
+                .environmentObject(container.sleepTimer)
                 .task {
                     if AppSelfTest.isUiFixtureLaunch {
                         await UiTestFixture.configure(container: container)

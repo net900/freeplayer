@@ -2,12 +2,18 @@ package cn.freeplayer.mini
 
 import android.app.Application
 import android.app.UiModeManager
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import cn.freeplayer.mini.core.download.OfflineDownloads
 import cn.freeplayer.mini.core.download.OfflineMediaCache
 import cn.freeplayer.mini.core.model.SourceException
+import cn.freeplayer.mini.core.player.BackgroundPlaybackService
+import cn.freeplayer.mini.core.player.HandlerSleepScheduler
+import cn.freeplayer.mini.core.player.SleepTimer
 import cn.freeplayer.mini.core.source.EchChallengeGate
 import cn.freeplayer.mini.core.source.EchChallengeVerifier
 import cn.freeplayer.mini.core.source.LocalJsV2Plugin
@@ -30,6 +36,9 @@ import java.util.concurrent.TimeUnit
 class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2Plugin> = emptyMap()) {
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Sleep timer is app-wide; expiry stops playback, finishes all UIs and exits. */
+    val sleepTimer: SleepTimer = SleepTimer(HandlerSleepScheduler()) { closeForSleep() }
 
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -176,6 +185,14 @@ class AppContainer(val app: Application, localJsV2Plugins: Map<String, LocalJsV2
     }
 
     /** Remove the saved Hongguo V2 login cookie/token from SharedPreferences. */
+    private fun closeForSleep() {
+        BackgroundPlaybackService.stop(app)
+        (app as? MiniApp)?.finishAllActivities()
+        Handler(Looper.getMainLooper()).postDelayed({
+            Process.killProcess(Process.myPid())
+        }, 600L)
+    }
+
     fun clearV2Session() {
         runCatching { v2Auth.clearSession() }
     }

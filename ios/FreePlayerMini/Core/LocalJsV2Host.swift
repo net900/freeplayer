@@ -626,11 +626,9 @@ final class V2HTTPTransport: @unchecked Sendable {
             return (status, text, location, headers, nil)
         }
         let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        if contentType.contains("application/octet-stream") {
-            return (status, "", nil, headers, data.base64EncodedString())
-        }
+        let binary = contentType.contains("application/octet-stream")
         if let text = String(data: data, encoding: .utf8) {
-            return (status, text, nil, headers, nil)
+            return (status, text, nil, headers, binary ? data.base64EncodedString() : nil)
         }
         return (status, "", nil, headers, data.base64EncodedString())
     }

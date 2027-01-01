@@ -273,10 +273,13 @@
     <string name="player_text_track">字幕 %1$s</string>
     <string name="player_subtitle_off">关闭字幕</string>
     <string name="player_no_tracks">当前视频没有可选音轨或字幕</string>
-    <string name="player_sleep">定时关闭</string>
+    <string name="player_sleep">定时关闭程序</string>
     <string name="player_sleep_off">关闭定时</string>
-    <string name="player_sleep_minutes">%1$d 分钟后暂停</string>
-    <string name="player_sleep_done">已按定时暂停播放</string>
+    <string name="player_sleep_minutes">%1$d 分钟后关闭程序</string>
+    <string name="player_sleep_done">已按定时关闭程序</string>
+    <string name="player_sleep_cancelled">已取消定时关闭</string>
+    <string name="player_sleep_remaining">剩余 %1$d 分钟</string>
+    <string name="player_sleep_desc">到点后保存进度并关闭程序</string>
     <string name="player_pip">画中画</string>
     <string name="player_pip_unsupported">此设备不支持画中画</string>
     <string name="player_loop_one">单集循环</string>

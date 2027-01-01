@@ -186,6 +186,74 @@ struct SpeedSheet: View {
     }
 }
 
+private struct SleepTimerOption: Identifiable {
+    let minutes: Int
+    let label: String
+    var id: Int { minutes }
+}
+
+struct SleepTimerSheet: View {
+    @ObservedObject var sleepTimer: SleepTimerCenter
+    let onClose: () -> Void
+
+    private let options: [SleepTimerOption] = [
+        SleepTimerOption(minutes: 0, label: "关闭定时"),
+        SleepTimerOption(minutes: 15, label: "15 分钟后关闭"),
+        SleepTimerOption(minutes: 30, label: "30 分钟后关闭"),
+        SleepTimerOption(minutes: 45, label: "45 分钟后关闭"),
+        SleepTimerOption(minutes: 60, label: "1 小时后关闭"),
+        SleepTimerOption(minutes: 90, label: "1.5 小时后关闭"),
+        SleepTimerOption(minutes: 120, label: "2 小时后关闭"),
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FpSheetHeader(
+                title: "定时关闭程序",
+                subtitle: sleepTimer.isActive ? "\(sleepTimer.statusText) · 到点保存进度并退出" : "到点后保存进度并关闭程序",
+                onClose: onClose
+            )
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(options) { option in
+                        let active = option.minutes == 0
+                            ? !sleepTimer.isActive
+                            : sleepTimer.minutes == option.minutes
+                        Button {
+                            if option.minutes == 0 {
+                                sleepTimer.cancel()
+                            } else {
+                                sleepTimer.start(minutes: option.minutes)
+                            }
+                            onClose()
+                        } label: {
+                            HStack(spacing: FpSpacing.x3) {
+                                Text(option.label)
+                                    .fpFont(.title)
+                                    .fontWeight(active ? .semibold : .regular)
+                                    .foregroundStyle(active ? FpColor.accent : FpColor.text)
+                                Spacer(minLength: FpSpacing.x1)
+                                if active {
+                                    Image(systemName: FpIcons.check)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(FpColor.accent)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .padding(.horizontal, FpSpacing.x3)
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(FpCardButtonStyle())
+                        .accessibilityIdentifier("sleep-option-\(option.minutes)")
+                    }
+                }
+                .padding(FpSpacing.x3)
+            }
+        }
+    }
+}
+
 struct MoreSheet<Actions: View>: View {
     let canQuality: Bool
     let canEpisodes: Bool

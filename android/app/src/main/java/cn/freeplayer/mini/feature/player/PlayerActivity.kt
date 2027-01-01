@@ -3285,6 +3285,27 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
+    private fun showSleepTimerSheet() {
+        val values = listOf(0, 15, 30, 45, 60, 90, 120)
+        val labels = listOf(getString(R.string.player_sleep_off)) +
+            values.drop(1).map { getString(R.string.player_sleep_minutes, it) }
+        val current = container.sleepTimer.state.value.minutes
+        choiceSheet(
+            getString(R.string.player_sleep),
+            labels,
+            values.indexOfFirst { it == current }.coerceAtLeast(0),
+        ) { index ->
+            val minutes = values[index]
+            if (minutes == 0) {
+                container.sleepTimer.cancel()
+                FpToast.show(this, getString(R.string.player_sleep_cancelled))
+            } else {
+                container.sleepTimer.start(minutes)
+                FpToast.show(this, getString(R.string.player_sleep_minutes, minutes))
+            }
+        }
+    }
+
     private fun showAudioBoostSheet() {
         val values = listOf(-1, 0, 1, 2)
         val labels = listOf(
@@ -4378,6 +4399,12 @@ class PlayerActivity : BaseActivity() {
             MorePage.COMMON -> {
                 if (canChooseQuality()) open(FpIcons.high_quality, R.string.player_quality, qualityValue()) { showQualitySheet() }
                 if (!guest) open(FpIcons.speed, R.string.player_speed, formatSpeed(playbackSpeed())) { showSpeedSheet() }
+                val sleepRemaining = container.sleepTimer.remainingMinutes()
+                open(
+                    FpIcons.schedule,
+                    R.string.player_sleep,
+                    value = sleepRemaining?.let { getString(R.string.player_sleep_remaining, it) }.orEmpty(),
+                ) { showSleepTimerSheet() }
                 if (canChooseEpisode()) open(FpIcons.list, R.string.player_episodes) { showEpisodesSheet() }
                 val context = currentEpisodeContext()
                 if (context != null) {

@@ -12,6 +12,7 @@ struct RootView: View {
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var tabSelection: TabSelection
     @EnvironmentObject private var together: TogetherSession
+    @EnvironmentObject private var sleepTimer: SleepTimerCenter
     @ObservedObject private var echChallenge = EchChallengeCenter.shared
     @ObservedObject private var appUpdates = AppUpdateCenter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -208,6 +209,7 @@ struct RootView: View {
                     .environmentObject(switcher)
                     .environmentObject(network)
                     .environmentObject(together)
+                    .environmentObject(sleepTimer)
             } else {
                 VStack(spacing: FpSpacing.x4) {
                     FpStateView(

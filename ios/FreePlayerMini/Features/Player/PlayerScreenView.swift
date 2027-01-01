@@ -4,7 +4,7 @@ import AVKit
 import Combine
 
 enum PlayerSheet: String, Identifiable {
-    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series, tracks, skip, together, aspect
+    case quality, speed, episodes, danmaku, more, settings, danmakuSettings, comments, series, tracks, skip, together, aspect, sleep
     var id: String { rawValue }
 }
 
@@ -25,6 +25,7 @@ struct PlayerScreen: View {
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var network: NetworkMonitor
     @EnvironmentObject private var together: TogetherSession
+    @EnvironmentObject private var sleepTimer: SleepTimerCenter
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -494,6 +495,9 @@ struct PlayerScreen: View {
         }
         .onReceive(saveTimer) { _ in
             vm.saveProgress()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fpSleepTimerFired)) { _ in
+            closePlayer()
         }
         .sheet(isPresented: $showDetail, onDismiss: {
             selectedWork = nil
@@ -1227,6 +1231,18 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(FpCardButtonStyle())
+            Button {
+                sheet = .sleep
+                bumpChrome()
+            } label: {
+                Label(sleepTimer.isActive ? "定时关闭 · \(sleepTimer.statusText)" : "定时关闭",
+                      systemImage: "timer")
+                    .fpFont(.body)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(FpCardButtonStyle())
+            .accessibilityIdentifier("player-sleep-timer")
             if !source.presentsShortDramaFeed && request.offlineItem == nil {
                 Button {
                     skipDraft = SeriesSkipStore.load(sourceId: source.record.id, itemId: vm.item.id)
@@ -1349,6 +1365,8 @@ struct PlayerScreen: View {
     @ViewBuilder
     private func sheetContent(_ which: PlayerSheet) -> some View {
         switch which {
+        case .sleep:
+            SleepTimerSheet(sleepTimer: sleepTimer, onClose: closeSheet)
         case .quality:
             QualitySheet(
                 streams: vm.streams,

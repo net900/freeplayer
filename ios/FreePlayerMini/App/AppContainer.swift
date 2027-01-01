@@ -283,6 +283,7 @@ final class AppContainer: ObservableObject {
     let toast = ToastCenter()
     let network = NetworkMonitor()
     let player = PlayerCoordinator()
+    let sleepTimer = SleepTimerCenter()
     let auth = AuthGate()
     let switcher = SourceSwitcher()
     let navigation = NavigationCoordinator()

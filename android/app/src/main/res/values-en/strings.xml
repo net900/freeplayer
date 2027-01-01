@@ -262,8 +262,11 @@
     <string name="player_no_tracks">This video has no selectable audio or subtitle tracks</string>
     <string name="player_sleep">Sleep timer</string>
     <string name="player_sleep_off">Turn off timer</string>
-    <string name="player_sleep_minutes">Pause in %1$d minutes</string>
-    <string name="player_sleep_done">Paused by the sleep timer</string>
+    <string name="player_sleep_minutes">Close app in %1$d minutes</string>
+    <string name="player_sleep_done">Closed by the sleep timer</string>
+    <string name="player_sleep_cancelled">Sleep timer turned off</string>
+    <string name="player_sleep_remaining">%1$d minutes left</string>
+    <string name="player_sleep_desc">Save progress and close the app when the timer ends</string>
     <string name="player_pip">Picture-in-picture</string>
     <string name="player_pip_unsupported">This device does not support picture-in-picture</string>
     <string name="player_loop_one">Loop this episode</string>

@@ -26,6 +26,7 @@ import cn.freeplayer.mini.core.ui.widget.FpButton
 import cn.freeplayer.mini.core.ui.widget.FpDialog
 import cn.freeplayer.mini.core.ui.widget.FpToast
 import cn.freeplayer.mini.core.ui.widget.PageTopBar
+import cn.freeplayer.mini.feature.player.PlayerOptionSheet
 import coil.Coil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -421,9 +422,49 @@ class SettingsActivity : BaseActivity() {
         content.addView(playback)
     }
 
+    private fun sleepSummary(): String {
+        val minutes = container.sleepTimer.remainingMinutes()
+        return if (minutes != null) {
+            getString(R.string.player_sleep_remaining, minutes)
+        } else {
+            getString(R.string.player_sleep_desc)
+        }
+    }
+
+    private fun showSleepTimerSheet(onChanged: () -> Unit = {}) {
+        val values = listOf(0, 15, 30, 45, 60, 90, 120)
+        val labels = listOf(getString(R.string.player_sleep_off)) +
+            values.drop(1).map { getString(R.string.player_sleep_minutes, it) }
+        val current = container.sleepTimer.state.value.minutes
+        PlayerOptionSheet(this, isTv).choices(
+            getString(R.string.player_sleep),
+            labels,
+            values.indexOfFirst { it == current }.coerceAtLeast(0),
+        ) { index ->
+            val minutes = values[index]
+            if (minutes == 0) {
+                container.sleepTimer.cancel()
+                FpToast.show(this, getString(R.string.player_sleep_cancelled))
+            } else {
+                container.sleepTimer.start(minutes)
+                FpToast.show(this, getString(R.string.player_sleep_minutes, minutes))
+            }
+            onChanged()
+        }
+    }
+
     private fun buildAutomation(content: LinearLayout) {
         val settings = container.settings.settings.value
         val playback = group()
+        var sleepRow: SettingActionRow? = null
+        sleepRow = SettingActionRow(
+            this,
+            getString(R.string.player_sleep),
+            sleepSummary(),
+        ) {
+            showSleepTimerSheet { sleepRow?.setSummary(sleepSummary()) }
+        }
+        playback.addRow(sleepRow!!)
         playback.addRow(
             SettingSwitchRow(
                 this,

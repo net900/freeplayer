@@ -8,6 +8,7 @@ struct SettingsView: View {
     @EnvironmentObject private var navigation: NavigationCoordinator
     @EnvironmentObject private var toast: ToastCenter
     @EnvironmentObject private var network: NetworkMonitor
+    @EnvironmentObject private var sleepTimer: SleepTimerCenter
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -61,6 +62,7 @@ struct SettingsView: View {
                         if registry.active?.presentsShortDramaFeed == true { feedControls }
                         if registry.capabilities.has(Cap.danmaku) { danmaku }
                     }
+                    sleepTimerSection
                     appearance
                     source
                     storage
@@ -149,6 +151,34 @@ struct SettingsView: View {
                         options: fontOptions.map { (String($0.value), $0.label) }) { value in
                 if let scale = Int(value) { settings.update { $0.fontScale = scale } }
             }
+        }
+    }
+
+    private var sleepTimerSection: some View {
+        section("定时关闭程序") {
+            settingMenu(
+                title: "定时关闭程序",
+                value: sleepTimer.isActive ? sleepTimer.statusText : "关闭",
+                options: [
+                    ("0", "关闭定时"),
+                    ("15", "15 分钟后关闭"),
+                    ("30", "30 分钟后关闭"),
+                    ("45", "45 分钟后关闭"),
+                    ("60", "1 小时后关闭"),
+                    ("90", "1.5 小时后关闭"),
+                    ("120", "2 小时后关闭"),
+                ]
+            ) { value in
+                if value == "0" {
+                    sleepTimer.cancel()
+                } else if let minutes = Int(value) {
+                    sleepTimer.start(minutes: minutes)
+                }
+            }
+            Text("到点后保存播放进度并关闭程序；重启应用后未到期的定时会继续。")
+                .fpFont(.micro)
+                .foregroundStyle(FpColor.text3)
+                .padding(.vertical, 8)
         }
     }
 

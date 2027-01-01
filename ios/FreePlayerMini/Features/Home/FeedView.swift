@@ -297,6 +297,11 @@ struct FeedView: View {
         .onReceive(NotificationCenter.default.publisher(for: .fpTabDidChange)) { note in
             handleTabDidChange(note)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .fpSleepTimerFired)) { _ in
+            pool.pause()
+            PlaybackEngine.deactivateAudioSession(owner: audioOwner)
+            PlaybackEngine.releaseIdleTimer("feed-\(audioOwner)")
+        }
         .task(id: speedHintRevision) {
             guard speedHintText != nil else { return }
             do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
