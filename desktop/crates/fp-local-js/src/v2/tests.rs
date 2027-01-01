@@ -67,7 +67,7 @@ impl V2HttpTransport for Fake {
                 body: self.body.clone(),
                 body_base64: None,
                 headers: Default::default(),
-            }))
+            })
         })
     }
 }
@@ -151,7 +151,7 @@ impl V2HttpTransport for ParallelFake {
                 body: format!("r{index}"),
                 body_base64: None,
                 headers: Default::default(),
-            }))
+            })
         })
     }
 }
@@ -222,8 +222,8 @@ async fn parallel_step_degrades_transport_failure_and_rejects_bad_batches() {
                         status: 200,
                         body: format!("ok{index}"),
                         body_base64: None,
-                headers: Default::default(),
-            }))
+                        headers: Default::default(),
+                    })
                 }
             })
         }

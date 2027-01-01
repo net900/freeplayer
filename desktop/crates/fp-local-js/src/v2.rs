@@ -628,7 +628,7 @@ pub(super) fn response_headers_map<'a>(
         if key.is_empty() || value.is_empty() {
             continue;
         }
-        let mut value = value.to_owned();
+        let value = value.to_owned();
         if value.len() > 32_768 {
             continue;
         }
